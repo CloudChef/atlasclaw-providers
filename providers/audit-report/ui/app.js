@@ -35,7 +35,7 @@ const MESSAGES = {
     incompleteFindings: '0 条已确认问题 · {review} 条待复核',
     incompleteNoFindings: '报告已生成，部分结论未明确，请核查待复核项',
     uploadTitle: '上传文档',
-    dropzone: '拖拽 PDF / Word 到此处',
+    dropzone: '拖拽支持的文件到此处',
     dropzoneHint: '或点击选择文件',
     cancel: '取消',
     confirmUpload: '开始上传',
@@ -59,19 +59,19 @@ const MESSAGES = {
     resultsNotReady: '审核结果尚未生成',
     resultsOverview: '总评：{verdict} · 通过 {pass} · 不通过 {fail} · 待复核 {review} · 不适用 {na}',
     viewAudit: '文档审核',
-    viewStandards: '共享资料',
-    uploadStandard: '上传资料',
-    standardHint: '支持检测标准、总台账等资料（PDF、Word、Markdown、txt、Excel）。系统按文件名识别用途并本地读取；资料在所有用户间共享。上传不会自动编译规则包。',
+    viewStandards: '共享检测标准库',
+    uploadStandard: '上传检测标准',
+    standardHint: '支持 PDF、Word、Markdown、文本、Excel、JSON、XML 和图片格式。检测标准库在所有用户间共享。',
     colStandardName: '资料文件',
-    colStandardRules: '用途 / 规则数',
+    colStandardUploadedBy: '上传用户',
     colStandardStatus: '读取/编译状态',
     colStandardUploadedAt: '上传时间',
     standardCount: '共 {count} 份资料',
     standardUploaded: '资料已上传',
     standardDeleted: '资料已删除',
-    standardDeleteConfirm: '确定删除这份共享资料？',
-    standardEmptyTitle: '还没有共享资料',
-    standardEmptyBody: '点击右上角“上传资料”添加检测标准、台账或补充资料。',
+    standardDeleteConfirm: '确定删除这份共享检测标准？',
+    standardEmptyTitle: '共享检测标准库暂无文件',
+    standardEmptyBody: '点击右上角“上传检测标准”添加文件。',
     statusCompiling: '编译中',
     statusActive: '已启用',
     statusCompileFailed: '编译失败',
@@ -83,9 +83,7 @@ const MESSAGES = {
     kindSupplement: '补充资料',
     recompile: '重新编译',
     recompileStarted: '已重新开始编译',
-    refresh: '重新读取',
-    refreshStarted: '已开始重新读取',
-    unsupportedStandard: '只支持 PDF、Word、Markdown、txt、Excel 资料',
+    unsupportedStandard: '仅支持 .pdf、.doc、.docx、.md、.markdown、.txt、.xls、.xlsx、.xlsm、.json、.xml、.png、.jpg、.jpeg、.webp、.bmp、.tif、.tiff、.gif 文件',
     download: '下载',
     uploading: '正在上传 {name}',
     uploadFailed: '上传失败：{message}',
@@ -93,7 +91,7 @@ const MESSAGES = {
     auditFailed: '操作失败：{message}',
     deleted: '已删除',
     deleteConfirm: '确定删除这份文档？',
-    unsupported: '只支持 PDF 和 Word(.docx) 文件',
+    unsupported: '仅支持 .pdf、.doc、.docx、.md、.markdown、.txt、.xls、.xlsx、.xlsm、.json、.xml、.png、.jpg、.jpeg、.webp、.bmp、.tif、.tiff、.gif 文件',
     grades: 'A 级 {A} · B 级 {B} · C 级 {C}',
     progress: '审核中 · {progress}%',
     failedSummary: '审核失败',
@@ -196,19 +194,19 @@ const MESSAGES = {
     resultsNotReady: 'Audit results are not ready',
     resultsOverview: 'Overall: {verdict} · Pass {pass} · Fail {fail} · Review {review} · N/A {na}',
     viewAudit: 'Audit',
-    viewStandards: 'Shared materials',
-    uploadStandard: 'Upload materials',
-    standardHint: 'Upload test standards, equipment ledgers, and other materials (PDF, Word, Markdown, txt, or Excel). Purpose is inferred from the filename and files are read locally. Materials are shared by all users and are not automatically compiled into rule packs.',
+    viewStandards: 'Shared test standards library',
+    uploadStandard: 'Upload standards',
+    standardHint: 'Supported files include PDF, Word, Markdown, text, Excel, JSON, XML, and images. The test standards library is shared by all users.',
     colStandardName: 'Material',
-    colStandardRules: 'Purpose / rules',
+    colStandardUploadedBy: 'Uploaded by',
     colStandardStatus: 'Read / compile status',
     colStandardUploadedAt: 'Uploaded',
     standardCount: '{count} material(s)',
     standardUploaded: 'Material uploaded',
     standardDeleted: 'Material deleted',
-    standardDeleteConfirm: 'Delete this shared material?',
-    standardEmptyTitle: 'No shared materials yet',
-    standardEmptyBody: 'Use “Upload materials” to add standards, ledgers, or supplements.',
+    standardDeleteConfirm: 'Delete this shared test standard?',
+    standardEmptyTitle: 'No files in the shared test standards library',
+    standardEmptyBody: 'Use “Upload standards” to add a file.',
     statusCompiling: 'Compiling',
     statusActive: 'Active',
     statusCompileFailed: 'Compile failed',
@@ -220,9 +218,7 @@ const MESSAGES = {
     kindSupplement: 'Supplementary material',
     recompile: 'Recompile',
     recompileStarted: 'Recompiling',
-    refresh: 'Read again',
-    refreshStarted: 'Reading started',
-    unsupportedStandard: 'Only PDF, Word, Markdown, txt, and Excel materials are supported',
+    unsupportedStandard: 'Only .pdf, .doc, .docx, .md, .markdown, .txt, .xls, .xlsx, .xlsm, .json, .xml, .png, .jpg, .jpeg, .webp, .bmp, .tif, .tiff, and .gif files are supported',
     download: 'Download',
     uploading: 'Uploading {name}',
     uploadFailed: 'Upload failed: {message}',
@@ -230,7 +226,7 @@ const MESSAGES = {
     auditFailed: 'Action failed: {message}',
     deleted: 'Deleted',
     deleteConfirm: 'Delete this document?',
-    unsupported: 'Only PDF and Word (.docx) files are supported',
+    unsupported: 'Only .pdf, .doc, .docx, .md, .markdown, .txt, .xls, .xlsx, .xlsm, .json, .xml, .png, .jpg, .jpeg, .webp, .bmp, .tif, .tiff, and .gif files are supported',
     grades: 'A {A} · B {B} · C {C}',
     progress: 'Auditing · {progress}%',
     failedSummary: 'Audit failed',
@@ -279,6 +275,23 @@ const MESSAGES = {
     newAudit: 'Change materials and re-audit',
   },
 };
+
+const SUPPORTED_UPLOAD_EXTENSIONS = [
+  '.pdf', '.doc', '.docx', '.md', '.markdown', '.txt', '.xls', '.xlsx', '.xlsm', '.json', '.xml',
+  '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif',
+];
+
+function hasSupportedUploadExtension(filename) {
+  const name = String(filename || '').toLowerCase();
+  return SUPPORTED_UPLOAD_EXTENSIONS.some(extension => name.endsWith(extension));
+}
+
+function fileBadge(filename) {
+  const extension = (String(filename || '').match(/\.[^.]+$/)?.[0] || '.pdf').toLowerCase();
+  const label = extension.slice(1).toUpperCase();
+  const type = extension === '.docx' ? 'docx' : (extension === '.pdf' ? 'pdf' : (['.xls', '.xlsx', '.xlsm'].includes(extension) ? 'excel' : ''));
+  return `<span class="file-badge ${type}">${escapeHtml(label)}</span>`;
+}
 
 const LEGACY_DEFAULT_API_BASE = '/api/providers/audit-report/default';
 
@@ -481,11 +494,10 @@ function actionButtons(document) {
 }
 
 function renderDocumentRow(document) {
-  const extension = (document.file_name || '').toLowerCase().endsWith('.docx') ? 'DOCX' : 'PDF';
   return `
     <tr>
       <td class="name-cell">
-        <span class="file-badge ${extension.toLowerCase()}">${extension}</span>
+        ${fileBadge(document.file_name)}
         <span class="file-name" title="${escapeHtml(document.file_name)}">${escapeHtml(document.file_name)}</span>
       </td>
       <td>${escapeHtml(formatTime(document.created_at))}</td>
@@ -650,28 +662,21 @@ function renderStandards() {
     const title = standard.read_error || standard.error_message
       ? ` title="${escapeHtml(standard.read_error || standard.error_message)}"`
       : '';
-    const rules = standard.rules ? escapeHtml(String(standard.rules)) : '—';
-    const refreshUrl = serverUrl(standard.urls?.refresh);
-    const readAction = refreshUrl
-      ? `<button type="button" class="action" data-standard-action="refresh" data-id="${escapeHtml(standard.id)}">${escapeHtml(t('refresh'))}</button>`
-      : '';
     const recompileAction = standard.pack && standard.status !== 'compiling'
       ? `<button type="button" class="action" data-standard-action="recompile" data-id="${escapeHtml(standard.id)}">${escapeHtml(t('recompile'))}</button>`
       : '';
-    const extension = String(standard.extension || '').toLowerCase();
-    const fileType = extension === '.docx' ? 'docx' : (extension === '.pdf' ? 'pdf' : (['.xlsx', '.xlsm'].includes(extension) ? 'excel' : 'md'));
+    const uploadedBy = standard.uploaded_by ? escapeHtml(standard.uploaded_by) : '—';
     return `
     <tr>
       <td class="name-cell">
-        <span class="file-badge ${fileType}">${escapeHtml((extension || '.pdf').replace('.', '').toUpperCase())}</span>
-        <span class="standard-name"><span class="file-name" title="${escapeHtml(standard.file_name)}">${escapeHtml(standard.file_name)}</span><small>${escapeHtml(standardKindLabel(standard.kind))}</small></span>
+        ${fileBadge(standard.extension || standard.file_name)}
+        <span class="standard-name"><span class="file-name" title="${escapeHtml(standard.file_name)}">${escapeHtml(standard.file_name)}</span></span>
       </td>
-      <td>${rules}</td>
+      <td>${uploadedBy}</td>
       <td><span class="status status-${badge}"${title}>${escapeHtml(standardStatusLabel(standard))}</span></td>
       <td>${escapeHtml(formatTime(standard.created_at))}</td>
       <td class="actions-cell"><div class="row-actions">
         <button type="button" class="action" data-standard-action="download" data-id="${escapeHtml(standard.id)}">${escapeHtml(t('download'))}</button>
-        ${readAction}
         ${recompileAction}
         <button type="button" class="action danger" data-standard-action="delete" data-id="${escapeHtml(standard.id)}">${escapeHtml(t('delete'))}</button>
       </div></td>
@@ -698,10 +703,8 @@ async function loadStandards() {
 }
 
 async function uploadStandardFiles(fileList) {
-  const allowed = ['.pdf', '.docx', '.md', '.txt', '.xlsx', '.xlsm'];
   const files = Array.from(fileList || []).filter(file => {
-    const name = String(file.name || '').toLowerCase();
-    if (!allowed.some(extension => name.endsWith(extension))) {
+    if (!hasSupportedUploadExtension(file.name)) {
       showToast(t('unsupportedStandard'), 'error');
       return false;
     }
@@ -718,17 +721,6 @@ async function uploadStandardFiles(fileList) {
     }
   }
   await loadStandards();
-}
-
-async function refreshStandard(standardId) {
-  const standard = state.standards.find(item => item.id === standardId);
-  try {
-    await apiAt(standard?.urls?.refresh, { method: 'POST' });
-    showToast(t('refreshStarted'), 'success');
-    await loadStandards();
-  } catch (error) {
-    showToast(t('auditFailed', { message: error.message }), 'error');
-  }
 }
 
 async function recompileStandard(standardId) {
@@ -818,7 +810,7 @@ function renderMaterialSetup() {
   const draft = materialDraft();
   if (!document || !draft) return;
   els.setupReport.innerHTML = `
-    <span class="file-badge ${(document.file_name || '').toLowerCase().endsWith('.docx') ? 'docx' : ''}">${(document.file_name || '').toLowerCase().endsWith('.docx') ? 'DOCX' : 'PDF'}</span>
+    ${fileBadge(document.file_name)}
     <span class="file-name" title="${escapeHtml(document.file_name)}">${escapeHtml(document.file_name)}</span>
   `;
   els.standardSelectionCount.textContent = t('selectedStandardCount', { count: draft.standardIds.length });
@@ -950,7 +942,13 @@ async function uploadReportAttachments(fileList) {
   const documentId = state.setupDocumentId;
   const draft = state.materialDrafts[documentId];
   if (!draft || state.materialLoading || state.materialLoadError || state.auditStarting) return;
-  const files = Array.from(fileList || []);
+  const files = Array.from(fileList || []).filter(file => {
+    if (!hasSupportedUploadExtension(file.name)) {
+      showToast(t('unsupported'), 'error');
+      return false;
+    }
+    return true;
+  });
   state.attachmentUploads += files.length;
   els.cancelSetup.disabled = true;
   els.setupBack.disabled = true;
@@ -1309,8 +1307,7 @@ function renderUploadList() {
 
 function addFiles(fileList) {
   for (const file of Array.from(fileList || [])) {
-    const name = String(file.name || '').toLowerCase();
-    if (!name.endsWith('.pdf') && !name.endsWith('.docx')) {
+    if (!hasSupportedUploadExtension(file.name)) {
       showToast(t('unsupported'), 'error');
       continue;
     }
@@ -1443,7 +1440,6 @@ function bindEvents() {
     if (!button) return;
     const { standardAction, id } = button.dataset;
     if (standardAction === 'download') downloadStandard(id);
-    else if (standardAction === 'refresh') refreshStandard(id);
     else if (standardAction === 'recompile') recompileStandard(id);
     else if (standardAction === 'delete') deleteStandard(id);
   });
@@ -1486,6 +1482,7 @@ function bindEvents() {
 function applyLocale() {
   document.documentElement.lang = state.locale;
   document.title = t('viewAudit');
+  window.parent?.postMessage({ type: 'atlasclaw:title', title: t('viewAudit') }, window.location.origin);
   document.querySelector('.page-header h1').textContent = t('viewAudit');
   document.querySelector('.page-subtitle').textContent = t('pageDescription');
   els.uploadButton.querySelector('span:last-child').textContent = t('upload');
@@ -1528,7 +1525,7 @@ function applyLocale() {
   els.standardUploadButton.querySelector('span:last-child').textContent = t('uploadStandard');
   document.querySelector('.standards-hint').textContent = t('standardHint');
   document.getElementById('thStandardName').textContent = t('colStandardName');
-  document.getElementById('thStandardRules').textContent = t('colStandardRules');
+  document.getElementById('thStandardUploadedBy').textContent = t('colStandardUploadedBy');
   document.getElementById('thStandardStatus').textContent = t('colStandardStatus');
   document.getElementById('thStandardUploadedAt').textContent = t('colStandardUploadedAt');
   document.getElementById('thStandardActions').textContent = t('colActions');

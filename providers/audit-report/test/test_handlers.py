@@ -524,7 +524,7 @@ def test_upload_validation_accepts_pdf_and_docx(tmp_path: Path) -> None:
 
 def test_upload_validation_rejects_bad_inputs_without_provider_size_cap(tmp_path: Path) -> None:
     with pytest.raises(ProviderError) as exc:
-        handlers._validate_upload(_upload_file(tmp_path, "report.xls", b"x"), "report.xls")
+        handlers._validate_upload(_upload_file(tmp_path, "report.exe", b"x"), "report.exe")
     assert exc.value.code == "unsupported_file"
 
     with pytest.raises(ProviderError) as exc:

@@ -59,8 +59,9 @@ test('document row keeps result links in Result and audit actions in Actions', (
   const resultText = extractFunction('resultText', { t });
   const resultActions = extractFunction('resultActions', { escapeHtml, serverUrl, t });
   const actionButtons = extractFunction('actionButtons', { escapeHtml, t });
+  const fileBadge = extractFunction('fileBadge', { escapeHtml });
   const renderDocumentRow = extractFunction('renderDocumentRow', {
-    resultText, resultActions, actionButtons, escapeHtml,
+    resultText, resultActions, actionButtons, escapeHtml, fileBadge,
     formatTime: () => 'time', statusLabel: () => 'Completed',
   });
   const row = renderDocumentRow({
