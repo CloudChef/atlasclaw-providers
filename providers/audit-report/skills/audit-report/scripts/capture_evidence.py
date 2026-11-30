@@ -72,6 +72,21 @@ def find_quote(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
     return list(matches.values())
 
 
+def search_complete(page: pymupdf.Page, query: str | None) -> bool | None:
+    """Report whether the complete quote or each nonempty source line exists on the page."""
+    if not query:
+        return None
+    normalized = re.sub(r"\s+", " ", query).strip()
+    if normalized and page.search_for(normalized):
+        return True
+    lines = [
+        re.sub(r"\s+", " ", line).strip(" \t，,：:。；;“”‘’\"'")
+        for line in query.splitlines()
+    ]
+    lines = [line for line in lines if line]
+    return bool(lines) and all(page.search_for(line) for line in lines)
+
+
 def _matching_line_bounds(page: pymupdf.Page, hits: list[pymupdf.Rect]) -> list[pymupdf.Rect]:
     """Return full text-line bounds containing any exact quote hit."""
     bounds: list[pymupdf.Rect] = []
@@ -192,6 +207,7 @@ def main() -> int:
         "page": args.page,
         "clip": [round(clip.x0, 2), round(clip.y0, 2), round(clip.x1, 2), round(clip.y1, 2)],
         "search": args.search,
+        "search_complete": search_complete(page, args.search),
         "dpi": args.dpi,
         "annotation_mode": annotation_mode,
         "annotated_rects": [_rect_values(rect) for rect in annotated_rects],

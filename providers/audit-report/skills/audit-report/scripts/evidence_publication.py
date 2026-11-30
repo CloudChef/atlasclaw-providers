@@ -141,8 +141,7 @@ def _update_disposition_rows(
             if "reason" in columns and columns["reason"] < len(cells):
                 reason_col = columns["reason"]
                 note = resource["disposition_reason_note"].format(reason=downgraded[finding_id])
-                if note not in cells[reason_col]:
-                    cells[reason_col] = cells[reason_col].rstrip("。；; ") + "；" + note
+                cells[reason_col] = note
             lines[index] = _replace_row(cells)
 
 
@@ -282,6 +281,7 @@ def _update_grade_counts(lines: list[str], end: int, confirmed: dict[str, dict[s
 
 def _update_detail_headings(
     markdown: str, statuses: dict[str, tuple[str, str]], resource: dict[str, str],
+    downgraded_ids: set[str] | None = None,
 ) -> str:
     matches = list(DETAIL_HEADING_RE.finditer(markdown))
     if not matches:
@@ -294,6 +294,15 @@ def _update_detail_headings(
         if finding_id in statuses:
             title = f"{match.group(1)}{finding_id}{match.group(4)}"
             block = chunk[match.end() - match.start():]
+            if finding_id in (downgraded_ids or set()):
+                status_reason = resource["finding_review_reason"].format(
+                    reason=statuses[finding_id][1].replace("\n", " ").strip(),
+                )
+                block = re.sub(
+                    r"(?m)^((?:-\s*)?\*\*(?:判定依据|不规范说明)\*\*[：:]\s*).*$",
+                    lambda field: field.group(1) + status_reason,
+                    block,
+                )
             block = re.sub(r"(?m)^-\s+\*\*等级\*\*[：:].*$", "- **等级**：`—`", block)
             if "**审核状态**" not in block:
                 status, reason = statuses[finding_id]
@@ -496,4 +505,4 @@ def apply_evidence_publication_gate(
             )
     appendix_start = _remove_candidate_index(lines, appendix_start)
     result = "\n".join(lines)
-    return _update_detail_headings(result, detail_statuses, resource)
+    return _update_detail_headings(result, detail_statuses, resource, set(downgraded))

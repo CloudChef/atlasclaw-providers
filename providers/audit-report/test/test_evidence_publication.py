@@ -84,6 +84,64 @@ def test_unverified_established_finding_is_published_as_pending_without_changing
     assert "### F-R01-0001 [A]" in raw
 
 
+def test_downgraded_reason_fields_no_longer_assert_failure_but_source_quote_is_preserved():
+    raw = _report().replace(
+        "| F-R01-0001 | R01 | 成立 | A | 第 1 页 | 位置 | 问题 | 原因 | 内置 |",
+        "| F-R01-0001 | R01 | 成立 | A | 第 1 页 | 位置 | 问题 | 字段一致性不成立，R19成立 | 内置 |",
+    ).replace(
+        "- **问题说明**：原文事实保留。",
+        "- **问题说明**：原文事实保留。\n"
+        "- **判定依据**：R19不通过，字段一致性不成立。\n"
+        "- **不规范说明**：R19成立。\n"
+        "> 原文引文：‘R19不通过’。",
+    )
+    published = evidence_publication.apply_evidence_publication_gate(
+        raw, [_evidence("F-R01-0001", False, "未能在第 5 页定位问题区域")],
+    )
+
+    row = next(line for line in published.splitlines() if line.startswith("| F-R01-0001 |"))
+    assert "R19成立" not in row
+    assert "证据定位不足，需复核后确认" in row
+    assert "- **判定依据**：证据定位不足，需复核后确认。原因：未能在第 5 页定位问题区域" in published
+    assert "- **不规范说明**：证据定位不足，需复核后确认。原因：未能在第 5 页定位问题区域" in published
+    assert "> 原文引文：‘R19不通过’。" in published
+    assert "原文事实保留。" in published
+
+
+def test_original_pending_finding_keeps_its_model_reason():
+    raw = _report().replace(
+        "| F-R01-0001 | R01 | 成立 | A | 第 1 页 | 位置 | 问题 | 原因 | 内置 |",
+        "| F-R01-0001 | R01 | 待复核 | — | 第 1 页 | 位置 | 问题 | 原模型判定理由：R19成立，需进一步核实。 | 内置 |",
+    ).replace(
+        "- **审核状态**：成立\n- **等级**：`A · 严重`",
+        "- **审核状态**：待复核。原模型判定理由：R19成立，需进一步核实。\n- **等级**：`—`",
+    ).replace(
+        "- **问题说明**：原文事实保留。",
+        "- **问题说明**：原文事实保留。\n- **判定依据**：R19成立，需进一步核实。",
+    )
+    published = evidence_publication.apply_evidence_publication_gate(raw, [])
+
+    row = next(line for line in published.splitlines() if line.startswith("| F-R01-0001 |"))
+    assert "原模型判定理由：R19成立，需进一步核实。" in row
+    assert "- **判定依据**：R19成立，需进一步核实。" in published
+    assert published.count("**审核状态**") == 1
+
+
+def test_confirmed_finding_keeps_determinative_reason_and_source_quote():
+    raw = _report().replace(
+        "- **问题说明**：原文事实保留。",
+        "- **问题说明**：原文事实保留。\n"
+        "- **判定依据**：R19不通过，字段一致性不成立。\n"
+        "> 原文引文：‘R19不通过’。",
+    )
+    published = evidence_publication.apply_evidence_publication_gate(
+        raw, [_evidence("F-R01-0001", True)],
+    )
+
+    assert "- **判定依据**：R19不通过，字段一致性不成立。" in published
+    assert "> 原文引文：‘R19不通过’。" in published
+
+
 def test_one_verified_finding_keeps_same_rule_failed_when_another_is_unverified():
     raw = _report(findings=("F-R01-0001", "F-R01-0002"))
     published = evidence_publication.apply_evidence_publication_gate(raw, [

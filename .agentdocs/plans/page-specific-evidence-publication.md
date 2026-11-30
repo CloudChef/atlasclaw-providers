@@ -16,8 +16,10 @@
 ## Evidence contract
 - Optional Finding field 证据区域 uses [x0,y0,x1,y1] normalized to the full displayed page. Visual records supply the actual region; downstream prompts may not invent it.
 - capture sidecar contains page, annotation_mode, annotated_rects. Only actual located text or explicit valid issue rectangles count; full-page fallback or screenshot border does not.
+- Text sidecars also require search_complete=true: the entire query or every source line must match. A matching sentence or equipment label from an otherwise unmatched narrative is insufficient. Prompt excerpts separate 前文/问题处/后文 and quote the issue verbatim.
 - Delivery findings carry evidence_verified and verification_reason; all failures remain publishable with review status.
 - Gate marks unsupported original confirmed findings pending and removes their final grade. A rule retains FAIL when another supported confirmed finding exists. A previous FAIL lacking any supported finding becomes REVIEW, never automatic PASS.
+- When the gate downgrades a finding, replace its final disposition and explicit 判定依据/不规范说明 verdict fields with the pending reason; preserve source quotations and factual descriptions, and leave raw model responses intact.
 - UI findings_review retains its existing rule-count meaning; do not introduce an unrelated schema change.
 
 ## Verification

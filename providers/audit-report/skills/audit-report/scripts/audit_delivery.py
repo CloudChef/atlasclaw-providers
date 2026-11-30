@@ -84,6 +84,8 @@ def _sidecar_annotation_is_valid(
     annotation_mode = metadata.get("annotation_mode")
     if mode == "search" and annotation_mode not in {"search", "search+highlight_rect"}:
         return False
+    if mode == "search" and metadata.get("search_complete") is not True:
+        return False
     if mode == "highlight_rect" and annotation_mode not in {"highlight_rect", "search+highlight_rect"}:
         return False
     rects = metadata.get("annotated_rects")

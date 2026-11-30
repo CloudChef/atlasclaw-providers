@@ -215,6 +215,49 @@ def test_typed_text_evidence_is_verified_and_internal_fields_are_hidden_only_in_
     assert result["pdf"] is not None
 
 
+def test_partial_text_search_annotation_remains_pending_and_report_is_published(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    original_run = audit_delivery.subprocess.run
+
+    def mark_search_incomplete(command, *args, **kwargs):
+        result = original_run(command, *args, **kwargs)
+        if isinstance(command, list) and "--search" in command:
+            sidecar = Path(command[command.index("--out") + 1] + ".json")
+            metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+            metadata["search_complete"] = False
+            sidecar.write_text(json.dumps(metadata), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(audit_delivery.subprocess, "run", mark_search_incomplete)
+    raw = tmp_path / "raw.md"
+    raw.write_text(
+        "# Report\n\n" + _finding(
+            "F-010", "1", "封面编号 JC-2026-001", evidence_type="文字",
+        ), encoding="utf-8",
+    )
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    finding = result["findings"][0]
+    sidecar = json.loads((tmp_path / "evidence" / "F-010-p1.png.json").read_text(encoding="utf-8"))
+    assert finding["status"] == "captured"
+    assert finding["evidence_verified"] is False
+    assert sidecar["annotated_rects"]
+    assert result["pdf"] is not None and Path(result["pdf"]).is_file()
+
+
+def test_text_search_sidecar_without_completeness_is_not_verified(tmp_path: Path) -> None:
+    image_path = tmp_path / "capture.png"
+    image_path.with_suffix(".png.json").write_text(json.dumps({
+        "page": 1, "annotation_mode": "search", "annotated_rects": [[1, 2, 3, 4]],
+    }), encoding="utf-8")
+
+    assert not audit_delivery._sidecar_annotation_is_valid(image_path, 1, "search", None)
+
+
 def test_typed_image_region_is_verified_from_its_highlight_sidecar(tmp_path: Path) -> None:
     raw_path = tmp_path / "raw.md"
     raw_path.write_text(
@@ -373,7 +416,7 @@ def test_failed_finding_edit_does_not_shift_later_blocks(tmp_path: Path) -> None
     enriched = Path(result["markdown"]).read_text(encoding="utf-8")
     assert "### F-01 标识问题" in enriched
     assert "### F-02 标识问题" in enriched
-    assert "不规范说明**：模型给出的原始结论。" in enriched
+    assert "不规范说明**：证据定位不足，需复核后确认。" in enriched
     assert "evidence/F-02.png" in enriched
     assert [finding["status"] for finding in result["findings"]] == ["error", "captured"]
 

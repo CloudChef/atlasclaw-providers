@@ -161,8 +161,50 @@ def test_search_hit_is_marked_as_annotated_and_reported_in_sidecar(tmp_path: Pat
 
     metadata = json.loads(output.with_suffix(".png.json").read_text(encoding="utf-8"))
     assert metadata["annotation_mode"] == "search"
+    assert metadata["search_complete"] is True
     assert len(metadata["annotated_rects"]) == 1
     assert metadata["page"] == 1
+
+
+def test_search_completeness_rejects_a_matching_sentence_from_a_narrative_quote(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    pdf = _pdf(tmp_path / "partial-narrative.pdf", "设备为 Straight steel ruler")
+    output = tmp_path / "partial-narrative.png"
+
+    _capture(monkeypatch, pdf, "--page", "1", "--search",
+             "设备为 Straight steel ruler。证书日期应为 2025-01-01", "--out", str(output))
+
+    import json
+
+    metadata = json.loads(output.with_suffix(".png.json").read_text(encoding="utf-8"))
+    assert metadata["annotated_rects"]
+    assert metadata["search_complete"] is False
+
+
+@pytest.mark.parametrize("query,complete", [
+    ("校准日期：2025-01-01", True),
+    ("设备名称：Straight steel ruler\n校准日期：2025-01-01", True),
+    ("设备名称：Straight steel ruler\n校准日期：2025-01-01\n证书编号：MISSING", False),
+])
+def test_search_completeness_requires_all_nonempty_source_lines(
+    tmp_path: Path, monkeypatch, query: str, complete: bool,
+) -> None:
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((72, 120), "设备名称：Straight steel ruler", fontname="china-s", fontsize=14)
+    page.insert_text((72, 150), "校准日期：2025-01-01", fontname="china-s", fontsize=14)
+    source = tmp_path / "multiline-quote.pdf"
+    pdf.save(source)
+    pdf.close()
+    output = tmp_path / "multiline-quote.png"
+
+    _capture(monkeypatch, source, "--page", "1", "--search", query, "--out", str(output))
+
+    import json
+
+    metadata = json.loads(output.with_suffix(".png.json").read_text(encoding="utf-8"))
+    assert metadata["search_complete"] is complete
 
 
 def test_border_alone_is_not_an_issue_annotation(tmp_path: Path, monkeypatch) -> None:
