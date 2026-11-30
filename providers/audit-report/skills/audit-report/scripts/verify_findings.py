@@ -30,9 +30,9 @@ from pathlib import Path
 import pymupdf
 
 from _rules import RulesError, load_rules
+from finding_ids import FINDING_ID_PATTERN
 
 RULE_ID_PATTERN = r"[A-Z]\d{2,}"
-FINDING_ID_PATTERN = r"F-(?:\d+-\d+|\d+)"
 FINDING_RE = re.compile(
     rf"^###\s+({FINDING_ID_PATTERN})\s+\[([ABC])\]\s+(.+?)[（(]\s*`?({RULE_ID_PATTERN})`?\s*[）)]"
 )

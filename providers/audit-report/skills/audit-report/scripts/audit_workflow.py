@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from audit_project_prompts import render_prompt_template, render_report_template
+from finding_ids import FINDING_ID_PATTERN
 
 Submit = Callable[[str], Awaitable[str]]
 Progress = Callable[[dict[str, Any]], Awaitable[None]]
 PAGE_MARKER = re.compile(r"(?m)^## Page (\d+)\s*$")
-FINDING = re.compile(r"(?m)^###\s+(F-(?:\d+-\d+|\d{2,}))\b.*$")
-FINDING_HEADING = re.compile(r"(?m)^(#{1,6})[ \t]+(?=.*\bF-(?:\d+-\d+|\d{2,})\b).*$")
+FINDING = re.compile(rf"(?m)^###\s+({FINDING_ID_PATTERN})\b.*$")
+FINDING_HEADING = re.compile(rf"(?m)^(#{{1,6}})[ \t]+(?=.*\b{FINDING_ID_PATTERN}\b).*$")
 FINDING_METADATA_LABEL = re.compile(
     r"\*\*(页码|规则号|等级|位置|原文上下文|影响|整改建议|关联问题)\*\*[：:]"
 )
@@ -444,7 +445,7 @@ def _normalize_finding_markdown(markdown: str) -> str:
             continue
 
         bold_finding = re.match(
-            r"^[ \t]*\*\*(F-(?:\d+-\d+|\d{2,})[ \t]+\[[ABC]\][ \t]+[^*\r\n]+)\*\*[ \t]*$",
+            rf"^[ \t]*\*\*({FINDING_ID_PATTERN}[ \t]+\[[ABC]\][ \t]+[^*\r\n]+)\*\*[ \t]*$",
             content,
         )
         if bold_finding:
@@ -453,7 +454,7 @@ def _normalize_finding_markdown(markdown: str) -> str:
         heading = re.match(r"^(#{1,6})([ \t]+.*)$", content)
         if heading:
             hashes, tail = heading.groups()
-            is_finding = re.search(r"\bF-(?:\d+-\d+|\d{2,})\b", tail) is not None
+            is_finding = re.search(rf"\b{FINDING_ID_PATTERN}\b", tail) is not None
             if is_finding:
                 if len(hashes) != 3:
                     content = "###" + tail
@@ -556,24 +557,44 @@ def normalize_project_rule_table(markdown: str, ruleset: Any,
     end = section.end() + following.start() if following else len(markdown)
     body = markdown[section.end():end]
     availability = material_availability(materials)
-    rows: dict[str, list[tuple[str, list[str]]]] = {}
-    for line in body.splitlines():
-        match = re.match(r"^\|\s*([A-Z]\d{2,})\s*\|", line)
-        if match:
-            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-            rows.setdefault(match.group(1), []).append((line, cells))
+    rows: dict[str, list[tuple[str, list[str], bool]]] = {}
+    rule_ids = set(ruleset.rules)
+    rule_indices: list[int] = []
+    for index, line in enumerate(body.splitlines()):
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        all_ids = set(re.findall(
+            r"(?<![A-Za-z0-9_])[A-Z]\d{2,}(?![A-Za-z0-9_])", cells[0]
+        ))
+        found_ids = all_ids & rule_ids
+        if not found_ids:
+            continue
+        rule_indices.append(index)
+        # A row naming multiple rules is retained as malformed for each named rule;
+        # it is never interpreted as separate answers.
+        for rule_id in found_ids:
+            rows.setdefault(rule_id, []).append((line, cells, len(all_ids) == 1))
     warnings: list[str] = []
     rendered: dict[str, str] = {}
     for rule_id, rule in ruleset.rules.items():
         supplied = rows.get(rule_id, [])
+        result_cell = (supplied[0][1][1].strip("`*_")
+                       if supplied and len(supplied[0][1]) > 1 else "")
+        result_match = (re.fullmatch(
+            r"(通过|不通过|不适用|待复核)(?:[（(][^（）()]*[）)])?", result_cell
+        ) if len(supplied) == 1 and len(supplied[0][1]) > 1 else None)
         valid = (len(supplied) == 1 and len(supplied[0][1]) == 3
-                 and supplied[0][1][1] in {"通过", "不通过", "不适用", "待复核"}
+                 and supplied[0][2]
+                 and result_match is not None
                  and bool(supplied[0][1][2]))
         raw_requires = rule.get("requires") or []
         required = {raw_requires} if isinstance(raw_requires, str) else set(raw_requires)
         missing = (sorted(required & {"standard", "ledger", "materials"} - availability["kinds"])
                    if materials is not None else [])
-        input_blocked = valid and supplied[0][1][1] == "通过" and bool(missing)
+        input_blocked = valid and result_match.group(1) == "通过" and bool(missing)
         if valid and not input_blocked:
             rendered[rule_id] = supplied[0][0]
             continue
@@ -584,12 +605,23 @@ def normalize_project_rule_table(markdown: str, ruleset: Any,
         if input_blocked:
             warnings.append(f"project_rule_input_missing:{rule_id}:{','.join(missing)}")
             input_labels = {"standard": "检测标准", "ledger": "设备台账", "materials": "配套材料"}
+            original_title = supplied[0][1][0]
+            original_result = supplied[0][1][1]
+            original_details = []
+            if original_title.strip("`*_") != rule_id:
+                original_details.append(f"模型原规则号/标题：{original_title}")
+            if original_result != "通过":
+                original_details.append(f"模型结论：{original_result}")
+            original_basis = supplied[0][1][2]
+            if original_details:
+                original_basis += "（" + "；".join(original_details) + "）"
             basis = _project_rule_reason(
-                "input", BASIS=supplied[0][1][2],
+                "input", BASIS=original_basis,
                 INPUTS=", ".join(input_labels.get(kind, kind) for kind in missing),
             )
         elif supplied:
-            originals = " / ".join(" / ".join(cells).replace("|", "&#124;") for _line, cells in supplied)
+            originals = " / ".join(" / ".join(cells).replace("|", "&#124;")
+                                   for _line, cells, _single_id in supplied)
             basis = _project_rule_reason("malformed", SOURCE_ROWS=originals)
         else:
             basis = _project_rule_reason("missing")
@@ -598,9 +630,6 @@ def normalize_project_rule_table(markdown: str, ruleset: Any,
     body_lines = body.splitlines()
     header_index = next((i for i, line in enumerate(body_lines)
                          if "规则号" in line and "结果" in line and "依据/限制" in line), None)
-    rule_indices = [i for i, line in enumerate(body_lines)
-                    if (match := re.match(r"^\|\s*([A-Z]\d{2,})\s*\|", line))
-                    and match.group(1) in ruleset.rules]
     remove_indices = set(rule_indices)
     if header_index is not None:
         remove_indices.add(header_index)
@@ -672,7 +701,7 @@ def _check_global(markdown: str, rule_ids: list[str] | None,
         if in_disposition_table:
             table_end = index
             if identity_column < len(cells):
-                match = re.search(r"\b(F-(?:\d+-\d+|\d{2,}))\b", cells[identity_column])
+                match = re.search(rf"\b({FINDING_ID_PATTERN})\b", cells[identity_column])
                 if match:
                     finding_id = match.group(1)
                     if finding_id in rows:

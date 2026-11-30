@@ -1,0 +1,11 @@
+# Rule-scoped published finding IDs and coverage parsing
+
+- User-approved published identity: `F-RXX-NNNN`, with a per-rule sequence starting at 0001 for each audit. Project scope is metadata, not part of published identity. Candidate disposition does not change identity.
+- Keep parallel review temporary IDs until publication, then rewrite references consistently before evidence capture. Prefer the final disposition table's rule association; never infer a missing rule. Existing reports and screenshot references remain readable.
+- Trace all ID consumers: delivery, rendering, API report extraction, saved-report regeneration, and verification. Check both fresh audit and regeneration paths, mixed historical IDs, multi-page screenshot references, collisions, and idempotence.
+- Incident evidence: server run `5cda9cc0644f4bb69960216c21c94432`, project 2.4 (`004-raw.md`), contains all 46 rule rows. First cells use `R01 <title>` and several results use `通过（限定）`. The strict first-cell parser produces 46 missing-rule warnings despite those answers.
+- Fix formatting recognition only; preserve original verdicts, qualifications, basis, and raw responses. Missing/ambiguous responses and missing input dependencies still remain pending. Do not infer business results or run a replacement local audit.
+- Verification: synthetic regressions plus replay of saved responses outside the repository, followed by delivery checks and deployment through the existing backed-up release process.
+- Verified incident replay: all seven project responses parse with zero format warnings using the frozen materials; all 46 project 2.4 rows remain verbatim. Prior completion had 47 stale warnings (46 missing rows for 2.4 and a qualified R21 result for 2.3).
+- Saved-report regeneration refreshes only hash-verified complete project responses with a unique old-markdown match. It removes only their obsolete format warnings, preserving unrelated technical warnings and all model business conclusions. Original attempts remain intact.
+- Server regeneration through the provider endpoint created attempt `ef4fd9aa82804753be4c7311cf58e857` for document `e06cad285d904ae2a0c60f8e89f27ec6`: 22 canonical finding IDs, no completion warnings or screenshot errors, downloadable PDF generated without new model calls.

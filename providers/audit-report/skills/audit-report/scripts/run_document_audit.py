@@ -610,7 +610,7 @@ async def render_saved_report(
         prior_warnings = prior_completion.get("warnings") if isinstance(prior_completion, dict) else []
         if isinstance(prior_warnings, list):
             warnings.extend(item for item in prior_warnings if isinstance(item, str))
-    warnings = list(dict.fromkeys(warnings))
+    warnings = list(dict.fromkeys(_display_warning(item) for item in warnings))
     materials_path = output_dir / "materials-used.json"
     try:
         saved_materials = json.loads(materials_path.read_text(encoding="utf-8")) if materials_path.is_file() else None
@@ -620,6 +620,19 @@ async def render_saved_report(
     if active_rules is None:
         from _rules import load_rules
         active_rules = load_rules(rules_dir) if rules_dir is not None else load_rules()
+    workflow_path = output_dir / "workflow.json"
+    try:
+        saved_workflow = json.loads(workflow_path.read_text(encoding="utf-8")) if workflow_path.is_file() else {}
+    except (OSError, UnicodeDecodeError, ValueError):
+        saved_workflow = {}
+    if isinstance(saved_workflow, dict):
+        from saved_project_rules import refresh_saved_project_rule_answers
+        raw_markdown, obsolete_warnings, refreshed_warnings = refresh_saved_project_rule_answers(
+            raw_markdown, saved_workflow, output_dir, active_rules, saved_materials,
+        )
+        obsolete = set(obsolete_warnings)
+        warnings = [warning for warning in warnings if warning not in obsolete]
+        warnings.extend(refreshed_warnings)
     warnings.extend(_input_dependency_warnings(raw_markdown, active_rules, saved_materials))
     if summary_markdown:
         warnings.extend(_input_dependency_warnings(summary_markdown, active_rules, saved_materials))
@@ -630,6 +643,9 @@ async def render_saved_report(
         materials=saved_materials,
         ruleset=active_rules,
     )
+    from finding_ids import normalize_published_finding_ids
+    normalized, id_warnings = normalize_published_finding_ids(normalized)
+    warnings.extend(id_warnings)
     normalized = _apply_source_identity(normalized, source_metadata)
     normalized = normalized.replace("报告未完成", "报告已生成，部分结果待复核")
     if warnings and "报告已生成，部分结果待复核" not in normalized:
@@ -676,7 +692,7 @@ async def render_saved_report(
             content.rstrip() + "\n\n" + _report_resource("pdf-render-fallback.md") + "\n",
             encoding="utf-8",
         )
-    warnings = list(dict.fromkeys(warnings))
+    warnings = list(dict.fromkeys(_display_warning(item) for item in warnings))
     if evidence_problems or pdf_missing:
         await asyncio.to_thread(_render_report_pdf_fallback, fallback_source, output_pdf)
         result["report_pdf"] = str(output_pdf)
@@ -793,6 +809,11 @@ def _pipeline_incomplete_block(
             detail = _report_resource("pipeline-detail-coverage-all.md")
         elif warning == "candidate_disposition_missing":
             detail = _report_resource("pipeline-detail-disposition.md")
+        elif warning.startswith(("finding_id_rule_unassigned:", "finding_id_rule_conflict:", "finding_id_duplicate_unassigned:")):
+            detail = _report_resource(
+                "pipeline-detail-finding-id-unassigned.md",
+                FINDING_ID=warning.split(":", 1)[1],
+            )
         elif warning == "report_text_unavailable":
             detail = _report_resource("pipeline-detail-text.md")
         elif warning == "required_visual_stage_failed":
@@ -838,6 +859,17 @@ def _insert_pipeline_incomplete_block(markdown: str, block: str) -> str:
     if not title:
         return block + "\n\n" + markdown
     return markdown[:title.end()] + "\n\n" + block + "\n\n" + markdown[title.end():].lstrip()
+
+
+def _display_warning(warning: str) -> str:
+    """Convert finding-ID warning keys into user-readable completion text."""
+    prefixes = ("finding_id_rule_unassigned:", "finding_id_rule_conflict:", "finding_id_duplicate_unassigned:")
+    if warning.startswith(prefixes):
+        finding_id = warning.split(":", 1)[1]
+        return _report_resource(
+            "pipeline-detail-finding-id-unassigned.md", FINDING_ID=finding_id
+        ).strip()
+    return warning
 
 
 def _apply_material_manifest(materials: list[dict[str, Any]],
@@ -1150,6 +1182,9 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         materials=materials,
         ruleset=active_rules,
     )
+    from finding_ids import normalize_published_finding_ids
+    normalized, finding_id_warnings = normalize_published_finding_ids(normalized)
+    incomplete_reasons.extend(finding_id_warnings)
     normalized = _apply_source_identity(normalized, source_metadata)
     normalized = normalized.replace("报告未完成", "报告已生成，部分结果待复核")
     if initial_warnings:
@@ -1216,7 +1251,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         result["pdf"] = str(output_pdf)
     (output_dir / "delivery.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     _validate_delivery_result(result, output_dir, allow_incomplete=True)
-    warnings = list(dict.fromkeys(incomplete_reasons))
+    warnings = list(dict.fromkeys(_display_warning(item) for item in incomplete_reasons))
     completion = {
         "completion_status": "needs_review" if warnings else "complete",
         "warnings": warnings,
