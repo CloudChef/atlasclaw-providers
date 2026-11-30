@@ -182,6 +182,11 @@ def test_project_prompt_contains_complete_rules_native_text_all_materials_and_ta
     assert "每条项目 Finding 仅对应一条规则在一个 PDF 物理页上的一个具体问题" in prompt
     assert "跨页比对时，将其他页的页码、位置和值单列为“对照依据”" in prompt
     assert "同一规则、同一页、同一事实不得重复编号或计数" in prompt
+    assert "逐字、连续且可核实的原文" in prompt
+    assert "不得在引文中加入页码/位置前缀、解释文字、非连续拼接内容" in prompt
+    assert "不得把不存在的字段或数值写成原文引文" in prompt
+    assert '- **原文上下文**：\n  - 前文：「' in prompt
+    assert '  - 问题处：「<问题页中实际问题的逐字连续原文' in prompt
     assert "`**证据类型**`：`文字` 或 `图像`" in prompt
     assert "图像区域缺失时“证据区域”写“无法定位”" in prompt
     assert "视觉核查原始结果" not in prompt
@@ -218,6 +223,9 @@ def test_summary_prompt_keeps_all_source_materials_reviews_and_reference_index()
     assert "最终结论以主报告处置为准" in prompt
     assert "每条项目或全局 Finding 只对应一条规则在一个 PDF 物理页上的一个具体问题" in prompt
     assert "不得将多个分项或多页问题重新合并成一条" in prompt
+    assert "逐字引用所列问题物理页上可核实的连续原文" in prompt
+    assert "跨页及其他资料的比较信息只列“对照依据”，不混入引文" in prompt
+    assert "不得编造缺失文本" in prompt
     assert "机器字段 `**证据类型**`（文字/图像）" in prompt
     assert "图像坐标缺失时写“无法定位”" in prompt
     report_template = (REFERENCES / "report-template.md").read_text(encoding="utf-8")
