@@ -38,13 +38,66 @@ BATCH_ATTEMPTS = 3
 AUDIT_SKILL_ID = "audit-report:audit-report"
 
 
+def _rebase_snapshot_tree(copied_library: Path, source_library: Path) -> None:
+    """Rebase absolute paths in copied JSON manifests to their new immutable location."""
+    source_root = source_library.resolve()
+    copied_root = copied_library.resolve()
+
+    def rebase(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: rebase(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [rebase(item) for item in value]
+        if isinstance(value, str):
+            candidate = Path(value)
+            if candidate.is_absolute():
+                try:
+                    return str(copied_root / candidate.resolve().relative_to(source_root))
+                except (OSError, ValueError):
+                    return value
+        return value
+
+    for manifest in copied_root.rglob("*.json"):
+        relative = manifest.relative_to(copied_root)
+        if relative.parts and relative.parts[0] not in {"extract"} and manifest.name != "audit-library-snapshot.json":
+            continue
+        try:
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        manifest.write_text(json.dumps(rebase(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def is_document_audit_active(store: DocumentStore, document_id: str) -> bool:
+    """Return whether a document is reserved, preparing, or running an audit."""
+    active = _TASKS.get((store.db_path.resolve(), str(document_id)))
+    return active is not None and not active[1].done()
+
+
+async def _thread_to_completion(function: Any, *args: Any, **kwargs: Any) -> Any:
+    """Await a filesystem worker to completion even if its request is cancelled."""
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        try:
+            await worker
+        except Exception:  # noqa: BLE001 - retain cancellation after the worker has stopped
+            pass
+        raise
+
+
 def _require_model_bridges(context: Any) -> None:
     """Retained for compatibility; bridge absence is reported in the published report."""
     return None
 
 
-async def start_document_audit(context: Any, store: DocumentStore, document: dict[str, Any]) -> None:
-    """Start one isolated LLM audit attempt in the background."""
+async def start_document_audit(
+    context: Any, store: DocumentStore, document: dict[str, Any], *,
+    standard_ids: list[str] | None = None, attachment_ids: list[str] | None = None,
+    retry_snapshot_id: str = "",
+) -> None:
+    """Start one isolated LLM audit attempt with selected or frozen materials."""
     host = getattr(context, "host", context)
     file_path = Path(str(document.get("file_path") or ""))
     if not file_path.is_file():
@@ -53,9 +106,89 @@ async def start_document_audit(context: Any, store: DocumentStore, document: dic
     active = _TASKS.get(key)
     if active is not None and not active[1].done():
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
+    if document.get("status") == "running":
+        raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
+
+    reservation = asyncio.current_task()
+    _TASKS[key] = (str(document["id"]), reservation)
 
     attempt_id = uuid.uuid4().hex
     attempt_dir = report_data_dir(host) / "documents" / str(document["id"]) / "runs" / attempt_id
+    selected_standards = list(standard_ids or [])
+    selected_attachments = list(attachment_ids or [])
+    library_dir = attempt_dir / "library"
+    try:
+        if retry_snapshot_id:
+            previous_library = (
+                report_data_dir(host) / "documents" / str(document["id"]) / "runs"
+                / retry_snapshot_id / "library"
+            ).resolve()
+            runs_root = (report_data_dir(host) / "documents" / str(document["id"]) / "runs").resolve()
+            try:
+                previous_library.relative_to(runs_root)
+            except ValueError as exc:
+                raise ProviderError("Frozen audit inputs are outside document storage.", status_code=409,
+                                    code="snapshot_not_found") from exc
+            if not (previous_library / "audit-library-snapshot.json").is_file():
+                raise ProviderError("Frozen audit inputs are missing.", status_code=409, code="snapshot_not_found")
+            frozen_manifest = json.loads(
+                (previous_library / "audit-library-snapshot.json").read_text(encoding="utf-8"),
+            )
+            frozen_materials = frozen_manifest.get("materials", [])
+            selected_standards = list(dict.fromkeys(
+                str(item["standard_id"]) for item in frozen_materials
+                if isinstance(item, dict) and item.get("standard_id")
+            ))
+            selected_attachments = list(dict.fromkeys(
+                str(item["attachment_id"]) for item in frozen_materials
+                if isinstance(item, dict) and item.get("attachment_id")
+            ))
+            await _thread_to_completion(shutil.copytree, previous_library, library_dir)
+            _rebase_snapshot_tree(library_dir, previous_library)
+        else:
+            attachments = []
+            for attachment_id in selected_attachments:
+                record = await asyncio.to_thread(
+                    store.get_attachment, document["id"], attachment_id, str(document.get("user_id") or ""),
+                )
+                if record is None:
+                    raise ProviderError(
+                        f"Selected report attachment is missing: {attachment_id}",
+                        status_code=409, code="selected_attachment_unavailable",
+                    )
+                try:
+                    Path(str(record.get("file_path") or "")).resolve().relative_to(
+                        (report_data_dir(host) / "documents" / str(document["id"])).resolve(),
+                    )
+                except ValueError as exc:
+                    raise ProviderError(
+                        f"Selected report attachment is outside document storage: {attachment_id}",
+                        status_code=409, code="selected_attachment_unavailable",
+                    ) from exc
+                attachments.append(record)
+            try:
+                await _thread_to_completion(
+                    standards_service.snapshot_audit_library, host, library_dir,
+                    standard_ids=selected_standards, attachment_records=attachments,
+                    prepare_materials=False,
+                )
+            except (OSError, ValueError) as exc:
+                raise ProviderError(
+                    "Selected audit materials are unavailable or changed during snapshot. "
+                    "Review the selected files and try again.",
+                    status_code=409, code="selected_material_unavailable",
+                ) from exc
+        if not retry_snapshot_id:
+            await asyncio.to_thread(
+                store.set_material_selection, document["id"], str(document.get("user_id") or ""),
+                selected_standards, selected_attachments,
+            )
+        await asyncio.to_thread(store.update, document["id"], snapshot_attempt_id=attempt_id)
+    except BaseException:
+        await asyncio.to_thread(shutil.rmtree, attempt_dir, True)
+        if _TASKS.get(key) == (str(document["id"]), reservation):
+            _TASKS.pop(key, None)
+        raise
 
     async def run() -> None:
         try:
@@ -229,7 +362,9 @@ async def reconcile_document(store: DocumentStore, document: dict[str, Any]) -> 
     return await asyncio.to_thread(store.get, document["id"], document["user_id"]) or document
 
 
-async def _run_document_audit(context: Any, store: DocumentStore, document: dict[str, Any], attempt_dir: Path | None = None) -> None:
+async def _run_document_audit(
+    context: Any, store: DocumentStore, document: dict[str, Any], attempt_dir: Path | None = None,
+) -> None:
     """Prepare a private snapshot, run the skill LLM workflow, and persist its PDF."""
     document_id = str(document["id"])
     host = getattr(context, "host", context)
@@ -276,7 +411,23 @@ async def _run_document_audit(context: Any, store: DocumentStore, document: dict
             visual_prepare_error = type(exc).__name__
 
         library_dir = attempt_dir / "library"
-        snapshot = await asyncio.to_thread(standards_service.snapshot_audit_library, host, library_dir)
+        manifest_path = library_dir / "audit-library-snapshot.json"
+        if manifest_path.is_file():
+            snapshot_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            snapshot = {
+                "material_paths": [Path(path) for path in snapshot_payload.get("material_paths", [])],
+                "rules_dir": Path(str(snapshot_payload.get("rules_dir") or "")),
+                "manifest": {
+                    "materials": snapshot_payload.get("materials", []),
+                    "rules": snapshot_payload.get("rules", {}),
+                },
+            }
+        else:
+            # Direct/internal callers without the queueing API still get base-only defaults.
+            snapshot = await asyncio.to_thread(
+                standards_service.snapshot_audit_library, host, library_dir,
+                standard_ids=[], attachment_records=[],
+            )
         material_paths = [Path(path) for path in snapshot["material_paths"]]
         rules_dir = Path(snapshot["rules_dir"])
         await _progress(store, document_id, 15, f"资料快照完成，共 {len(material_paths)} 份参考资料")
@@ -350,6 +501,7 @@ async def _run_document_audit(context: Any, store: DocumentStore, document: dict
         await run_document_audit.audit_prepared(
             prepared_pdf, material_paths, attempt_dir, submit,
             on_progress=on_progress, rules_dir=rules_dir,
+            material_manifest=snapshot.get("manifest") or {},
             visual_pdf=visual_pdf, submit_visual=submit_visual, require_visual=True,
             visual_prepare_error=visual_prepare_error,
             source_metadata={

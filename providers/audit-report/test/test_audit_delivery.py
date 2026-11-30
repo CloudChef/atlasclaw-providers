@@ -92,16 +92,18 @@ def test_pdf_css_suppresses_repeated_story_backgrounds_and_fixes_field_columns(
         field_page = next(page for page in document if "FIELD_LABEL" in page.get_text())
         page_text = re.sub(r"\s+", " ", field_page.get_text().replace("\xa0", " "))
         assert field_value in page_text
+        label = field_page.search_for("FIELD_LABEL")[0]
+        value = field_page.search_for("FIELD_VALUE")[0]
+        field_table = pymupdf.Rect(42, label.y0 - 4, field_page.rect.width - 42, value.y1 + 4)
         broad_fills = [
             drawing
             for drawing in field_page.get_drawings()
             if drawing.get("fill")
             and drawing["rect"].width > 1.5
             and drawing["rect"].height > 1.5
+            and drawing["rect"].intersects(field_table)
         ]
         assert not broad_fills
-        label = field_page.search_for("FIELD_LABEL")[0]
-        value = field_page.search_for("FIELD_VALUE")[0]
         assert 110 < value.x0 - label.x0 < 120
 
 
@@ -444,6 +446,30 @@ def test_nested_context_labels_do_not_end_context_field() -> None:
     ]
 
 
+def test_context_preserves_all_quoted_source_lines_when_no_problem_line_is_marked() -> None:
+    block = """### F-001-001 [A] 问题（R46）
+- **页码**：第 1 页
+- **原文上下文**：
+  > 第 1 页报告：
+  > `Sample: Verification panel; model PANEL-A; quantity: 1`
+  > `Instrument: Digital caliper; asset ID EQ-153-01.`
+  > M01《测试计划》：
+  > `Sample model PANEL-B; quantity: 1.`
+  > `Instrument: Digital caliper; asset ID EQ-153-02.`
+- **判定依据**：两处不一致。
+"""
+    intervals, quote = audit_delivery._finding_context_data(block)
+    assert intervals == [(1, 1)]
+    assert quote == (
+        "第 1 页报告：\n"
+        "Sample: Verification panel; model PANEL-A; quantity: 1\n"
+        "Instrument: Digital caliper; asset ID EQ-153-01.\n"
+        "M01《测试计划》：\n"
+        "Sample model PANEL-B; quantity: 1.\n"
+        "Instrument: Digital caliper; asset ID EQ-153-02."
+    )
+
+
 def test_context_parser_handles_nine_fenced_problem_blocks_without_external_artifacts() -> None:
     blocks = [
         f"""### F-{index:02d} [A] 问题（R05）
@@ -566,6 +592,55 @@ def test_capture_contains_every_fragment_of_wrapped_quote(tmp_path: Path):
         assert clip.y0 <= round(hit.y0, 2) and clip.y1 >= round(hit.y1, 2)
 
 
+def test_short_quote_capture_keeps_the_complete_matching_line_and_all_source_lines(tmp_path: Path):
+    import json
+    source = tmp_path / "source-lines.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 100), "Sample: Verification panel; model PANEL-A; quantity: 1", fontsize=12)
+        page.insert_text((72, 125), "Instrument: Digital caliper; asset ID EQ-153-01.", fontsize=12)
+        document.save(source)
+
+    quote = "Sample: Verification panel; model PANEL-A; quantity: 1\nInstrument: Digital caliper; asset ID EQ-153-01."
+    with pymupdf.open(source) as document:
+        page = document[0]
+        first_line = page.search_for("Sample: Verification panel; model PANEL-A; quantity: 1")[0]
+        second_line = page.search_for("Instrument: Digital caliper; asset ID EQ-153-01.")[0]
+        capture_spec = importlib.util.spec_from_file_location(
+            "capture_evidence_under_test", SCRIPT.parent / "capture_evidence.py"
+        )
+        capture = importlib.util.module_from_spec(capture_spec)
+        assert capture_spec.loader is not None
+        capture_spec.loader.exec_module(capture)
+        hits = capture.find_quote(page, quote)
+        assert any(hit.y0 < first_line.y1 and hit.y1 > first_line.y0 for hit in hits)
+        assert any(hit.y0 < second_line.y1 and hit.y1 > second_line.y0 for hit in hits)
+
+    target = tmp_path / "source-lines.png"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT.parent / "capture_evidence.py"), str(source),
+         "--page", "1", "--search", quote, "--above", "0", "--below", "0", "--out", str(target)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert result.returncode == 0, result.stderr
+    clip = pymupdf.Rect(json.loads(target.with_suffix(".png.json").read_text(encoding="utf-8"))["clip"])
+    assert clip.x0 <= first_line.x0 and clip.x1 >= first_line.x1
+    assert clip.x0 <= second_line.x0 and clip.x1 >= second_line.x1
+
+    # A short excerpt must keep the full field line, not just the matched ID.
+    short_target = tmp_path / "short-excerpt.png"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT.parent / "capture_evidence.py"), str(source),
+         "--page", "1", "--search", "model PANEL-A", "--margin", "0",
+         "--out", str(short_target)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert result.returncode == 0, result.stderr
+    short_clip = pymupdf.Rect(json.loads(short_target.with_suffix(".png.json").read_text(encoding="utf-8"))["clip"])
+    assert short_clip.x0 <= first_line.x0 + 0.01
+    assert short_clip.x1 >= first_line.x1 - 0.01
+
+
 @pytest.mark.parametrize("annotation", ["（各项目同构，摘原文）", "（代表性原文）", "(source excerpt)"])
 def test_context_field_accepts_explanatory_label_suffix_and_source_page_prefix(annotation: str) -> None:
     block = (
@@ -578,3 +653,125 @@ def test_context_field_accepts_explanatory_label_suffix_and_source_page_prefix(a
     intervals, quote = audit_delivery._finding_context_data(block)
     assert intervals == [(6, 6)]
     assert quote == "检测标准Test Standards: 客户要求 Customer requirements"
+
+
+def test_capture_with_rect_and_search_highlights_only_inside_rect(tmp_path: Path):
+    source = tmp_path / "rect-search.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((80, 100), "target text", fontsize=14)
+        document.save(source)
+    target = tmp_path / "rect-search.png"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT.parent / "capture_evidence.py"), str(source),
+         "--page", "1", "--rect", "70,70,200,130", "--search", "target text",
+         "--out", str(target)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert result.returncode == 0, result.stderr
+    metadata = __import__("json").loads(target.with_suffix(".png.json").read_text(encoding="utf-8"))
+    assert metadata["clip"] == [70.0, 70.0, 200.0, 130.0]
+
+
+def test_capture_does_not_match_arbitrary_words_from_unmatched_quote(tmp_path: Path):
+    source = tmp_path / "fragment.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 100), "a broad unrelated quote uses this generic phrase", fontsize=12)
+        document.save(source)
+    target = tmp_path / "fragment.png"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT.parent / "capture_evidence.py"), str(source),
+         "--page", "1", "--search",
+         "citation prose that does not match but happens to include this generic phrase",
+         "--out", str(target)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert result.returncode != 0
+    assert "Search text not found" in result.stderr
+    assert not target.exists()
+
+
+def test_capture_highlights_each_exact_row_in_a_multirow_quote(tmp_path: Path):
+    source = tmp_path / "table-rows.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 100), "First source row exact value", fontsize=12)
+        page.insert_text((72, 125), "Second source row exact value", fontsize=12)
+        document.save(source)
+    with pymupdf.open(source) as document:
+        capture_spec = importlib.util.spec_from_file_location(
+            "capture_evidence_under_test", SCRIPT.parent / "capture_evidence.py"
+        )
+        capture = importlib.util.module_from_spec(capture_spec)
+        assert capture_spec.loader is not None
+        capture_spec.loader.exec_module(capture)
+        quote_hits = capture.find_quote(document[0], "First source row exact value; Second source row exact value")
+    assert len(quote_hits) >= 2
+
+
+def test_delivery_uses_full_page_when_only_uncited_identifier_matches(tmp_path: Path):
+    source = tmp_path / "identifier.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 100), "DTS-ABC-1234", fontsize=12)
+        document.save(source)
+    raw = tmp_path / "raw.md"
+    block = _finding("F-01", "1", "this source quote is absent")
+    block = block.replace("**不规范说明**：模型给出的原始结论。",
+                          "**不规范说明**：DTS-ABC-1234 cannot be verified from the cited source.")
+    raw.write_text("# Report\n\n" + block, encoding="utf-8")
+    result = audit_delivery.deliver_report(raw, source, tmp_path / "report.pdf")
+    assert result["findings"][0]["capture_mode"] == "full-page fallback"
+
+
+def test_r46_template_documents_report_only_attachment_statuses():
+    skill_root = SCRIPT.parent.parent
+    skill = (skill_root / "SKILL.md").read_text(encoding="utf-8")
+    rules = (skill_root / "references" / "uploaded-materials-audit.md").read_text(encoding="utf-8")
+    template = (skill_root / "references" / "report-template.md").read_text(encoding="utf-8")
+    for text in (skill, template):
+        assert "未提供可用于交叉比对的附件时，R46 记为不适用" in text
+        assert "缺失、无法读取或不足以核实时，R46 记为待复核" in text
+        assert "与本报告逐项交叉比对" in text
+    assert "无可用附件时记不适用" in rules
+    assert "附件缺失、无法读取或不足以核实时记待复核" in rules
+    assert "不通过（不合格，缺材料）" not in template
+
+
+@pytest.mark.parametrize("first_value", ["F-000-001", "UNIQUE_FIRST_FIELD_VALUE"])
+def test_finding_heading_stays_with_first_field_row_at_page_boundary(
+    tmp_path: Path, first_value: str,
+) -> None:
+    report_css = (SCRIPT.parent.parent / "references" / "report" / "report.css").read_text(
+        encoding="utf-8"
+    )
+    filler = "\n".join(
+        "<p style=\"margin:0; line-height:18pt\">Dense preceding report paragraph.</p>"
+        for _ in range(39)
+    )
+    html = f'''<!doctype html><html><head><meta charset="utf-8">
+<style>{report_css}</style></head><body><main class="page">
+{filler}
+<section class="check-point finding-point"><h3>F-000-001 · Boundary finding</h3>
+<table class="field-table">
+<colgroup><col width="22%"><col width="78%"></colgroup><tbody>
+<tr><th>序号/FID</th><td>{first_value}</td></tr>
+<tr><th>问题摘要</th><td>Second row</td></tr>
+</tbody></table></section></main></body></html>'''
+    html_path = tmp_path / "boundary.html"
+    pdf_path = tmp_path / "boundary.pdf"
+    html_path.write_text(html, encoding="utf-8")
+
+    audit_delivery._render_pdf(html_path, pdf_path)
+
+    with pymupdf.open(pdf_path) as document:
+        heading_pages = [index for index, page in enumerate(document)
+                         if "F-000-001" in page.get_text()]
+        first_row_pages = [index for index, page in enumerate(document)
+                           if "序号/FID" in page.get_text()]
+        heading_page_text = document[heading_pages[0]].get_text()
+    assert len(heading_pages) == len(first_row_pages) == 1
+    assert heading_pages[0] == first_row_pages[0]
+    assert heading_page_text.count("F-000-001") == 1
+    assert first_value in heading_page_text

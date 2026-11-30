@@ -31,24 +31,27 @@ test('the global upload is scoped to audit while shared materials keeps its own 
   const button = { hidden: false };
   const auditView = { hidden: false };
   const standardsView = { hidden: false };
+  const setupView = { hidden: false };
+  const page = { classList: { add() {}, remove() {} } };
   const tabs = [{ dataset: { view: 'audit' }, classList: { toggle() {} }, setAttribute() {} }];
   const switchView = extractFunction('switchView', {
-    state, els: { auditView, standardsView, uploadButton: button, viewTabs: tabs }, loadStandards() {},
+    state, els: { auditView, standardsView, setupView, page, uploadButton: button, viewTabs: tabs }, loadStandards() {},
   });
   switchView('standards');
   assert.equal(button.hidden, true);
   assert.equal(standardsView.hidden, false);
+  assert.equal(setupView.hidden, true);
   switchView('audit');
   assert.equal(button.hidden, false);
   assert.equal(auditView.hidden, false);
 });
 
-test('document row keeps result links in Result and only audit, retry, delete in Actions', () => {
+test('document row keeps result links in Result and audit actions in Actions', () => {
   const locale = {
     startAudit: 'Start audit', viewProgress: 'View progress', viewResult: 'View result',
     viewDetails: 'View details', downloadDesensitizedPdf: 'Download desensitized PDF',
     downloadReportPdf: 'Download audit PDF', downloadReport: 'Download report',
-    retry: 'Retry', delete: 'Delete',
+    retry: 'Retry', reaudit: 'Re-audit', delete: 'Delete',
   };
   const escapeHtml = extractFunction('escapeHtml');
   const t = key => locale[key] || key;
@@ -69,7 +72,7 @@ test('document row keeps result links in Result and only audit, retry, delete in
 
   assert.match(row, /class="result-cell"[\s\S]*findings[\s\S]*data-action="result"[\s\S]*data-action="download-desensitized"[\s\S]*data-action="download-report"/);
   const actionsCell = row.match(/<td class="actions-cell">([\s\S]*?)<\/td>/)?.[1] || '';
-  assert.deepEqual([...actionsCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['audit', 'delete']);
+  assert.deepEqual([...actionsCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['reaudit', 'delete']);
   const resultCell = row.match(/<td class="result-cell">([\s\S]*?)<\/td>/)?.[1] || '';
   assert.deepEqual([...resultCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['result', 'download-desensitized', 'download-report']);
 

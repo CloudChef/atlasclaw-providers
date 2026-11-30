@@ -101,6 +101,12 @@ def _materials_text(materials: list[dict]) -> str:
         sections.append(render_prompt_template(
             "material.md", REFERENCE_ID=reference_id, FILENAME=material["filename"],
             KIND=material["kind"], SHA256=material.get("sha256", "未提供"),
+            EXPECTED_SHA256=material.get("expected_sha256", "未提供"),
+            SOURCE=material.get("source", "legacy/unspecified"),
+            ATTACHMENT_ID=material.get("attachment_id", "未提供"),
+            STANDARD_ID=material.get("standard_id", "未提供"),
+            READ_STATUS="读取失败" if material.get("read_error") else "已读取",
+            READ_ERROR=material.get("read_error", "无"),
             CONTENT=material["content"],
         ))
     return "\n\n---\n\n".join(sections) if sections else render_prompt_template("no-materials.md")
@@ -114,6 +120,9 @@ def _current_material_manifest(materials: list[dict]) -> list[dict]:
             "filename": item["filename"],
             "kind": item["kind"],
             "sha256": item.get("sha256", "未提供"),
+            **{key: item[key] for key in (
+                "source", "attachment_id", "standard_id", "read_error", "expected_sha256",
+            ) if item.get(key) is not None},
         }
         for index, item in enumerate(materials, start=1)
     ]

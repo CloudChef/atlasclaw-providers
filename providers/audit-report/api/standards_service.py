@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -481,8 +482,10 @@ def _contained_file(path: Path, root: Path) -> Path:
     return resolved
 
 
-def _snapshot_rules(host: Any, destination: Path) -> dict[str, Any]:
-    """Copy the builtin rule JSON and enabled rule packs into an isolated tree."""
+def _snapshot_rules(
+    host: Any, destination: Path, selected_standard_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Copy base rules and only rule packs selected through shared standards."""
     config_path = ensure_rules_config(host)
     source_root = rules_root(host).resolve()
     config = read_json(config_path)
@@ -504,9 +507,20 @@ def _snapshot_rules(host: Any, destination: Path) -> dict[str, Any]:
     pack_targets: list[str] = []
     pack_sources: list[dict[str, str]] = []
     used_names: set[str] = set()
+    selected_pack_names: set[str] | None = None
+    if selected_standard_ids is not None:
+        selected_pack_names = {
+            str(record.get("pack") or "")
+            for standard_id in selected_standard_ids
+            if (record := get_standard(host, standard_id)) is not None and record.get("pack")
+        }
     for entry in config.get("packs") or []:
         configured = Path(str(entry))
         source = configured if configured.is_absolute() else source_root / configured
+        if selected_pack_names is not None:
+            configured_name = source.parent.name if source.suffix.lower() == ".json" else source.name
+            if not configured_name or configured_name not in selected_pack_names:
+                continue
         if source.is_dir():
             pack_dir = source
             pack_file = pack_dir / "pack.json"
@@ -525,6 +539,8 @@ def _snapshot_rules(host: Any, destination: Path) -> dict[str, Any]:
             # Drafts are intentionally not enabled in a private audit snapshot.
             continue
         pack_name = safe_name(str(payload.get("pack") or pack_dir.name))
+        if selected_pack_names is not None and pack_name not in selected_pack_names:
+            continue
         if pack_name in used_names:
             raise ValueError(f"enabled rule packs collide in private snapshot: {pack_name}")
         used_names.add(pack_name)
@@ -555,11 +571,17 @@ def _snapshot_rules(host: Any, destination: Path) -> dict[str, Any]:
     }
 
 
-def snapshot_audit_library(host: Any, destination: Path) -> dict[str, Any]:
-    """Freeze every shared reference file and enabled rule pack for one audit.
+def snapshot_audit_library(
+    host: Any, destination: Path, *, standard_ids: list[str] | None = None,
+    attachment_records: list[dict[str, Any]] | None = None,
+    prepare_materials: bool = True,
+) -> dict[str, Any]:
+    """Freeze selected references, report attachments, and relevant rule packs.
 
     The shared-library lock is held throughout enumeration, validation, and copy,
-    so later uploads/deletions cannot change the returned input set.
+    so later uploads/deletions cannot change the returned input set. When
+    ``prepare_materials`` is false, source files are frozen first and extracted
+    later by :func:`prepare_audit_library_snapshot` in the background.
     """
     destination = Path(destination).resolve()
     materials_root = destination / "materials"
@@ -571,9 +593,12 @@ def snapshot_audit_library(host: Any, destination: Path) -> dict[str, Any]:
     manifest_items: list[dict[str, Any]] = []
     with _LIBRARY_LOCK:
         root = standards_root(host)
+        selected_set = None if standard_ids is None else {str(item) for item in standard_ids}
         records = []
         if root.is_dir():
             for record_dir in sorted((item for item in root.iterdir() if item.is_dir()), key=lambda item: item.name):
+                if selected_set is not None and record_dir.name not in selected_set:
+                    continue
                 try:
                     record_dir.resolve().relative_to(root.resolve())
                 except ValueError as exc:
@@ -592,6 +617,12 @@ def snapshot_audit_library(host: Any, destination: Path) -> dict[str, Any]:
                     raise ValueError(f"shared material record ID does not match its directory: {record_dir.name}")
                 records.append(payload)
         records.sort(key=lambda item: str(item.get("id") or ""))
+        found_ids = {str(item.get("id") or "") for item in records}
+        missing_ids = sorted((selected_set or set()) - found_ids)
+        if missing_ids:
+            raise ValueError(f"selected shared standards are unavailable: {', '.join(missing_ids)}")
+        if selected_set is not None:
+            records = [record for record in records if str(record.get("id") or "") in selected_set]
         ids: set[str] = set()
         target_dirs: set[str] = set()
         for index, record in enumerate(records, start=1):
@@ -604,9 +635,9 @@ def snapshot_audit_library(host: Any, destination: Path) -> dict[str, Any]:
                 source_path = _contained_file(Path(str(record.get("file_path") or "")), record_root)
             except (OSError, ValueError) as exc:
                 raise ValueError(f"shared material {standard_id} source is unavailable: {exc}") from exc
-            source_hash = _sha256(source_path)
             recorded_hash = str(record.get("sha256") or "").strip().lower()
-            if recorded_hash and source_hash != recorded_hash:
+            source_hash = _sha256(source_path) if prepare_materials or not recorded_hash else recorded_hash
+            if recorded_hash and prepare_materials and source_hash != recorded_hash:
                 raise ValueError(f"shared material {standard_id} hash differs from its record")
             original_name = safe_name(str(record.get("file_name") or source_path.name))
             if Path(original_name).suffix.lower() not in SUPPORTED_SUFFIXES:
@@ -618,10 +649,20 @@ def snapshot_audit_library(host: Any, destination: Path) -> dict[str, Any]:
             target_dir = materials_root / id_dir_name
             target_dir.mkdir(parents=True, exist_ok=False)
             target = target_dir / original_name
-            shutil.copy2(source_path, target)
-            copied_hash = _sha256(target)
-            if copied_hash != source_hash:
+            _link_or_copy(source_path, target)
+            copied_hash = _sha256(target) if prepare_materials or not recorded_hash else recorded_hash
+            if prepare_materials and copied_hash != source_hash:
                 raise ValueError(f"shared material {standard_id} changed during snapshot copy")
+            reference_id = f"M{index:02d}"
+            if not prepare_materials:
+                material_paths.append(target)
+                manifest_items.append({
+                    "reference_id": reference_id, "standard_id": standard_id,
+                    "source": "shared_standard", "filename": original_name,
+                    "kind": str(record.get("kind") or classify_material(original_name)),
+                    "sha256": copied_hash,
+                })
+                continue
             scripts = skill_root() / "scripts"
             if str(scripts) not in sys.path:
                 sys.path.insert(0, str(scripts))
@@ -629,7 +670,6 @@ def snapshot_audit_library(host: Any, destination: Path) -> dict[str, Any]:
             extracted = read_material(target, destination / "extract" / id_dir_name)
             if extracted["sha256"] != copied_hash:
                 raise ValueError(f"snapshot material {standard_id} hash changed during reading")
-            reference_id = f"M{index:02d}"
             material = {
                 "reference_id": reference_id,
                 "standard_id": standard_id,
@@ -643,11 +683,69 @@ def snapshot_audit_library(host: Any, destination: Path) -> dict[str, Any]:
             materials.append(material)
             manifest_items.append({
                 "reference_id": reference_id, "standard_id": standard_id,
+                "source": "shared_standard",
                 "filename": original_name, "kind": extracted["kind"],
                 "sha256": copied_hash, "characters": len(extracted["content"]),
                 "source_position_count": len(extracted["source_position"]),
             })
-        rule_snapshot = _snapshot_rules(host, private_rules_root)
+        selected_attachments = list(attachment_records or [])
+        for attachment in selected_attachments:
+            attachment_id = str(attachment.get("id") or "")
+            original_name = safe_name(str(attachment.get("file_name") or ""))
+            if not attachment_id or Path(original_name).suffix.lower() not in SUPPORTED_SUFFIXES:
+                raise ValueError(f"selected report attachment has invalid metadata: {attachment_id!r}")
+            source_path = Path(str(attachment.get("file_path") or ""))
+            if not source_path.is_file():
+                raise ValueError(f"selected report attachment is unavailable: {original_name}")
+            expected_hash = str(attachment.get("sha256") or "").strip().lower()
+            source_hash = _sha256(source_path) if prepare_materials or not expected_hash else expected_hash
+            if expected_hash and prepare_materials and expected_hash != source_hash:
+                raise ValueError(f"selected report attachment changed: {original_name}")
+            id_dir_name = safe_name(attachment_id)
+            target_dir = materials_root / f"attachment-{id_dir_name}"
+            target_dir.mkdir(parents=True, exist_ok=False)
+            target = target_dir / original_name
+            _link_or_copy(source_path, target)
+            copied_hash = _sha256(target) if prepare_materials or not expected_hash else expected_hash
+            if prepare_materials and copied_hash != source_hash:
+                raise ValueError(f"selected report attachment changed during snapshot copy: {original_name}")
+            reference_id = f"M{len(manifest_items) + 1:02d}"
+            if not prepare_materials:
+                material_paths.append(target)
+                manifest_items.append({
+                    "reference_id": reference_id, "attachment_id": attachment_id,
+                    "source": "report_attachment", "filename": original_name,
+                    "kind": str(attachment.get("kind") or classify_material(original_name)),
+                    "sha256": copied_hash,
+                })
+                continue
+            scripts = skill_root() / "scripts"
+            if str(scripts) not in sys.path:
+                sys.path.insert(0, str(scripts))
+            from audit_materials import read_material
+            extracted = read_material(target, destination / "extract" / f"attachment-{id_dir_name}")
+            if extracted["sha256"] != copied_hash:
+                raise ValueError(f"snapshot report attachment changed during reading: {original_name}")
+            material = {
+                "reference_id": reference_id,
+                "attachment_id": attachment_id,
+                "source": "report_attachment",
+                "filename": original_name,
+                "kind": extracted["kind"],
+                "sha256": copied_hash,
+                "content": extracted["content"],
+                "source_position": extracted["source_position"],
+            }
+            material_paths.append(target)
+            materials.append(material)
+            manifest_items.append({
+                "reference_id": reference_id, "attachment_id": attachment_id,
+                "source": "report_attachment", "filename": original_name,
+                "kind": extracted["kind"], "sha256": copied_hash,
+                "characters": len(extracted["content"]),
+                "source_position_count": len(extracted["source_position"]),
+            })
+        rule_snapshot = _snapshot_rules(host, private_rules_root, selected_set)
     snapshot = {
         "material_paths": material_paths,
         "materials": materials,
@@ -658,5 +756,14 @@ def snapshot_audit_library(host: Any, destination: Path) -> dict[str, Any]:
         **snapshot["manifest"],
         "material_paths": [str(path) for path in material_paths],
         "rules_dir": str(snapshot["rules_dir"]),
+        "prepared": bool(prepare_materials),
     })
     return snapshot
+
+
+def _link_or_copy(source: Path, destination: Path) -> None:
+    """Freeze an immutable uploaded file quickly, falling back across volumes."""
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)

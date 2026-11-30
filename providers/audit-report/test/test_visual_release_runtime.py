@@ -107,7 +107,7 @@ async def test_provider_audit_submits_prepared_pages_through_the_visual_skill_br
         return {"pdf": str(visual_pdf)}
 
     monkeypatch.setattr(audit_preparation, "prepare_visual_pdf", prepare_visual)
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, output: {
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, output, **_kwargs: {
         "material_paths": [], "rules_dir": output / "rules",
     })
     monkeypatch.setitem(sys.modules, "_rules", SimpleNamespace(load_rules=lambda _root: SimpleNamespace(ids=[])))
@@ -174,7 +174,7 @@ async def test_missing_model_bridges_publish_downloadable_pending_pdf(
 
     monkeypatch.setattr(audit_preparation, "prepare_report", prepare_report)
     monkeypatch.setattr(audit_preparation, "prepare_visual_pdf", lambda *_args: {"pdf": str(original)})
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, _output: {
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, _output, **_kwargs: {
         "material_paths": [], "rules_dir": SCRIPTS_DIR.parent / "rules",
     })
 

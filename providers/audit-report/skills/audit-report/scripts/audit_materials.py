@@ -28,10 +28,22 @@ def material_availability(materials: list[dict[str, Any]] | None) -> dict[str, A
     """Describe supplied input kinds without deciding their business applicability."""
     kinds: set[str] = set()
     supporting: list[str] = []
+    unreadable_supporting: list[str] = []
     support_terms = ("试验大纲", "测试大纲", "测试计划", "测试方案", "原始记录", "委托单", "配套材料")
     for item in materials or []:
         filename = str(item.get("filename") or "")
+        source = item.get("source")
         kind = str(item.get("kind") or classify_material(filename))
+        reference = str(item.get("reference_id") or "")
+        if source in {"shared_standard", "report_attachment"}:
+            if source == "report_attachment":
+                kinds.add("materials")
+                supporting.append(f"{reference} {filename}".strip())
+                if item.get("read_error"):
+                    unreadable_supporting.append(f"{reference} {filename}".strip())
+            if kind in {"standard", "ledger", "visual", "visual-facts"}:
+                kinds.add(kind)
+            continue
         purpose = str(item.get("purpose") or item.get("用途") or "")
         if kind in {"standard", "ledger", "materials", "visual", "visual-facts"}:
             kinds.add(kind)
@@ -44,7 +56,7 @@ def material_availability(materials: list[dict[str, Any]] | None) -> dict[str, A
             supporting.append(filename)
         # Generic supplement content is deliberately not treated as proof of an R46 source.
     return {"kinds": kinds, "supports_materials": "materials" in kinds,
-            "supporting_files": supporting}
+            "supporting_files": supporting, "unreadable_supporting_files": unreadable_supporting}
 
 
 def _cell_text(value: Any, number_format: str | None = None) -> str:

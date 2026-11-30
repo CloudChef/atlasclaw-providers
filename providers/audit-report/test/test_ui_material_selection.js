@@ -1,0 +1,283 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+
+const uiDir = path.join(__dirname, '..', 'ui');
+const appSource = fs.readFileSync(path.join(uiDir, 'app.js'), 'utf8');
+const htmlSource = fs.readFileSync(path.join(uiDir, 'index.html'), 'utf8');
+const cssSource = fs.readFileSync(path.join(uiDir, 'style.css'), 'utf8');
+
+function extractFunction(name) {
+  const signature = appSource.includes(`async function ${name}(`)
+    ? `async function ${name}(` : `function ${name}(`;
+  const start = appSource.indexOf(signature);
+  assert.notEqual(start, -1, `${name} must be a production helper`);
+  const open = appSource.indexOf('{', start);
+  let depth = 0;
+  for (let index = open; index < appSource.length; index += 1) {
+    if (appSource[index] === '{') depth += 1;
+    if (appSource[index] === '}') depth -= 1;
+    if (depth === 0) return appSource.slice(start, index + 1);
+  }
+  assert.fail(`${name} must have a complete function body`);
+}
+
+function loadHelper(name, dependencies = {}) {
+  const names = Object.keys(dependencies);
+  return new Function(...names, `return (${extractFunction(name)});`)(...Object.values(dependencies));
+}
+
+function loadAsyncHelper(name, dependencies = {}) {
+  const names = Object.keys(dependencies);
+  return new Function(...names, `return (${extractFunction(name)});`)(...Object.values(dependencies));
+}
+
+function sectionBlock(id) {
+  const start = htmlSource.indexOf(`<section id="${id}"`);
+  assert.notEqual(start, -1, `${id} section must exist`);
+  const openingEnd = htmlSource.indexOf('>', start) + 1;
+  let depth = 1;
+  let cursor = openingEnd;
+  while (depth) {
+    const nextOpen = htmlSource.indexOf('<section', cursor);
+    const nextClose = htmlSource.indexOf('</section>', cursor);
+    assert.notEqual(nextClose, -1, `${id} section must be closed`);
+    if (nextOpen !== -1 && nextOpen < nextClose) {
+      depth += 1;
+      cursor = htmlSource.indexOf('>', nextOpen) + 1;
+    } else {
+      depth -= 1;
+      cursor = nextClose + '</section>'.length;
+    }
+  }
+  return { start, end: cursor, html: htmlSource.slice(start, cursor) };
+}
+
+test('material drafts retain explicit empty choices and isolate documents', () => {
+  const createDraft = loadHelper('createMaterialDraft');
+  const firstPayload = {
+    configured: true,
+    standard_ids: [],
+    attachment_ids: ['attachment-a'],
+    attachments: [{ id: 'attachment-a', file_name: 'plan.pdf', size: 12 }],
+  };
+  const first = createDraft(firstPayload);
+  const second = createDraft({
+    configured: true,
+    standard_ids: ['standard-b'],
+    attachment_ids: [],
+    attachments: [{ id: 'attachment-b', file_name: 'minutes.docx' }],
+  });
+
+  first.standardIds.push('standard-c');
+  first.attachments[0].file_name = 'edited.pdf';
+
+  assert.deepEqual(first.standardIds, ['standard-c']);
+  assert.deepEqual(first.attachmentIds, ['attachment-a']);
+  assert.deepEqual(second.standardIds, ['standard-b']);
+  assert.deepEqual(second.attachmentIds, ['attachment-b']);
+  assert.equal(second.attachments.length, 1);
+});
+
+test('audit request sends explicit lists even when both are empty', () => {
+  const payloadForDraft = loadHelper('auditSelectionPayload');
+  assert.deepEqual(payloadForDraft({ standardIds: [], attachmentIds: [] }), {
+    standard_ids: [],
+    attachment_ids: [],
+  });
+  assert.deepEqual(payloadForDraft({ standardIds: ['s1'], attachmentIds: ['a1', 'a2'] }), {
+    standard_ids: ['s1'],
+    attachment_ids: ['a1', 'a2'],
+  });
+});
+
+test('unreadable references may proceed for pending findings; missing files are blocked', () => {
+  const isAvailable = loadHelper('materialIsAvailable');
+  assert.equal(isAvailable({ status: 'failed', read_status: 'failed' }), true);
+  assert.equal(isAvailable({ status: 'compiling', read_status: 'reading' }), true);
+  assert.equal(isAvailable({ status: 'missing' }), false);
+  assert.equal(isAvailable({ status: 'ready', read_status: 'unavailable' }), false);
+});
+
+test('setup DOM is minimal, puts shared standards before report-only attachments', () => {
+  const setupBlock = sectionBlock('setupView');
+  const auditBlock = sectionBlock('auditView');
+  const setup = setupBlock.html;
+  assert.ok(setupBlock.start > auditBlock.end, 'setupView must be a sibling of auditView');
+  assert.ok(setup.indexOf('sharedStandards') < setup.indexOf('reportAttachments'));
+  assert.match(setup, /共享检测标准库/);
+  assert.match(setup, /您可以按需使用本次审核报告所需要的共享检测标准库，用于交叉验证。/);
+  assert.match(setup, /您可以上传额外试验大纲、测试计划、原始记录、委托单等文件用于交叉验证\./);
+  assert.doesNotMatch(setup, /type="checkbox"[^>]*attachment|data-material-kind="attachment"/);
+  assert.doesNotMatch(setup, /AI报告审核规则|46 条|基础规则|stepper|scenario|drawer/i);
+});
+
+test('HTML tags are fully closed and properly nested', () => {
+  const stack = [];
+  const voidTags = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+  for (const match of htmlSource.matchAll(/<\/?([a-z][a-z0-9-]*)\b[^>]*>/gi)) {
+    const tag = match[1].toLowerCase();
+    const token = match[0];
+    if (token.startsWith('</')) {
+      assert.equal(stack.pop(), tag, `closing tag ${token} must match its opening tag`);
+    } else if (!voidTags.has(tag) && !token.endsWith('/>')) {
+      stack.push(tag);
+    }
+  }
+  assert.deepEqual(stack, [], 'all non-void HTML elements must be closed');
+});
+
+test('attachment rows keep filenames flexible beside remove controls at narrow widths', () => {
+  assert.match(cssSource, /\.attachment-choices \.material-choice\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/);
+  assert.match(cssSource, /\.attachment-choices \.material-choice\s*>\s*span\s*\{[^}]*min-width:\s*0/);
+});
+
+test('new setup copy has English translations', () => {
+  for (const key of [
+    'setupTitle', 'setupDescription', 'sharedStandardsTitle', 'sharedStandardsDescription',
+    'reportAttachmentsTitle', 'reportAttachmentsDescription', 'optional', 'addAttachment',
+    'noStandards', 'noAttachments', 'remove', 'unavailableMaterials', 'materialsLoadFailed',
+    'attachmentUploadFailed', 'attachmentDeleted', 'attachmentDeleteConfirm',
+    'attachmentRemoveFailed', 'startConfiguredAudit', 'setupCancelled', 'setupSavedFailed',
+    'resultMaterialsTitle', 'resultMaterialsLoading', 'resultMaterialsEmpty',
+    'resultMaterialsUnavailable', 'newAudit',
+    'baseRulesSource', 'rulePackSource',
+  ]) {
+    assert.match(appSource, new RegExp(`'en-US':[\\s\\S]*?${key}:`), `${key} needs English copy`);
+  }
+});
+
+test('audit action uses setup for new audits and frozen retry for failures', () => {
+  assert.match(appSource, /function openMaterialSetup\(/);
+  assert.match(appSource, /function retryAudit\(/);
+  assert.match(appSource, /JSON\.stringify\(\{ retry: true \}\)/);
+  assert.match(appSource, /JSON\.stringify\(auditSelectionPayload\(draft\)\)/);
+  assert.match(appSource, /\/documents\/\$\{encodeURIComponent\(documentId\)\}\/materials/);
+  assert.match(appSource, /els\.setupBack\.addEventListener\('click', cancelMaterialSetup\)/);
+  assert.match(appSource, /els\.standardChoices\.addEventListener\('change', changeMaterialSelection\)/);
+  assert.match(appSource, /els\.attachmentInput\.addEventListener\('change'/);
+  assert.match(appSource, /data-remove-attachment/);
+});
+
+test('start handler sends live selections and keeps them after a failed request', async () => {
+  const draft = {
+    standardIds: ['standard-1'], attachmentIds: ['attachment-1'],
+    attachments: [{ id: 'attachment-1', file_name: 'plan.pdf' }],
+  };
+  const calls = [];
+  const state = {
+    setupDocumentId: 'doc-1', setupQueue: [], attachmentUploads: 0, auditStarting: false,
+    materialLoadError: '', standards: [{ id: 'standard-1', status: 'active' }],
+    materialDrafts: { 'doc-1': draft },
+  };
+  const elements = { cancelSetup: {}, setupBack: {}, startConfiguredAudit: {} };
+  let requestError = '';
+  const t = (key, values = {}) => key === 'setupSavedFailed' ? `${values.message}` : key;
+  const run = loadAsyncHelper('startConfiguredAudit', {
+    state,
+    els: elements,
+    materialDraft: () => draft,
+    materialIsAvailable: () => true,
+    setMaterialError: value => { requestError = value; },
+    auditSelectionPayload: loadHelper('auditSelectionPayload'),
+    t,
+    api: async (url, options) => { calls.push({ url, options }); throw new Error('service unavailable'); },
+    showToast() {}, notifyCore() {}, loadDocuments() {}, switchView() {}, openMaterialSetup() {},
+  });
+
+  await run();
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/documents/doc-1/audit');
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    standard_ids: ['standard-1'], attachment_ids: ['attachment-1'],
+  });
+  assert.equal(state.materialDrafts['doc-1'], draft);
+  assert.equal(requestError, 'service unavailable');
+});
+
+test('retry handler requests the frozen attempt without reading setup selections', async () => {
+  let request;
+  const retry = loadAsyncHelper('retryAudit', {
+    api: async (url, options) => { request = { url, options }; return {}; },
+    showToast() {}, notifyCore() {}, loadDocuments: async () => {},
+    t: key => key,
+  });
+
+  await retry('doc-failed');
+
+  assert.equal(request.url, '/documents/doc-failed/audit');
+  assert.deepEqual(JSON.parse(request.options.body), { retry: true });
+});
+
+test('result manifest displays frozen attachment and shared standard filenames', () => {
+  let rendered = '';
+  const render = loadHelper('renderActualMaterials', {
+    state: { standards: [] },
+    t: key => ({ resultMaterialsTitle: 'Materials used', attachmentSource: 'Report attachment', standardsSource: 'Shared test standards library', baseRulesSource: 'Platform base audit rules', rulePackSource: 'Shared standard rule pack', frozenSnapshotNote: 'Frozen at audit start', resultMaterialsEmpty: 'No manifest' }[key] || key),
+    els: { resultMaterials: { set innerHTML(value) { rendered = value; } } },
+    escapeHtml: value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  });
+
+  render({ snapshot: { rules: { packs: [{ pack: 'ISO 17025' }] }, materials: [
+    { filename: 'test-outline.pdf', source: 'report_attachment' },
+    { filename: 'IEC-999.pdf', source: 'shared_standard' },
+  ] } });
+
+  assert.match(rendered, /test-outline\.pdf · Report attachment/);
+  assert.match(rendered, /IEC-999\.pdf · Shared test standards library/);
+  assert.match(rendered, /Platform base audit rules/);
+  assert.match(rendered, /ISO 17025 · Shared standard rule pack/);
+  assert.match(rendered, /Frozen at audit start/);
+});
+
+test('duplicate filenames remain distinct in the frozen manifest', () => {
+  let rendered = '';
+  const render = loadHelper('renderActualMaterials', {
+    state: { standards: [] },
+    t: key => key,
+    els: { resultMaterials: { set innerHTML(value) { rendered = value; } } },
+    escapeHtml: value => String(value),
+  });
+
+  render({ snapshot: { materials: [
+    { reference_id: 'M01', attachment_id: 'attachment-1', filename: 'same-name.pdf', source: 'report_attachment' },
+    { reference_id: 'M02', attachment_id: 'attachment-2', filename: 'same-name.pdf', source: 'report_attachment' },
+  ] } });
+
+  assert.equal((rendered.match(/same-name\.pdf/g) || []).length, 2);
+});
+
+test('missing frozen manifest never claims current selections were used', () => {
+  let rendered = '';
+  const render = loadHelper('renderActualMaterials', {
+    state: { standards: [{ id: 'standard-now', file_name: 'current-standard.pdf' }] },
+    t: key => ({ resultMaterialsTitle: 'Materials used', resultMaterialsUnavailable: 'Actual materials are not recorded for this run.', frozenSnapshotNote: 'Frozen at audit start' }[key] || key),
+    els: { resultMaterials: { set innerHTML(value) { rendered = value; } } },
+    escapeHtml: value => String(value),
+  });
+
+  render({ snapshot: null, attachments: [{ file_name: 'current-attachment.pdf' }], standard_ids: ['standard-now'] });
+
+  assert.match(rendered, /Actual materials are not recorded for this run\./);
+  assert.doesNotMatch(rendered, /current-attachment\.pdf|current-standard\.pdf|Frozen at audit start/);
+  assert.doesNotMatch(extractFunction('renderActualMaterials'), /snapshot\.(?:files|standards|attachments)|payload\?\.attachments|standard_ids/);
+});
+
+test('attachment upload cannot save a file while setup is loading or failed', async () => {
+  for (const condition of [
+    { materialLoading: true, materialDrafts: {} },
+    { materialLoading: true, materialDrafts: { doc: { attachments: [] } } },
+    { materialLoadError: 'unavailable', materialDrafts: { doc: { attachments: [] } } },
+  ]) {
+    let requests = 0;
+    const upload = loadAsyncHelper('uploadReportAttachments', {
+      state: { setupDocumentId: 'doc', ...condition },
+      api: async () => { requests += 1; },
+    });
+    await upload([{ name: 'plan.txt' }]);
+    assert.equal(requests, 0);
+  }
+});
+

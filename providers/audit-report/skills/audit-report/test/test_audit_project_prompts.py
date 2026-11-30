@@ -38,6 +38,41 @@ def test_template_loader_substitutes_once_and_reports_placeholder_mismatches(tmp
         render_prompt_template("probe.md", CONTENT="ok", EXTRA="ignored")
 
 
+def test_material_prompt_manifest_carries_selected_source_provenance():
+    material = {
+        "filename": "计划.pdf", "kind": "supplement", "sha256": "abc", "content": "正文",
+        "reference_id": "M03", "source": "report_attachment", "attachment_id": "A9",
+    }
+
+    prompt_manifest = prompts_module._current_material_manifest([material])
+    text = prompts_module._materials_text([material])
+
+    assert prompt_manifest == [{
+        "reference_id": "M03", "filename": "计划.pdf", "kind": "supplement", "sha256": "abc",
+        "source": "report_attachment", "attachment_id": "A9",
+    }]
+    assert "来源：report_attachment" in text
+    assert "报告附件 ID：A9" in text
+
+
+def test_summary_prompt_marks_unreadable_report_attachment_as_pending_input():
+    material = {
+        "filename": "计划.pdf", "kind": "supplement", "sha256": "abc",
+        "content": "[读取失败：ValueError。不得视为未提供或据此判定通过/不通过。]",
+        "reference_id": "M03", "source": "report_attachment", "attachment_id": "A9",
+        "read_error": "ValueError",
+    }
+
+    prompt = build_summary_prompt("## Page 1\nreport text", [material], 1, [])
+
+    assert "来源：report_attachment" in prompt
+    assert "报告附件 ID：A9" in prompt
+    assert "读取状态：读取失败" in prompt
+    assert "缺失、无法读取或不足以核实时，R46 记为待复核" in prompt
+    assert "读取错误类型：ValueError" in prompt
+    assert "已被明确选择但正文不可用" in prompt
+
+
 def _rules():
     rules_text = (REFERENCES / "audit-rules.md").read_text(encoding="utf-8")
     pack = json.loads((SKILL_ROOT / "rules" / "builtin" / "rules.json").read_text(encoding="utf-8"))

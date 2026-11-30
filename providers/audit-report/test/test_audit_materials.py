@@ -10,13 +10,25 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "audit-report" / "scripts"))
 
-from audit_materials import _cell_text, classify_material, read_material  # noqa: E402
+from audit_materials import _cell_text, classify_material, material_availability, read_material  # noqa: E402
 
 
 def test_filename_classification_gives_ledger_precedence() -> None:
     assert classify_material("检测标准-试验台账.xlsx") == "ledger"
     assert classify_material("检测标准-2024.xlsx") == "standard"
     assert classify_material("补充资料.docx") == "supplement"
+
+
+def test_material_availability_uses_explicit_source_for_r46_inputs() -> None:
+    availability = material_availability([
+        {"filename": "任意名称.pdf", "kind": "supplement", "source": "report_attachment",
+         "reference_id": "M01"},
+        {"filename": "委托单.docx", "kind": "supplement", "source": "shared_standard",
+         "reference_id": "M02"},
+    ])
+    assert availability["supports_materials"] is True
+    assert "materials" in availability["kinds"]
+    assert availability["supporting_files"] == ["M01 任意名称.pdf"]
 
 
 def test_zero_padding_preserves_only_integral_non_boolean_values() -> None:

@@ -103,6 +103,9 @@ async def test_configured_report_storage_places_audit_attempts_under_user_root(t
         started.set()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", capture_attempt)
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
+        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
+    })
     await audit_service.start_document_audit(context, store, document)
     await asyncio.wait_for(started.wait(), timeout=2)
     assert observed[0].is_relative_to(reports / "tenant-a" / "alice" / "documents" / "doc-1" / "runs")
@@ -153,8 +156,8 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
 
     monkeypatch.setitem(sys.modules, "audit_preparation", preparation)
     monkeypatch.setitem(sys.modules, "run_document_audit", types.SimpleNamespace(audit_prepared=audit_prepared))
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target: {
-        "material_paths": [], "rules_dir": target / "rules",
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
+        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
     })
     def capture_metadata(markdown, *_args, **_kwargs):
         metadata_inputs.append(markdown)
@@ -214,8 +217,8 @@ async def test_incomplete_skill_run_cannot_publish_report_but_keeps_prepared_pdf
     monkeypatch.setattr(audit_preparation, "prepare_visual_pdf", lambda _source, _output: {
         "pdf": str(visual_source),
     })
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda *_args: {
-        "material_paths": [], "rules_dir": tmp_path / "rules",
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda *_args, **_kwargs: {
+        "material_paths": [], "rules_dir": tmp_path / "rules", "manifest": {"materials": [], "rules": {}},
     })
 
     async def incomplete(*_args, **_kwargs):
@@ -280,8 +283,8 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
     monkeypatch.setattr(audit_preparation, "prepare_visual_pdf", lambda _source, _output: {
         "pdf": str(visual_source),
     })
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda *_args: {
-        "material_paths": [], "rules_dir": tmp_path / "rules",
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda *_args, **_kwargs: {
+        "material_paths": [], "rules_dir": tmp_path / "rules", "manifest": {"materials": [], "rules": {}},
     })
     progress_updates: list[tuple[int | None, str]] = []
     original_progress = audit_service._progress
@@ -294,7 +297,7 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
 
     async def call_submit(_pdf, _materials, _out, submit, **kwargs):
         assert set(kwargs) == {
-            "on_progress", "rules_dir", "visual_pdf", "submit_visual", "require_visual",
+                "on_progress", "rules_dir", "material_manifest", "visual_pdf", "submit_visual", "require_visual",
             "visual_prepare_error", "source_metadata",
         }
         assert kwargs["source_metadata"]["file_name"] == "source.pdf"
@@ -341,6 +344,9 @@ async def test_start_document_audit_without_model_bridges_still_claims_a_report_
         started.set()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", record_run)
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
+        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
+    })
     await audit_service.start_document_audit(context, store, document)
     await asyncio.wait_for(started.wait(), timeout=1)
     assert store.get(document["id"], "alice")["status"] == "running"
@@ -377,6 +383,9 @@ async def test_different_documents_for_same_user_run_independently(tmp_path: Pat
             finished[document_id].set()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", hold_run)
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
+        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
+    })
     try:
         await audit_service.start_document_audit(context, store, documents[0])
         await audit_service.start_document_audit(context, store, documents[1])
@@ -432,6 +441,9 @@ async def test_reconcile_only_fails_observed_orphan_not_other_active_document(
         await release.wait()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", hold_run)
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
+        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
+    })
     try:
         await audit_service.start_document_audit(context, store, active)
         await asyncio.wait_for(started.wait(), timeout=2)
@@ -481,6 +493,9 @@ async def test_start_does_not_recover_other_documents_until_they_are_observed(tm
         await release.wait()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", run)
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
+        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
+    })
     try:
         result = await handlers.start_audit(None, context)
         assert result["status"] == "running"

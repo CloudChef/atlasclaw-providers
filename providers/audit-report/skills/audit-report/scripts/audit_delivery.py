@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import html
 import os
 import re
 import shutil
@@ -124,16 +125,21 @@ def _finding_context_data(block: str) -> tuple[list[tuple[int, int]], str | None
     lines = _context_source_lines(block)
     if lines:
         contexts = [_clean_context_line(line) for line in lines]
-        context = next((text for text, is_problem in contexts if is_problem and text), None)
-        if context is None:
-            context = next((text for text, _ in contexts if text), None)
-        if context:
+        problem_lines = [text for text, is_problem in contexts if is_problem and text]
+        # Keep every explicitly identified problem excerpt. When no excerpt is
+        # labeled, the context block itself is the model-cited source and must
+        # remain intact (often several quote lines compare report and attachment).
+        selected = problem_lines or [text for text, _ in contexts if text]
+        cleaned = []
+        for context in selected:
             context = re.sub(r"\*\*|`", "", context).strip()
             context = re.sub(r"^[「『\"']+|[」』\"']+$", "", context).strip()
-            if not re.match(
+            if context and not re.match(
                 rf"^(?:同|见)\s*`?{FINDING_ID_PATTERN}(?![A-Za-z0-9-])", context
             ):
-                quote = context or None
+                cleaned.append(context)
+        if cleaned:
+            quote = "\n".join(cleaned)
     return intervals, quote
 
 
@@ -221,6 +227,37 @@ def _mark_pdf_object_table(html: str) -> str:
     return table_re.sub(mark, html)
 
 
+def _merge_finding_titles_into_first_rows(markup: str) -> str:
+    """Keep each finding title with its first field row in paginated PDF output."""
+    section_re = re.compile(
+        r'<section class="check-point finding-point">.*?</section>', re.DOTALL
+    )
+
+    def merge_section(match: re.Match[str]) -> str:
+        section = match.group(0)
+        heading = re.search(r"<h3>(.*?)</h3>", section, re.DOTALL)
+        if not heading:
+            return section
+        row_value = re.search(
+            r"(<tbody>\s*<tr\b[^>]*>.*?<td\b[^>]*>)(.*?)(</td>.*?</tr>)",
+            section, re.DOTALL,
+        )
+        if not row_value:
+            return section
+        title = f'<strong class="finding-title-inline">{heading.group(1)}</strong>'
+        first_value = row_value.group(2)
+        plain_value = re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]+>", "", first_value)))
+        finding_id = re.match(r"\s*(F-(?:\d+-\d+|\d{2,}))\b", html.unescape(heading.group(1)))
+        if not finding_id or plain_value != finding_id.group(1):
+            title += "<br>" + first_value
+        section = section[:row_value.start()] + (
+            row_value.group(1) + title + row_value.group(3)
+        ) + section[row_value.end():]
+        return section.replace(heading.group(0), "", 1)
+
+    return section_re.sub(merge_section, markup)
+
+
 def _render_pdf(html_path: Path, output_pdf: Path) -> None:
     font = _font_file()
     font_css = (
@@ -231,6 +268,7 @@ def _render_pdf(html_path: Path, output_pdf: Path) -> None:
     # The HTML keeps its color styling; PDF-only layout rules prevent Story's
     # repeated backgrounds and intrinsic table widths from clipping report text.
     html = _mark_pdf_object_table(html_path.read_text(encoding="utf-8"))
+    html = _merge_finding_titles_into_first_rows(html)
     html = re.sub(r"<footer\b[^>]*>.*?</footer>", "", html, flags=re.I | re.S)
     story = pymupdf.Story(html=html, user_css=css)
     page = pymupdf.Rect(0, 0, 595.28, 841.89)
@@ -390,6 +428,16 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                                "--page", str(number), "--search", quote, "--out", str(page_image)]
                     result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                                             errors="replace")
+                    if result.returncode != 0 and "Search text not found" in (result.stderr + result.stdout):
+                        # Context can begin with explanatory prose while its
+                        # following blockquote contains the searchable source.
+                        source_context = "\n".join(_context_source_lines(block))
+                        if source_context:
+                            capture_mode = "source-context"
+                            command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                       "--page", str(number), "--search", source_context, "--out", str(page_image)]
+                            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                                    errors="replace")
                     if result.returncode != 0 and "Search text not found" in (result.stderr + result.stdout):
                         capture_mode = "full-page fallback"
                         command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),

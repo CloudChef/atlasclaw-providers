@@ -465,6 +465,94 @@ def test_delivery_gate_accepts_real_capture_path_shape(tmp_path: Path) -> None:
     run_document_audit._validate_delivery_result(result, report_dir)
 
 
+def test_material_manifest_matching_preserves_provenance_by_filename_and_hash() -> None:
+    materials = [
+        {"filename": "same.pdf", "sha256": "a", "kind": "supplement"},
+        {"filename": "same.pdf", "sha256": "b", "kind": "supplement"},
+    ]
+    manifest = {"materials": [
+        {"filename": "same.pdf", "sha256": "b", "source": "shared_standard",
+         "standard_id": "S-B", "reference_id": "M02"},
+        {"filename": "same.pdf", "sha256": "a", "source": "report_attachment",
+         "attachment_id": "A-A", "reference_id": "M01"},
+    ]}
+
+    annotated = run_document_audit._apply_material_manifest(materials, manifest)
+
+    assert [(item["source"], item.get("attachment_id"), item.get("standard_id"),
+             item["reference_id"]) for item in annotated] == [
+        ("report_attachment", "A-A", None, "M01"),
+        ("shared_standard", None, "S-B", "M02"),
+    ]
+    assert run_document_audit._next_material_reference_id(annotated) == "M03"
+
+
+def test_material_manifest_digest_mismatch_withholds_material_body() -> None:
+    material = {"filename": "same.pdf", "sha256": "actual", "kind": "supplement",
+                "content": "changed file content"}
+    manifest = {"materials": [{
+        "filename": "same.pdf", "sha256": "frozen", "source": "report_attachment",
+        "attachment_id": "A-A", "reference_id": "M01",
+    }]}
+
+    [annotated] = run_document_audit._apply_material_manifest([material], manifest)
+
+    assert annotated["read_error"] == "sha256_mismatch"
+    assert annotated["expected_sha256"] == "frozen"
+    assert annotated["source"] == "report_attachment"
+    assert "changed file content" not in annotated["content"]
+
+
+def test_material_manifest_none_preserves_legacy_cli_materials() -> None:
+    materials = [{"filename": "legacy.xlsx", "content": "legacy content"}]
+    assert run_document_audit._apply_material_manifest(materials, None) is materials
+
+
+@pytest.mark.asyncio
+async def test_unreadable_selected_attachment_is_kept_for_model_and_report_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _rules import load_rules
+    import audit_materials
+
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("## Page 1\nreport", 1))
+
+    def fail_read(_path):
+        raise ValueError("encrypted document")
+
+    monkeypatch.setattr(audit_materials, "read_material", fail_read)
+    observed: dict[str, list[dict]] = {}
+
+    async def execute(_report, materials, _count, _submit, _output, **_kwargs):
+        observed["materials"] = materials
+        rows = "\n".join(
+            f"| {rule_id} | 模块 | 检查项 | A | {'待复核' if rule_id == 'R46' else '不适用'} | 输入状态 |"
+            for rule_id in load_rules().ids
+        )
+        return f"# 报告\n\n## 5. 检查覆盖表\n{rows}\n"
+
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute)
+    monkeypatch.setattr(audit_delivery, "deliver_report", _successful_delivery)
+
+    async def submit(_prompt: str) -> str:
+        return "unused"
+
+    result = await run_document_audit.audit_prepared(
+        Path("prepared.pdf"), [Path("missing-plan.pdf")], tmp_path, submit,
+        material_manifest={"materials": [{
+            "reference_id": "M02", "filename": "missing-plan.pdf", "kind": "supplement",
+            "sha256": "", "source": "report_attachment", "attachment_id": "A9",
+        }]},
+    )
+
+    item = observed["materials"][0]
+    assert item["reference_id"] == "M02"
+    assert item["source"] == "report_attachment" and item["attachment_id"] == "A9"
+    assert item["read_error"] == "ValueError" and "unavailable" in item["content"]
+    assert run_document_audit._next_material_reference_id(observed["materials"]) == "M03"
+    assert result["report_pdf"] == str(tmp_path / "audit-report.pdf")
+
+
 @pytest.mark.parametrize("bad_path_kind", ["escape", "empty"])
 def test_delivery_gate_rejects_escaped_or_empty_evidence(
     tmp_path: Path, bad_path_kind: str,
