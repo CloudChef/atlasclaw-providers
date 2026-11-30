@@ -1,0 +1,68 @@
+{
+  "heading_replacements": {
+    "总评": "审核结论",
+    "附录：分项目审核原文": "检测项目审核明细",
+    "项目候选复核索引": "检测项目问题索引",
+    "检查覆盖表（全部已启用规则）": "审核规则检查结果",
+    "审核记录": "资料完整性与核查限制"
+  },
+  "label_replacements": {
+    "一句话结论": "审核结论",
+    "序号/FID": "问题编号",
+    "不规范说明": "问题说明"
+  },
+  "orchestration_patterns": [
+    "^关于项目附录",
+    "^项目问题\\s*F-R[\\w-]+至F-R[\\w-]+的完整详情.*不再重复创建同一项目 FID 的详情标题。?$"
+  ],
+  "orchestration_quote_sentences": [
+    "^本表含全部全局新增问题.*$",
+    "^项目问题的完整原文上下文及截图见.*附录$",
+    "^为避免同一项目 FID.*$",
+    "^主报告仅复核其成立性.*$"
+  ],
+  "orchestration_prefixes": [
+    "审核范围：",
+    "审核方式：",
+    "**审核范围**：",
+    "**审核方式**："
+  ],
+  "phrase_replacements": {
+    "候选FID": "问题编号",
+    "候选 FID": "问题编号",
+    "全局新增问题": "新增问题",
+    "项目候选问题": "项目问题",
+    "项目候选FID": "项目问题编号",
+    "模型未明确回答": "该项尚无明确审核结论",
+    "模型原始回答": "原审核结论",
+    "模型原始覆盖记录": "原审核记录",
+    "视觉核查记录": "图像核查记录",
+    "本地图片候选事实": "图片初步比对记录",
+    "内置规则JSON": "审核规则",
+    "本项目请求中提交": "本项目审核资料中提供"
+  },
+  "record_heading": "审核记录",
+  "appendix_note_prefix": "**关于项目附录**",
+  "appendix_note_replacement": "**问题结论及等级**：以问题清单为准。",
+  "audit_object_heading": "审核对象",
+  "original_appendix_heading": "附录：分项目审核原文",
+  "omitted_section_headings": ["审核范围", "审核方式"],
+  "metadata_order": ["文件名", "报告编号"],
+  "internal_field_labels": ["证据类型", "证据区域"],
+  "appendix_internal_prefixes": ["元数据说明："],
+  "record_rows_to_remove": ["提取工具", "图像提交/取证", "计算校验"],
+  "table_header_replacements": {"序号/FID": "问题编号", "候选 FID": "问题编号", "候选FID": "问题编号"},
+  "final_disposition_replacements": {
+    "项目候选": "检测项目问题",
+    "全局新增": "报告综合核查问题"
+  },
+  "verdict_replacements": {
+    "等严重缺陷，并存在": "等不符合项；此外，还存在",
+    "须整改后重新审核": "应完成整改并提交复核"
+  },
+  "footer": "报告生成时间：{timestamp}",
+  "metadata_labels": {
+    "文件名": "文件名",
+    "报告编号": "报告编号"
+  }
+}

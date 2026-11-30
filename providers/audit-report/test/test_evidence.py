@@ -12,9 +12,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "api"))
+sys.path.insert(0, str(ROOT / "skills" / "audit-report" / "scripts"))
 
 import batch_audit  # noqa: E402
 import evidence  # noqa: E402
+import capture_evidence  # noqa: E402
 
 
 def _pdf(path: Path, text: str) -> Path:
@@ -24,6 +26,11 @@ def _pdf(path: Path, text: str) -> Path:
     document.save(str(path))
     document.close()
     return path
+
+
+def _capture(monkeypatch, pdf: Path, *args: str) -> None:
+    monkeypatch.setattr(sys, "argv", ["capture_evidence.py", str(pdf), *args])
+    capture_evidence.main()
 
 
 def _finding(quote: str = "签发日期：", page: str = "1") -> batch_audit.RuleResult:
@@ -102,3 +109,146 @@ def test_unusable_quotes_do_not_crash(tmp_path: Path, quote: str) -> None:
     )
 
     assert images == {"R02": "evidence/F-01_R02.png"}
+
+
+def test_highlight_rect_marks_the_requested_region_inside_a_context_crop(tmp_path: Path, monkeypatch) -> None:
+    pdf = pymupdf.open()
+    pdf.new_page(width=200, height=200)
+    source = tmp_path / "highlight.pdf"
+    pdf.save(source)
+    pdf.close()
+    output = tmp_path / "highlight.png"
+
+    _capture(monkeypatch, source, "--page", "1", "--dpi", "72", "--highlight-rect",
+             "60,70,100,110", "--out", str(output))
+
+    from PIL import Image
+    import json
+
+    image = Image.open(output).convert("RGB")
+    red_points = [(x, y) for y in range(image.height) for x in range(image.width)
+                  if (lambda color: color[0] > 150 and color[1] < 80 and color[2] < 80)(image.getpixel((x, y)))]
+    assert red_points
+    assert min(x for x, _ in red_points) >= 26 and max(x for x, _ in red_points) <= 70
+    assert min(y for _, y in red_points) >= 58 and max(y for _, y in red_points) <= 102
+    metadata = json.loads(output.with_suffix(".png.json").read_text(encoding="utf-8"))
+    assert metadata["page"] == 1
+    assert metadata["annotation_mode"] == "highlight_rect"
+    assert metadata["clip"] == [32.0, 10.0, 128.0, 142.0]
+    assert metadata["annotated_rects"] == [[60.0, 70.0, 100.0, 110.0]]
+
+
+@pytest.mark.parametrize("rect", ["60,70,60,110", "100,70,60,110", "NaN,70,100,110", "60,70,201,110", "-1,0,10,10", "0,0,200,200"])
+def test_highlight_rect_rejects_empty_nonfinite_or_out_of_page_coordinates(tmp_path: Path, monkeypatch, rect: str) -> None:
+    pdf = pymupdf.open()
+    pdf.new_page(width=200, height=200)
+    source = tmp_path / "invalid-highlight.pdf"
+    pdf.save(source)
+    pdf.close()
+
+    with pytest.raises(SystemExit):
+        _capture(monkeypatch, source, "--page", "1", "--full", "--highlight-rect", rect,
+                 "--out", str(tmp_path / "invalid.png"))
+
+
+def test_search_hit_is_marked_as_annotated_and_reported_in_sidecar(tmp_path: Path, monkeypatch) -> None:
+    pdf = _pdf(tmp_path / "search.pdf", "Issue text: VALUE-123")
+    output = tmp_path / "search.png"
+
+    _capture(monkeypatch, pdf, "--page", "1", "--search", "VALUE-123", "--out", str(output))
+
+    import json
+
+    metadata = json.loads(output.with_suffix(".png.json").read_text(encoding="utf-8"))
+    assert metadata["annotation_mode"] == "search"
+    assert len(metadata["annotated_rects"]) == 1
+    assert metadata["page"] == 1
+
+
+def test_border_alone_is_not_an_issue_annotation(tmp_path: Path, monkeypatch) -> None:
+    pdf = _pdf(tmp_path / "border.pdf", "Ordinary page")
+    output = tmp_path / "border.png"
+
+    _capture(monkeypatch, pdf, "--page", "1", "--full", "--border", "--out", str(output))
+
+    import json
+
+    metadata = json.loads(output.with_suffix(".png.json").read_text(encoding="utf-8"))
+    assert metadata["annotation_mode"] == "none"
+    assert metadata["annotated_rects"] == []
+
+
+def test_existing_rect_option_keeps_its_crop_behavior_without_marking_an_issue(tmp_path: Path, monkeypatch) -> None:
+    pdf = pymupdf.open()
+    pdf.new_page(width=200, height=200)
+    source = tmp_path / "clip.pdf"
+    pdf.save(source)
+    pdf.close()
+    output = tmp_path / "clip.png"
+
+    _capture(monkeypatch, source, "--page", "1", "--rect", "20,30,120,130", "--dpi", "72",
+             "--out", str(output))
+
+    from PIL import Image
+    import json
+
+    image = Image.open(output)
+    assert image.size == (100, 100)
+    metadata = json.loads(output.with_suffix(".png.json").read_text(encoding="utf-8"))
+    assert metadata["annotation_mode"] == "none"
+    assert metadata["annotated_rects"] == []
+
+
+def test_highlight_rect_uses_rotated_page_rendering_coordinates(tmp_path: Path, monkeypatch) -> None:
+    pdf = pymupdf.open()
+    page = pdf.new_page(width=200, height=300)
+    page.set_rotation(90)
+    source = tmp_path / "rotated.pdf"
+    pdf.save(source)
+    pdf.close()
+    output = tmp_path / "rotated.png"
+
+    _capture(monkeypatch, source, "--page", "1", "--full", "--dpi", "72",
+             "--highlight-rect", "60,50,100,90", "--out", str(output))
+
+    from PIL import Image
+
+    image = Image.open(output).convert("RGB")
+    red_points = [(x, y) for y in range(image.height) for x in range(image.width)
+                  if (lambda color: color[0] > 150 and color[1] < 80 and color[2] < 80)(image.getpixel((x, y)))]
+    assert image.size == (300, 200)
+    assert red_points
+    assert min(x for x, _ in red_points) >= 58 and max(x for x, _ in red_points) <= 102
+    assert min(y for _, y in red_points) >= 48 and max(y for _, y in red_points) <= 92
+
+
+def test_search_annotation_tracks_text_on_a_rotated_page(tmp_path: Path, monkeypatch) -> None:
+    pdf = pymupdf.open()
+    page = pdf.new_page(width=200, height=300)
+    page.insert_text((40, 100), "ROTATED-ISSUE", fontname="helv", fontsize=12)
+    page.set_rotation(90)
+    source = tmp_path / "rotated-search.pdf"
+    pdf.save(source)
+    pdf.close()
+    output = tmp_path / "rotated-search.png"
+
+    _capture(monkeypatch, source, "--page", "1", "--search", "ROTATED-ISSUE", "--dpi", "72",
+             "--out", str(output))
+
+    import json
+    from PIL import Image
+
+    with pymupdf.open(source) as document:
+        page = document[0]
+        expected = page.search_for("ROTATED-ISSUE")[0] * page.rotation_matrix
+    metadata = json.loads(output.with_suffix(".png.json").read_text(encoding="utf-8"))
+    assert metadata["annotated_rects"] == [[round(value, 2) for value in expected]]
+    image = Image.open(output).convert("RGB")
+    red_points = [(x, y) for y in range(image.height) for x in range(image.width)
+                  if (lambda color: color[0] > 150 and color[1] < 80 and color[2] < 80)(image.getpixel((x, y)))]
+    assert red_points
+    clip = metadata["clip"]
+    assert min(x for x, _ in red_points) >= round(expected.x0 - clip[0]) - 2
+    assert max(x for x, _ in red_points) <= round(expected.x1 - clip[0]) + 2
+    assert min(y for _, y in red_points) >= round(expected.y0 - clip[1]) - 2
+    assert max(y for _, y in red_points) <= round(expected.y1 - clip[1]) + 2

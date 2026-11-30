@@ -179,6 +179,11 @@ def test_project_prompt_contains_complete_rules_native_text_all_materials_and_ta
     assert "只有同一阶段、同一对象的原文证据能支持偏离判断" in prompt
     assert "无需在详情重复" in prompt
     assert "规则 JSON 的 `severity` 原值" in prompt
+    assert "每条项目 Finding 仅对应一条规则在一个 PDF 物理页上的一个具体问题" in prompt
+    assert "跨页比对时，将其他页的页码、位置和值单列为“对照依据”" in prompt
+    assert "同一规则、同一页、同一事实不得重复编号或计数" in prompt
+    assert "`**证据类型**`：`文字` 或 `图像`" in prompt
+    assert "图像区域缺失时“证据区域”写“无法定位”" in prompt
     assert "视觉核查原始结果" not in prompt
     assert "小页组数值核查原始记录" not in prompt
     assert "待复核候选" not in prompt and "INITIAL_DRAFT" not in prompt
@@ -211,6 +216,15 @@ def test_summary_prompt_keeps_all_source_materials_reviews_and_reference_index()
     assert "成立、待复核或撤回及依据" in prompt
     assert "附录不改写，作为历史审核记录保留" in prompt
     assert "最终结论以主报告处置为准" in prompt
+    assert "每条项目或全局 Finding 只对应一条规则在一个 PDF 物理页上的一个具体问题" in prompt
+    assert "不得将多个分项或多页问题重新合并成一条" in prompt
+    assert "机器字段 `**证据类型**`（文字/图像）" in prompt
+    assert "图像坐标缺失时写“无法定位”" in prompt
+    report_template = (REFERENCES / "report-template.md").read_text(encoding="utf-8")
+    assert "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 |" in report_template
+    assert "**对照依据**" in report_template and "**页码**" in report_template
+    assert "**证据类型**" in report_template and "**证据区域**" in report_template
+    assert "**证据截图**" in report_template and "evidence/F-000-001.png" in report_template
     assert prompt.index(report) < prompt.index(materials[0]["content"])
     assert prompt.index(materials[-1]["content"]) < prompt.index(reviews[0]["markdown"])
     assert prompt.index(reviews[-1]["markdown"]) < prompt.index("# 文本证据边界")
@@ -220,6 +234,16 @@ def test_summary_prompt_keeps_all_source_materials_reviews_and_reference_index()
     assert prompt.index("<ACCEPTED_PROJECT_FINDING_INDEX>") < prompt.index("# 输出格式")
     assert "视觉核查原始结果" not in prompt and "NUMERIC_REVIEW_RAW" not in prompt
     assert {f"R{i:02d}" for i in range(1, 20)} <= {rule["id"] for rule in pack["rules"]}
+
+
+def test_visual_prompt_requires_page_specific_normalized_evidence_regions():
+    prompt = build_visual_prompt("## Page 7\nVisible text", [7], [], page_count=7)
+
+    assert "归一化 `[x0,y0,x1,y1]`" in prompt
+    assert "该页完整、旋正后的页面图像左上角" in prompt
+    assert "视觉问题的区域必须覆盖实际问题内容" in prompt
+    assert "不能判为不通过，应列为待复核" in prompt
+    assert "每条可见事实或观察都按 `Page N` 记录对应区域" in prompt
 
 
 def test_summary_runtime_timestamp_uses_local_timezone_and_preserves_source_dates(monkeypatch):

@@ -9,6 +9,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import render_report  # noqa: E402
 from render_report import inline, markdown_to_html  # noqa: E402
+from report_presentation import prepare_publication_markdown, publication_footer  # noqa: E402
 
 
 class LinkParser(HTMLParser):
@@ -104,3 +105,146 @@ def test_template_load_error_names_missing_asset(tmp_path: Path, monkeypatch):
         assert "missing.html" in str(exc)
     else:
         raise AssertionError("missing report template should fail clearly")
+
+
+def test_publication_cleanup_removes_orchestration_and_keeps_report_evidence(tmp_path: Path):
+    source = (
+        "# 审核报告\n\n## 审核范围\n这段范围说明应移除。\n\n## 审核方式\n说明方式。\n\n"
+        "## 问题清单\n**一句话结论**：发现问题。\n\n"
+        "本表含全部全局新增问题及7个项目全部候选FID，见Markdown附录F-000-xxx。\n\n"
+        "**总评：**存在等严重缺陷，并存在须整改后重新审核\n\n"
+        "**模型未明确回答**；模型原始回答、模型原始覆盖记录；视觉核查记录；"
+        "本地图片候选事实；内置规则JSON；本项目请求中提交。\n\n"
+        "> 关于项目附录的说明由调用方处理。\n\n"
+        "> 原文引用：Markdown 中明确记载候选照片尚未核实，可能构成严重风险。\n\n"
+        "| 序号/FID | 复核结果 | 问题摘要 |\n|---|---|---|\n"
+        "| F-001-001 | 成立 | 真实问题 |\n\n"
+        "`证据路径 evidence/F-001-001.png`\n\n"
+        "### 保留编码\n```text\n模型原始回答：原文\n```\n\n"
+        "## 附录：分项目审核原文\n项目业务审核明细。\n"
+    )
+    original = source
+    rendered = markdown_to_html(source, tmp_path)
+
+    assert source == original
+    assert "审核范围" not in rendered and "审核方式" not in rendered
+    assert "审核结论" in rendered and "一句话结论" not in rendered
+    assert "检测项目审核明细" in rendered and "项目业务审核明细" in rendered
+    assert "F-001-001" in rendered and "真实问题" in rendered
+    assert "Markdown 中明确记载候选照片尚未核实，可能构成严重风险" in rendered
+    assert "evidence/F-001-001.png" in rendered
+    assert "模型原始回答：原文" in rendered
+    assert "候选照片尚未核实" in rendered and "严重风险" in rendered
+    assert "等不符合项；此外，还存在" in rendered
+    assert "应完成整改并提交复核" in rendered
+    assert "关于项目附录的说明" not in rendered
+    assert "本表含全部全局新增问题" not in rendered
+
+
+def test_prepare_publication_markdown_keeps_factual_markdown_reference_and_table_headers():
+    source = (
+        "> 手册 Markdown 中记载该照片为候选样本，尚未核实。\n\n"
+        "| 序号/FID | 复核结果 | 说明 |\n|---|---|---|\n| F-003-004 | 成立 | 左侧\\|右侧  |\n"
+    )
+    result = prepare_publication_markdown(source)
+    assert "手册 Markdown 中记载该照片为候选样本，尚未核实" in result
+    assert "| 问题编号 | 复核结果 |" in result
+    assert "| F-003-004 | 成立 | 左侧\\|右侧  |" in result
+    assert not prepare_publication_markdown("本表含全部全局新增问题及项目候选 FID，详见原文附录。")
+
+
+def test_appendix_removes_only_the_configured_metadata_note_prefix():
+    result = prepare_publication_markdown(
+        "# 报告\n# 附录：分项目审核原文\n"
+        "元数据说明：M01–M05 的散列值在提交清单中给出。\n\n"
+        "项目 2.1 的问题及证据内容保留。\n"
+    )
+    assert "元数据说明" not in result
+    assert "项目 2.1 的问题及证据内容保留。" in result
+
+
+def test_evidence_type_and_area_are_hidden_from_display_but_remain_in_source():
+    source = (
+        "# 报告\n# 附录：分项目审核原文\n"
+        "- **证据类型**：图像\n- **证据区域**：[0.1,0.2,0.3,0.4]\n"
+        "- **问题说明**：设备读数不一致。\n"
+    )
+    rendered = markdown_to_html(source, Path.cwd())
+
+    assert "**证据类型**" in source and "**证据区域**" in source
+    assert "证据类型" not in rendered and "证据区域" not in rendered
+    assert "设备读数不一致" in rendered
+
+
+def test_publication_filters_audit_object_and_execution_rows_without_changing_other_blocks(tmp_path: Path):
+    source = (
+        "# 审核报告\n\n## 1. 审核对象\n"
+        "| 项目 | 内容 |\n|---|---|\n| 文件名 | `report.pdf` |\n| 报告编号 | R-001 |\n"
+        "| SHA-256 | secret |\n| 检测机构 | private |\n\n"
+        "## 2. 总评\n**总评：不通过**\n\n## 3. 问题清单\n### 3.1 问题总表\n\n"
+        "## 4. 审核记录\n| 项目 | 内容 |\n|---|---|\n| 提取工具 | local script |\n"
+        "| 文本层 | 66 页可读 |\n| 图像提交/取证 | image pipeline |\n"
+        "| 计算校验 | LLM note |\n| 未执行项 | 未核验签章 |\n\n"
+        "**最终处置**：项目候选 F-001 共 1 项；全局新增 F-002 共 1 项。\n\n"
+        "## 5. 项目候选复核索引\n| 项目 | 候选 FID |\n|---|---|\n| 2.1 | F-001 |\n\n"
+        "- 保留列表行\n  - 保留缩进行\n~~~text\nMarkdown source\n~~~\n\n"
+        "# 附录：分项目审核原文\n## 项目 2.1\n原始编号和原文。\n"
+    )
+    rendered = markdown_to_html(source, tmp_path)
+
+    for text in ("report.pdf", "R-001", "1. 审核结论", "2. 问题清单", "2.1 问题总表", "66 页可读", "未核验签章"):
+        assert text in rendered
+    for text in ("审核对象", "SHA-256", "private", "提取工具", "图像提交/取证", "计算校验"):
+        assert text not in rendered
+    assert "问题编号" in rendered
+    assert "报告综合核查问题" in rendered
+    assert "项目 2.1" in rendered
+    assert "Markdown source" in rendered
+
+
+def test_publication_footer_uses_report_time_language():
+    assert publication_footer("2026-11-30 15:13") == "报告生成时间：2026-11-30 15:13"
+
+
+def test_source_identity_is_displayed_once_and_only_with_allowed_fields():
+    from run_document_audit import _apply_source_identity
+
+    source = (
+        "# 检测报告审核报告\n\n文件名：`old.pdf`　报告编号：`R-001`\n\n"
+        "## 1. 审核结论\n结论。\n\n# 附录：分项目审核原文\n\n附录内容。\n"
+    )
+    identified = _apply_source_identity(
+        source, {"file_name": "trusted.pdf", "size": 1024, "sha256": "secret-hash"},
+    )
+    rendered_markdown = prepare_publication_markdown(identified)
+
+    assert rendered_markdown.index("**文件名**：trusted.pdf") < rendered_markdown.index("**报告编号**：R-001")
+    assert rendered_markdown.count("trusted.pdf") == 1
+    assert rendered_markdown.count("R-001") == 1
+    assert rendered_markdown.count("**文件名**：trusted.pdf") == 1
+    assert "old.pdf" not in rendered_markdown
+    assert "secret-hash" not in rendered_markdown
+    assert "1024 bytes" not in rendered_markdown
+    source_note = (
+        "# 报告\n## 1. 审核对象\n| 项目 | 内容 |\n|---|---|\n"
+        "| 文件名 | 客户报告 (复测).pdf |\n| 报告编号 | R-002 |\n"
+    )
+    displayed_note = prepare_publication_markdown(source_note)
+    assert "**文件名**：客户报告 (复测).pdf" in displayed_note
+
+
+def test_filter_preserves_quote_layout_lists_and_long_backtick_or_tilde_fences(tmp_path: Path):
+    source = (
+        "## 项目 2.1 原始项目标题\n\n"
+        "- 原始列表项\n  - 缩进子项\n  延续文本\n\n"
+        "> 引文第一行\n> 引文续行包含 Markdown 和候选照片尚未核实。\n\n"
+        "````text\n## code heading\n``` is content\n````\n\n"
+        "~~~~json\n{\"state\": \"raw\"}\n~~~~\n"
+    )
+    prepared = prepare_publication_markdown(source)
+
+    assert prepared == source.rstrip("\n")
+    rendered = markdown_to_html(source, tmp_path)
+    assert "<h2>项目 2.1 原始项目标题</h2>" in rendered
+    assert "## code heading" in rendered and "``` is content" in rendered
+    assert '{&quot;state&quot;: &quot;raw&quot;}' in rendered

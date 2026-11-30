@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -138,7 +139,15 @@ def test_pdf_object_table_keeps_full_sha256_inside_readable_columns(tmp_path: Pa
         assert all(word[2] <= 553.28 for word in page.get_text("words"))
 
 
-def _finding(fid: str, page: str, quote: str, rule: str = "R05") -> str:
+def _finding(
+    fid: str, page: str, quote: str, rule: str = "R05", *,
+    evidence_type: str | None = None, evidence_area: str | None = None,
+) -> str:
+    evidence_fields = ""
+    if evidence_type is not None:
+        evidence_fields += f"- **证据类型**：{evidence_type}\n"
+    if evidence_area is not None:
+        evidence_fields += f"- **证据区域**：{evidence_area}\n"
     return f"""### {fid} [A] 标识问题（{rule}）
 
 - **规则号**：`{rule}`
@@ -146,7 +155,7 @@ def _finding(fid: str, page: str, quote: str, rule: str = "R05") -> str:
 - **原文上下文**：
   - 前文：「无关上下文」
   - 问题处：「{quote}」
-- **不规范说明**：模型给出的原始结论。
+{evidence_fields}- **不规范说明**：模型给出的原始结论。
 - **证据截图**：
 
 ![原模型说明](evidence/{fid}.png)
@@ -171,11 +180,121 @@ def test_deliver_report_captures_same_rule_findings_and_preserves_raw_markdown(t
     delivered = pymupdf.open(result["pdf"])
     text = "\n".join(page.get_text() for page in delivered)
     assert "检测数据" in text
-    assert "不通过" in text
+    assert "待复核" in text
     assert "audit-report 技能生成" not in text
     assert delivered.page_count >= 1
     assert sum(len(page.get_images(full=True)) for page in delivered) >= 2
     assert any(re.search(r"\b\d+ / \d+\b", page.get_text()) for page in delivered)
+
+
+def test_typed_text_evidence_is_verified_and_internal_fields_are_hidden_only_in_report_display(tmp_path: Path) -> None:
+    raw_path = tmp_path / "raw.md"
+    raw_path.write_text(
+        "# Report\n\n" + _finding(
+            "F-010", "1", "封面编号 JC-2026-001", evidence_type="`文字`", evidence_area="无",
+        ), encoding="utf-8",
+    )
+    result = audit_delivery.deliver_report(
+        raw_path, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+    finding = result["findings"][0]
+    published = Path(result["published_markdown"])
+
+    assert finding["evidence_verified"] is True
+    assert finding["verification_reason"] is None
+    assert finding["capture_mode"] == "quote"
+    assert result["published_markdown"] == result["enriched_markdown"]
+    assert "**证据类型**" in published.read_text(encoding="utf-8")
+    assert "**证据区域**" in published.read_text(encoding="utf-8")
+    html = Path(result["html"]).read_text(encoding="utf-8")
+    assert "<strong>证据类型</strong>" not in html
+    assert "<strong>证据区域</strong>" not in html
+    metadata = json.loads((tmp_path / "evidence" / "F-010-p1.png.json").read_text(encoding="utf-8"))
+    assert metadata["page"] == 1 and metadata["annotation_mode"] == "search"
+    assert metadata["annotated_rects"]
+    assert result["pdf"] is not None
+
+
+def test_typed_image_region_is_verified_from_its_highlight_sidecar(tmp_path: Path) -> None:
+    raw_path = tmp_path / "raw.md"
+    raw_path.write_text(
+        "# Report\n\n" + _finding(
+            "F-011", "1", "无可检索文本", evidence_type="图像",
+            evidence_area="[0.1,0.05,0.6,0.25]",
+        ), encoding="utf-8",
+    )
+    result = audit_delivery.deliver_report(
+        raw_path, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+    finding = result["findings"][0]
+    metadata = json.loads((tmp_path / "evidence" / "F-011-p1.png.json").read_text(encoding="utf-8"))
+
+    assert finding["evidence_verified"] is True
+    assert finding["capture_mode"] == "evidence-region"
+    assert metadata["annotation_mode"] == "highlight_rect"
+    with pymupdf.open(tmp_path / "source.pdf") as source:
+        bounds = source[0].rect
+    assert metadata["annotated_rects"] == [[
+        round(bounds.x0 + bounds.width * 0.1, 2), round(bounds.y0 + bounds.height * 0.05, 2),
+        round(bounds.x0 + bounds.width * 0.6, 2), round(bounds.y0 + bounds.height * 0.25, 2),
+    ]]
+
+
+def test_image_without_locatable_area_keeps_auxiliary_pdf_but_remains_pending(tmp_path: Path) -> None:
+    raw_path = tmp_path / "raw.md"
+    raw_path.write_text(
+        "# Report\n\n" + _finding(
+            "F-012", "1", "封面编号 JC-2026-001", evidence_type="图像", evidence_area="无法定位",
+        ), encoding="utf-8",
+    )
+    result = audit_delivery.deliver_report(
+        raw_path, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+    finding = result["findings"][0]
+
+    assert finding["status"] == "captured"
+    assert finding["capture_mode"] == "full-page fallback"
+    assert finding["evidence_verified"] is False
+    assert "未提供有效证据区域" in finding["verification_reason"]
+    assert result["pdf"] is not None
+
+
+def test_legacy_finding_without_evidence_type_keeps_capture_but_is_not_verified(tmp_path: Path) -> None:
+    raw_path = tmp_path / "raw.md"
+    raw_path.write_text("# Report\n\n" + _finding("F-013", "1", "封面编号 JC-2026-001"), encoding="utf-8")
+    result = audit_delivery.deliver_report(
+        raw_path, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    assert result["findings"][0]["status"] == "captured"
+    assert result["findings"][0]["evidence_verified"] is False
+    assert "缺少问题证据类型" in result["findings"][0]["verification_reason"]
+    assert result["pdf"] is not None
+
+
+def test_unverified_issue_still_publishes_pdf_with_pending_disposition(tmp_path: Path) -> None:
+    raw_path = tmp_path / "raw.md"
+    raw = (
+        "# Report\n\n**总评：不通过**\n\n## 3. 问题清单\n\n"
+        "| 序号/FID | 规则号 | 复核结果 | 最终等级 | 问题摘要 |\n"
+        "|---|---|---|---|---|\n| F-014 | R05 | 成立 | A | 视觉问题 |\n\n"
+        + _finding("F-014", "1", "无法定位文本", evidence_type="图像", evidence_area="无法定位")
+    )
+    raw_path.write_text(raw, encoding="utf-8")
+    result = audit_delivery.deliver_report(
+        raw_path, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+    published = Path(result["published_markdown"]).read_text(encoding="utf-8")
+    rendered = Path(result["html"]).read_text(encoding="utf-8")
+
+    assert result["pdf"] is not None
+    assert result["findings"][0]["evidence_verified"] is False
+    assert "| F-014 | R05 | 待复核 | — |" in published
+    assert "证据区域**：无法定位" in published
+    assert "<strong>证据区域</strong>" not in rendered and "<strong>证据类型</strong>" not in rendered
+    assert "[0.1,0.2,0.3,0.4]" not in rendered
+    assert "审核状态**：待复核" in published
+    assert raw_path.read_text(encoding="utf-8") == raw
 
 
 def test_bold_global_finding_headings_are_captured_and_rendered(tmp_path: Path) -> None:
@@ -195,8 +314,8 @@ def test_bold_global_finding_headings_are_captured_and_rendered(tmp_path: Path) 
     assert all(item["status"] == "captured" for item in result["findings"])
     assert all(item["images"] for item in result["findings"])
     enriched = Path(result["enriched_markdown"]).read_text(encoding="utf-8")
-    assert "### F-000-001 [A] First global finding" in enriched
-    assert "### F-000-002 [B] Second global finding" in enriched
+    assert "### F-000-001 First global finding" in enriched
+    assert "### F-000-002 Second global finding" in enriched
     assert result["evidence_errors"] == []
 
 
@@ -214,7 +333,7 @@ def test_missing_safe_evidence_reference_is_a_delivery_error(tmp_path: Path) -> 
     assert any("evidence/F-999-001.png" in item for item in result["evidence_errors"])
 
 
-def test_invalid_page_gets_technical_error_and_keeps_model_verdict(tmp_path: Path) -> None:
+def test_invalid_page_gets_review_note_and_publishes_pending_status(tmp_path: Path) -> None:
     raw_path = tmp_path / "raw.md"
     raw = "# 审核报告\n\n**总评：不通过**\n\n" + _finding("F-01", "99", "封面编号 JC-2026-001")
     raw_path.write_text(raw, encoding="utf-8")
@@ -224,9 +343,9 @@ def test_invalid_page_gets_technical_error_and_keeps_model_verdict(tmp_path: Pat
 
     assert result["findings"][0]["status"] == "error"
     enriched = Path(result["enriched_markdown"]).read_text(encoding="utf-8")
-    assert "本地证据处理错误" in enriched
-    assert "**总评：不通过**" in enriched
-    assert "模型审核结论保持原样" in enriched
+    assert "证据定位状态：截图未能确认；该问题待复核。" in enriched
+    assert "**总评：需补充材料**" in enriched
+    assert "模型审核结论保持原样" not in enriched
     assert result["pdf"] is not None
 
 
@@ -239,7 +358,7 @@ def test_external_image_reference_is_not_read_or_rendered(tmp_path: Path) -> Non
 
     enriched = Path(result["enriched_markdown"]).read_text(encoding="utf-8")
     assert "../secret.png" not in enriched
-    assert "忽略不安全的本地图片引用" in enriched
+    assert "已忽略不符合要求的图片引用" in enriched
     assert result["pdf"] is not None
 
 
@@ -252,8 +371,8 @@ def test_failed_finding_edit_does_not_shift_later_blocks(tmp_path: Path) -> None
     result = audit_delivery.deliver_report(raw_path, pdf, tmp_path / "report.pdf")
 
     enriched = Path(result["markdown"]).read_text(encoding="utf-8")
-    assert "### F-01 [A] 标识问题" in enriched
-    assert "### F-02 [A] 标识问题" in enriched
+    assert "### F-01 标识问题" in enriched
+    assert "### F-02 标识问题" in enriched
     assert "不规范说明**：模型给出的原始结论。" in enriched
     assert "evidence/F-02.png" in enriched
     assert [finding["status"] for finding in result["findings"]] == ["error", "captured"]
@@ -280,6 +399,7 @@ def test_mult_page_finding_captures_every_page_and_inline_context(tmp_path: Path
         "- **原文上下文**：封面编号 JC-2026-001\n- **不规范说明**：",
         block,
     )
+    block = block.replace("- **不规范说明**：", "- **证据类型**：文字\n- **不规范说明**：")
     raw = "# Report\n\n" + block
     raw_path.write_text(raw, encoding="utf-8")
     pdf = _source_pdf(tmp_path / "source.pdf")
@@ -288,6 +408,8 @@ def test_mult_page_finding_captures_every_page_and_inline_context(tmp_path: Path
 
     finding = result["findings"][0]
     assert finding["status"] == "captured"
+    assert finding["evidence_verified"] is False
+    assert "多个页面" in finding["verification_reason"]
     assert finding["page"] == 1
     assert [image["page"] for image in finding["images"]] == [1, 2]
     assert (tmp_path / "evidence" / "F-01.png").is_file()
@@ -337,6 +459,34 @@ def test_continuation_captures_previous_page_but_keeps_cited_page_as_legacy_imag
     assert (tmp_path / "evidence" / "F-01.png").read_bytes() == (
         tmp_path / "evidence" / "F-01-p2.png"
     ).read_bytes()
+
+
+def test_comparison_reference_keeps_distinct_finding_pages_and_contexts(tmp_path: Path) -> None:
+    source_pdf = tmp_path / "three-pages.pdf"
+    document = pymupdf.open()
+    for text in ("第一条问题原文 A001", "对照参考原文 B002", "第二条问题原文 C003"):
+        page = document.new_page()
+        page.insert_text((72, 100), text, fontname="china-s", fontsize=14)
+    document.save(source_pdf)
+    document.close()
+
+    first = _finding("F-01", "1", "第一条问题原文 A001")
+    first = first.replace(
+        "- **不规范说明**",
+        "- **对照依据**：第 2 页，对照参考原文 B002\n- **不规范说明**",
+    ) + "\n本条为跨页对照。\n"
+    second = _finding("F-02", "3", "第二条问题原文 C003")
+    raw = tmp_path / "raw.md"
+    raw.write_text("# Report\n\n" + first + second, encoding="utf-8")
+
+    context_block = first[first.index("### F-01"):]
+    _, captured_context = audit_delivery._finding_context_data(context_block)
+    result = audit_delivery.deliver_report(raw, source_pdf, tmp_path / "report.pdf")
+
+    assert captured_context == "第一条问题原文 A001"
+    assert [image["page"] for image in result["findings"][0]["images"]] == [1]
+    assert [image["page"] for image in result["findings"][1]["images"]] == [3]
+    assert not (tmp_path / "evidence" / "F-01-p2.png").exists()
 
 
 def test_project_issue_namespace_is_captured_without_truncation(tmp_path: Path) -> None:
