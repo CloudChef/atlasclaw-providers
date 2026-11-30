@@ -1,0 +1,118 @@
+"""Deterministic finding identifier normalization for published audit reports."""
+
+from __future__ import annotations
+
+import re
+
+FINDING_ID_PATTERN = r"F-(?:R\d{2,}-\d{4,}|\d+-\d+|\d+)"
+FINDING_HEADING_RE = re.compile(
+    rf"(?m)^###\s+({FINDING_ID_PATTERN})(?:\s+\[([ABC])\])?\s+([^\n]+)"
+)
+RULE_ID_RE = re.compile(r"[（(]\s*`?(R\d{2,})`?\s*[）)]\s*$")
+
+
+def normalize_published_finding_ids(markdown: str) -> tuple[str, list[str]]:
+    """Map temporary finding IDs to stable per-rule IDs throughout a report.
+
+    Returns:
+        The rewritten report and warnings for IDs whose rule is missing or ambiguous.
+    """
+    headings = list(FINDING_HEADING_RE.finditer(markdown))
+    mapping: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    table_rules: dict[str, str] = {}
+    table_conflicts: set[str] = set()
+    table_order: list[str] = []
+    headers: list[str] = []
+    table_found = False
+    for line in markdown.splitlines():
+        if not line.lstrip().startswith("|"):
+            if table_found:
+                break
+            headers = []
+            continue
+        cells = [cell.strip().strip("`*_ ") for cell in line.strip().strip("|").split("|")]
+        if any(label in cells for label in ("FID", "问题编号", "问题ID", "序号/FID")) and any(
+            label in cells for label in ("最终规则号", "规则号")
+        ) and not table_found:
+            table_found = True
+            headers = cells
+            continue
+        if len(cells) != len(headers):
+            continue
+        id_column = next((headers.index(label) for label in ("FID", "问题编号", "问题ID", "序号/FID") if label in headers), None)
+        rule_column = next((headers.index(label) for label in ("最终规则号", "规则号") if label in headers), None)
+        if id_column is not None and rule_column is not None:
+            id_match = re.search(rf"(?<![A-Za-z0-9-])({FINDING_ID_PATTERN})(?![A-Za-z0-9-])", cells[id_column])
+            rule_match = re.fullmatch(r"`?\*?(R\d{2,})\*?`?", cells[rule_column])
+            if id_match and len(set(re.findall(r"\bR\d{2,}\b", cells[rule_column]))) > 1:
+                table_order.append(id_match.group(1))
+                table_conflicts.add(id_match.group(1))
+            if id_match and rule_match:
+                finding_id, rule = id_match.group(1), rule_match.group(1)
+                if finding_id not in table_rules:
+                    table_order.append(finding_id)
+                    table_rules[finding_id] = rule
+                elif table_rules[finding_id] != rule:
+                    table_conflicts.add(finding_id)
+    warnings: list[str] = []
+    heading_rules: dict[str, set[str]] = {}
+    detail_order: list[str] = []
+    for index, heading in enumerate(headings):
+        finding_id, _, title = heading.groups()
+        if finding_id not in heading_rules:
+            heading_rules[finding_id] = set()
+            detail_order.append(finding_id)
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(markdown)
+        section = markdown[heading.end():end]
+        title_rule = RULE_ID_RE.search(title)
+        field_rules = re.findall(
+            r"(?m)^\s*-\s+\*\*规则号\*\*[：:]\s*`?(R\d{2,})`?\s*$", section
+        )
+        heading_rules[finding_id].update(field_rules)
+        if title_rule:
+            heading_rules[finding_id].add(title_rule.group(1))
+
+    ordered_ids = list(dict.fromkeys([*table_order, *detail_order]))
+    for finding_id in ordered_ids:
+        if finding_id not in heading_rules:
+            heading_rules[finding_id] = set()
+    canonical_rules: dict[str, str] = {}
+    reserved: dict[str, set[int]] = {}
+    for finding_id in ordered_ids:
+        canonical = re.fullmatch(r"F-(R\d{2,})-(\d{4,})", finding_id)
+        if canonical:
+            rule, number = canonical.groups()
+            canonical_rules[finding_id] = rule
+            reserved.setdefault(rule, set()).add(int(number))
+    for finding_id in ordered_ids:
+        rules = heading_rules[finding_id]
+        rule = table_rules.get(finding_id)
+        if finding_id in table_conflicts:
+            warnings.append(f"finding_id_rule_conflict:{finding_id}")
+            continue
+        if rule is None and len(rules) == 1:
+            rule = next(iter(rules))
+        if finding_id in canonical_rules:
+            mapping[finding_id] = finding_id
+            if rule is not None and canonical_rules[finding_id] != rule:
+                warnings.append(f"finding_id_rule_conflict:{finding_id}")
+            continue
+        if rule is None:
+            warning = (f"finding_id_rule_conflict:{finding_id}" if rules else
+                       f"finding_id_rule_unassigned:{finding_id}")
+            warnings.append(warning)
+            continue
+        number = counts.get(rule, 0) + 1
+        while number in reserved.get(rule, set()):
+            number += 1
+        counts[rule] = number
+        reserved.setdefault(rule, set()).add(number)
+        mapping[finding_id] = f"F-{rule}-{number:04d}"
+
+    if not mapping:
+        return markdown, warnings
+    id_pattern = re.compile(r"(?<![A-Za-z0-9-])(" + "|".join(
+        re.escape(item) for item in sorted(mapping, key=len, reverse=True)
+    ) + r")(?![A-Za-z0-9])")
+    return id_pattern.sub(lambda match: mapping[match.group(1)], markdown), warnings

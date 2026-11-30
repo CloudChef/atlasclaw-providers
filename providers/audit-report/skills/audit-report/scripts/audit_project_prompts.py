@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from finding_ids import FINDING_ID_PATTERN
+
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -275,7 +277,7 @@ def build_summary_prompt(
             "project_id": review["project_id"],
             "project_index": review["project_index"],
             "finding_ids_from_headings": re.findall(
-                r"(?m)^#{3,6}\s+.*?\b(F-(?:\d+-\d+|\d{2,}))\b", review["markdown"]
+                rf"(?m)^#{{3,6}}\s+.*?\b({FINDING_ID_PATTERN})\b", review["markdown"]
             ),
         }
         for review in reviews

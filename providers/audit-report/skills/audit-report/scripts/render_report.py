@@ -20,6 +20,7 @@ import sys
 from string import Template
 from datetime import datetime
 from pathlib import Path
+from finding_ids import FINDING_ID_PATTERN
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 LIST_RE = re.compile(r"^(\s*)([-*]|\d+\.)\s+(.*)$")
@@ -80,7 +81,7 @@ def render_table(lines: list[str], base_dir: Path | None = None) -> str:
             if len(row) != len(header):
                 raise ValueError("A report table has mismatched header and cell counts")
             values = dict(zip(header, row))
-            fid = next((cell.strip("` ") for cell in row if re.fullmatch(r"`?F-(?:\d+-\d+|\d{2,})`?", cell)), None)
+            fid = next((cell.strip("` ") for cell in row if re.fullmatch(rf"`?{FINDING_ID_PATTERN}`?", cell)), None)
             title = values.get("问题摘要", values.get("问题标题", values.get("检查项", " / ".join(row[:2]))))
             identity = fid or row[0] or str(number)
             kind = "finding-point" if finding_table else "rule-point" if rule_table else "record-point"

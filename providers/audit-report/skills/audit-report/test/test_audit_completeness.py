@@ -105,6 +105,14 @@ def test_project_rule_table_preserves_malformed_source_and_marks_input_missing_s
     assert "project_rule_input_missing:R19:ledger" in warnings
     assert "project_rule_malformed:R19" not in warnings
 
+    qualified_pass = pass_row.replace(
+        "| R19 | 通过 |", "| **R19 设备台账一致性** | 通过（限定） |"
+    )
+    normalized, warnings = audit_workflow.normalize_project_rule_table(qualified_pass, ruleset, [])
+    assert "project_rule_input_missing:R19:ledger" in warnings
+    assert "模型结论：通过（限定）" in normalized
+    assert "模型原规则号/标题：**R19 设备台账一致性**" in normalized
+
 
 def test_complete_project_rule_rows_are_left_unchanged():
     ruleset = load_rules()
@@ -115,6 +123,50 @@ def test_complete_project_rule_rows_are_left_unchanged():
 
     assert warnings == []
     assert all(row in normalized for row in rows)
+
+
+def test_project_rule_table_accepts_rule_titles_and_qualified_results():
+    ruleset = load_rules()
+    rows = []
+    for rule_id in ruleset.ids:
+        title = ruleset.rules[rule_id]["title"]
+        result = "通过（限定）" if rule_id in {"R09", "R10"} else "不适用"
+        rows.append(f"| {rule_id} {title} | {result} | 原始依据：保留全部限定文字 |")
+    raw = "## 项目 P-01\n### 核查依据\n| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n" + "\n".join(rows) + "\n\n### 数值核查\n数据\n### 设备台账\n数据\n### 项目问题\n无\n"
+
+    normalized, warnings = audit_workflow.normalize_project_rule_table(raw, ruleset)
+
+    assert warnings == []
+    assert all(row in normalized for row in rows)
+    assert "通过（限定）" in normalized
+    assert "project_rule_missing:" not in normalized
+
+
+def test_project_rule_table_requires_one_exact_rule_id_in_first_cell():
+    ruleset = SimpleNamespace(rules={
+        "R01": {"requires": []}, "R010": {"requires": []}, "R02": {"requires": []},
+    }, ids=["R01", "R010", "R02"])
+    raw = "## 项目 P-01\n### 核查依据\n| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n| **R01** 与 `R010` | 通过 | 不拆分多个规则号 |\n| `R010` 独立标题 | 不适用 | 原文保留 |\n\n### 数值核查\n数据\n"
+
+    normalized, warnings = audit_workflow.normalize_project_rule_table(raw, ruleset)
+
+    assert "project_rule_malformed:R01" in warnings
+    assert "project_rule_malformed:R010" in warnings
+    assert "project_rule_missing:R02" in warnings
+    assert "| R01 | 待复核 |" in normalized
+    assert "| R010 | 待复核 |" in normalized
+    assert "不拆分多个规则号" in normalized
+
+
+def test_project_rule_table_does_not_ignore_unenabled_id_in_multi_id_cell():
+    ruleset = SimpleNamespace(rules={"R01": {"requires": []}}, ids=["R01"])
+    raw = "## 项目 P-01\n### 核查依据\n| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n| R01 / R99 | 通过 | 不应按单ID接受 |\n\n### 数值核查\n数据\n"
+
+    normalized, warnings = audit_workflow.normalize_project_rule_table(raw, ruleset)
+
+    assert "project_rule_malformed:R01" in warnings
+    assert "| R01 | 待复核 |" in normalized
+    assert "R01 / R99" in normalized
 
 
 def test_project_rule_table_stays_contiguous_before_trailing_material_prose(tmp_path: Path):

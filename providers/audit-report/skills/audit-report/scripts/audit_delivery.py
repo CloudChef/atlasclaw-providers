@@ -22,9 +22,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from render_report import load_template
+from finding_ids import FINDING_ID_PATTERN
 
 
-FINDING_ID_PATTERN = r"F-(?:\d+-\d+|\d{2,})"
 FINDING_RE = re.compile(rf"^###\s+({FINDING_ID_PATTERN})\b.*$", re.M)
 PAGE_RE = re.compile(r"^-\s+\*\*页码\*\*[：:]\s*(.+)$", re.M)
 IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
@@ -32,7 +32,7 @@ PAGE_RANGE_RE = re.compile(r"第\s*([\d\s,，;；、\-–—~～至到]+?)\s*页
 PAGE_SPEC_RE = re.compile(r"^\s*\d+(?:\s*(?:[,，;；、]\s*\d+|[-–—~～至到]\s*\d+))*\s*(?:页)?\s*$")
 PAGE_PART_RE = re.compile(r"(\d+)\s*(?:([-–—~～至到])\s*(\d+))?")
 CONTINUATION_RE = re.compile(r"续表|跨页|续页")
-SAFE_EVIDENCE_RE = re.compile(r"F-(?:\d+-\d+|\d{2,})(?:-p[1-9]\d*)?\.png")
+SAFE_EVIDENCE_RE = re.compile(rf"{FINDING_ID_PATTERN}(?:-p[1-9]\d*)?\.png")
 CONTEXT_FIELD_START_RE = re.compile(r"(?m)^\s*-\s+\*\*原文上下文\*\*(?:[ \t]*[（(][^）)\n]*[）)])?[ \t]*[：:][ \t]*(.*)$")
 FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 OUTER_CONTEXT_METADATA_RE = re.compile(
@@ -247,7 +247,7 @@ def _merge_finding_titles_into_first_rows(markup: str) -> str:
         title = f'<strong class="finding-title-inline">{heading.group(1)}</strong>'
         first_value = row_value.group(2)
         plain_value = re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]+>", "", first_value)))
-        finding_id = re.match(r"\s*(F-(?:\d+-\d+|\d{2,}))\b", html.unescape(heading.group(1)))
+        finding_id = re.match(rf"\s*({FINDING_ID_PATTERN})\b", html.unescape(heading.group(1)))
         if not finding_id or plain_value != finding_id.group(1):
             title += "<br>" + first_value
         section = section[:row_value.start()] + (

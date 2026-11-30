@@ -26,12 +26,12 @@ import sys
 from pathlib import Path
 
 from _rules import RuleSet, RulesError, load_rules
+from finding_ids import FINDING_ID_PATTERN
 
 VALID_RESULTS = {"通过", "不通过", "不适用", "待复核", "证据不足"}
 UNCERTAIN_RESULTS = {"待复核", "证据不足"}
 RESULT_ALIASES = {"不通过（不合格）": "不通过"}
 RULE_ID_PATTERN = r"[A-Z]\d{2,}"
-FINDING_ID_PATTERN = r"F-(?:\d+-\d+|\d+)"
 ROW_RE = re.compile(rf"^\|\s*({RULE_ID_PATTERN})\s*\|")
 SUMMARY_RE = re.compile(r"^\|\s*(A · 严重|B · 主要|C · 次要|不适用)\s*\|\s*`?(\d+)`?\s*\|")
 FINDING_RE = re.compile(
