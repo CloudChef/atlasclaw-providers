@@ -639,6 +639,73 @@ def test_nested_context_labels_do_not_end_context_field() -> None:
     ]
 
 
+def test_multiline_problem_context_uses_only_labeled_excerpt_and_preserves_table_layout() -> None:
+    block = """### F-003-001 [B] 校准有效期问题
+- **页码**：第 31 页
+- **原文上下文**：
+  - 前文：「2.3.9 检测设备表」
+  - 问题处：
+    「                                 高低温湿热交变试验箱
+       DTS-SM-008             Programmable temperature              SDJ624                2025-11-06
+                                 and humidity chamber
+
+                                        变色灰卡
+            S41                                                       N/A                 2025-08-27
+                                     Gray scale card」
+  - 后文：「2.3.10 试验照片」
+- **判定依据**：校准日期不一致。
+"""
+
+    _, quote = audit_delivery._finding_context_data(block)
+
+    assert quote == (
+        "                                 高低温湿热交变试验箱\n"
+        "   DTS-SM-008             Programmable temperature              SDJ624                2025-11-06\n"
+        "                             and humidity chamber\n\n"
+        "                                    变色灰卡\n"
+        "        S41                                                       N/A                 2025-08-27\n"
+        "                                 Gray scale card"
+    )
+    assert "2.3.9" not in quote and "2.3.10" not in quote
+
+
+def test_empty_explicit_problem_context_does_not_fall_back_to_other_context() -> None:
+    block = """### F-01 issue
+- **页码**：第 1 页
+- **原文上下文**：
+  - **前文**：可检索的前文
+  - **问题处**：
+  - **后文**：可检索的后文
+- **判定依据**：结论
+"""
+
+    assert audit_delivery._finding_context_data(block)[1] is None
+
+
+def test_problem_quote_strips_only_outer_inline_format_wrappers() -> None:
+    inline = """### F-01 issue
+- **页码**：第 1 页
+- **原文上下文**：
+  - **问题处**：「**`2025-11-10`**」
+- **判定依据**：日期不一致。
+"""
+    fenced = """### F-02 issue
+- **页码**：第 1 页
+- **原文上下文**：
+  - **问题处**：
+    ```text
+    日期：`2025-11-10`
+    字段：`保留字面标记`
+    ```
+- **判定依据**：日期不一致。
+"""
+
+    assert audit_delivery._finding_context_data(inline)[1] == "2025-11-10"
+    assert audit_delivery._finding_context_data(fenced)[1] == (
+        "日期：`2025-11-10`\n字段：`保留字面标记`"
+    )
+
+
 def test_context_preserves_all_quoted_source_lines_when_no_problem_line_is_marked() -> None:
     block = """### F-001-001 [A] 问题（R46）
 - **页码**：第 1 页

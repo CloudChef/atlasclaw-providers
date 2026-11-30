@@ -208,6 +208,9 @@ def _finding_context_data(block: str) -> tuple[list[tuple[int, int]], str | None
     page_field = PAGE_RE.search(block)
     intervals = _page_intervals(page_field.group(1)) if page_field else []
     quote: str | None = None
+    problem_found, problem_quote = _problem_context_quote(block)
+    if problem_found:
+        return intervals, problem_quote
     lines = _context_source_lines(block)
     if lines:
         contexts = [_clean_context_line(line) for line in lines]
@@ -227,6 +230,65 @@ def _finding_context_data(block: str) -> tuple[list[tuple[int, int]], str | None
         if cleaned:
             quote = "\n".join(cleaned)
     return intervals, quote
+
+
+def _problem_context_quote(block: str) -> tuple[bool, str | None]:
+    """Extract only explicitly labeled problem text, preserving its inner layout."""
+    field = CONTEXT_FIELD_START_RE.search(block)
+    if not field:
+        return False, None
+    source_lines = [field.group(1), *block[field.end():].splitlines()]
+    label_re = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?(前文|问题处|后文|原文)(?:\*\*)?[：:]\s*(.*)$")
+    selected: list[str] = []
+    active = False
+    found = False
+    fence: tuple[str, int] | None = None
+    for index, raw_line in enumerate(source_lines):
+        line = raw_line
+        match = FENCE_LINE_RE.match(line)
+        if match:
+            marker, suffix = match.groups()
+            if fence is None:
+                fence = (marker[0], len(marker))
+                continue
+            if marker[0] == fence[0] and len(marker) >= fence[1] and not suffix.strip():
+                fence = None
+                continue
+        if fence is None and index > 0 and OUTER_CONTEXT_METADATA_RE.match(line):
+            break
+        if fence is None:
+            label = label_re.match(line)
+            if label:
+                active = label.group(1) == "问题处"
+                found = found or active
+                if active and label.group(2):
+                    selected.append(label.group(2))
+                continue
+        if active:
+            # Remove Markdown quote/list wrappers, but retain relative indentation
+            # and blank lines within the quoted source excerpt.
+            line = re.sub(r"^\s*(?:>\s*)+", "", line)
+            line = re.sub(r"^\s*[-*+]\s+", "", line)
+            selected.append(line.rstrip())
+    if not found:
+        return False, None
+    nonempty = [line for line in selected if line.strip()]
+    if not nonempty:
+        return True, None
+    indent = min(len(line) - len(line.lstrip()) for line in nonempty)
+    normalized = [line[indent:] if line.strip() else "" for line in selected]
+    while normalized and not normalized[0].strip():
+        normalized.pop(0)
+    while normalized and not normalized[-1].strip():
+        normalized.pop()
+    if normalized:
+        normalized[0] = re.sub(r"^[「『\"']", "", normalized[0])
+        normalized[-1] = re.sub(r"[」』\"']$", "", normalized[-1])
+    quote = "\n".join(normalized).strip("\n")
+    if "\n" not in quote:
+        quote = re.sub(r"^\*\*(.*)\*\*$", r"\1", quote)
+        quote = re.sub(r"^(`+)(.*)\1$", r"\2", quote)
+    return True, quote or None
 
 
 def _finding_context(block: str) -> tuple[int | None, str | None]:

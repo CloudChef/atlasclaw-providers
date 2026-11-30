@@ -207,6 +207,48 @@ def test_search_completeness_requires_all_nonempty_source_lines(
     assert metadata["search_complete"] is complete
 
 
+@pytest.mark.parametrize("missing_cell", [None, "2025-11-10", "DTS-SM-065"])
+def test_layout_table_quote_searches_and_requires_every_exact_cell(
+    tmp_path: Path, monkeypatch, missing_cell: str | None,
+) -> None:
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((72, 100), "钢直尺", fontname="china-s", fontsize=14)
+    if missing_cell != "DTS-SM-065":
+        page.insert_text((72, 130), "DTS-SM-065", fontname="helv", fontsize=12)
+    page.insert_text((145, 130), "UNRELATED-CELL", fontname="helv", fontsize=10)
+    page.insert_text((200, 130), "N/A", fontname="helv", fontsize=12)
+    if missing_cell != "2025-11-10":
+        page.insert_text((300, 130), "2025-11-10", fontname="helv", fontsize=12)
+    page.insert_text((72, 160), "Straight steel ruler", fontname="helv", fontsize=12)
+    source = tmp_path / "layout-table.pdf"
+    pdf.save(source)
+    pdf.close()
+    output = tmp_path / "layout-table.png"
+    query = "钢直尺\nDTS-SM-065          N/A          2025-11-10\nStraight steel ruler"
+    with pymupdf.open(source) as document:
+        page = document[0]
+        assert not page.search_for(" ".join(query.split()))
+        assert not page.search_for("DTS-SM-065 N/A 2025-11-10")
+
+    _capture(monkeypatch, source, "--page", "1", "--search", query, "--out", str(output))
+
+    import json
+    from PIL import Image
+
+    metadata = json.loads(output.with_suffix(".png.json").read_text(encoding="utf-8"))
+    assert metadata["annotated_rects"]
+    assert metadata["search_complete"] is (missing_cell is None)
+    image = Image.open(output).convert("RGB")
+    assert any(
+        (lambda color: color[0] > 150 and color[1] < 80 and color[2] < 80)(
+            image.getpixel((x, y))
+        )
+        for y in range(image.height)
+        for x in range(image.width)
+    )
+
+
 def test_border_alone_is_not_an_issue_annotation(tmp_path: Path, monkeypatch) -> None:
     pdf = _pdf(tmp_path / "border.pdf", "Ordinary page")
     output = tmp_path / "border.png"

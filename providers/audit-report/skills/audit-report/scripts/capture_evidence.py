@@ -55,8 +55,12 @@ def find_quote(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
     """Locate complete quoted lines and sentences explicitly present in them."""
     normalized = re.sub(r"\s+", " ", quote).strip()
     candidates = [normalized]
-    for line in quote.splitlines():
-        line = re.sub(r"\s+", " ", line).strip(" \t，,：:。；;“”‘’\"'")
+    for raw_line in quote.splitlines():
+        cells = _query_cells(raw_line)
+        for cell in cells:
+            if cell and cell not in candidates:
+                candidates.append(cell)
+        line = re.sub(r"\s+", " ", raw_line).strip(" \t，,：:。；;“”‘’\"'")
         if line and line not in candidates:
             candidates.append(line)
         for sentence in re.split(r"[；;]|(?<=[。.!?！？])\s*", line):
@@ -72,8 +76,17 @@ def find_quote(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
     return list(matches.values())
 
 
+def _query_cells(line: str) -> list[str]:
+    """Split a raw layout line on source column separators, preserving exact cell text."""
+    return [
+        re.sub(r"\s+", " ", cell).strip(" \t，,：:。；;“”‘’\"'")
+        for cell in re.split(r"(?: {2,}|\t+)", line.strip())
+        if cell.strip()
+    ]
+
+
 def search_complete(page: pymupdf.Page, query: str | None) -> bool | None:
-    """Report whether the complete quote or each nonempty source line exists on the page."""
+    """Report whether the full quote, all source lines, or all exact table cells exist."""
     if not query:
         return None
     normalized = re.sub(r"\s+", " ", query).strip()
@@ -84,7 +97,10 @@ def search_complete(page: pymupdf.Page, query: str | None) -> bool | None:
         for line in query.splitlines()
     ]
     lines = [line for line in lines if line]
-    return bool(lines) and all(page.search_for(line) for line in lines)
+    if lines and all(page.search_for(line) for line in lines):
+        return True
+    cells = [cell for line in query.splitlines() for cell in _query_cells(line)]
+    return bool(cells) and all(page.search_for(cell) for cell in cells)
 
 
 def _matching_line_bounds(page: pymupdf.Page, hits: list[pymupdf.Rect]) -> list[pymupdf.Rect]:
