@@ -37,7 +37,8 @@ from storage import has_configured_shared_data_dir, shared_data_dir
 
 import batch_audit
 
-SUPPORTED_SUFFIXES = {".pdf", ".docx", ".md", ".txt", ".xlsx", ".xlsm"}
+from upload_types import SUPPORTED_SUFFIXES, validate_upload
+
 STATUS_COMPILING = "compiling"
 STATUS_ACTIVE = "active"
 STATUS_FAILED = "failed"

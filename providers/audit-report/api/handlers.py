@@ -11,7 +11,6 @@ import mimetypes
 import shutil
 import sys
 import uuid
-import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -33,7 +32,7 @@ from storage import report_data_dir
 from store import DocumentStore
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
-ALLOWED_EXTENSIONS = frozenset({".pdf", ".docx"})
+ALLOWED_EXTENSIONS = frozenset(standards_service.SUPPORTED_SUFFIXES)
 STATUS_VALUES = frozenset({"pending", "running", "completed", "failed"})
 CONTENT_TYPES = {
     ".pdf": "application/pdf",
@@ -111,32 +110,20 @@ def _validate_upload(path: Path, name: str) -> str:
     extension = Path(name).suffix.lower()
     if extension not in ALLOWED_EXTENSIONS:
         raise ProviderError(
-            "Only PDF and Word (.docx) reports are supported.",
+            "This file type is not supported.",
             status_code=422,
             code="unsupported_file",
         )
     try:
-        size = path.stat().st_size
-    except OSError as exc:
-        raise ProviderError("The uploaded file is unavailable.", status_code=422, code="invalid_document") from exc
-    if size <= 0:
-        raise ProviderError("The uploaded file is empty.", status_code=422, code="invalid_document")
-    if extension == ".pdf":
-        with path.open("rb") as file_obj:
-            if file_obj.read(5) != b"%PDF-":
-                raise ProviderError("The PDF file is corrupted.", status_code=422, code="invalid_document")
-        return extension
-    try:
-        with zipfile.ZipFile(path) as archive:
-            names = set(archive.namelist())
-    except zipfile.BadZipFile as exc:
+        validated_extension = standards_service.validate_upload(path, name)
+    except (OSError, ValueError) as exc:
         raise ProviderError(
-            "The Word file is not a valid .docx package.", status_code=422, code="invalid_document",
+            "The uploaded file is empty, malformed, or does not match its extension.",
+            status_code=422,
+            code="invalid_document",
         ) from exc
-    if "[Content_Types].xml" not in names or not any(item.startswith("word/") for item in names):
-        raise ProviderError(
-            "The Word file is not a valid .docx package.", status_code=422, code="invalid_document",
-        )
+    if validated_extension != extension:
+        raise ProviderError("The uploaded file extension is invalid.", status_code=422, code="invalid_document")
     return extension
 
 
@@ -161,6 +148,8 @@ def _probe_document(path: Path, extension: str) -> dict[str, Any]:
             return {"pages": pages, "text": text}
         except Exception:  # noqa: BLE001 - probe is best effort
             return {"pages": None, "text": ""}
+    if extension != ".docx":
+        return {"pages": None, "text": ""}
     try:
         import docx
 
@@ -312,7 +301,7 @@ async def list_documents(request: Any, context: Any) -> dict[str, Any]:
 
 
 async def upload_document(request: Any, context: Any) -> dict[str, Any]:
-    """Accept one PDF/DOCX upload, probe metadata and register the document."""
+    """Accept a supported report upload, probe metadata and register the document."""
     form = await request.form()
     upload = form.get("file")
     if upload is None or not hasattr(upload, "read"):
@@ -498,7 +487,7 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
     file_name = standards_service.safe_name(str(getattr(upload, "filename", "") or "attachment.txt"))
     extension = Path(file_name).suffix.lower()
     if extension not in standards_service.SUPPORTED_SUFFIXES:
-        raise ProviderError("Only supported reference files are accepted.", status_code=422, code="unsupported_file")
+        raise ProviderError("This file type is not supported.", status_code=422, code="unsupported_file")
     attachment_id = uuid.uuid4().hex
     attachment_dir = _document_dir(context, str(document["id"])) / "attachments" / attachment_id
     temp_path = attachment_dir / "upload.part"
@@ -512,8 +501,7 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
                     break
                 total_bytes += len(chunk)
                 file_obj.write(chunk)
-        if total_bytes <= 0:
-            raise ProviderError("The attachment file is empty.", status_code=422, code="invalid_document")
+        extension = await asyncio.to_thread(_validate_upload, temp_path, file_name)
         file_path = attachment_dir / f"original{extension}"
         await asyncio.to_thread(temp_path.replace, file_path)
         sha256 = await asyncio.to_thread(_sha256_file, file_path)
@@ -870,8 +858,7 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
                     break
                 total_bytes += len(chunk)
                 file_obj.write(chunk)
-        if total_bytes == 0:
-            raise ProviderError("The standard file is empty.", status_code=422, code="invalid_document")
+        extension = await asyncio.to_thread(_validate_upload, temp_path, file_name)
         file_path = standard_dir / f"original{extension}"
         await asyncio.to_thread(temp_path.replace, file_path)
         sha256 = await asyncio.to_thread(_sha256_file, file_path)
