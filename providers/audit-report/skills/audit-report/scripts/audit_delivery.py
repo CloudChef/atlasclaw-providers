@@ -36,11 +36,97 @@ SAFE_EVIDENCE_RE = re.compile(rf"{FINDING_ID_PATTERN}(?:-p[1-9]\d*)?\.png")
 CONTEXT_FIELD_START_RE = re.compile(r"(?m)^\s*-\s+\*\*原文上下文\*\*(?:[ \t]*[（(][^）)\n]*[）)])?[ \t]*[：:][ \t]*(.*)$")
 FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 OUTER_CONTEXT_METADATA_RE = re.compile(
-    r"^\s*-\s+\*\*(?:页码|规则号|等级|位置|判定依据|不规范说明|违反要求|影响|整改建议|关联问题|证据截图|证据)\*\*[：:]"
+    r"^\s*-\s+\*\*(?:页码|规则号|等级|位置|判定依据|对照依据|证据类型|证据区域|不规范说明|违反要求|影响|整改建议|关联问题|证据截图|证据)\*\*[：:]"
 )
+EVIDENCE_TYPE_RE = re.compile(r"(?m)^\s*-\s+\*\*证据类型\*\*[：:]\s*(.*?)\s*$")
+EVIDENCE_AREA_RE = re.compile(r"(?m)^\s*-\s+\*\*证据区域\*\*[：:]\s*(.*)$")
 FINDING_REFERENCE_RE = re.compile(
     rf"(?:同|见)\s*`?({FINDING_ID_PATTERN})(?![A-Za-z0-9-])"
 )
+EVIDENCE_PUBLICATION_RESOURCE = SCRIPT_DIR.parent / "references" / "report" / "evidence-publication.json"
+
+
+def _evidence_area(block: str) -> tuple[bool, tuple[float, float, float, float] | None]:
+    """Return whether an evidence-area field exists and its valid normalized box, if any."""
+    field = EVIDENCE_AREA_RE.search(block)
+    if not field:
+        return False, None
+    match = re.search(r"\[\s*([^\]]+)\s*\]", field.group(1))
+    if not match:
+        return True, None
+    try:
+        values = tuple(float(part.strip()) for part in match.group(1).split(","))
+    except ValueError:
+        return True, None
+    if (len(values) != 4 or not all(0 <= value <= 1 for value in values)
+            or values[2] <= values[0] or values[3] <= values[1]):
+        return True, None
+    return True, values
+
+
+def _evidence_verification_reason(key: str) -> str:
+    """Read publication-safe evidence-verification wording from the report resource."""
+    resource = json.loads(EVIDENCE_PUBLICATION_RESOURCE.read_text(encoding="utf-8"))
+    return resource[key]
+
+
+def _sidecar_annotation_is_valid(
+    image_path: Path, page: int, mode: str, expected_rect: tuple[float, float, float, float] | None,
+) -> bool:
+    """Validate that a capture sidecar confirms a real annotation on the cited page."""
+    sidecar = image_path.with_suffix(image_path.suffix + ".json")
+    try:
+        metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if metadata.get("page") != page:
+        return False
+    annotation_mode = metadata.get("annotation_mode")
+    if mode == "search" and annotation_mode not in {"search", "search+highlight_rect"}:
+        return False
+    if mode == "search" and metadata.get("search_complete") is not True:
+        return False
+    if mode == "highlight_rect" and annotation_mode not in {"highlight_rect", "search+highlight_rect"}:
+        return False
+    rects = metadata.get("annotated_rects")
+    if not isinstance(rects, list) or not rects:
+        return False
+    if expected_rect is None:
+        return True
+    for rect in rects:
+        if (isinstance(rect, list) and len(rect) == 4
+                and all(isinstance(value, (int, float)) for value in rect)
+                and all(abs(float(value) - expected) <= 0.02 for value, expected in zip(rect, expected_rect))):
+            return True
+    return False
+
+
+def _evidence_verification_state(
+    evidence_type: str | None, normalized_area: tuple[float, float, float, float] | None,
+    page_intervals: list[tuple[int, int]], captures: list[dict[str, Any]], status: str,
+    quote: str | None,
+) -> tuple[bool, str | None]:
+    """Decide whether one cited issue page has a verified red-box annotation."""
+    if status != "captured":
+        return False, _evidence_verification_reason("verification_capture_failed")
+    if evidence_type not in {"文字", "图像"}:
+        return False, _evidence_verification_reason("verification_missing_type")
+    issue_pages = {first for first, last in page_intervals if first == last}
+    if (len(issue_pages) != 1 or any(first != last for first, last in page_intervals)
+            or len(captures) != 1 or any(item.get("context_page") for item in captures)):
+        return False, _evidence_verification_reason("verification_multiple_pages")
+    capture = captures[0]
+    if evidence_type == "图像":
+        if normalized_area is None:
+            return False, _evidence_verification_reason("verification_image_area_missing")
+        if capture.get("capture_mode") != "evidence-region" or not capture.get("annotation_verified"):
+            return False, _evidence_verification_reason("verification_unmarked")
+        return True, None
+    if not quote:
+        return False, _evidence_verification_reason("verification_text_not_found")
+    if capture.get("capture_mode") != "quote" or not capture.get("annotation_verified"):
+        return False, _evidence_verification_reason("verification_unmarked")
+    return True, None
 
 
 def _font_file() -> Path | None:
@@ -122,6 +208,9 @@ def _finding_context_data(block: str) -> tuple[list[tuple[int, int]], str | None
     page_field = PAGE_RE.search(block)
     intervals = _page_intervals(page_field.group(1)) if page_field else []
     quote: str | None = None
+    problem_found, problem_quote = _problem_context_quote(block)
+    if problem_found:
+        return intervals, problem_quote
     lines = _context_source_lines(block)
     if lines:
         contexts = [_clean_context_line(line) for line in lines]
@@ -143,6 +232,65 @@ def _finding_context_data(block: str) -> tuple[list[tuple[int, int]], str | None
     return intervals, quote
 
 
+def _problem_context_quote(block: str) -> tuple[bool, str | None]:
+    """Extract only explicitly labeled problem text, preserving its inner layout."""
+    field = CONTEXT_FIELD_START_RE.search(block)
+    if not field:
+        return False, None
+    source_lines = [field.group(1), *block[field.end():].splitlines()]
+    label_re = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?(前文|问题处|后文|原文)(?:\*\*)?[：:]\s*(.*)$")
+    selected: list[str] = []
+    active = False
+    found = False
+    fence: tuple[str, int] | None = None
+    for index, raw_line in enumerate(source_lines):
+        line = raw_line
+        match = FENCE_LINE_RE.match(line)
+        if match:
+            marker, suffix = match.groups()
+            if fence is None:
+                fence = (marker[0], len(marker))
+                continue
+            if marker[0] == fence[0] and len(marker) >= fence[1] and not suffix.strip():
+                fence = None
+                continue
+        if fence is None and index > 0 and OUTER_CONTEXT_METADATA_RE.match(line):
+            break
+        if fence is None:
+            label = label_re.match(line)
+            if label:
+                active = label.group(1) == "问题处"
+                found = found or active
+                if active and label.group(2):
+                    selected.append(label.group(2))
+                continue
+        if active:
+            # Remove Markdown quote/list wrappers, but retain relative indentation
+            # and blank lines within the quoted source excerpt.
+            line = re.sub(r"^\s*(?:>\s*)+", "", line)
+            line = re.sub(r"^\s*[-*+]\s+", "", line)
+            selected.append(line.rstrip())
+    if not found:
+        return False, None
+    nonempty = [line for line in selected if line.strip()]
+    if not nonempty:
+        return True, None
+    indent = min(len(line) - len(line.lstrip()) for line in nonempty)
+    normalized = [line[indent:] if line.strip() else "" for line in selected]
+    while normalized and not normalized[0].strip():
+        normalized.pop(0)
+    while normalized and not normalized[-1].strip():
+        normalized.pop()
+    if normalized:
+        normalized[0] = re.sub(r"^[「『\"']", "", normalized[0])
+        normalized[-1] = re.sub(r"[」』\"']$", "", normalized[-1])
+    quote = "\n".join(normalized).strip("\n")
+    if "\n" not in quote:
+        quote = re.sub(r"^\*\*(.*)\*\*$", r"\1", quote)
+        quote = re.sub(r"^(`+)(.*)\1$", r"\2", quote)
+    return True, quote or None
+
+
 def _finding_context(block: str) -> tuple[int | None, str | None]:
     """Compatibility view of the first cited page and extracted context quote."""
     intervals, quote = _finding_context_data(block)
@@ -150,9 +298,9 @@ def _finding_context(block: str) -> tuple[int | None, str | None]:
 
 
 def _technical_note(block: str, message: str) -> str:
-    note = f"> 本地证据处理错误：{message}。模型审核结论保持原样。"
-    if "本地证据处理错误：" in block:
-        return re.sub(r"^> 本地证据处理错误：.*$", note, block, flags=re.M)
+    note = _evidence_verification_reason("delivery_error_note").format(reason=message)
+    if "证据定位状态：" in block:
+        return re.sub(r"^> 证据定位状态：.*$", note, block, flags=re.M)
     image_line = re.search(r"^!\[[^\]]*\]\([^)]+\)\s*$", block, re.M)
     if image_line:
         return block[:image_line.start()] + note + "\n" + block[image_line.end():]
@@ -164,12 +312,12 @@ def _safe_image_refs(markdown: str, report_dir: Path) -> str:
         raw = match.group(2).strip()
         path = Path(raw)
         if path.is_absolute() or path.parts[:1] != ("evidence",) or len(path.parts) != 2:
-            return "> 本地证据处理错误：忽略不安全的本地图片引用。模型审核结论保持原样。"
+            return _evidence_verification_reason("unsafe_image_reference")
         if not SAFE_EVIDENCE_RE.fullmatch(path.name):
-            return "> 本地证据处理错误：忽略格式不受支持的图片引用。模型审核结论保持原样。"
+            return _evidence_verification_reason("unsupported_image_reference")
         target = (report_dir / "evidence" / path.name).resolve()
         if target.parent != (report_dir / "evidence").resolve():
-            return "> 本地证据处理错误：忽略越界图片引用。模型审核结论保持原样。"
+            return _evidence_verification_reason("out_of_bounds_image_reference")
         return match.group(0)
     return IMAGE_RE.sub(replace, markdown)
 
@@ -337,6 +485,7 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
     evidence_dir = report_dir / "evidence"
     evidence_dir.mkdir(parents=True, exist_ok=True)
     enriched_path = pdf_path.with_name(pdf_path.stem + ".enriched.md")
+    published_path = enriched_path
     html_path = pdf_path.with_suffix(".html")
     original = source.read_text(encoding="utf-8")
     if str(SCRIPT_DIR) not in sys.path:
@@ -379,23 +528,29 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         finding_id = heading.group(1)
         page_intervals, quote = resolve_context(heading.group(1), set())
         page = page_intervals[0][0] if page_intervals else None
+        evidence_type_match = EVIDENCE_TYPE_RE.search(block)
+        evidence_type = evidence_type_match.group(1).strip(" `*") if evidence_type_match else None
+        evidence_area_present, normalized_area = _evidence_area(block)
+        text_search_allowed = evidence_type in {None, "文字"}
         image_path = evidence_dir / f"{finding_id}.png"
         for stale in evidence_dir.glob(f"{finding_id}-p*.png"):
             stale.unlink(missing_ok=True)
+            stale.with_suffix(stale.suffix + ".json").unlink(missing_ok=True)
         image_path.unlink(missing_ok=True)
+        image_path.with_suffix(image_path.suffix + ".json").unlink(missing_ok=True)
         capture_errors: list[str] = []
         captures: list[dict[str, Any]] = []
+        requested_pages: list[int] = []
         if not page_intervals:
             capture_errors.append("缺少可解析的页码")
-        elif quote is None:
-            capture_errors.append("缺少可用于定位的原文上下文")
         elif not source_pdf.is_file():
             capture_errors.append(f"脱敏 PDF 不存在：{source_pdf.name}")
         else:
             try:
                 with pymupdf.open(source_pdf) as source_doc:
                     page_count = source_doc.page_count
-                requested_pages: list[int] = []
+                    page_bounds = {number: tuple(source_doc[number - 1].rect) for first, last in page_intervals
+                                   for number in range(max(first, 1), min(last, page_count) + 1)}
                 seen_pages: set[int] = set()
                 for first, last in page_intervals:
                     if last < first:
@@ -410,7 +565,9 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                         if number not in seen_pages:
                             requested_pages.append(number)
                             seen_pages.add(number)
-                if len(seen_pages) == 1 and CONTINUATION_RE.search(block):
+                has_comparison_reference = re.search(r"(?m)^\s*-\s+\*\*对照依据\*\*[：:]", block)
+                if (evidence_type is None and not evidence_area_present and len(seen_pages) == 1
+                        and CONTINUATION_RE.search(block) and not has_comparison_reference):
                     current_page = requested_pages[0]
                     if current_page > 1:
                         requested_pages.insert(0, current_page - 1)
@@ -423,12 +580,37 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                     capture_errors.append("页码列表中没有有效页面")
                 for number in requested_pages:
                     page_image = evidence_dir / f"{finding_id}-p{number}.png"
-                    capture_mode = "quote"
-                    command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
-                               "--page", str(number), "--search", quote, "--out", str(page_image)]
-                    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                                            errors="replace")
-                    if result.returncode != 0 and "Search text not found" in (result.stderr + result.stdout):
+                    rect_bounds = page_bounds.get(number)
+                    expected_rect = None
+                    if evidence_type == "图像" and normalized_area and len(requested_pages) == 1 and rect_bounds:
+                        x0, y0, x1, y1 = rect_bounds
+                        expected_rect = (
+                            x0 + normalized_area[0] * (x1 - x0),
+                            y0 + normalized_area[1] * (y1 - y0),
+                            x0 + normalized_area[2] * (x1 - x0),
+                            y0 + normalized_area[3] * (y1 - y0),
+                        )
+                        capture_mode = "evidence-region"
+                        command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                   "--page", str(number), "--highlight-rect",
+                                   ",".join(f"{coordinate:.2f}" for coordinate in expected_rect),
+                                   "--out", str(page_image)]
+                        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                                errors="replace")
+                    elif text_search_allowed and quote:
+                        capture_mode = "quote"
+                        command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                   "--page", str(number), "--search", quote, "--out", str(page_image)]
+                        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                                errors="replace")
+                    else:
+                        capture_mode = "full-page fallback"
+                        command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                   "--page", str(number), "--full", "--out", str(page_image)]
+                        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                                errors="replace")
+                    if (capture_mode == "quote" and result.returncode != 0
+                            and "Search text not found" in (result.stderr + result.stdout)):
                         # Context can begin with explanatory prose while its
                         # following blockquote contains the searchable source.
                         source_context = "\n".join(_context_source_lines(block))
@@ -438,7 +620,8 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                                        "--page", str(number), "--search", source_context, "--out", str(page_image)]
                             result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                                                     errors="replace")
-                    if result.returncode != 0 and "Search text not found" in (result.stderr + result.stdout):
+                    if (capture_mode in {"quote", "source-context"} and result.returncode != 0
+                            and "Search text not found" in (result.stderr + result.stdout)):
                         capture_mode = "full-page fallback"
                         command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
                                    "--page", str(number), "--full", "--out", str(page_image)]
@@ -455,6 +638,11 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                             "reference": f"evidence/{page_image.name}",
                             "capture_mode": capture_mode,
                             "context_page": number == captures_context_page,
+                            "annotation_verified": _sidecar_annotation_is_valid(
+                                page_image, number,
+                                "highlight_rect" if capture_mode == "evidence-region" else "search",
+                                expected_rect if capture_mode == "evidence-region" else None,
+                            ) if capture_mode in {"evidence-region", "quote"} else False,
                         })
             except OSError as exc:
                 capture_errors.append(f"无法启动截图脚本：{exc}")
@@ -472,11 +660,14 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         if capture_errors:
             error = "；".join(capture_errors)
             errors.append(f"{finding_id}: {error}")
-            block = _technical_note(block, error)
+            block = _technical_note(block, _evidence_verification_reason("delivery_error_reason"))
             status = "error"
         else:
             error = None
             status = "captured"
+        evidence_verified, verification_reason = _evidence_verification_state(
+            evidence_type, normalized_area, page_intervals, captures, status, quote,
+        )
         block = re.sub(
             rf"!\[[^\]]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*)?\.png\)",
             "", block,
@@ -500,13 +691,17 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             "status": status,
             "capture_mode": primary_capture_mode,
             "error": error,
+            "evidence_verified": evidence_verified,
+            "verification_reason": verification_reason,
         })
         markdown = markdown[:heading.start()] + block + markdown[end:]
     findings.reverse()
 
     reference_errors = _missing_local_evidence_refs(markdown, report_dir)
     errors.extend(reference_errors)
-    enriched_path.write_text(markdown, encoding="utf-8")
+    from evidence_publication import apply_evidence_publication_gate
+    published_markdown = apply_evidence_publication_gate(markdown, findings)
+    published_path.write_text(published_markdown, encoding="utf-8")
     render_script = SCRIPT_DIR / "render_report.py"
     html_temp = report_dir / f".{html_path.stem}.{os.getpid()}.{id(findings)}.tmp.html"
     pdf_temp = report_dir / f".{pdf_path.stem}.{os.getpid()}.{id(findings)}.tmp.pdf"
@@ -540,6 +735,7 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
     pdf_temp.unlink(missing_ok=True)
     delivered_pdf = str(pdf_path) if pdf_success else None
     return {"markdown": str(enriched_path), "raw_markdown": str(source), "enriched_markdown": str(enriched_path),
+            "published_markdown": str(published_path),
             "html": str(html_path) if html_success else None,
             "pdf": delivered_pdf, "report_pdf": delivered_pdf, "findings": findings, "errors": errors,
             "evidence_errors": [item["error"] for item in findings if item["error"]] + reference_errors}

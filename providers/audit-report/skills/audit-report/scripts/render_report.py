@@ -21,6 +21,7 @@ from string import Template
 from datetime import datetime
 from pathlib import Path
 from finding_ids import FINDING_ID_PATTERN
+from report_presentation import prepare_publication_markdown, publication_footer
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 LIST_RE = re.compile(r"^(\s*)([-*]|\d+\.)\s+(.*)$")
@@ -244,6 +245,7 @@ def render_image(alt: str, src: str, base_dir: Path) -> str:
 
 
 def markdown_to_html(markdown: str, base_dir: Path) -> str:
+    markdown = prepare_publication_markdown(markdown)
     lines = markdown.splitlines()
     pending_marker = load_template("pending-publication-marker.md").strip()
     pending_publication = any(line.strip().startswith(pending_marker) for line in lines)
@@ -257,6 +259,18 @@ def markdown_to_html(markdown: str, base_dir: Path) -> str:
         if line.strip() == "---":
             body.append("<hr>")
             index += 1
+            continue
+        fence = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fence:
+            marker = fence.group(1)
+            code_lines = []
+            index += 1
+            while index < len(lines) and not re.match(rf"^\s*{re.escape(marker[0])}{{{len(marker)},}}\s*$", lines[index]):
+                code_lines.append(lines[index])
+                index += 1
+            if index < len(lines):
+                index += 1
+            body.append(f"<pre><code>{html.escape(chr(10).join(code_lines))}</code></pre>")
             continue
         heading = HEADING_RE.match(line)
         if heading:
@@ -323,7 +337,7 @@ def main() -> int:
         markdown = renumber_h2(markdown)
     body = markdown_to_html(markdown, source.parent)
     title = args.title or source.stem
-    footer = f"由 audit-report 技能生成 · {datetime.now():%Y-%m-%d %H:%M}"
+    footer = publication_footer(f"{datetime.now():%Y-%m-%d %H:%M}")
     output = Path(args.out) if args.out else source.with_suffix(".html")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(build_html(title, body, footer), encoding="utf-8")

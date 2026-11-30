@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import pymupdf
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "api"))
@@ -15,6 +16,8 @@ sys.path.insert(0, str(ROOT / "skills" / "audit-report" / "scripts"))
 import audit_delivery  # noqa: E402
 import audit_service  # noqa: E402
 import handlers  # noqa: E402
+import audit_workflow  # noqa: E402
+import run_document_audit  # noqa: E402
 from errors import ProviderError  # noqa: E402
 from store import DocumentStore  # noqa: E402
 
@@ -176,3 +179,219 @@ def test_report_regeneration_route_is_owner_scoped_and_uses_audit_capability() -
     assert route["path"] == "documents/{document_id}/report/regenerate"
     assert route["handler"] == "regenerate_report"
     assert route["capability"] == "audit" and route["access"] == "user"
+
+
+def _publication_report() -> str:
+    return """# 审核报告
+
+**总评：不通过**
+
+**一句话结论**：存在一项待复核问题。
+
+## 2. 问题清单
+
+| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 问题摘要 | 理由/依据 |
+| --- | --- | --- | --- | --- | --- | --- |
+| F-R01-0001 | R01 | 成立 | A | 第 1 页 | 页码字段不一致 | 规则条件已满足 |
+
+### F-R01-0001 [A] 页码字段不一致（R01）
+- **规则号**：`R01`
+- **页码**：第 1 页
+- **问题摘要**：页码字段不一致
+
+## 4. 检查覆盖表
+
+| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |
+| --- | --- | --- | --- | --- | --- |
+| R01 | 文件 | 页码唯一性 | A | 不通过 | 第 1 页 |
+
+**最终处置**：有效问题共 1 项，均成立。总评“不通过”。
+"""
+
+
+def _one_rule_set() -> SimpleNamespace:
+    return SimpleNamespace(
+        ids=["R01"],
+        rules={"R01": {"module": "文件", "name": "页码唯一性", "severity": "A"}},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery_mode", [
+    "raises", "invalid", "missing_path", "missing_file",
+    "empty_file", "valid_pdf_missing_path", "valid_pdf_missing_file",
+])
+async def test_saved_report_fallback_gates_canonical_markdown_and_renders_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery_mode: str,
+) -> None:
+    raw = _publication_report()
+    output_dir = tmp_path / delivery_mode
+    output_dir.mkdir()
+    raw_path = output_dir / "audit-raw.md"
+    raw_path.write_text(raw, encoding="utf-8")
+    stale_enriched = output_dir / "stale-enriched.md"
+    stale_enriched.write_text(raw.replace("F-R01-0001", "F-R01-9999"), encoding="utf-8")
+    fallback_sources: list[Path] = []
+    monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
+
+    def render_fallback(markdown_path: Path, output_pdf: Path) -> None:
+        fallback_sources.append(markdown_path)
+        source = markdown_path.read_text(encoding="utf-8")
+        assert "| R01 | 文件 | 页码唯一性 | A | 待复核 |" in source
+        document = pymupdf.open()
+        document.new_page().insert_text((72, 72), "Review required", fontname="helv")
+        document.save(output_pdf)
+        document.close()
+
+    monkeypatch.setattr(run_document_audit, "_render_report_pdf_fallback", render_fallback)
+
+    def local_delivery(_markdown_path: Path, _source: Path, output_pdf: Path):
+        if delivery_mode == "raises":
+            raise RuntimeError("delivery failed")
+        if delivery_mode == "invalid":
+            return "invalid delivery result"
+        result = {
+            "report_pdf": None, "errors": [], "evidence_errors": [], "findings": [],
+            "enriched_markdown": str(stale_enriched),
+        }
+        if delivery_mode.startswith("valid_pdf"):
+            output_pdf.write_bytes(b"%PDF-old-ungated")
+            result["report_pdf"] = str(output_pdf)
+        if delivery_mode in {"missing_file", "valid_pdf_missing_file"}:
+            result["published_markdown"] = str(output_dir / "missing-published.md")
+        if delivery_mode == "empty_file":
+            empty_published = output_dir / "empty-published.md"
+            empty_published.write_text("", encoding="utf-8")
+            result["published_markdown"] = str(empty_published)
+        return result
+
+    monkeypatch.setattr(audit_delivery, "deliver_report", local_delivery)
+    result = await run_document_audit.render_saved_report(
+        raw, output_dir, tmp_path / "source.pdf", ["R01"], ruleset=_one_rule_set(),
+    )
+
+    published = (output_dir / "audit.md").read_text(encoding="utf-8")
+    assert raw_path.read_text(encoding="utf-8") == raw
+    assert "| F-R01-0001 | R01 | 待复核 | — |" in published
+    assert "| R01 | 文件 | 页码唯一性 | A | 待复核 |" in published
+    assert "**总评：需补充材料**" in published
+    assert "F-R01-9999" not in published
+    assert fallback_sources == [output_dir / "audit.md"]
+    with pymupdf.open(result["report_pdf"]) as report_pdf:
+        assert report_pdf.page_count == 1
+    assert result["completion_status"] == "needs_review"
+
+
+@pytest.mark.asyncio
+async def test_audit_prepared_syncs_existing_published_markdown_without_gating_raw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ruleset = _one_rule_set()
+    raw = _publication_report()
+    published = raw.replace("页码字段不一致", "交付门槛已同步的问题说明")
+    output_dir = tmp_path / "normal"
+    source_pdf = tmp_path / "source.pdf"
+    source_pdf.write_bytes(b"%PDF-source")
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("## Page 1\nsource", 1))
+    monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
+    monkeypatch.setattr(run_document_audit, "_gate_after_delivery_failure", lambda *_args: pytest.fail("gated markdown should be reused"))
+    monkeypatch.setitem(sys.modules, "_rules", SimpleNamespace(load_rules=lambda *_args: ruleset))
+
+    async def execute_audit(*_args, **_kwargs):
+        return raw
+
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute_audit)
+    published_path = output_dir / "published.md"
+
+    def local_delivery(_markdown_path: Path, _source: Path, output_pdf: Path):
+        output_pdf.write_bytes(b"%PDF-published")
+        output_pdf.with_suffix(".html").write_text("<html />", encoding="utf-8")
+        published_path.write_text(published, encoding="utf-8")
+        return {
+            "report_pdf": str(output_pdf), "errors": [], "evidence_errors": [], "findings": [],
+            "published_markdown": str(published_path),
+        }
+
+    monkeypatch.setattr(audit_delivery, "deliver_report", local_delivery)
+    result = await run_document_audit.audit_prepared(
+        source_pdf, [], output_dir, lambda _prompt: None, rules_dir=None,
+        require_visual=False,
+    )
+
+    assert (output_dir / "audit.md").read_text(encoding="utf-8") == published
+    assert "交付门槛已同步的问题说明" in (output_dir / "audit.md").read_text(encoding="utf-8")
+    assert (output_dir / "audit-raw.md").read_text(encoding="utf-8") == raw
+    assert result["published_markdown_path"] == str((output_dir / "audit.md").resolve())
+
+
+@pytest.mark.asyncio
+async def test_saved_report_syncs_existing_published_markdown_without_regating_raw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = _publication_report()
+    published = raw.replace("页码字段不一致", "保存报告的最终处置")
+    output_dir = tmp_path / "saved-success"
+    output_dir.mkdir()
+    raw_path = output_dir / "audit-raw.md"
+    raw_path.write_text(raw, encoding="utf-8")
+    published_path = output_dir / "published.md"
+    published_path.write_text(published, encoding="utf-8")
+    monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
+    monkeypatch.setattr(run_document_audit, "_gate_after_delivery_failure", lambda *_args: pytest.fail("published Markdown should be reused"))
+    monkeypatch.setattr(run_document_audit, "_render_report_pdf_fallback", lambda *_args: pytest.fail("valid delivery should not fall back"))
+
+    def local_delivery(_markdown_path: Path, _source: Path, output_pdf: Path):
+        output_pdf.write_bytes(b"%PDF-published")
+        output_pdf.with_suffix(".html").write_text("<html />", encoding="utf-8")
+        return {
+            "report_pdf": str(output_pdf), "errors": [], "evidence_errors": [], "findings": [],
+            "published_markdown": str(published_path),
+        }
+
+    monkeypatch.setattr(audit_delivery, "deliver_report", local_delivery)
+    result = await run_document_audit.render_saved_report(
+        raw, output_dir, tmp_path / "source.pdf", ["R01"], ruleset=_one_rule_set(),
+    )
+
+    assert (output_dir / "audit.md").read_text(encoding="utf-8") == published
+    assert "保存报告的最终处置" in (output_dir / "audit.md").read_text(encoding="utf-8")
+    assert raw_path.read_text(encoding="utf-8") == raw
+    assert result["published_markdown_path"] == str((output_dir / "audit.md").resolve())
+
+
+@pytest.mark.asyncio
+async def test_fallback_gate_uses_delivery_findings_when_published_markdown_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = _publication_report()
+    output_dir = tmp_path / "fallback-with-findings"
+    output_dir.mkdir()
+    monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
+    rendered_sources: list[str] = []
+
+    def render_fallback(markdown_path: Path, output_pdf: Path) -> None:
+        rendered_sources.append(markdown_path.read_text(encoding="utf-8"))
+        document = pymupdf.open()
+        document.new_page().insert_text((72, 72), "Confirmed evidence", fontname="helv")
+        document.save(output_pdf)
+        document.close()
+
+    monkeypatch.setattr(run_document_audit, "_render_report_pdf_fallback", render_fallback)
+
+    def local_delivery(_markdown_path: Path, _source: Path, output_pdf: Path):
+        output_pdf.write_bytes(b"%PDF-old")
+        return {
+            "report_pdf": str(output_pdf), "errors": [], "evidence_errors": [],
+            "findings": [{"id": "F-R01-0001", "evidence_verified": True}],
+        }
+
+    monkeypatch.setattr(audit_delivery, "deliver_report", local_delivery)
+    result = await run_document_audit.render_saved_report(
+        raw, output_dir, tmp_path / "source.pdf", ["R01"], ruleset=_one_rule_set(),
+    )
+
+    assert len(rendered_sources) == 1
+    assert "| F-R01-0001 | R01 | 成立 | A |" in rendered_sources[0]
+    assert "| R01 | 文件 | 页码唯一性 | A | 不通过 |" in rendered_sources[0]
+    with pymupdf.open(result["report_pdf"]) as report_pdf:
+        assert report_pdf.page_count == 1

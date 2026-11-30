@@ -333,6 +333,38 @@ def _report_resource(name: str, **values: str) -> str:
     return render_report_template(name, **values).strip()
 
 
+def _sync_published_markdown(result: dict[str, Any], markdown_path: Path) -> str | None:
+    """Sync the delivery-gated Markdown to the canonical published report path."""
+    published_path = result.get("published_markdown")
+    if not isinstance(published_path, str) or not published_path.strip():
+        return None
+    source = Path(published_path)
+    if not source.is_absolute():
+        source = markdown_path.parent / source
+    if not source.is_file():
+        return None
+    try:
+        content = source.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not content.strip():
+        return None
+    if source.resolve() != markdown_path.resolve():
+        markdown_path.write_text(content, encoding="utf-8")
+    result["published_markdown_path"] = str(markdown_path.resolve())
+    return content
+
+
+def _gate_after_delivery_failure(markdown: str, result: dict[str, Any]) -> str:
+    """Fail closed on publication evidence when delivery returns no gated Markdown."""
+    script_dir = Path(__file__).resolve().parent
+    if str(script_dir) not in sys.path:
+        sys.path.insert(0, str(script_dir))
+    from evidence_publication import apply_evidence_publication_gate
+    findings = result.get("findings")
+    return apply_evidence_publication_gate(markdown, findings if isinstance(findings, list) else [])
+
+
 def _coverage_rows(markdown: str, required_rule_ids: list[str]) -> dict[str, list[str]]:
     heading = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*$", markdown)
     if not heading:
@@ -664,17 +696,24 @@ async def render_saved_report(
     if not isinstance(result, dict):
         result = {"report_pdf": None, "errors": ["invalid_delivery_result"],
                   "evidence_errors": [], "findings": []}
+    published_markdown = _sync_published_markdown(result, markdown_path)
+    publication_fallback = published_markdown is None
+    normalized = published_markdown if published_markdown is not None else _gate_after_delivery_failure(normalized, result)
+    if publication_fallback:
+        markdown_path.write_text(normalized, encoding="utf-8")
     problems = _validate_delivery_result(result, output_dir, allow_incomplete=True)
     pdf_missing = not _delivery_file_exists(result.get("report_pdf"), output_dir)
     evidence_problems = [problem for problem in problems if problem != "report PDF is missing or empty"]
     fallback_source = markdown_path
     enriched_path = result.get("enriched_markdown")
-    if isinstance(enriched_path, str) and enriched_path.strip():
+    if not publication_fallback and isinstance(enriched_path, str) and enriched_path.strip():
         enriched_candidate = Path(enriched_path)
         if not enriched_candidate.is_absolute():
             enriched_candidate = output_dir / enriched_candidate
         if _delivery_file_exists(str(enriched_candidate), output_dir):
             fallback_source = enriched_candidate.resolve()
+    if publication_fallback:
+        warnings.append("delivery_evidence_incomplete")
     if evidence_problems:
         warnings.append("delivery_evidence_incomplete")
         if fallback_source.is_file():
@@ -693,7 +732,7 @@ async def render_saved_report(
             encoding="utf-8",
         )
     warnings = list(dict.fromkeys(_display_warning(item) for item in warnings))
-    if evidence_problems or pdf_missing:
+    if evidence_problems or pdf_missing or publication_fallback:
         await asyncio.to_thread(_render_report_pdf_fallback, fallback_source, output_pdf)
         result["report_pdf"] = str(output_pdf)
         result["pdf"] = str(output_pdf)
@@ -1212,17 +1251,24 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     if not isinstance(result, dict):
         result = {"report_pdf": None, "errors": ["invalid_delivery_result"],
                   "evidence_errors": [], "findings": []}
+    published_markdown = _sync_published_markdown(result, render_source)
+    publication_fallback = published_markdown is None
+    normalized = published_markdown if published_markdown is not None else _gate_after_delivery_failure(normalized, result)
+    if publication_fallback:
+        render_source.write_text(normalized, encoding="utf-8")
     delivery_problems = _validate_delivery_result(result, output_dir, allow_incomplete=True)
     pdf_missing = not _delivery_file_exists(result.get("report_pdf"), output_dir)
     evidence_problems = [problem for problem in delivery_problems if problem != "report PDF is missing or empty"]
     fallback_source = render_source
     enriched_path = result.get("enriched_markdown")
-    if isinstance(enriched_path, str) and enriched_path.strip():
+    if not publication_fallback and isinstance(enriched_path, str) and enriched_path.strip():
         enriched_candidate = Path(enriched_path)
         if not enriched_candidate.is_absolute():
             enriched_candidate = output_dir / enriched_candidate
         if _delivery_file_exists(str(enriched_candidate), output_dir):
             fallback_source = enriched_candidate.resolve()
+    if publication_fallback:
+        incomplete_reasons.append("delivery_evidence_incomplete")
     if evidence_problems:
         incomplete_reasons.append("delivery_evidence_incomplete")
         warning = "\n\n" + _report_resource("evidence-incomplete.md") + "\n"
@@ -1245,7 +1291,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                 fallback_markdown.rstrip() + "\n\n" + _report_resource("pdf-render-fallback.md") + "\n",
                 encoding="utf-8",
             )
-    if evidence_problems or pdf_missing:
+    if evidence_problems or pdf_missing or publication_fallback:
         await asyncio.to_thread(_render_report_pdf_fallback, fallback_source, output_pdf)
         result["report_pdf"] = str(output_pdf)
         result["pdf"] = str(output_pdf)

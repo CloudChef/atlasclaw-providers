@@ -415,12 +415,15 @@ async def test_audit_prepared_publishes_pdf_for_incomplete_evidence_delivery(
         )
         return f"# 报告\n\n**总评：通过**\n\n## 5. 检查覆盖表\n{rows}\n"
 
-    def fake_delivery(_markdown: Path, _source_pdf: Path, output_pdf: Path) -> dict:
+    def fake_delivery(markdown_path: Path, _source_pdf: Path, output_pdf: Path) -> dict:
         output_pdf.parent.mkdir(parents=True, exist_ok=True)
         output_pdf.write_bytes(b"%PDF-1.7 diagnostic")
+        published_path = output_pdf.parent / "audit-published.md"
+        published_path.write_text(markdown_path.read_text(encoding="utf-8"), encoding="utf-8")
         return {
             "report_pdf": str(output_pdf), "errors": errors,
             "evidence_errors": evidence_errors, "findings": findings,
+            "published_markdown": str(published_path),
         }
 
     monkeypatch.setattr(audit_workflow, "execute_audit", execute)

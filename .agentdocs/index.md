@@ -6,3 +6,4 @@
 - [Review and verification](audit-material-selection-review.md): review corrections and verified release evidence.
 
 - [Upload format plan](audit-upload-formats-plan.md): shared upload whitelist, library UI requirements and task ownership; existing audit and conversion workflow remains unchanged.
+- [Page-specific evidence publication](plans/page-specific-evidence-publication.md): user-approved one-page Finding and red annotation requirement, implementation ownership and publication consistency checks.
