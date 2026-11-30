@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import shutil
 import sys
 from pathlib import Path
 from datetime import datetime
 from types import SimpleNamespace
+from urllib.parse import unquote
 
 import pytest
 
@@ -23,6 +26,12 @@ import batch_audit  # noqa: E402
 from errors import ProviderError  # noqa: E402
 from report_no import extract_report_no  # noqa: E402
 from store import DocumentStore  # noqa: E402
+
+
+def _content_filename(response) -> str:
+    match = re.search(r"filename\*=utf-8''([^;]+)", response.headers["content-disposition"])
+    assert match
+    return unquote(match.group(1))
 
 
 async def _unused_visual(**_kwargs) -> str:
@@ -830,6 +839,8 @@ async def test_pdf_and_desensitized_downloads_have_separate_utf8_responses(tmp_p
     report.parent.mkdir(parents=True)
     desensitized.parent.mkdir(parents=True)
     report.write_bytes(b"%PDF report")
+    fixed_mtime = 1_801_234_567
+    os.utime(report, (fixed_mtime, fixed_mtime))
     (report.parent / "audit-report.html").write_text("<html>same audit</html>", encoding="utf-8")
     desensitized.write_bytes(b"%PDF prepared")
     store = DocumentStore(tmp_path)
@@ -851,9 +862,57 @@ async def test_pdf_and_desensitized_downloads_have_separate_utf8_responses(tmp_p
     assert attachment.media_type == "application/pdf"
     assert preview.media_type == "text/html; charset=utf-8"
     assert preview.body == b"<html>same audit</html>"
-    assert "filename*=utf-8''%E5%AE%A1%E6%A0%B8%E6%8A%A5%E5%91%8A.pdf" in attachment.headers["content-disposition"]
+    timestamp = datetime.fromtimestamp(fixed_mtime).strftime("%Y%m%d_%H%M%S")
+    assert _content_filename(inline) == _content_filename(attachment) == f"原件_审核报告_{timestamp}.pdf"
+    assert _content_filename(preview) == f"原件_审核报告_{timestamp}.html"
     assert prepared_inline.media_type == prepared_attachment.media_type == "application/pdf"
     assert "filename*=utf-8''%E8%84%B1%E6%95%8F%E6%8A%A5%E5%91%8A.pdf" in prepared_attachment.headers["content-disposition"]
+
+
+@pytest.mark.parametrize("source_name", ["设备.复测 报告.docx", "设备.复测 报告.pdf"])
+@pytest.mark.asyncio
+async def test_report_download_name_uses_source_stem_and_report_mtime(
+    tmp_path: Path, source_name: str,
+) -> None:
+    report = tmp_path / "documents" / "doc-1" / "runs" / "attempt" / "audit-report.pdf"
+    report.parent.mkdir(parents=True)
+    report.write_bytes(b"%PDF")
+    fixed_mtime = 1_801_234_567
+    os.utime(report, (fixed_mtime, fixed_mtime))
+    DocumentStore(tmp_path).create({
+        "id": "doc-1", "user_id": "alice", "file_name": source_name,
+        "file_path": str(tmp_path / "original"), "extension": Path(source_name).suffix,
+        "sha256": "", "status": "completed", "report_path": str(report),
+        "report_name": "stale-stored-name.pdf",
+    })
+    context = SimpleNamespace(user_id="alice", path_params={"document_id": "doc-1"},
+                              host=SimpleNamespace(data_dir=tmp_path))
+
+    first = await handlers.download_report(None, context)
+    second = await handlers.download_report_file(None, context)
+    timestamp = datetime.fromtimestamp(fixed_mtime).strftime("%Y%m%d_%H%M%S")
+
+    expected = f"设备.复测 报告_审核报告_{timestamp}.pdf"
+    assert _content_filename(first) == _content_filename(second) == expected
+
+
+@pytest.mark.asyncio
+async def test_report_download_name_replaces_windows_illegal_and_control_characters(tmp_path: Path) -> None:
+    report = tmp_path / "documents" / "doc-1" / "report.pdf"
+    report.parent.mkdir(parents=True)
+    report.write_bytes(b"%PDF")
+    DocumentStore(tmp_path).create({
+        "id": "doc-1", "user_id": "alice", "file_name": 'bad<>:"/\\|?*\x01name.final.pdf',
+        "file_path": str(tmp_path / "original"), "extension": ".pdf", "sha256": "",
+        "status": "completed", "report_path": str(report), "report_name": "old.pdf",
+    })
+    context = SimpleNamespace(user_id="alice", path_params={"document_id": "doc-1"},
+                              host=SimpleNamespace(data_dir=tmp_path))
+
+    filename = _content_filename(await handlers.download_report_file(None, context))
+
+    assert not re.search(r'[<>:"/\\|?*\x00-\x1f\x7f]', filename)
+    assert filename.startswith("bad_") and "name.final_审核报告_" in filename
 
 
 @pytest.mark.asyncio
@@ -867,7 +926,10 @@ async def test_legacy_html_report_stays_html_and_missing_prepared_pdf_is_404(tmp
     context = SimpleNamespace(user_id="alice", provider_type="audit-report", provider_instance="default",
                               path_params={"document_id": "doc-1"},
                               host=SimpleNamespace(data_dir=tmp_path))
-    assert (await handlers.download_report(None, context)).media_type == "text/html; charset=utf-8"
+    legacy_response = await handlers.download_report(None, context)
+    assert legacy_response.media_type == "text/html; charset=utf-8"
+    assert _content_filename(legacy_response).startswith("x_审核报告_")
+    assert _content_filename(legacy_response).endswith(".html")
     with pytest.raises(ProviderError) as exc:
         await handlers.download_desensitized(None, context)
     assert exc.value.status_code == 404

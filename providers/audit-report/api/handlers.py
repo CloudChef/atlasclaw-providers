@@ -8,9 +8,11 @@ import asyncio
 import hashlib
 import json
 import mimetypes
+import re
 import shutil
 import sys
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -46,6 +48,15 @@ def _store(context: Any) -> DocumentStore:
 
 def _user_id(context: Any) -> str:
     return str(getattr(context, "user_id", "") or getattr(context.host.user, "user_id", "") or "")
+
+
+def _report_download_filename(document: dict[str, Any], report_path: Path, output_path: Path) -> str:
+    """Build a stable user-facing name from the source name and report file time."""
+    source_name = str(document.get("file_name") or "report")
+    stem = re.sub(r"\.[^.]*$", "", source_name)
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", stem).strip(" .") or "report"
+    timestamp = datetime.fromtimestamp(report_path.stat().st_mtime).strftime("%Y%m%d_%H%M%S")
+    return f"{stem}_审核报告_{timestamp}{output_path.suffix}"
 
 
 def _document_dir(context: Any, document_id: str) -> Path:
@@ -584,14 +595,15 @@ async def download_report(request: Any, context: Any) -> Response:
     if not report_path:
         raise ProviderError("Audit report is not ready", status_code=404, code="report_not_ready")
     data, path = _read_owned_file(context, report_path)
+    timestamp_path = path
     preview_requested = str(getattr(request, "query_params", {}).get("preview") or "").lower() == "html"
     if preview_requested and path.suffix.lower() == ".pdf":
         preview_path = path.parent / "audit-report.html"
         data, path = _read_owned_file(context, str(preview_path))
-        filename = quote(preview_path.name)
+        filename = quote(_report_download_filename(document, timestamp_path, path), safe="")
         media_type = "text/html; charset=utf-8"
     else:
-        filename = quote(str(document.get("report_name") or path.name))
+        filename = quote(_report_download_filename(document, timestamp_path, path), safe="")
         media_type = "application/pdf" if path.suffix.lower() == ".pdf" else "text/html; charset=utf-8"
     return Response(content=data, media_type=media_type, headers={
         "Content-Disposition": f"inline; filename*=utf-8''{filename}",
@@ -606,7 +618,7 @@ async def download_report_file(request: Any, context: Any) -> Response:
     if not report_path:
         raise ProviderError("Audit report is not ready", status_code=404, code="report_not_ready")
     data, path = _read_owned_file(context, report_path)
-    filename = quote(str(document.get("report_name") or path.name))
+    filename = quote(_report_download_filename(document, path, path), safe="")
     media_type = "application/pdf" if path.suffix.lower() == ".pdf" else "text/html; charset=utf-8"
     return Response(content=data, media_type=media_type, headers={
         "Content-Disposition": f"attachment; filename*=utf-8''{filename}",
