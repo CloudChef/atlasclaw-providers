@@ -49,6 +49,49 @@
       "timeout_seconds": 30
     },
     {
+      "id": "documents.materials.get",
+      "method": "GET",
+      "path": "documents/{document_id}/materials",
+      "module": "api/handlers.py",
+      "handler": "get_document_materials",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "documents.attachments.upload",
+      "method": "POST",
+      "path": "documents/{document_id}/attachments",
+      "module": "api/handlers.py",
+      "handler": "upload_attachment",
+      "capability": "documents",
+      "access": "user",
+      "success_status": 201,
+      "response": "json",
+      "timeout_seconds": 600,
+      "max_body_bytes": 268435456
+    },
+    {
+      "id": "documents.attachments.file",
+      "method": "GET",
+      "path": "documents/{document_id}/attachments/{attachment_id}",
+      "module": "api/handlers.py",
+      "handler": "download_attachment",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary"
+    },
+    {
+      "id": "documents.attachments.delete",
+      "method": "DELETE",
+      "path": "documents/{document_id}/attachments/{attachment_id}",
+      "module": "api/handlers.py",
+      "handler": "delete_attachment",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
       "id": "documents.report_regenerate",
       "method": "POST",
       "path": "documents/{document_id}/report/regenerate",

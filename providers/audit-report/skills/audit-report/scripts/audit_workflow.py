@@ -769,11 +769,14 @@ def _materials_state(materials: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for index, item in enumerate(materials, 1):
         content_hash = hashlib.sha256(str(item.get("content", "")).encode("utf-8")).hexdigest()
         result.append({
-            "reference_id": f"M{index:02d}",
+            "reference_id": str(item.get("reference_id") or f"M{index:02d}"),
             "filename": item.get("filename"),
             "kind": item.get("kind"),
             "sha256": item.get("sha256"),
             "content_sha256": content_hash,
+            **{key: item[key] for key in (
+                "source", "attachment_id", "standard_id", "read_error",
+            ) if item.get(key) is not None},
         })
     return result
 
@@ -825,18 +828,18 @@ async def execute_audit(
     project_dir.mkdir(exist_ok=True)
     index_builder, project_builder, summary_builder = _load_builders()
     llm_materials = [
-        {**item, "reference_id": f"M{index:02d}"}
+        {**item, "reference_id": str(item.get("reference_id") or f"M{index:02d}")}
         for index, item in enumerate(materials, 1)
     ]
     material_state = _materials_state(materials)
     from audit_materials import material_availability
     availability = material_availability(materials)
-    for item, state in zip(llm_materials, material_state):
-        item["reference_id"] = state["reference_id"]
     manifest: dict[str, Any] = {
         "status": "running", "page_count": page_count, "materials": material_state,
         "material_availability": {"kinds": sorted(availability["kinds"]),
-                                  "supports_materials": availability["supports_materials"]},
+                                  "supports_materials": availability["supports_materials"],
+                                  "supporting_files": availability["supporting_files"],
+                                  "unreadable_supporting_files": availability["unreadable_supporting_files"]},
         "index": {"status": "pending", "attempts": []},
         "projects": [], "summary": {"status": "pending", "attempts": []}, "requests": [],
     }

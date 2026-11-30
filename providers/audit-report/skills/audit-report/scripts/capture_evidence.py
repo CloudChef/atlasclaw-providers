@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -30,18 +31,51 @@ def parse_rect(value: str) -> pymupdf.Rect:
     return pymupdf.Rect(*parts)
 
 
+def find_quote(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
+    """Locate complete quoted lines and sentences explicitly present in them."""
+    normalized = re.sub(r"\s+", " ", quote).strip()
+    candidates = [normalized]
+    for line in quote.splitlines():
+        line = re.sub(r"\s+", " ", line).strip(" \t，,：:。；;“”‘’\"'")
+        if line and line not in candidates:
+            candidates.append(line)
+        for sentence in re.split(r"[；;]|(?<=[。.!?！？])\s*", line):
+            sentence = sentence.strip(" \t，,：:。；;“”‘’\"'")
+            if len(sentence) >= 12 and sentence not in candidates:
+                candidates.append(sentence)
+    matches: dict[tuple[float, float, float, float], pymupdf.Rect] = {}
+    for candidate in sorted(dict.fromkeys(candidates), key=len, reverse=True):
+        hits = page.search_for(candidate)
+        for hit in hits:
+            rect = pymupdf.Rect(hit)
+            matches[(rect.x0, rect.y0, rect.x1, rect.y1)] = rect
+    return list(matches.values())
+
+
+def _matching_line_bounds(page: pymupdf.Page, hits: list[pymupdf.Rect]) -> list[pymupdf.Rect]:
+    """Return full text-line bounds containing any exact quote hit."""
+    bounds: list[pymupdf.Rect] = []
+    text_flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    for block in page.get_text("dict", flags=text_flags)["blocks"]:
+        for line in block.get("lines", []):
+            line_rect = pymupdf.Rect(line["bbox"])
+            if any(line_rect.intersects(hit) for hit in hits):
+                bounds.append(line_rect)
+    return bounds
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Capture a PDF page region as evidence.")
     parser.add_argument("pdf", help="Source PDF")
     parser.add_argument("--page", type=int, required=True, help="1-based page number")
-    parser.add_argument("--search", help="Text to locate on the page")
+    parser.add_argument("--search", help="Text to locate and highlight on the page")
     parser.add_argument("--rect", type=parse_rect, help="Explicit clip rectangle in PDF points")
     parser.add_argument("--full", action="store_true", help="Capture the full page")
     parser.add_argument("--above", type=float, default=60, help="Points above the search match")
-    parser.add_argument("--below", type=float, default=160, help="Points below the search match")
-    parser.add_argument("--margin", type=float, default=50, help="Points left/right of the match")
+    parser.add_argument("--below", type=float, default=32, help="Points below the search match")
+    parser.add_argument("--margin", type=float, default=28, help="Points left/right of the match")
     parser.add_argument("--dpi", type=int, default=160, help="Render DPI")
     parser.add_argument("--border", action="store_true", help="Draw a red border (for blank/edge evidence)")
     parser.add_argument("--out", required=True, help="Output PNG path")
@@ -54,19 +88,29 @@ def main() -> int:
     if not 1 <= args.page <= doc.page_count:
         raise SystemExit(f"Page {args.page} out of range 1..{doc.page_count}")
     page = doc[args.page - 1]
+    hits = find_quote(page, args.search) if args.search else []
+    if args.search and not hits:
+        raise SystemExit(f"Search text not found on page {args.page}: {args.search!r}")
 
     if args.full:
         clip = page.rect
     elif args.rect is not None:
         clip = args.rect
+        hits = [hit for hit in hits if clip.intersects(hit)]
+        if args.search and not hits:
+            raise SystemExit(f"Search text not found inside rectangle on page {args.page}: {args.search!r}")
     elif args.search:
-        hits = page.search_for(args.search)
-        if not hits:
-            raise SystemExit(f"Search text not found on page {args.page}: {args.search!r}")
-        # A wrapped quote returns separate rectangles for its lines/text spans.
+        # Keep separate wrapped-line boxes so a multi-line quote does not select
+        # the empty space between its first and last line. Expand horizontally
+        # to the complete source text lines so short model/ID matches retain
+        # their surrounding field context in the rendered crop.
         hit = pymupdf.Rect(hits[0])
         for fragment in hits[1:]:
             hit |= fragment
+        line_bounds = _matching_line_bounds(page, hits)
+        for line_bound in line_bounds:
+            hit.x0 = min(hit.x0, line_bound.x0)
+            hit.x1 = max(hit.x1, line_bound.x1)
         clip = pymupdf.Rect(
             max(page.rect.x0, hit.x0 - args.margin),
             max(page.rect.y0, hit.y0 - args.above),
@@ -76,10 +120,21 @@ def main() -> int:
     else:
         raise SystemExit("Provide --search, --rect, or --full")
 
-    pixmap = page.get_pixmap(clip=clip, dpi=args.dpi)
+    pixmap = page.get_pixmap(clip=clip, dpi=args.dpi, alpha=False)
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     pixmap.save(str(output))
+    if args.search:
+        from PIL import Image, ImageDraw
+
+        image = Image.open(output).convert("RGB")
+        draw = ImageDraw.Draw(image, "RGBA")
+        scale = args.dpi / 72
+        for match in hits:
+            box = [round((match.x0 - clip.x0) * scale), round((match.y0 - clip.y0) * scale),
+                   round((match.x1 - clip.x0) * scale), round((match.y1 - clip.y0) * scale)]
+            draw.rectangle(box, fill=(220, 38, 38, 45), outline=(185, 28, 28, 235), width=3)
+        image.save(output)
 
     meta = {
         "page": args.page,

@@ -102,6 +102,44 @@ const MESSAGES = {
     reportNotReady: '报告尚未生成，请先完成审核',
     desensitizedNotReady: '脱敏 PDF 尚未生成',
     timeFilter: '上传时间',
+    setupTitle: '审核资料',
+    setupDescription: '确认参考文档后，即可开始审核。',
+    setupBack: '← 返回文档审核',
+    sharedStandardsTitle: '共享检测标准库',
+    sharedStandardsDescription: '您可以按需使用本次审核报告所需要的共享检测标准库，用于交叉验证。',
+    reportAttachmentsTitle: '补充附件',
+    reportAttachmentsDescription: '您可以上传额外试验大纲、测试计划、原始记录、委托单等文件用于交叉验证.',
+    optional: '选填',
+    addAttachment: '＋ 添加附件',
+    noStandards: '暂无共享检测标准库文档。',
+    noAttachments: '尚未添加本次报告的附件。',
+    includedInAudit: '参与本次审核',
+    notIncludedInAudit: '未参与本次审核',
+    remove: '移除',
+    selectedStandardCount: '已选 {count} 份',
+    selectionSummary: '已选 {standards} 份共享标准 · {attachments} 份本次附件',
+    noReferenceMaterials: '未选择参考资料，将按平台审核规则检查。',
+    unavailableMaterials: '部分已选资料不可用。请取消选中或移除不可用资料后再开始审核。',
+    unavailable: '不可用',
+    materialsLoadFailed: '审核资料加载失败：{message}',
+    attachmentUploadFailed: '附件上传失败：{message}',
+    attachmentDeleted: '附件已移除',
+    attachmentDeleteConfirm: '确定移除这份本次报告附件？',
+    attachmentRemoveFailed: '附件移除失败：{message}',
+    startConfiguredAudit: '开始审核',
+    setupCancelled: '取消',
+    setupSavedFailed: '审核未能启动，已保留当前选择。{message}',
+    nextReport: '已开始审核，继续配置下一份报告',
+    resultMaterialsTitle: '本次实际使用的资料',
+    resultMaterialsLoading: '正在加载本次审核资料…',
+    resultMaterialsEmpty: '没有可显示的资料清单。',
+    resultMaterialsUnavailable: '本次审核未记录实际资料清单。',
+    attachmentSource: '本次报告附件',
+    standardsSource: '共享检测标准库',
+    baseRulesSource: '平台基础审核规则',
+    rulePackSource: '共享标准规则包',
+    frozenSnapshotNote: '本清单对应审核启动时固定的文件版本。',
+    newAudit: '更换资料重新审核',
   },
   'en-US': {
     pageDescription: 'Upload a test report. The platform checks it against the audit requirements, test standards and equipment ledger in the standards library, then generates an audit report with conclusions, findings and supporting references for you to review and download.',
@@ -201,6 +239,44 @@ const MESSAGES = {
     reportNotReady: 'The report is not ready yet. Finish the audit first.',
     desensitizedNotReady: 'The desensitized PDF is not ready yet.',
     timeFilter: 'Upload time',
+    setupTitle: 'Audit materials',
+    setupDescription: 'Confirm the reference files before starting the audit.',
+    setupBack: '← Back to document audit',
+    sharedStandardsTitle: 'Shared test standards library',
+    sharedStandardsDescription: 'Select the shared test standards needed for this report to cross-check its contents.',
+    reportAttachmentsTitle: 'Additional attachments',
+    reportAttachmentsDescription: 'Upload additional test outlines, test plans, original records, work orders, or other files to cross-check this report.',
+    optional: 'Optional',
+    addAttachment: '＋ Add attachments',
+    noStandards: 'No shared test standards are available.',
+    noAttachments: 'No attachments have been added for this report.',
+    includedInAudit: 'Included in this audit',
+    notIncludedInAudit: 'Not included in this audit',
+    remove: 'Remove',
+    selectedStandardCount: '{count} selected',
+    selectionSummary: '{standards} shared standards · {attachments} report attachments selected',
+    noReferenceMaterials: 'No reference materials selected. The platform audit rules will still run.',
+    unavailableMaterials: 'Some selected materials are unavailable. Deselect or remove them before starting the audit.',
+    unavailable: 'Unavailable',
+    materialsLoadFailed: 'Could not load audit materials: {message}',
+    attachmentUploadFailed: 'Attachment upload failed: {message}',
+    attachmentDeleted: 'Attachment removed',
+    attachmentDeleteConfirm: 'Remove this attachment from the current report?',
+    attachmentRemoveFailed: 'Could not remove attachment: {message}',
+    startConfiguredAudit: 'Start audit',
+    setupCancelled: 'Cancel',
+    setupSavedFailed: 'The audit could not start. Your current selections are saved here. {message}',
+    nextReport: 'Audit started. Configure the next report.',
+    resultMaterialsTitle: 'Materials used in this audit',
+    resultMaterialsLoading: 'Loading materials used in this audit…',
+    resultMaterialsEmpty: 'No material manifest is available.',
+    resultMaterialsUnavailable: 'The materials actually used for this audit were not recorded.',
+    attachmentSource: 'Report attachment',
+    standardsSource: 'Shared test standards library',
+    baseRulesSource: 'Platform base audit rules',
+    rulePackSource: 'Shared standard rule pack',
+    frozenSnapshotNote: 'This list reflects the file versions frozen when the audit started.',
+    newAudit: 'Change materials and re-audit',
   },
 };
 
@@ -217,9 +293,22 @@ const state = {
   query: '',
   days: '',
   pendingFiles: [],
+  uploadQueueIds: [],
+  uploadQueueDocs: [],
+  reportUploading: false,
+  materialDrafts: Object.create(null),
+  setupQueue: [],
+  setupDocumentId: '',
+  materialLoadError: '',
+  materialLoading: false,
+  attachmentUploads: 0,
+  auditStarting: false,
+  setupRequestVersion: 0,
   pollTimer: null,
   standardsTimer: null,
   currentResultId: '',
+  currentMaterials: null,
+  currentMaterialsRequestVersion: 0,
   resultRequestVersion: 0,
   resultsRequestedFor: '',
   started: false,
@@ -385,7 +474,8 @@ function actionButtons(document) {
     `<button type="button" class="action ${style}" data-action="${action}" data-id="${escapeHtml(document.id)}">${escapeHtml(label)}</button>`
   );
   if (actions.includes('start_audit')) add('audit', t('startAudit'));
-  if (actions.includes('retry') || actions.includes('reaudit')) add('audit', t('retry'));
+  if (actions.includes('retry')) add('retry', t('retry'));
+  if (actions.includes('reaudit')) add('reaudit', t('reaudit'));
   if (actions.includes('delete')) add('delete', t('delete'), 'danger');
   return buttons.join('');
 }
@@ -459,7 +549,13 @@ async function loadDocuments() {
       if (currentDocument) {
         syncResultSummary(currentDocument);
         syncResultArtifacts(currentDocument);
-        if (currentDocument.status === 'completed') loadCurrentResults(currentDocument.id);
+        if (currentDocument.status === 'completed') {
+          loadCurrentResults(currentDocument.id);
+          if (state.currentMaterials?.document_id !== currentDocument.id
+            || state.currentMaterials?.audit_status !== currentDocument.status) {
+            loadCurrentMaterials(currentDocument.id);
+          }
+        }
         else {
           if (state.resultsRequestedFor === currentDocument.id) {
             state.resultsRequestedFor = '';
@@ -488,6 +584,8 @@ function syncResultSummary(document) {
     }))}</p>
     ${document.status === 'running' ? `<div class="progress-bar"><span style="width:${Number(document.progress) || 0}%"></span></div>` : ''}
   `;
+  els.reauditResult.hidden = document.status !== 'completed';
+  els.reauditResult.textContent = t('newAudit');
 }
 
 function syncResultArtifacts(document) {
@@ -665,6 +763,8 @@ function downloadStandard(standardId) {
 
 function switchView(view) {
   state.view = view;
+  els.setupView.hidden = true;
+  els.page.classList.remove('is-setup');
   els.auditView.hidden = view !== 'audit';
   els.standardsView.hidden = view !== 'standards';
   els.uploadButton.hidden = view !== 'audit';
@@ -676,9 +776,317 @@ function switchView(view) {
   if (view === 'standards') loadStandards();
 }
 
-async function startAudit(documentId) {
+function createMaterialDraft(payload) {
+  const attachments = (payload.attachments || []).map(item => ({ ...item }));
+  return {
+    standardIds: [...(payload.standard_ids || [])],
+    attachmentIds: attachments.map(item => String(item.id)).filter(Boolean),
+    attachments,
+  };
+}
+
+function auditSelectionPayload(draft) {
+  return {
+    standard_ids: [...draft.standardIds],
+    attachment_ids: [...draft.attachmentIds],
+  };
+}
+
+function attachmentName(attachment) {
+  return attachment.file_name || attachment.name || '';
+}
+
+function materialIsAvailable(item) {
+  const status = String(item?.status || '').toLowerCase();
+  const readStatus = String(item?.read_status || '').toLowerCase();
+  return !['unavailable', 'deleted', 'missing'].includes(status)
+    && !['unavailable', 'missing'].includes(readStatus);
+}
+
+function materialDraft() {
+  return state.materialDrafts[state.setupDocumentId];
+}
+
+function setMaterialError(message, warning = false) {
+  els.materialError.textContent = message;
+  els.materialError.classList.toggle('warning', warning);
+  els.materialError.hidden = !message;
+}
+
+function renderMaterialSetup() {
+  const document = state.items.find(item => item.id === state.setupDocumentId);
+  const draft = materialDraft();
+  if (!document || !draft) return;
+  els.setupReport.innerHTML = `
+    <span class="file-badge ${(document.file_name || '').toLowerCase().endsWith('.docx') ? 'docx' : ''}">${(document.file_name || '').toLowerCase().endsWith('.docx') ? 'DOCX' : 'PDF'}</span>
+    <span class="file-name" title="${escapeHtml(document.file_name)}">${escapeHtml(document.file_name)}</span>
+  `;
+  els.standardSelectionCount.textContent = t('selectedStandardCount', { count: draft.standardIds.length });
+  const availableStandards = state.standards;
+  const standardRows = availableStandards.map(standard => {
+    const checked = draft.standardIds.includes(standard.id);
+    const available = materialIsAvailable(standard);
+    const showReadStatus = standard.read_status || ['failed', 'compiling'].includes(String(standard.status || '').toLowerCase());
+    const statusText = showReadStatus ? standardStatusLabel(standard) : standardKindLabel(standard.kind);
+    return `
+      <div class="material-choice ${available ? '' : 'unavailable'}">
+        <input type="checkbox" id="standard-${escapeHtml(standard.id)}" data-material-kind="standard" data-id="${escapeHtml(standard.id)}" ${checked ? 'checked' : ''} aria-label="${escapeHtml(standard.file_name)}">
+        <label for="standard-${escapeHtml(standard.id)}">
+          <span class="material-name">${escapeHtml(standard.file_name)}</span>
+          <small>${escapeHtml(statusText)}</small>
+        </label>
+        ${available ? '' : `<span class="status status-${standardBadge(standard)}">${escapeHtml(statusText)}</span>`}
+      </div>
+    `;
+  });
+  const missingStandards = draft.standardIds.filter(id => !availableStandards.some(item => item.id === id));
+  for (const id of missingStandards) {
+    standardRows.push(`
+      <div class="material-choice unavailable">
+        <input type="checkbox" checked disabled aria-label="${escapeHtml(id)}">
+        <span><span class="material-name">${escapeHtml(id)}</span><small>${escapeHtml(t('unavailable'))}</small></span>
+        <button type="button" class="action" data-remove-standard="${escapeHtml(id)}">${escapeHtml(t('remove'))}</button>
+      </div>
+    `);
+  }
+  els.standardChoices.innerHTML = standardRows.join('')
+    || `<p class="material-empty">${escapeHtml(t('noStandards'))}</p>`;
+  els.attachmentChoices.innerHTML = draft.attachments.length
+    ? draft.attachments.map(attachment => {
+      const id = String(attachment.id || '');
+      const available = materialIsAvailable(attachment);
+      const included = draft.attachmentIds.includes(id);
+      return `
+        <div class="material-choice ${available ? '' : 'unavailable'}">
+          <span><span class="material-name">${escapeHtml(attachmentName(attachment))}</span><small>${escapeHtml(available ? t(included ? 'includedInAudit' : 'notIncludedInAudit') : t('unavailable'))}</small></span>
+          <button type="button" class="action danger attachment-remove" data-remove-attachment="${escapeHtml(id)}">${escapeHtml(t('remove'))}</button>
+        </div>
+      `;
+    }).join('')
+    : `<p class="material-empty">${escapeHtml(t('noAttachments'))}</p>`;
+  const missingAttachments = draft.attachmentIds.filter(id => !draft.attachments.some(item => String(item.id) === id));
+  if (missingAttachments.length) {
+    els.attachmentChoices.innerHTML += missingAttachments.map(id => `
+      <div class="material-choice unavailable">
+        <span><span class="material-name">${escapeHtml(id)}</span><small>${escapeHtml(t('unavailable'))}</small></span>
+        <button type="button" class="action attachment-remove" data-unselect-attachment="${escapeHtml(id)}">${escapeHtml(t('remove'))}</button>
+      </div>
+    `).join('');
+  }
+  const selectedUnavailable = draft.standardIds.some(id => {
+    const item = availableStandards.find(standard => standard.id === id);
+    return !item || !materialIsAvailable(item);
+  }) || draft.attachmentIds.some(id => {
+    const item = draft.attachments.find(attachment => attachment.id === id);
+    return !item || !materialIsAvailable(item);
+  });
+  if (state.materialLoadError) setMaterialError(state.materialLoadError);
+  else if (selectedUnavailable) setMaterialError(t('unavailableMaterials'), true);
+  else setMaterialError('');
+  els.setupSelectionSummary.textContent = draft.standardIds.length + draft.attachmentIds.length
+    ? t('selectionSummary', { standards: draft.standardIds.length, attachments: draft.attachmentIds.length })
+    : t('noReferenceMaterials');
+  const unavailable = state.materialLoading || Boolean(state.materialLoadError);
+  els.addAttachmentButton.disabled = unavailable || state.auditStarting;
+  els.attachmentInput.disabled = unavailable || state.auditStarting;
+  els.startConfiguredAudit.disabled = unavailable || Boolean(state.attachmentUploads) || state.auditStarting;
+}
+
+async function openMaterialSetup(documentId, queue = []) {
+  const requestVersion = ++state.setupRequestVersion;
+  state.setupDocumentId = documentId;
+  state.setupQueue = queue.filter(id => id !== documentId);
+  state.materialLoadError = '';
+  state.materialLoading = true;
+  els.addAttachmentButton.disabled = true;
+  els.attachmentInput.disabled = true;
+  els.startConfiguredAudit.disabled = true;
+  els.setupView.hidden = false;
+  els.auditView.hidden = true;
+  els.standardsView.hidden = true;
+  els.page.classList.add('is-setup');
+  state.view = 'audit';
+  const cachedDraft = state.materialDrafts[documentId];
+  if (cachedDraft) renderMaterialSetup();
+  else {
+    els.setupReport.textContent = state.items.find(item => item.id === documentId)?.file_name || '';
+    els.standardChoices.innerHTML = `<p class="material-empty">${escapeHtml(t('resultsLoading'))}</p>`;
+    els.attachmentChoices.innerHTML = '';
+  }
   try {
-    await api(`/documents/${encodeURIComponent(documentId)}/audit`, { method: 'POST' });
+    const [standardsPayload, materialsPayload] = await Promise.all([
+      api('/standards'),
+      api(`/documents/${encodeURIComponent(documentId)}/materials`),
+    ]);
+    if (requestVersion !== state.setupRequestVersion || state.setupDocumentId !== documentId) return;
+    state.standards = standardsPayload.items || [];
+    if (!cachedDraft) state.materialDrafts[documentId] = createMaterialDraft(materialsPayload);
+    state.materialLoading = false;
+    renderMaterialSetup();
+  } catch (error) {
+    if (requestVersion !== state.setupRequestVersion || state.setupDocumentId !== documentId) return;
+    state.materialLoadError = t('materialsLoadFailed', { message: error.message });
+    state.materialLoading = false;
+    if (!state.materialDrafts[documentId]) {
+      state.materialDrafts[documentId] = createMaterialDraft({});
+    }
+    renderMaterialSetup();
+  }
+}
+
+function changeMaterialSelection(event) {
+  const input = event.target.closest('[data-material-kind]');
+  if (!input) return;
+  const draft = materialDraft();
+  const listKey = 'standardIds';
+  const selected = new Set(draft[listKey]);
+  if (input.checked) selected.add(input.dataset.id);
+  else selected.delete(input.dataset.id);
+  draft[listKey] = [...selected];
+  renderMaterialSetup();
+}
+
+async function uploadReportAttachments(fileList) {
+  const documentId = state.setupDocumentId;
+  const draft = state.materialDrafts[documentId];
+  if (!draft || state.materialLoading || state.materialLoadError || state.auditStarting) return;
+  const files = Array.from(fileList || []);
+  state.attachmentUploads += files.length;
+  els.cancelSetup.disabled = true;
+  els.setupBack.disabled = true;
+  els.startConfiguredAudit.disabled = true;
+  let uploadError = '';
+  try {
+    for (const file of files) {
+      const form = new FormData();
+      form.append('file', file);
+      try {
+        const attachment = await api(`/documents/${encodeURIComponent(documentId)}/attachments`, {
+          method: 'POST', body: form,
+        });
+        draft.attachments.push(attachment);
+        if (attachment.id) draft.attachmentIds.push(String(attachment.id));
+      } catch (error) {
+        uploadError = t('attachmentUploadFailed', { message: error.message });
+        break;
+      }
+    }
+  } finally {
+    state.attachmentUploads -= files.length;
+    els.cancelSetup.disabled = state.attachmentUploads > 0;
+    els.setupBack.disabled = state.attachmentUploads > 0;
+    if (state.setupDocumentId === documentId) {
+      renderMaterialSetup();
+      els.startConfiguredAudit.disabled = Boolean(state.materialLoadError) || state.attachmentUploads > 0;
+      if (uploadError) setMaterialError(uploadError);
+    }
+  }
+}
+
+async function removeReportAttachment(attachmentId) {
+  const documentId = state.setupDocumentId;
+  const draft = state.materialDrafts[documentId];
+  if (!draft || state.materialLoading || state.materialLoadError || state.auditStarting) return;
+  state.attachmentUploads += 1;
+  els.cancelSetup.disabled = true;
+  els.setupBack.disabled = true;
+  els.startConfiguredAudit.disabled = true;
+  try {
+    await api(`/documents/${encodeURIComponent(documentId)}/attachments/${encodeURIComponent(attachmentId)}`, { method: 'DELETE' });
+    draft.attachments = draft.attachments.filter(item => item.id !== attachmentId);
+    draft.attachmentIds = draft.attachmentIds.filter(id => id !== attachmentId);
+    showToast(t('attachmentDeleted'), 'success');
+  } catch (error) {
+    draft.removeError = t('attachmentRemoveFailed', { message: error.message });
+  } finally {
+    state.attachmentUploads -= 1;
+    els.cancelSetup.disabled = state.attachmentUploads > 0;
+    els.setupBack.disabled = state.attachmentUploads > 0;
+    if (state.setupDocumentId === documentId) {
+      renderMaterialSetup();
+      els.startConfiguredAudit.disabled = Boolean(state.materialLoadError) || state.attachmentUploads > 0;
+      if (draft.removeError) {
+        setMaterialError(draft.removeError);
+        delete draft.removeError;
+      }
+    }
+  }
+}
+
+async function startConfiguredAudit() {
+  const draft = materialDraft();
+  if (!draft || state.materialLoading || state.materialLoadError || state.attachmentUploads || state.auditStarting) return;
+  const documentId = state.setupDocumentId;
+  const missingStandard = draft.standardIds.some(id => {
+    const item = state.standards.find(standard => standard.id === id);
+    return !item || !materialIsAvailable(item);
+  });
+  const missingAttachment = draft.attachmentIds.some(id => {
+    const item = draft.attachments.find(attachment => attachment.id === id);
+    return !item || !materialIsAvailable(item);
+  });
+  if (missingStandard || missingAttachment) {
+    setMaterialError(t('unavailableMaterials'), true);
+    return;
+  }
+  state.auditStarting = true;
+  els.cancelSetup.disabled = true;
+  els.setupBack.disabled = true;
+  els.startConfiguredAudit.disabled = true;
+  try {
+    await api(`/documents/${encodeURIComponent(documentId)}/audit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(auditSelectionPayload(draft)),
+    });
+    delete state.materialDrafts[documentId];
+    state.auditStarting = false;
+    els.cancelSetup.disabled = false;
+    els.setupBack.disabled = false;
+    showToast(t('auditStarted'), 'success');
+    notifyCore(t('auditStarted'), 'success');
+    const nextDocumentId = state.setupQueue.shift();
+    await loadDocuments();
+    if (nextDocumentId && state.items.some(item => item.id === nextDocumentId)) {
+      showToast(t('nextReport'), 'success');
+      await openMaterialSetup(nextDocumentId, state.setupQueue);
+    } else {
+      state.setupQueue = [];
+      switchView('audit');
+    }
+  } catch (error) {
+    if (state.setupDocumentId === documentId) {
+      setMaterialError(t('setupSavedFailed', { message: error.message }));
+    }
+  } finally {
+    state.auditStarting = false;
+    els.cancelSetup.disabled = false;
+    els.setupBack.disabled = false;
+    if (state.setupDocumentId === documentId) {
+      els.startConfiguredAudit.disabled = Boolean(state.materialLoadError);
+    }
+  }
+}
+
+function cancelMaterialSetup() {
+  if (state.attachmentUploads || state.auditStarting) return;
+  state.setupRequestVersion += 1;
+  state.setupQueue = [];
+  state.setupDocumentId = '';
+  switchView('audit');
+}
+
+async function startAudit(documentId) {
+  await openMaterialSetup(documentId);
+}
+
+async function retryAudit(documentId) {
+  try {
+    await api(`/documents/${encodeURIComponent(documentId)}/audit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ retry: true }),
+    });
     showToast(t('auditStarted'), 'success');
     notifyCore(t('auditStarted'), 'success');
     await loadDocuments();
@@ -794,15 +1202,70 @@ function renderResults(payload) {
   `;
 }
 
+function renderActualMaterials(payload) {
+  const snapshot = payload?.snapshot;
+  if (!snapshot || typeof snapshot !== 'object') {
+    els.resultMaterials.innerHTML = `<h3>${escapeHtml(t('resultMaterialsTitle'))}</h3><p>${escapeHtml(t('resultMaterialsUnavailable'))}</p>`;
+    return;
+  }
+  const entries = [];
+  if (snapshot.rules && typeof snapshot.rules === 'object') {
+    entries.push({ name: t('baseRulesSource'), source: '' });
+    for (const pack of Array.isArray(snapshot.rules.packs) ? snapshot.rules.packs : []) {
+      if (pack?.pack) entries.push({ name: pack.pack, source: t('rulePackSource') });
+    }
+  }
+  for (const item of Array.isArray(snapshot.materials) ? snapshot.materials : []) {
+    if (!item || typeof item !== 'object') continue;
+    const sourceLabels = {
+      report_attachment: t('attachmentSource'),
+      shared_standard: t('standardsSource'),
+    };
+    entries.push({
+      name: item.filename || item.reference_id || '',
+      source: sourceLabels[item.source] || item.source || '',
+    });
+  }
+  const recordedEntries = entries.filter(item => item.name);
+  els.resultMaterials.innerHTML = `
+    <h3>${escapeHtml(t('resultMaterialsTitle'))}</h3>
+    ${recordedEntries.length
+      ? `<ul>${recordedEntries.map(item => `<li>${escapeHtml(item.name)}${item.source ? ` · ${escapeHtml(item.source)}` : ''}</li>`).join('')}</ul><p>${escapeHtml(t('frozenSnapshotNote'))}</p>`
+      : `<p>${escapeHtml(t('resultMaterialsEmpty'))}</p>`}
+  `;
+}
+
+async function loadCurrentMaterials(documentId) {
+  const requestVersion = ++state.currentMaterialsRequestVersion;
+  els.resultMaterials.innerHTML = `<h3>${escapeHtml(t('resultMaterialsTitle'))}</h3><p>${escapeHtml(t('resultMaterialsLoading'))}</p>`;
+  try {
+    const payload = await api(`/documents/${encodeURIComponent(documentId)}/materials`);
+    if (requestVersion !== state.currentMaterialsRequestVersion
+      || state.currentResultId !== documentId || els.resultModal.hidden) return;
+    const currentDocument = state.items.find(item => item.id === documentId);
+    state.currentMaterials = { ...payload, document_id: documentId, audit_status: currentDocument?.status || '' };
+    renderActualMaterials(payload);
+  } catch (_) {
+    if (requestVersion === state.currentMaterialsRequestVersion
+      && state.currentResultId === documentId && !els.resultModal.hidden) {
+      els.resultMaterials.innerHTML = `<h3>${escapeHtml(t('resultMaterialsTitle'))}</h3><p>${escapeHtml(t('resultMaterialsEmpty'))}</p>`;
+    }
+  }
+}
+
 async function showResult(documentId) {
   const document = state.items.find(item => item.id === documentId);
   if (!document) return;
   state.resultRequestVersion += 1;
   state.resultsRequestedFor = '';
   state.currentResultId = documentId;
+  state.currentMaterials = null;
+  state.currentMaterialsRequestVersion += 1;
   syncResultSummary(document);
   syncResultArtifacts(document);
   els.resultModal.hidden = false;
+  loadCurrentMaterials(documentId);
+  els.reauditResult.hidden = document.status !== 'completed';
   if (document.status !== 'completed') {
     els.resultBody.innerHTML = `<p class="result-line">${escapeHtml(t('resultsNotReady'))}</p>`;
     return;
@@ -831,6 +1294,8 @@ async function loadCurrentResults(documentId) {
 
 function openUploadModal() {
   state.pendingFiles = [];
+  state.uploadQueueIds = [];
+  state.uploadQueueDocs = [];
   renderUploadList();
   els.uploadModal.hidden = false;
 }
@@ -856,36 +1321,54 @@ function addFiles(fileList) {
 
 async function uploadPending() {
   const files = [...state.pendingFiles];
-  if (!files.length) return;
+  if (!files.length || state.reportUploading) return;
+  state.reportUploading = true;
+  els.cancelUpload.disabled = true;
   els.confirmUpload.disabled = true;
-  for (const file of files) {
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index];
     showToast(t('uploading', { name: file.name }), 'info');
     const form = new FormData();
     form.append('file', file);
     try {
-      await fetch(`${apiBase()}/documents`, {
-        method: 'POST', body: form, credentials: 'same-origin',
-      }).then(async response => {
-        if (!response.ok) {
-          const payload = await response.json().catch(() => ({}));
-          const detail = payload?.detail;
-          throw new Error(typeof detail === 'string' ? detail : (detail?.message || `HTTP ${response.status}`));
-        }
-      });
+      const created = await api('/documents', { method: 'POST', body: form });
+      if (created?.id) {
+        state.uploadQueueIds.push(created.id);
+        state.uploadQueueDocs.push(created);
+      }
     } catch (error) {
       showToast(t('uploadFailed', { message: error.message }), 'error');
+      state.pendingFiles = files.slice(index);
+      renderUploadList();
+      state.reportUploading = false;
+      els.cancelUpload.disabled = false;
       els.confirmUpload.disabled = false;
       return;
     }
   }
   state.pendingFiles = [];
+  state.reportUploading = false;
+  els.cancelUpload.disabled = false;
   els.uploadModal.hidden = true;
   await loadDocuments();
+  const uploadedIds = [...state.uploadQueueIds];
+  state.items = [...state.uploadQueueDocs.filter(doc => !state.items.some(item => item.id === doc.id)), ...state.items];
+  state.uploadQueueIds = [];
+  state.uploadQueueDocs = [];
+  if (uploadedIds.length) {
+    state.setupQueue = uploadedIds.slice(1);
+    await openMaterialSetup(uploadedIds[0], state.setupQueue);
+  }
 }
 
 function bindEvents() {
   els.uploadButton.addEventListener('click', openUploadModal);
-  els.cancelUpload.addEventListener('click', () => { els.uploadModal.hidden = true; });
+  els.cancelUpload.addEventListener('click', () => {
+    if (state.reportUploading) return;
+    state.uploadQueueIds = [];
+    state.uploadQueueDocs = [];
+    els.uploadModal.hidden = true;
+  });
   els.confirmUpload.addEventListener('click', uploadPending);
   els.fileInput.addEventListener('change', event => addFiles(event.target.files));
   els.dropzone.addEventListener('click', () => els.fileInput.click());
@@ -916,6 +1399,8 @@ function bindEvents() {
     if (!button) return;
     const { action, id } = button.dataset;
     if (action === 'audit') startAudit(id);
+    else if (action === 'retry') retryAudit(id);
+    else if (action === 'reaudit') openMaterialSetup(id);
     else if (action === 'delete') deleteDocument(id);
     else if (action === 'result') showResult(id);
     else if (action === 'download-desensitized') downloadDocumentArtifact(id, 'desensitized');
@@ -926,6 +1411,15 @@ function bindEvents() {
     state.currentResultId = '';
     state.resultsRequestedFor = '';
     state.resultRequestVersion += 1;
+    state.currentMaterialsRequestVersion += 1;
+  });
+  els.reauditResult.addEventListener('click', () => {
+    const documentId = state.currentResultId;
+    els.resultModal.hidden = true;
+    state.currentResultId = '';
+    state.resultsRequestedFor = '';
+    state.currentMaterialsRequestVersion += 1;
+    if (documentId) openMaterialSetup(documentId);
   });
   els.openReport.addEventListener('click', () => {
     if (state.currentResultId) openInlineReport(state.currentResultId);
@@ -952,6 +1446,36 @@ function bindEvents() {
     else if (standardAction === 'refresh') refreshStandard(id);
     else if (standardAction === 'recompile') recompileStandard(id);
     else if (standardAction === 'delete') deleteStandard(id);
+  });
+  els.setupBack.addEventListener('click', cancelMaterialSetup);
+  els.cancelSetup.addEventListener('click', cancelMaterialSetup);
+  els.startConfiguredAudit.addEventListener('click', startConfiguredAudit);
+  els.standardChoices.addEventListener('change', changeMaterialSelection);
+  els.standardChoices.addEventListener('click', event => {
+    const button = event.target.closest('[data-remove-standard]');
+    if (!button) return;
+    const draft = materialDraft();
+    draft.standardIds = draft.standardIds.filter(id => id !== button.dataset.removeStandard);
+    renderMaterialSetup();
+  });
+  els.attachmentChoices.addEventListener('change', changeMaterialSelection);
+  els.attachmentChoices.addEventListener('click', event => {
+    const button = event.target.closest('[data-remove-attachment]');
+    if (button) {
+      removeReportAttachment(button.dataset.removeAttachment);
+      return;
+    }
+    const unselect = event.target.closest('[data-unselect-attachment]');
+    if (unselect) {
+      const draft = materialDraft();
+      draft.attachmentIds = draft.attachmentIds.filter(id => id !== unselect.dataset.unselectAttachment);
+      renderMaterialSetup();
+    }
+  });
+  els.addAttachmentButton.addEventListener('click', () => els.attachmentInput.click());
+  els.attachmentInput.addEventListener('change', async () => {
+    await uploadReportAttachments(els.attachmentInput.files);
+    els.attachmentInput.value = '';
   });
   window.addEventListener('beforeunload', () => {
     window.clearTimeout(state.pollTimer);
@@ -986,6 +1510,18 @@ function applyLocale() {
   els.downloadDesensitized.textContent = t('downloadDesensitizedPdf');
   els.downloadAudit.textContent = t('downloadReportPdf');
   els.reportPreviewTitle.textContent = t('previewTitle');
+  document.getElementById('setupTitle').textContent = t('setupTitle');
+  document.getElementById('setupDescription').textContent = t('setupDescription');
+  els.setupBack.textContent = t('setupBack');
+  document.getElementById('sharedStandardsTitle').textContent = t('sharedStandardsTitle');
+  document.getElementById('sharedStandardsDescription').textContent = t('sharedStandardsDescription');
+  document.getElementById('reportAttachmentsTitle').firstChild.textContent = t('reportAttachmentsTitle') + ' ';
+  document.getElementById('reportAttachmentsDescription').textContent = t('reportAttachmentsDescription');
+  document.getElementById('optionalLabel').textContent = t('optional');
+  els.addAttachmentButton.textContent = t('addAttachment');
+  els.cancelSetup.textContent = t('setupCancelled');
+  els.startConfiguredAudit.textContent = t('startConfiguredAudit');
+  els.reauditResult.textContent = t('newAudit');
   document.getElementById('uploadTitle').textContent = t('uploadTitle');
   els.dropzone.querySelector('strong').textContent = t('dropzone');
   els.dropzone.querySelector('span').textContent = t('dropzoneHint');
@@ -999,6 +1535,8 @@ function applyLocale() {
   els.standardEmpty.querySelector('h2').textContent = t('standardEmptyTitle');
   els.standardEmpty.querySelector('p').textContent = t('standardEmptyBody');
   els.viewTabs.forEach(tab => { tab.textContent = t(tab.dataset.view === 'standards' ? 'viewStandards' : 'viewAudit'); });
+  if (state.setupDocumentId && materialDraft()) renderMaterialSetup();
+  if (state.currentMaterials && !els.resultModal.hidden) renderActualMaterials(state.currentMaterials);
   renderTable();
   renderStandards();
 }
@@ -1007,6 +1545,7 @@ function start() {
   if (state.started) return;
   state.started = true;
   Object.assign(els, {
+    page: document.querySelector('.audit-page'),
     rows: document.getElementById('documentRows'),
     table: document.querySelector('.document-table'),
     emptyState: document.getElementById('emptyState'),
@@ -1025,6 +1564,8 @@ function start() {
     resultTitle: document.getElementById('resultTitle'),
     resultSummary: document.getElementById('resultSummary'),
     resultBody: document.getElementById('resultBody'),
+    resultMaterials: document.getElementById('resultMaterials'),
+    reauditResult: document.getElementById('reauditResult'),
     reportPreview: document.getElementById('reportPreview'),
     reportPreviewSection: document.querySelector('.report-preview-section'),
     reportPreviewTitle: document.getElementById('reportPreviewTitle'),
@@ -1035,6 +1576,18 @@ function start() {
     viewTabs: [...document.querySelectorAll('.view-tab')],
     auditView: document.getElementById('auditView'),
     standardsView: document.getElementById('standardsView'),
+    setupView: document.getElementById('setupView'),
+    setupReport: document.getElementById('setupReport'),
+    standardSelectionCount: document.getElementById('standardSelectionCount'),
+    standardChoices: document.getElementById('standardChoices'),
+    attachmentChoices: document.getElementById('attachmentChoices'),
+    materialError: document.getElementById('materialError'),
+    setupSelectionSummary: document.getElementById('setupSelectionSummary'),
+    setupBack: document.getElementById('setupBack'),
+    cancelSetup: document.getElementById('cancelSetup'),
+    startConfiguredAudit: document.getElementById('startConfiguredAudit'),
+    addAttachmentButton: document.getElementById('addAttachmentButton'),
+    attachmentInput: document.getElementById('attachmentInput'),
     standardUploadButton: document.getElementById('standardUploadButton'),
     standardInput: document.getElementById('standardInput'),
     standardRows: document.getElementById('standardRows'),

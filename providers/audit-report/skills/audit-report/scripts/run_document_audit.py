@@ -840,6 +840,100 @@ def _insert_pipeline_incomplete_block(markdown: str, block: str) -> str:
     return markdown[:title.end()] + "\n\n" + block + "\n\n" + markdown[title.end():].lstrip()
 
 
+def _apply_material_manifest(materials: list[dict[str, Any]],
+                             material_manifest: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Attach frozen source IDs and withhold files that do not match the frozen inputs."""
+    if material_manifest is None:
+        return materials
+    entries = material_manifest.get("materials", []) if isinstance(material_manifest, dict) else []
+    if not isinstance(entries, list):
+        return materials
+    unmatched = set(range(len(entries)))
+    matches: dict[int, int] = {}
+    for item_index, item in enumerate(materials):
+        filename = str(item.get("filename") or "")
+        digest = str(item.get("sha256") or "")
+        exact = [index for index in unmatched
+                 if str(entries[index].get("filename") or "") == filename
+                 and digest and str(entries[index].get("sha256") or "") == digest]
+        if exact:
+            match_index = exact[0]
+            matches[item_index] = match_index
+            unmatched.remove(match_index)
+    # Resolve same-name files by input order only after exact digest matches are consumed.
+    for item_index, item in enumerate(materials):
+        if item_index in matches:
+            continue
+        filename = str(item.get("filename") or "")
+        ordered = [index for index in unmatched
+                   if str(entries[index].get("filename") or "") == filename]
+        if ordered:
+            match_index = min(ordered, key=lambda index: abs(index - item_index))
+            matches[item_index] = match_index
+            unmatched.remove(match_index)
+    annotated = []
+    for item_index, item in enumerate(materials):
+        if item_index not in matches:
+            annotated.append({
+                **item,
+                "content": "[Material content withheld because it is not in the frozen input manifest.]",
+                "read_error": "not_in_frozen_manifest",
+            })
+            continue
+        entry = entries[matches[item_index]]
+        item = {**item}
+        for key in ("reference_id", "source", "attachment_id", "standard_id"):
+            if entry.get(key) is not None:
+                item[key] = entry[key]
+        expected_digest = str(entry.get("sha256") or "")
+        if expected_digest:
+            item["expected_sha256"] = expected_digest
+        actual_digest = str(item.get("sha256") or "")
+        if expected_digest and actual_digest and expected_digest != actual_digest:
+            item["read_error"] = "sha256_mismatch"
+            item["expected_sha256"] = expected_digest
+            item["content"] = "[Material content withheld because its SHA-256 does not match the frozen input.]"
+        annotated.append(item)
+    # A manifest entry with no corresponding file is still a selected input and
+    # must be visible as unavailable, especially for report-specific R46 checks.
+    for index, entry in enumerate(entries):
+        if index in unmatched:
+            annotated.append({
+                "filename": str(entry.get("filename") or "unknown material"),
+                "kind": str(entry.get("kind") or "supplement"),
+                "content": "[Selected material is unavailable; see read status.]",
+                "sha256": "", "expected_sha256": str(entry.get("sha256") or ""),
+                "source_position": [], "read_error": "selected_material_unavailable",
+                **{key: entry[key] for key in (
+                    "reference_id", "source", "attachment_id", "standard_id",
+                ) if entry.get(key) is not None},
+            })
+    return annotated
+
+
+def _failed_material_record(filename: str, error: Exception, digest: str) -> dict[str, Any]:
+    """Keep an unreadable selected file visible to the model and R46 availability checks."""
+    return {
+        "filename": filename,
+        "kind": "supplement",
+        "content": "[Material body unavailable; see read status.]",
+        "sha256": digest,
+        "source_position": [],
+        "read_error": type(error).__name__,
+    }
+
+
+def _next_material_reference_id(materials: list[dict[str, Any]]) -> str:
+    """Allocate a generated M reference after all frozen material references."""
+    existing = {str(item.get("reference_id") or "") for item in materials}
+    numeric = [int(match.group(1)) for reference in existing
+               if (match := re.fullmatch(r"M(\d+)", reference))]
+    candidate = max(numeric, default=len(materials)) + 1
+    while f"M{candidate:02d}" in existing:
+        candidate += 1
+    return f"M{candidate:02d}"
+
+
 def _render_report_pdf_fallback(markdown_path: Path, output_pdf: Path) -> None:
     """Use the normal Markdown and PDF renderers for a delivery fallback."""
     from audit_delivery import _render_pdf, _subset_and_validate_pdf
@@ -867,7 +961,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                          visual_dpi: int = 144,
                          require_visual: bool = False,
                          visual_prepare_error: str | None = None,
-                         source_metadata: dict[str, Any] | None = None) -> dict:
+                         source_metadata: dict[str, Any] | None = None,
+                         material_manifest: dict[str, Any] | None = None) -> dict:
     """Submit all supplied content to an LLM and deliver its report as a PDF."""
     from audit_materials import read_material
     from audit_delivery import deliver_report
@@ -888,12 +983,29 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     failed_materials: list[str] = []
     for file in material_paths:
         try:
-            materials.append(await asyncio.to_thread(read_material, file))
+            item = await asyncio.to_thread(read_material, file)
+            materials.append(item)
         except Exception as exc:  # noqa: BLE001 - one unreadable reference must not block delivery
             filename = Path(file).name
             incomplete_reasons.append(f"reference_material_unavailable:{filename}")
             failed_materials.append(filename)
             partial_failure_type = partial_failure_type or type(exc).__name__
+            try:
+                digest = hashlib.sha256(Path(file).read_bytes()).hexdigest()
+            except OSError:
+                digest = ""
+            materials.append(_failed_material_record(filename, exc, digest))
+
+    materials = _apply_material_manifest(materials, material_manifest)
+    for item in materials:
+        if item.get("read_error"):
+            filename = str(item.get("filename") or "unknown material")
+            reason = f"reference_material_unavailable:{filename}"
+            if reason not in incomplete_reasons:
+                incomplete_reasons.append(reason)
+            if filename not in failed_materials:
+                failed_materials.append(filename)
+            partial_failure_type = partial_failure_type or str(item["read_error"])
 
     if require_visual and (visual_pdf is None or submit_visual is None):
         incomplete_reasons.append("required_visual_stage_unavailable")
@@ -929,7 +1041,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             "content": visual_markdown,
             "sha256": hashlib.sha256(visual_markdown.encode("utf-8")).hexdigest(),
             "source_position": [{"document": "视觉模型逐页观察记录"}],
-            "reference_id": f"M{len(materials) + 1:02d}",
+            "reference_id": _next_material_reference_id(materials),
         })
         import image_facts
         try:
@@ -948,7 +1060,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             "content": facts_markdown,
             "sha256": hashlib.sha256(facts_markdown.encode("utf-8")).hexdigest(),
             "source_position": [{"document": "本地图片尺寸/哈希事实"}],
-            "reference_id": f"M{len(materials) + 1:02d}",
+            "reference_id": _next_material_reference_id(materials),
         })
         await _emit_progress(on_progress, "visual", 1, 1, "页面图像核查完成")
     elif require_visual:
@@ -960,12 +1072,15 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             "filename": "visual-review.md", "kind": "visual", "content": visual_markdown,
             "sha256": hashlib.sha256(visual_markdown.encode("utf-8")).hexdigest(),
             "source_position": [{"document": "视觉阶段状态"}],
-            "reference_id": f"M{len(materials) + 1:02d}",
+            "reference_id": _next_material_reference_id(materials),
         })
 
     (output_dir / "materials-used.json").write_text(json.dumps([
         {"reference_id": item.get("reference_id") or f"M{index:02d}",
-         **{key: item.get(key) for key in ("filename", "kind", "sha256")}}
+         **{key: item.get(key) for key in (
+             "filename", "kind", "sha256", "source", "attachment_id", "standard_id", "read_error",
+             "expected_sha256",
+         )}}
         for index, item in enumerate(materials, start=1)
     ], ensure_ascii=False, indent=2), encoding="utf-8")
     from _rules import load_rules
@@ -976,7 +1091,10 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         "rule_ids": required_rule_ids,
         "materials": [{"filename": item["filename"], "kind": item["kind"],
                        "reference_id": item.get("reference_id") or f"M{index:02d}",
-                       "sha256": item["sha256"], "characters": len(item["content"])}
+                       "sha256": item["sha256"], "characters": len(item["content"]),
+                       **{key: item[key] for key in (
+                           "source", "attachment_id", "standard_id", "read_error", "expected_sha256",
+                       ) if item.get(key) is not None}}
                       for index, item in enumerate(materials, start=1)],
     }
     submission_path = output_dir / "submission.json"

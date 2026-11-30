@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS audit_documents (
   report_name     TEXT,
   desensitized_path TEXT,
   desensitized_name TEXT,
+  material_configured INTEGER NOT NULL DEFAULT 0,
+  standard_ids TEXT NOT NULL DEFAULT '[]',
+  attachment_ids TEXT NOT NULL DEFAULT '[]',
+  snapshot_attempt_id TEXT NOT NULL DEFAULT '',
   error_code      TEXT,
   error_message   TEXT,
   created_at      TEXT NOT NULL,
@@ -62,6 +66,13 @@ def _row_to_document(row: sqlite3.Row) -> dict[str, Any]:
             document["grade_summary"] = {}
     else:
         document["grade_summary"] = {}
+    for key in ("standard_ids", "attachment_ids"):
+        try:
+            value = json.loads(document.get(key) or "[]")
+        except (TypeError, ValueError):
+            value = []
+        document[key] = value if isinstance(value, list) else []
+    document["material_configured"] = bool(document.get("material_configured"))
     return document
 
 
@@ -91,9 +102,27 @@ class DocumentStore:
                 columns = {
                     row["name"] for row in connection.execute("PRAGMA table_info(audit_documents)")
                 }
-                for name in ("desensitized_path", "desensitized_name"):
+                for name in (
+                    "desensitized_path", "desensitized_name", "material_configured",
+                    "standard_ids", "attachment_ids", "snapshot_attempt_id",
+                ):
                     if name not in columns:
-                        connection.execute(f"ALTER TABLE audit_documents ADD COLUMN {name} TEXT")
+                        declaration = "INTEGER NOT NULL DEFAULT 0" if name == "material_configured" else (
+                            "TEXT NOT NULL DEFAULT '[]'" if name in {"standard_ids", "attachment_ids"}
+                            else "TEXT NOT NULL DEFAULT ''"
+                        )
+                        connection.execute(f"ALTER TABLE audit_documents ADD COLUMN {name} {declaration}")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS audit_attachments ("
+                    "id TEXT PRIMARY KEY, document_id TEXT NOT NULL, user_id TEXT NOT NULL, "
+                    "file_name TEXT NOT NULL, file_path TEXT NOT NULL, extension TEXT NOT NULL, "
+                    "size INTEGER NOT NULL, sha256 TEXT NOT NULL, created_at TEXT NOT NULL, "
+                    "FOREIGN KEY(document_id) REFERENCES audit_documents(id) ON DELETE CASCADE)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_audit_attachments_owner "
+                    "ON audit_attachments(document_id, user_id, created_at)"
+                )
                 connection.commit()
             except BaseException:
                 connection.rollback()
@@ -124,6 +153,10 @@ class DocumentStore:
             "report_name": document.get("report_name") or "",
             "desensitized_path": document.get("desensitized_path") or "",
             "desensitized_name": document.get("desensitized_name") or "",
+            "material_configured": int(bool(document.get("material_configured", False))),
+            "standard_ids": json.dumps(document.get("standard_ids") or [], ensure_ascii=False),
+            "attachment_ids": json.dumps(document.get("attachment_ids") or [], ensure_ascii=False),
+            "snapshot_attempt_id": document.get("snapshot_attempt_id") or "",
             "error_code": document.get("error_code") or "",
             "error_message": document.get("error_message") or "",
             "created_at": now,
@@ -193,6 +226,9 @@ class DocumentStore:
             return None
         if "grade_summary" in fields and not isinstance(fields["grade_summary"], str):
             fields["grade_summary"] = json.dumps(fields["grade_summary"] or {}, ensure_ascii=False)
+        for key in ("standard_ids", "attachment_ids"):
+            if key in fields and not isinstance(fields[key], str):
+                fields[key] = json.dumps(fields[key] or [], ensure_ascii=False)
         fields["updated_at"] = _now()
         assignments = ", ".join(f"{key} = ?" for key in fields)
         with self._connect() as connection:
@@ -205,6 +241,82 @@ class DocumentStore:
                 "SELECT * FROM audit_documents WHERE id = ?", (document_id,),
             ).fetchone()
         return _row_to_document(row) if row is not None else None
+
+    def set_material_selection(
+        self, document_id: str, user_id: str, standard_ids: list[str], attachment_ids: list[str],
+    ) -> Optional[dict[str, Any]]:
+        """Persist explicit per-document shared and attachment selections."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE audit_documents SET material_configured = 1, standard_ids = ?, "
+                "attachment_ids = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (json.dumps(standard_ids, ensure_ascii=False), json.dumps(attachment_ids, ensure_ascii=False),
+                 _now(), document_id, user_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.get(document_id, user_id)
+
+    def create_attachment(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Register one file owned by a report and its owner."""
+        value = {**record, "created_at": record.get("created_at") or _now()}
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO audit_attachments "
+                "(id, document_id, user_id, file_name, file_path, extension, size, sha256, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                tuple(value[key] for key in (
+                    "id", "document_id", "user_id", "file_name", "file_path", "extension",
+                    "size", "sha256", "created_at",
+                )),
+            )
+        return value
+
+    def list_attachments(self, document_id: str, user_id: str) -> list[dict[str, Any]]:
+        """List attachments owned by one document and user."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM audit_attachments WHERE document_id = ? AND user_id = ? "
+                "ORDER BY created_at, id", (document_id, user_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_attachment(self, document_id: str, attachment_id: str, user_id: str) -> Optional[dict[str, Any]]:
+        """Return one owned attachment, or None when it belongs elsewhere."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM audit_attachments WHERE id = ? AND document_id = ? AND user_id = ?",
+                (attachment_id, document_id, user_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def delete_attachment(self, document_id: str, attachment_id: str, user_id: str) -> Optional[dict[str, Any]]:
+        """Remove an attachment row and return its record for current-file cleanup."""
+        record = self.get_attachment(document_id, attachment_id, user_id)
+        if record is None:
+            return None
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM audit_attachments WHERE id = ? AND document_id = ? AND user_id = ?",
+                (attachment_id, document_id, user_id),
+            )
+            row = connection.execute(
+                "SELECT attachment_ids FROM audit_documents WHERE id = ? AND user_id = ?",
+                (document_id, user_id),
+            ).fetchone()
+            if row is not None:
+                try:
+                    selected = json.loads(row["attachment_ids"] or "[]")
+                except ValueError:
+                    selected = []
+                if attachment_id in selected:
+                    selected.remove(attachment_id)
+                    connection.execute(
+                        "UPDATE audit_documents SET attachment_ids = ?, updated_at = ? "
+                        "WHERE id = ? AND user_id = ?",
+                        (json.dumps(selected, ensure_ascii=False), _now(), document_id, user_id),
+                    )
+        return record
 
     def has_running(self, user_id: str) -> bool:
         """Return whether the user already has a running audit."""
@@ -233,6 +345,11 @@ class DocumentStore:
     def delete(self, document_id: str, user_id: str) -> bool:
         """Delete one owned document row."""
         with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM audit_attachments WHERE document_id = ? AND user_id = ? "
+                "AND EXISTS (SELECT 1 FROM audit_documents WHERE id = ? AND user_id = ? AND status != 'running')",
+                (document_id, user_id, document_id, user_id),
+            )
             cursor = connection.execute(
                 "DELETE FROM audit_documents WHERE id = ? AND user_id = ? AND status != 'running'",
                 (document_id, user_id),

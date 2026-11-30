@@ -15,12 +15,21 @@ $font_css
 
 body {
   background: #fff !important;
-  font-size: 10pt;
-  line-height: 1.5;
+  font-size: 9.5pt;
+  line-height: 1.38;
 }
 
 table {
-  font-size: 9pt;
+  font-size: 8.5pt;
+}
+
+code {
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-family: inherit !important;
+  font-size: inherit !important;
+  white-space: normal !important;
 }
 
 .audit-object-table {
@@ -39,7 +48,7 @@ table {
 
 th,
 td {
-  padding: 6pt 7pt;
+  padding: 4pt 5pt;
   border: 0.6pt solid #b8c6d6;
 }
 
@@ -66,4 +75,30 @@ td {
 
 footer {
   display: none;
+}
+
+h1, h2, h3 {
+  break-after: avoid;
+}
+
+.check-point h3 {
+  padding: 7pt 9pt;
+  font-size: 11pt;
+  line-height: 1.32;
+}
+
+.finding-title-inline {
+  color: #17365d;
+  font-weight: 700;
+}
+
+.finding-point .field-table tbody tr:first-child {
+  break-inside: avoid-page;
+  page-break-inside: avoid;
+}
+
+.finding-point {
+  page-break-before: auto !important;
+  break-before: auto !important;
+  margin: 14pt 0 18pt;
 }

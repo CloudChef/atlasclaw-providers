@@ -15,7 +15,7 @@ keywords:
 
 capabilities:
   - Upload PDF/Word inspection reports
-  - Run the builtin AI-rule compliance audit (46 rules) plus any active rule packs through the audit-report skill
+  - Run the builtin AI-rule compliance audit (46 rules) plus active rule packs linked to selected shared documents through the audit-report skill
   - Track audit progress and review findings
   - Share locally parsed test standards and equipment ledgers
   - Preview and download the desensitized PDF and audit PDF
@@ -40,7 +40,7 @@ It contributes:
 - a self-contained UI under `ui/`, served by AtlasClaw as a provider extension;
 - a backend HTTP API declared in `runtime-api.json`;
 - the `audit-report` skill under `skills/audit-report/`. The provider prepares
-  a desensitized PDF, snapshots the shared references and enabled rules, and
+  a desensitized PDF, snapshots the report's selected references and rules, and
   calls the skill's `audit_prepared()` workflow. Directory, project, and summary
   requests use `context.run_text`; page-image requests use `context.run_visual`
   with the canonical `audit-report:audit-report` Skill ID. Both bridges use the
@@ -60,7 +60,10 @@ shared.
 
 1. Reuse local desensitization, convert Word to PDF, and make the prepared PDF
    independently available for download before any model submission.
-2. Snapshot all shared files and enabled rule JSON; parse Excel locally with
+2. After upload, select shared-library documents (initially checked) and optionally
+   add attachments belonging only to this report. Freeze those files and the base
+   rules plus rule packs linked to selected documents. Empty selections use base
+   rules only; retries reuse the prior frozen inputs. Parse Excel locally with
    physical cell positions. Filenames containing 台账 identify ledgers;
    检测标准 identifies standards, and other files remain supplementary evidence.
 3. Read extracted report text and ask the LLM to identify projects; long reports

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=9" />
+  <link rel="stylesheet" href="style.css?v=10" />
 </head>
 <body>
   <main class="audit-page">
@@ -68,6 +68,48 @@
     </footer>
     </section>
 
+    <section id="setupView" class="audit-setup" hidden aria-labelledby="setupTitle">
+      <button type="button" class="action setup-back" id="setupBack">← 返回文档审核</button>
+      <header class="setup-heading">
+        <div>
+          <h1 id="setupTitle">审核资料</h1>
+          <p id="setupDescription">确认参考文档后，即可开始审核。</p>
+        </div>
+      </header>
+      <div class="report-strip" id="setupReport"></div>
+      <div class="setup-sections">
+        <section class="setup-section" aria-labelledby="sharedStandardsTitle">
+          <div class="setup-section-heading">
+            <div>
+              <h2 id="sharedStandardsTitle">共享检测标准库</h2>
+              <p id="sharedStandardsDescription">您可以按需使用本次审核报告所需要的共享检测标准库，用于交叉验证。</p>
+            </div>
+            <span class="muted" id="standardSelectionCount"></span>
+          </div>
+          <div id="materialError" class="material-error" role="alert" hidden></div>
+          <div id="standardChoices" class="material-choices"></div>
+        </section>
+        <section class="setup-section" aria-labelledby="reportAttachmentsTitle">
+          <div class="setup-section-heading">
+            <div>
+              <h2 id="reportAttachmentsTitle">补充附件 <span class="optional-label" id="optionalLabel">选填</span></h2>
+              <p id="reportAttachmentsDescription">您可以上传额外试验大纲、测试计划、原始记录、委托单等文件用于交叉验证.</p>
+            </div>
+            <button type="button" class="btn" id="addAttachmentButton">＋ 添加附件</button>
+            <input type="file" id="attachmentInput" accept=".pdf,.docx,.md,.txt,.xlsx,.xlsm" multiple hidden />
+          </div>
+          <div id="attachmentChoices" class="material-choices attachment-choices"></div>
+        </section>
+      </div>
+      <footer class="setup-footer">
+        <p id="setupSelectionSummary" class="muted"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancelSetup">取消</button>
+          <button type="button" class="btn btn-primary" id="startConfiguredAudit">开始审核</button>
+        </div>
+      </footer>
+    </section>
+
     <section id="standardsView" hidden>
       <section class="standards-toolbar">
         <p class="standards-hint" id="standardHint">支持检测标准、总台账等资料（PDF、Word、Markdown、txt、Excel）。系统按文件名识别用途并本地读取；资料在所有用户间共享。上传不会自动编译规则包。</p>
@@ -126,8 +168,10 @@
         <iframe id="reportPreview" title="报告预览" hidden></iframe>
       </section>
       <div class="result-body" id="resultBody"></div>
+      <section class="result-materials" id="resultMaterials"></section>
       <div class="modal-actions">
         <button type="button" class="btn" id="closeResult">关闭</button>
+        <button type="button" class="btn" id="reauditResult" hidden>更换资料重新审核</button>
         <button type="button" class="btn" id="openReport" hidden>打开报告</button>
         <button type="button" class="btn" id="downloadDesensitized" hidden>下载脱敏 PDF</button>
         <button type="button" class="btn btn-primary" id="downloadAudit" hidden>下载审核 PDF</button>
@@ -136,6 +180,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=9"></script>
+  <script type="module" src="app.js?v=10"></script>
 </body>
 </html>

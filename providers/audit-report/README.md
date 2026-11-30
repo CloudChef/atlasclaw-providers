@@ -85,8 +85,10 @@ CJK fonts support Chinese PDF output. The Provider does not install packages.
 - Single audit per user at a time; concurrent requests return `409`.
 - In a deployment with one AtlasClaw worker per workspace, interrupted audits are
   marked `failed` with `host_restarted` when viewed or when the user starts another audit.
-- Every audit first desensitizes the report and snapshots all shared references
-  and enabled rule packs. Excel is parsed locally. All business checking is done
+- After report upload, users select shared documents and optional report-owned
+  attachments. Each audit freezes those files and relevant rule packs; base rules
+  always apply, including when no references are selected. Retry reuses the frozen
+  inputs. Reports are desensitized and Excel is parsed locally. All business checking is done
   by the LLM, including measurements, dates, standards, and ledger comparisons.
 - The skill identifies projects from complete extracted text, audits each project
   with its full native text, preceding text, parsed materials, and all enabled
@@ -106,8 +108,9 @@ CJK fonts support Chinese PDF output. The Provider does not install packages.
 - Rule packs: drop a rule document into `skills/audit-report/rules/_inbox/`,
   run `rules_sync.py` then `rules_validate.py <pack.json> --activate`. Only
   packs listed in `rules/config.json` are loaded; draft packs stay inactive.
-  Ordinary shared references do not need compilation. An unreadable enabled
-  source or missing shared file fails snapshot preparation explicitly.
+  Ordinary shared references do not need compilation. Missing selected files fail
+  snapshot preparation explicitly. Unreadable selected references remain visible
+  to the model as unavailable evidence and do not prevent a pending PDF report.
 - Evidence screenshots use model-cited physical PDF pages, including listed
   page ranges and continuation headers. Failed quote positioning falls back to
   the cited full page. Local code inserts screenshots and converts Markdown to

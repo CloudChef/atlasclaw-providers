@@ -23,7 +23,7 @@ if str(_API_DIR) not in sys.path:
     sys.path.insert(0, str(_API_DIR))
 
 from audit_service import (
-    _llm_report_metadata, reconcile_document, start_document_audit,
+    _llm_report_metadata, is_document_audit_active, reconcile_document, start_document_audit,
     start_report_regeneration,
 )
 from errors import ProviderError
@@ -51,6 +51,60 @@ def _user_id(context: Any) -> str:
 
 def _document_dir(context: Any, document_id: str) -> Path:
     return report_data_dir(context.host) / "documents" / document_id
+
+
+def _attachment_response(record: dict[str, Any]) -> dict[str, Any]:
+    """Return an attachment record without exposing its storage path."""
+    return {
+        "id": str(record.get("id") or ""),
+        "file_name": str(record.get("file_name") or ""),
+        "size": int(record.get("size") or 0),
+        "kind": standards_service.classify_material(str(record.get("file_name") or "")),
+        "status": "ready" if Path(str(record.get("file_path") or "")).is_file() else "missing",
+    }
+
+
+def _selection_ids(value: Any, field: str) -> list[str]:
+    """Validate and normalize an explicit list of material IDs."""
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+        raise ProviderError(f"{field} must be a list of non-empty IDs.", status_code=422, code="invalid_selection")
+    normalized = [item.strip() for item in value]
+    if len(set(normalized)) != len(normalized):
+        raise ProviderError(f"{field} contains duplicate IDs.", status_code=422, code="invalid_selection")
+    return normalized
+
+
+def _snapshot_manifest(context: Any, document: dict[str, Any]) -> dict[str, Any] | None:
+    """Read a latest attempt manifest and strip all local filesystem paths."""
+    attempt_id = str(document.get("snapshot_attempt_id") or "")
+    if not attempt_id:
+        report_path = Path(str(document.get("report_path") or ""))
+        if report_path.name == "audit-report.pdf":
+            attempt_id = report_path.parent.name
+    if not attempt_id or Path(attempt_id).name != attempt_id:
+        return None
+    manifest_path = _document_dir(context, str(document["id"])) / "runs" / attempt_id / "library" / "audit-library-snapshot.json"
+    try:
+        root = report_data_dir(context.host).resolve()
+        manifest_path = manifest_path.resolve()
+        manifest_path.relative_to(root)
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return {
+        "materials": [
+            {key: item[key] for key in (
+                "reference_id", "standard_id", "attachment_id", "source", "filename", "kind", "sha256",
+            ) if key in item}
+            for item in payload.get("materials", []) if isinstance(item, dict)
+        ],
+        "rules": {
+            key: value for key, value in (payload.get("rules") or {}).items()
+            if key != "rules_dir"
+        } if isinstance(payload.get("rules"), dict) else {},
+    }
 
 
 def _validate_upload(path: Path, name: str) -> str:
@@ -126,7 +180,7 @@ def _actions(document: dict[str, Any]) -> list[str]:
     elif status == "completed":
         actions = ["view_result", "download_report", "reaudit", "delete"]
     elif status == "failed":
-        actions = ["retry", "delete"]
+        actions = ["retry" if document.get("has_frozen_snapshot") else "start_audit", "delete"]
     else:
         actions = []
     if document.get("desensitized_path"):
@@ -191,7 +245,10 @@ def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]
         "report_format": report_format,
         "created_at": document.get("created_at") or "",
         "updated_at": document.get("updated_at") or "",
-        "actions": _actions(document),
+        "actions": _actions({
+            **document,
+            "has_frozen_snapshot": bool(_snapshot_manifest(context, document)),
+        }),
         "urls": {
             "detail": base,
             "file": f"{base}/file",
@@ -312,12 +369,203 @@ async def get_document(request: Any, context: Any) -> dict[str, Any]:
 
 
 async def start_audit(request: Any, context: Any) -> dict[str, Any]:
-    """Start the audit pipeline for one document."""
+    """Start a new audit with explicit materials or retry its frozen input snapshot."""
     store = _store(context)
     document = _require_document(context, store)
-    await start_document_audit(context, store, document)
+    try:
+        payload = await request.json()
+    except (AttributeError, ValueError, TypeError):
+        payload = {}
+    if not isinstance(payload, dict):
+        raise ProviderError("Audit request must be a JSON object.", status_code=422, code="invalid_request")
+    retry = payload.get("retry") is True
+    if retry:
+        if payload.get("standard_ids") is not None or payload.get("attachment_ids") is not None:
+            raise ProviderError("A retry always reuses its frozen inputs.", status_code=422, code="invalid_selection")
+        snapshot_id = str(document.get("snapshot_attempt_id") or "")
+        if not snapshot_id:
+            raise ProviderError("No frozen audit inputs are available to retry.", status_code=409, code="snapshot_not_found")
+        standard_ids = list(document.get("standard_ids") or [])
+        attachment_ids = list(document.get("attachment_ids") or [])
+    else:
+        has_standard_ids = "standard_ids" in payload
+        has_attachment_ids = "attachment_ids" in payload
+        if has_standard_ids != has_attachment_ids:
+            raise ProviderError("Both standard_ids and attachment_ids must be provided.", status_code=422, code="invalid_selection")
+        if has_standard_ids:
+            standard_ids = _selection_ids(payload["standard_ids"], "standard_ids")
+            attachment_ids = _selection_ids(payload["attachment_ids"], "attachment_ids")
+            _validate_material_selection(context, store, document, standard_ids, attachment_ids)
+        elif document.get("material_configured"):
+            standard_ids = list(document.get("standard_ids") or [])
+            attachment_ids = list(document.get("attachment_ids") or [])
+        else:
+            # Legacy callers without an explicit selection get base rules only.
+            standard_ids, attachment_ids = [], []
+        _validate_material_selection(context, store, document, standard_ids, attachment_ids)
+    await start_document_audit(
+        context, store, document, standard_ids=standard_ids, attachment_ids=attachment_ids,
+        retry_snapshot_id=snapshot_id if retry else "",
+    )
     updated = store.get(document["id"], _user_id(context)) or document
     return _document_response(context, updated)
+
+
+def _validate_material_selection(
+    context: Any, store: DocumentStore, document: dict[str, Any],
+    standard_ids: list[str], attachment_ids: list[str],
+) -> list[dict[str, Any]]:
+    """Reject unknown or missing selected files before queueing model work."""
+    for standard_id in standard_ids:
+        standard = standards_service.get_standard(context.host, standard_id)
+        if standard is None:
+            raise ProviderError(
+                f"Selected shared standard is unavailable: {standard_id}",
+                status_code=409, code="selected_standard_unavailable",
+            )
+        try:
+            path = standards_service._contained_file(
+                Path(str(standard.get("file_path") or "")), standards_service.standard_dir(context.host, standard_id),
+            )
+        except (OSError, ValueError) as exc:
+            raise ProviderError(
+                f"Selected shared standard is unavailable: {standard_id}",
+                status_code=409, code="selected_standard_unavailable",
+            ) from exc
+        if not path.is_file():
+            raise ProviderError(
+                f"Selected shared standard is missing: {standard_id}",
+                status_code=409, code="selected_standard_unavailable",
+            )
+    attachments = []
+    for attachment_id in attachment_ids:
+        record = store.get_attachment(document["id"], attachment_id, _user_id(context))
+        if record is None:
+            raise ProviderError(
+                f"Selected report attachment is unavailable: {attachment_id}",
+                status_code=409, code="selected_attachment_unavailable",
+            )
+        path = Path(str(record.get("file_path") or "")).resolve()
+        try:
+            path.relative_to(_document_dir(context, str(document["id"])).resolve())
+        except ValueError as exc:
+            raise ProviderError(
+                f"Selected report attachment is outside its document storage: {record['file_name']}",
+                status_code=409, code="selected_attachment_unavailable",
+            ) from exc
+        if not path.is_file():
+            raise ProviderError(
+                f"Selected report attachment is missing: {record['file_name']}",
+                status_code=409, code="selected_attachment_unavailable",
+            )
+        attachments.append(record)
+    return attachments
+
+
+async def get_document_materials(request: Any, context: Any) -> dict[str, Any]:
+    """Return saved/default per-report material selection and latest safe manifest."""
+    store = _store(context)
+    document = _require_document(context, store)
+    attachments = await asyncio.to_thread(store.list_attachments, document["id"], _user_id(context))
+    configured = bool(document.get("material_configured"))
+    if configured:
+        standard_ids = list(document.get("standard_ids") or [])
+        attachment_ids = list(document.get("attachment_ids") or [])
+    else:
+        available = await asyncio.to_thread(standards_service.list_standards, context.host)
+        standard_ids = [
+            str(item.get("id") or "") for item in available
+            if item.get("id") and Path(str(item.get("file_path") or "")).is_file()
+        ]
+        attachment_ids = [str(item["id"]) for item in attachments if Path(item["file_path"]).is_file()]
+    return {
+        "configured": configured,
+        "standard_ids": standard_ids,
+        "attachment_ids": attachment_ids,
+        "attachments": [_attachment_response(item) for item in attachments],
+        "snapshot": _snapshot_manifest(context, document),
+    }
+
+
+async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
+    """Upload one extra reference file owned only by the selected report."""
+    store = _store(context)
+    document = _require_document(context, store)
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "read"):
+        raise ProviderError("An attachment file is required.", status_code=422, code="file_required")
+    file_name = standards_service.safe_name(str(getattr(upload, "filename", "") or "attachment.txt"))
+    extension = Path(file_name).suffix.lower()
+    if extension not in standards_service.SUPPORTED_SUFFIXES:
+        raise ProviderError("Only supported reference files are accepted.", status_code=422, code="unsupported_file")
+    attachment_id = uuid.uuid4().hex
+    attachment_dir = _document_dir(context, str(document["id"])) / "attachments" / attachment_id
+    temp_path = attachment_dir / "upload.part"
+    await asyncio.to_thread(attachment_dir.mkdir, parents=True, exist_ok=False)
+    total_bytes = 0
+    try:
+        with temp_path.open("wb") as file_obj:
+            while True:
+                chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                file_obj.write(chunk)
+        if total_bytes <= 0:
+            raise ProviderError("The attachment file is empty.", status_code=422, code="invalid_document")
+        file_path = attachment_dir / f"original{extension}"
+        await asyncio.to_thread(temp_path.replace, file_path)
+        sha256 = await asyncio.to_thread(_sha256_file, file_path)
+        record = await asyncio.to_thread(store.create_attachment, {
+            "id": attachment_id, "document_id": document["id"], "user_id": _user_id(context),
+            "file_name": file_name, "file_path": str(file_path), "extension": extension,
+            "size": total_bytes, "sha256": sha256,
+        })
+    except BaseException:
+        await asyncio.to_thread(shutil.rmtree, attachment_dir, True)
+        raise
+    return _attachment_response(record)
+
+
+async def download_attachment(request: Any, context: Any) -> Response:
+    """Download one attachment after document and user ownership checks."""
+    store = _store(context)
+    document = _require_document(context, store)
+    attachment_id = str(context.path_params.get("attachment_id") or "").strip()
+    record = store.get_attachment(document["id"], attachment_id, _user_id(context))
+    if record is None:
+        raise ProviderError("Attachment not found", status_code=404, code="attachment_not_found")
+    data, path = _read_owned_file(context, str(record.get("file_path") or ""))
+    try:
+        path.relative_to(_document_dir(context, str(document["id"])).resolve())
+    except ValueError as exc:
+        raise ProviderError("Attachment is outside its document storage", status_code=403, code="file_forbidden") from exc
+    filename = quote(str(record.get("file_name") or path.name))
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    return Response(content=data, media_type=media_type, headers={
+        "Content-Disposition": f"attachment; filename*=utf-8''{filename}",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+async def delete_attachment(request: Any, context: Any) -> dict[str, Any]:
+    """Remove one current report attachment while preserving archived snapshots."""
+    store = _store(context)
+    document = _require_document(context, store)
+    attachment_id = str(context.path_params.get("attachment_id") or "").strip()
+    record = await asyncio.to_thread(
+        store.delete_attachment, document["id"], attachment_id, _user_id(context),
+    )
+    if record is None:
+        raise ProviderError("Attachment not found", status_code=404, code="attachment_not_found")
+    current_dir = (_document_dir(context, str(document["id"])) / "attachments" / attachment_id).resolve()
+    try:
+        current_dir.relative_to(_document_dir(context, str(document["id"])).resolve())
+    except ValueError as exc:
+        raise ProviderError("Attachment is outside its document storage", status_code=403, code="file_forbidden") from exc
+    await asyncio.to_thread(shutil.rmtree, current_dir, True)
+    return {"deleted": True, "id": attachment_id}
 
 
 async def regenerate_report(request: Any, context: Any) -> dict[str, Any]:
@@ -516,7 +764,7 @@ async def delete_document(request: Any, context: Any) -> dict[str, Any]:
     """Delete one document and its provider-owned files."""
     store = _store(context)
     document = _require_document(context, store)
-    if document.get("status") == "running":
+    if document.get("status") == "running" or is_document_audit_active(store, document["id"]):
         raise ProviderError("Cannot delete a document while its audit is running.", status_code=409, code="audit_running")
     deleted = await asyncio.to_thread(store.delete, document["id"], _user_id(context))
     if not deleted and (await asyncio.to_thread(store.get, document["id"], _user_id(context)) or {}).get("status") == "running":
