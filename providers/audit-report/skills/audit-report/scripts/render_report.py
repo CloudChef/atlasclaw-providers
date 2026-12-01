@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import json
 import mimetypes
 import re
 import sys
@@ -94,16 +95,44 @@ def render_table(lines: list[str], base_dir: Path | None = None) -> str:
             )
             evidence_markup = ""
             if finding_table and fid and base_dir is not None:
-                candidates = [base_dir / "evidence" / f"{fid}.png", *sorted((base_dir / "evidence").glob(f"{fid}-p*.png"))]
+                evidence_dir = base_dir / "evidence"
+                rule_id = values.get("规则号", values.get("最终规则号", "")).strip("` ")
+                is_r32 = rule_id == "R32" or fid.startswith("F-R32-")
+                paged_images = sorted(evidence_dir.glob(f"{fid}-p*.png"))
+                base_image = evidence_dir / f"{fid}.png"
+                candidates = [*paged_images, base_image] if is_r32 else [base_image, *paged_images]
+                issue_images: list[Path] = []
                 seen: set[bytes] = set()
                 for path in candidates:
                     if path.is_file():
                         data = path.read_bytes()
                         if data not in seen:
                             seen.add(data)
+                            issue_images.append(path)
+                comparison_images = sorted(
+                    (path for path in evidence_dir.glob(f"{fid}-compare*-p*.png")
+                     if re.fullmatch(rf"{re.escape(fid)}-compare\d+-p\d+\.png", path.name)),
+                    key=lambda path: tuple(map(int, re.search(r"-compare(\d+)-p(\d+)\.png$", path.name).groups())),
+                ) if is_r32 else []
+                primary_issue = next(
+                    (path for path in issue_images if re.search(r"-p\d+\.png$", path.name)),
+                    issue_images[0] if issue_images else None,
+                )
+                if (is_r32 and primary_issue and re.search(r"-p\d+\.png$", primary_issue.name)
+                        and comparison_images):
+                    for comparison_image in comparison_images:
+                        if _r32_pair_id(str(primary_issue), str(comparison_image)):
+                            evidence_markup += _render_r32_evidence(fid, primary_issue, comparison_image, base_dir)
+                    for path in issue_images:
+                        if path != primary_issue:
                             page = re.search(r"-p(\d+)\.png$", path.name)
                             label = f"{fid} · PDF物理页 {page.group(1)}" if page else f"{fid} · {values.get('页码', '报告原文')}"
                             evidence_markup += render_image(label, str(path), base_dir)
+                else:
+                    for path in issue_images:
+                        page = re.search(r"-p(\d+)\.png$", path.name)
+                        label = f"{fid} · PDF物理页 {page.group(1)}" if page else f"{fid} · {values.get('页码', '报告原文')}"
+                        evidence_markup += render_image(label, str(path), base_dir)
                 if not seen:
                     evidence_markup = Template(load_template("missing-evidence.html")).substitute(
                         finding_id=inline(fid),
@@ -244,6 +273,32 @@ def render_image(alt: str, src: str, base_dir: Path) -> str:
     )
 
 
+def _render_r32_evidence(fid: str, issue_image: Path, comparison_image: Path,
+                         base_dir: Path) -> str:
+    """Render one R32 issue photo beside one comparison photo."""
+    issue_page = re.search(r"-p(\d+)\.png$", issue_image.name)
+    comparison = re.search(r"-compare\d+-p(\d+)\.png$", comparison_image.name)
+    captions = json.loads(load_template("evidence-publication.json"))
+    issue_label = f"{fid} {captions['comparison_issue_caption'].format(page=issue_page.group(1))}"
+    comparison_label = f"{fid} {captions['comparison_reference_caption'].format(page=comparison.group(1))}"
+    issue_markup = render_image(issue_label, str(issue_image), base_dir)
+    comparison_markup = render_image(comparison_label, str(comparison_image), base_dir)
+    return Template(load_template("evidence-pair.html")).substitute(
+        issue_evidence=issue_markup, comparison_evidence=comparison_markup,
+    )
+
+
+def _r32_pair_id(issue_src: str, comparison_src: str) -> tuple[str, str, str] | None:
+    """Return finding ID and page numbers for adjacent canonical R32 image paths."""
+    issue_match = re.fullmatch(rf"({FINDING_ID_PATTERN})-p(\d+)\.png", Path(issue_src).name)
+    comparison_match = re.fullmatch(
+        rf"({FINDING_ID_PATTERN})-compare\d+-p(\d+)\.png", Path(comparison_src).name,
+    )
+    if not issue_match or not comparison_match or issue_match.group(1) != comparison_match.group(1):
+        return None
+    return issue_match.group(1), issue_match.group(2), comparison_match.group(2)
+
+
 def markdown_to_html(markdown: str, base_dir: Path) -> str:
     markdown = prepare_publication_markdown(markdown)
     lines = markdown.splitlines()
@@ -289,6 +344,23 @@ def markdown_to_html(markdown: str, base_dir: Path) -> str:
             continue
         image = IMAGE_RE.match(line.strip())
         if image:
+            pair_end = index + 1
+            paired = False
+            while pair_end < len(lines):
+                next_image = IMAGE_RE.match(lines[pair_end].strip())
+                if not next_image:
+                    break
+                pair = _r32_pair_id(image.group(2), next_image.group(2))
+                if not pair or not pair[0].startswith("F-R32-"):
+                    break
+                body.append(_render_r32_evidence(
+                    pair[0], base_dir / image.group(2), base_dir / next_image.group(2), base_dir,
+                ))
+                paired = True
+                pair_end += 1
+            if paired:
+                index = pair_end
+                continue
             body.append(render_image(image.group(1), image.group(2), base_dir))
             index += 1
             continue

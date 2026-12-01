@@ -188,6 +188,16 @@ async def test_delivery_evidence_errors_do_not_block_incomplete_pdf(tmp_path: Pa
         "![evidence](evidence/F-001-001.png)\n\n### F-001-002 [B] Missing capture\n",
         encoding="utf-8",
     )
+    from evidence_publication import apply_evidence_publication_gate
+    delivery_findings = [
+        {"id": "F-001-001", "evidence_verified": True},
+        {"id": "F-001-002", "evidence_verified": False,
+         "verification_reason": "截图未能确认，待复核。"},
+    ]
+    enriched.write_text(
+        apply_evidence_publication_gate(enriched.read_text(encoding="utf-8"), delivery_findings),
+        encoding="utf-8",
+    )
 
     def deliver(markdown_path: Path, _source_pdf: Path, output_pdf: Path) -> dict:
         calls.append(markdown_path.read_text(encoding="utf-8"))
@@ -195,6 +205,7 @@ async def test_delivery_evidence_errors_do_not_block_incomplete_pdf(tmp_path: Pa
         return {
             "report_pdf": str(output_pdf),
             "enriched_markdown": enriched.name,
+            "published_markdown": enriched.name,
             "errors": ["F-001: raw screenshot error"],
             "evidence_errors": ["raw screenshot error"],
             "findings": [

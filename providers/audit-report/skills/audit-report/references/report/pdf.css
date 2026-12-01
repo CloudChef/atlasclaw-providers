@@ -102,3 +102,44 @@ h1, h2, h3 {
   break-before: auto !important;
   margin: 14pt 0 18pt;
 }
+
+table.evidence-pair {
+  width: 490pt !important;
+  table-layout: fixed;
+  margin: 8pt 0 10pt;
+  border-collapse: collapse;
+  break-inside: avoid-page;
+  page-break-inside: avoid;
+}
+
+table.evidence-pair tr {
+  break-inside: avoid-page;
+  page-break-inside: avoid;
+}
+
+table.evidence-pair td {
+  width: 245pt !important;
+  padding: 0;
+  border: 0 !important;
+  vertical-align: top;
+}
+
+table.evidence-pair figure.evidence {
+  width: auto;
+  margin: 0;
+  padding: 2pt;
+  break-inside: avoid-page;
+  page-break-inside: avoid;
+}
+
+table.evidence-pair figure.evidence img {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+}
+
+table.evidence-pair figure.evidence figcaption {
+  margin-top: 4pt;
+  font-size: 8pt;
+}

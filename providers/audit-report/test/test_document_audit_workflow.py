@@ -391,6 +391,10 @@ async def test_audit_prepared_uses_text_only_workflow_and_keeps_full_materials(
     ("findings", "errors", "evidence_errors", "should_complete"),
     [
         ([], [], [], True),
+        ([{"id": "F-001003", "status": "captured", "image": "evidence/F-001003.png",
+           "images": [{"page": 1, "image": "evidence/F-001003.png",
+                       "reference": "evidence/F-001003.png"}],
+           "evidence_verified": False, "verification_reason": "对照区域待复核。"}], [], [], True),
         ([{"id": "F-001001", "status": "error", "image": None, "images": []}],
          ["F-001001: capture failed"], ["F-001001: capture failed"], False),
         ([{"id": "F-001002", "status": "captured", "image": "evidence/F-001002.png",
@@ -418,6 +422,18 @@ async def test_audit_prepared_publishes_pdf_for_incomplete_evidence_delivery(
     def fake_delivery(markdown_path: Path, _source_pdf: Path, output_pdf: Path) -> dict:
         output_pdf.parent.mkdir(parents=True, exist_ok=True)
         output_pdf.write_bytes(b"%PDF-1.7 diagnostic")
+        for finding in findings:
+            if isinstance(finding, dict) and finding.get("evidence_verified") is False:
+                for image in [finding.get("image"), *[
+                    item.get(key) for item in finding.get("images", []) if isinstance(item, dict)
+                    for key in ("image", "reference")
+                ]]:
+                    if image:
+                        image_path = Path(image)
+                        if not image_path.is_absolute():
+                            image_path = output_pdf.parent / image_path
+                        image_path.parent.mkdir(parents=True, exist_ok=True)
+                        image_path.write_bytes(b"comparison pending image")
         published_path = output_pdf.parent / "audit-published.md"
         published_path.write_text(markdown_path.read_text(encoding="utf-8"), encoding="utf-8")
         return {
@@ -454,18 +470,46 @@ def test_delivery_gate_accepts_real_capture_path_shape(tmp_path: Path) -> None:
     report_pdf = report_dir / "audit-report.pdf"
     primary = evidence_dir / "F-021001.png"
     page_image = evidence_dir / "F-021001-p33.png"
+    comparison_image = evidence_dir / "F-021001-compare1-p32.png"
     report_pdf.write_bytes(b"%PDF-1.7")
     primary.write_bytes(b"primary image")
     page_image.write_bytes(b"page image")
+    comparison_image.write_bytes(b"comparison image")
     result = {
         "report_pdf": str(report_pdf), "errors": [], "evidence_errors": [],
         "findings": [{
             "id": "F-021001", "status": "captured", "image": str(primary),
             "images": [{"page": 33, "image": str(page_image),
                         "reference": "evidence/F-021001-p33.png"}],
+            "comparison_images": [{"page": 32, "image": str(comparison_image),
+                                   "reference": "evidence/F-021001-compare1-p32.png"}],
         }],
     }
     run_document_audit._validate_delivery_result(result, report_dir)
+
+
+def test_delivery_gate_rejects_missing_comparison_image(tmp_path: Path) -> None:
+    report_dir = tmp_path / "report"
+    evidence_dir = report_dir / "evidence"
+    evidence_dir.mkdir(parents=True)
+    report_pdf = report_dir / "audit-report.pdf"
+    primary = evidence_dir / "F-021003.png"
+    comparison = evidence_dir / "F-021003-compare1-p52.png"
+    report_pdf.write_bytes(b"%PDF-1.7")
+    primary.write_bytes(b"primary image")
+    comparison.write_bytes(b"comparison image")
+    result = {
+        "report_pdf": str(report_pdf), "errors": [], "evidence_errors": [],
+        "findings": [{
+            "id": "F-021003", "status": "captured", "image": str(primary),
+            "images": [{"page": 53, "image": str(primary), "reference": "evidence/F-021003.png"}],
+            "comparison_images": [{"page": 52, "image": str(comparison),
+                                   "reference": "evidence/../outside.png"}],
+        }],
+    }
+
+    with pytest.raises(RuntimeError, match="comparison reference is missing or empty"):
+        run_document_audit._validate_delivery_result(result, report_dir)
 
 
 def test_material_manifest_matching_preserves_provenance_by_filename_and_hash() -> None:
