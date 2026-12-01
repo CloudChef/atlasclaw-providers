@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Run local preparation, a configured LLM audit, and local PDF delivery.
+"""Run local preparation, a configured LLM audit, and local Word delivery.
 
 Python dependencies and model credentials come from the AtlasClaw runtime.
 Existing skill programs are called without changing their implementations.
@@ -18,6 +18,7 @@ import re
 import sys
 import inspect
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Awaitable
 from urllib.parse import quote, unquote
@@ -93,8 +94,46 @@ def _validate_delivery_result(result: Any, report_dir: Path, *, allow_incomplete
     problems: list[str] = []
     if not isinstance(result, dict):
         raise RuntimeError("Local report delivery is incomplete: invalid delivery result")
-    if not _delivery_file_exists(result.get("report_pdf"), report_dir):
-        problems.append("report PDF is missing or empty")
+    report_format = result.get("report_format", "pdf")
+    report_file = result.get("report_file") or result.get("report_pdf")
+    if report_format == "docx":
+        report_docx = result.get("report_docx") or report_file
+        if not isinstance(result.get("report_file"), str) or not isinstance(result.get("report_docx"), str):
+            problems.append("report DOCX contract fields are incomplete")
+        generated_at = result.get("report_generated_at")
+        try:
+            parsed_generated_at = datetime.fromisoformat(str(generated_at).replace("Z", "+00:00"))
+            if parsed_generated_at.utcoffset() != timezone.utc.utcoffset(parsed_generated_at):
+                raise ValueError
+        except (TypeError, ValueError):
+            problems.append("report generation timestamp is missing or not UTC")
+        if not _delivery_file_exists(report_docx, report_dir):
+            problems.append("report DOCX is missing or empty")
+        else:
+            docx_path = Path(report_docx)
+            if not docx_path.is_absolute():
+                docx_path = report_dir / docx_path
+            final_path = Path(report_file) if isinstance(report_file, str) else docx_path
+            if not final_path.is_absolute():
+                final_path = report_dir / final_path
+            if docx_path.resolve() != final_path.resolve() or docx_path.suffix.lower() != ".docx":
+                problems.append("report DOCX contract paths or extension are invalid")
+            else:
+                from render_docx import validate_docx
+
+                require_images = any(
+                    isinstance(finding, dict) and finding.get("status") == "captured"
+                    and finding.get("images") for finding in result.get("findings", [])
+                )
+                try:
+                    validate_docx(docx_path, require_images=require_images)
+                except (OSError, RuntimeError, ValueError):
+                    problems.append("report DOCX structure is invalid")
+    elif report_format == "pdf":
+        if not _delivery_file_exists(result.get("report_pdf") or report_file, report_dir):
+            problems.append("report PDF is missing or empty")
+    else:
+        problems.append("report format is missing or unsupported")
     for key in ("errors", "evidence_errors"):
         value = result.get(key)
         if not isinstance(value, list) or value:
@@ -700,14 +739,16 @@ async def render_saved_report(
         normalized = _insert_pipeline_incomplete_block(normalized, block)
     markdown_path = output_dir / "audit.md"
     markdown_path.write_text(normalized, encoding="utf-8")
-    output_pdf = output_dir / "audit-report.pdf"
+    output_docx = output_dir / "audit-report.docx"
     try:
-        result = await asyncio.to_thread(deliver_report, markdown_path, source_pdf, output_pdf)
+        result = await asyncio.to_thread(deliver_report, markdown_path, source_pdf, output_docx)
     except Exception as exc:  # noqa: BLE001 - report regeneration remains explicitly reviewable
-        result = {"report_pdf": None, "errors": [type(exc).__name__], "evidence_errors": [], "findings": []}
-        warnings.append("pdf_delivery_failed")
+        result = {"report_file": None, "report_docx": None, "report_format": "docx",
+                  "report_pdf": None, "errors": [type(exc).__name__], "evidence_errors": [], "findings": []}
+        warnings.append("docx_delivery_failed")
     if not isinstance(result, dict):
-        result = {"report_pdf": None, "errors": ["invalid_delivery_result"],
+        result = {"report_file": None, "report_docx": None, "report_format": "docx",
+                  "report_pdf": None, "errors": ["invalid_delivery_result"],
                   "evidence_errors": [], "findings": []}
     published_markdown = _sync_published_markdown(result, markdown_path)
     publication_fallback = published_markdown is None
@@ -715,20 +756,26 @@ async def render_saved_report(
     if publication_fallback:
         markdown_path.write_text(normalized, encoding="utf-8")
     problems = _validate_delivery_result(result, output_dir, allow_incomplete=True)
-    pdf_missing = not _delivery_file_exists(result.get("report_pdf"), output_dir)
-    evidence_problems = [problem for problem in problems if problem != "report PDF is missing or empty"]
+    docx_missing = not _delivery_file_exists(result.get("report_docx") or result.get("report_file"), output_dir)
+    evidence_problems = [problem for problem in problems if problem != "report DOCX is missing or empty"]
     fallback_source = markdown_path
-    enriched_path = result.get("enriched_markdown")
-    if not publication_fallback and isinstance(enriched_path, str) and enriched_path.strip():
-        enriched_candidate = Path(enriched_path)
-        if not enriched_candidate.is_absolute():
-            enriched_candidate = output_dir / enriched_candidate
-        if _delivery_file_exists(str(enriched_candidate), output_dir):
-            fallback_source = enriched_candidate.resolve()
     if publication_fallback:
         warnings.append("delivery_evidence_incomplete")
     if evidence_problems:
         warnings.append("delivery_evidence_incomplete")
+        affected_ids = {
+            match.group(0) for problem in evidence_problems
+            if (match := re.search(r"F-[A-Za-z0-9-]+", problem))
+        }
+        for finding in result.get("findings", []):
+            if isinstance(finding, dict) and finding.get("id") in affected_ids:
+                finding["status"] = "error"
+                finding["evidence_verified"] = False
+                finding["verification_reason"] = _report_resource("missing-evidence-pending.md")
+        if affected_ids:
+            normalized = _gate_after_delivery_failure(normalized, result)
+            markdown_path.write_text(normalized, encoding="utf-8")
+            fallback_source = markdown_path
         if fallback_source.is_file():
             content = fallback_source.read_text(encoding="utf-8")
             if "证据截图未完整生成" not in content:
@@ -736,19 +783,19 @@ async def render_saved_report(
                     content.rstrip() + "\n\n" + _report_resource("evidence-incomplete.md") + "\n",
                     encoding="utf-8",
                 )
-    if pdf_missing:
-        warnings.extend(["pdf_delivery_failed", "pdf_render_fallback"])
-        content = fallback_source.read_text(encoding="utf-8") if fallback_source.is_file() else normalized
+    if docx_missing:
+        warnings.extend(["docx_delivery_failed", "docx_render_fallback"])
         fallback_source = markdown_path
-        markdown_path.write_text(
-            content.rstrip() + "\n\n" + _report_resource("pdf-render-fallback.md") + "\n",
-            encoding="utf-8",
-        )
     warnings = list(dict.fromkeys(_display_warning(item) for item in warnings))
-    if evidence_problems or pdf_missing or publication_fallback:
-        await asyncio.to_thread(_render_report_pdf_fallback, fallback_source, output_pdf)
-        result["report_pdf"] = str(output_pdf)
-        result["pdf"] = str(output_pdf)
+    if evidence_problems or docx_missing or publication_fallback:
+        preview_path = await asyncio.to_thread(_render_report_docx_fallback, fallback_source, output_docx)
+        if preview_path is None:
+            warnings.append(_display_warning("html_preview_unavailable"))
+        result.update({"report_file": str(output_docx), "report_docx": str(output_docx),
+                       "report_format": "docx", "report_pdf": None,
+                       "report_generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                       "report_html": str(preview_path) if preview_path else None,
+                       "html": str(preview_path) if preview_path else None})
     result.update({
         "completion_status": "needs_review" if warnings else "complete",
         "warnings": warnings,
@@ -758,6 +805,10 @@ async def render_saved_report(
             for path in output_dir.rglob("*-raw.*") if path.is_file()
         ),
     })
+    final_problems = _validate_delivery_result(result, output_dir, allow_incomplete=True)
+    if any(problem.startswith("report DOCX") or problem.startswith("report generation timestamp")
+           for problem in final_problems):
+        raise RuntimeError("Editable Word delivery failed validation: " + "; ".join(final_problems))
     (output_dir / "delivery.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     (output_dir / "completion.json").write_text(
         json.dumps({key: result[key] for key in (
@@ -889,7 +940,8 @@ def _pipeline_incomplete_block(
         elif warning.startswith("reference_material_unavailable:"):
             filename = warning.split(":", 1)[1].replace("\r", " ").replace("\n", " ").replace("|", "\\|")
             detail = _report_resource("pipeline-detail-reference.md", FILENAME=filename)
-        elif warning in {"delivery_evidence_incomplete", "pdf_delivery_failed", "pdf_render_fallback"}:
+        elif warning in {"delivery_evidence_incomplete", "pdf_delivery_failed", "pdf_render_fallback",
+                         "docx_delivery_failed", "docx_render_fallback"}:
             detail = _report_resource("pipeline-detail-delivery.md")
         else:
             detail = _report_resource("pipeline-detail-generic.md", STAGE=warning)
@@ -921,6 +973,8 @@ def _display_warning(warning: str) -> str:
         return _report_resource(
             "pipeline-detail-finding-id-unassigned.md", FINDING_ID=finding_id
         ).strip()
+    if warning == "html_preview_unavailable":
+        return _report_resource("html-preview-unavailable.md").strip()
     return warning
 
 
@@ -1034,6 +1088,36 @@ def _render_report_pdf_fallback(markdown_path: Path, output_pdf: Path) -> None:
     _subset_and_validate_pdf(output_pdf)
     if not output_pdf.is_file() or output_pdf.stat().st_size == 0:
         raise RuntimeError("The local PDF renderer did not create a report")
+
+
+def _render_report_docx_fallback(markdown_path: Path, output_docx: Path) -> Path | None:
+    """Render gated Markdown as editable DOCX and return only a fresh HTML preview."""
+    from render_docx import render_docx
+
+    html_path = output_docx.with_suffix(".html")
+    html_temp = output_docx.with_name(
+        f".{output_docx.stem}.{os.getpid()}.{id(markdown_path)}.preview.tmp.html"
+    )
+    render_script = Path(__file__).resolve().parent / "render_report.py"
+    render_docx(markdown_path, output_docx)
+    if not output_docx.is_file() or output_docx.stat().st_size == 0:
+        raise RuntimeError("The local DOCX renderer did not create a report")
+    html_temp.unlink(missing_ok=True)
+    try:
+        rendered = subprocess.run(
+            [sys.executable, str(render_script), str(markdown_path), "--out", str(html_temp)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if rendered.returncode != 0 or not html_temp.is_file() or html_temp.stat().st_size == 0:
+            html_path.unlink(missing_ok=True)
+            return None
+        html_temp.replace(html_path)
+        return html_path
+    except (OSError, subprocess.SubprocessError):
+        html_path.unlink(missing_ok=True)
+        return None
+    finally:
+        html_temp.unlink(missing_ok=True)
 
 
 async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir: Path,
@@ -1254,15 +1338,17 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     normalized = _insert_pipeline_incomplete_block(normalized, pipeline_block)
     render_source = output_dir / "audit.md"
     render_source.write_text(normalized, encoding="utf-8")
-    await _emit_progress(on_progress, "delivery", 0, 1, "正在生成审核PDF")
-    output_pdf = output_dir / "audit-report.pdf"
+    await _emit_progress(on_progress, "delivery", 0, 1, "正在生成审核报告 Word")
+    output_docx = output_dir / "audit-report.docx"
     try:
-        result = await asyncio.to_thread(deliver_report, render_source, pdf_path, output_pdf)
+        result = await asyncio.to_thread(deliver_report, render_source, pdf_path, output_docx)
     except Exception as exc:  # noqa: BLE001 - retry delivery after adding a visible technical status
-        result = {"report_pdf": None, "errors": [type(exc).__name__], "evidence_errors": [], "findings": []}
-        incomplete_reasons.append("pdf_delivery_failed")
+        result = {"report_file": None, "report_docx": None, "report_format": "docx",
+                  "report_pdf": None, "errors": [type(exc).__name__], "evidence_errors": [], "findings": []}
+        incomplete_reasons.append("docx_delivery_failed")
     if not isinstance(result, dict):
-        result = {"report_pdf": None, "errors": ["invalid_delivery_result"],
+        result = {"report_file": None, "report_docx": None, "report_format": "docx",
+                  "report_pdf": None, "errors": ["invalid_delivery_result"],
                   "evidence_errors": [], "findings": []}
     published_markdown = _sync_published_markdown(result, render_source)
     publication_fallback = published_markdown is None
@@ -1270,46 +1356,47 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     if publication_fallback:
         render_source.write_text(normalized, encoding="utf-8")
     delivery_problems = _validate_delivery_result(result, output_dir, allow_incomplete=True)
-    pdf_missing = not _delivery_file_exists(result.get("report_pdf"), output_dir)
-    evidence_problems = [problem for problem in delivery_problems if problem != "report PDF is missing or empty"]
+    docx_missing = not _delivery_file_exists(result.get("report_docx") or result.get("report_file"), output_dir)
+    evidence_problems = [problem for problem in delivery_problems if problem != "report DOCX is missing or empty"]
     fallback_source = render_source
-    enriched_path = result.get("enriched_markdown")
-    if not publication_fallback and isinstance(enriched_path, str) and enriched_path.strip():
-        enriched_candidate = Path(enriched_path)
-        if not enriched_candidate.is_absolute():
-            enriched_candidate = output_dir / enriched_candidate
-        if _delivery_file_exists(str(enriched_candidate), output_dir):
-            fallback_source = enriched_candidate.resolve()
     if publication_fallback:
         incomplete_reasons.append("delivery_evidence_incomplete")
     if evidence_problems:
         incomplete_reasons.append("delivery_evidence_incomplete")
+        affected_ids = {
+            match.group(0) for problem in evidence_problems
+            if (match := re.search(r"F-[A-Za-z0-9-]+", problem))
+        }
+        for finding in result.get("findings", []):
+            if isinstance(finding, dict) and finding.get("id") in affected_ids:
+                finding["status"] = "error"
+                finding["evidence_verified"] = False
+                finding["verification_reason"] = _report_resource("missing-evidence-pending.md")
+        if affected_ids:
+            normalized = _gate_after_delivery_failure(normalized, result)
+            render_source.write_text(normalized, encoding="utf-8")
+            fallback_source = render_source
         warning = "\n\n" + _report_resource("evidence-incomplete.md") + "\n"
         if "证据截图未完整生成" not in normalized:
             normalized = normalized.rstrip() + warning
             render_source.write_text(normalized, encoding="utf-8")
-        if fallback_source != render_source:
-            fallback_markdown = fallback_source.read_text(encoding="utf-8")
-            if "证据截图未完整生成" not in fallback_markdown:
-                fallback_source.write_text(fallback_markdown.rstrip() + warning, encoding="utf-8")
-    if pdf_missing:
-        incomplete_reasons.append("pdf_delivery_failed")
-        incomplete_reasons.append("pdf_render_fallback")
-        if "PDF 生成状态" not in normalized:
-            normalized = normalized.rstrip() + "\n\n" + _report_resource("pdf-render-fallback.md") + "\n"
-            render_source.write_text(normalized, encoding="utf-8")
-        if fallback_source != render_source:
-            fallback_markdown = fallback_source.read_text(encoding="utf-8")
-            fallback_source.write_text(
-                fallback_markdown.rstrip() + "\n\n" + _report_resource("pdf-render-fallback.md") + "\n",
-                encoding="utf-8",
-            )
-    if evidence_problems or pdf_missing or publication_fallback:
-        await asyncio.to_thread(_render_report_pdf_fallback, fallback_source, output_pdf)
-        result["report_pdf"] = str(output_pdf)
-        result["pdf"] = str(output_pdf)
+    if docx_missing:
+        incomplete_reasons.append("docx_delivery_failed")
+        incomplete_reasons.append("docx_render_fallback")
+    if evidence_problems or docx_missing or publication_fallback:
+        preview_path = await asyncio.to_thread(_render_report_docx_fallback, fallback_source, output_docx)
+        if preview_path is None:
+            incomplete_reasons.append("html_preview_unavailable")
+        result.update({"report_file": str(output_docx), "report_docx": str(output_docx),
+                       "report_format": "docx", "report_pdf": None,
+                       "report_generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                       "report_html": str(preview_path) if preview_path else None,
+                       "html": str(preview_path) if preview_path else None})
     (output_dir / "delivery.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    _validate_delivery_result(result, output_dir, allow_incomplete=True)
+    final_problems = _validate_delivery_result(result, output_dir, allow_incomplete=True)
+    if any(problem.startswith("report DOCX") or problem.startswith("report generation timestamp")
+           for problem in final_problems):
+        raise RuntimeError("Editable Word delivery failed validation: " + "; ".join(final_problems))
     warnings = list(dict.fromkeys(_display_warning(item) for item in incomplete_reasons))
     completion = {
         "completion_status": "needs_review" if warnings else "complete",
@@ -1320,7 +1407,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     }
     (output_dir / "completion.json").write_text(json.dumps(completion, ensure_ascii=False, indent=2), encoding="utf-8")
     result.update(completion)
-    await _emit_progress(on_progress, "delivery", 1, 1, "审核PDF已生成，部分结果待复核" if warnings else "审核PDF生成完成")
+    (output_dir / "delivery.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    await _emit_progress(on_progress, "delivery", 1, 1, "审核 Word 已生成，部分结果待复核" if warnings else "审核 Word 生成完成")
     return result
 
 
@@ -1397,7 +1485,7 @@ async def run_cli(args: argparse.Namespace) -> None:
         submit_visual=submit_visual if visual else None,
         visual_dpi=getattr(args, "visual_dpi", 144),
     )
-    print("Completed: " + str(output / "audit-report.pdf"), flush=True)
+    print("Completed: " + str(output / "audit-report.docx"), flush=True)
 
 
 def main() -> int:

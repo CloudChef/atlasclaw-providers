@@ -26,16 +26,17 @@ function extractFunction(name, dependencies = {}) {
 
 test('the global upload is scoped to audit while shared materials keeps its own upload', () => {
   assert.match(html, /<button[^>]*id="uploadButton"[\s\S]*?<\/button>/);
-  assert.match(html, /<section id="standardsView"[\s\S]*?id="standardUploadButton"/);
+  assert.match(html, /<section id="standardsView"[\s\S]*?id="standardInput"/);
+  assert.doesNotMatch(html, /id="standardUploadButton"/);
   const state = {};
   const button = { hidden: false };
   const auditView = { hidden: false };
   const standardsView = { hidden: false };
   const setupView = { hidden: false };
-  const page = { classList: { add() {}, remove() {} } };
+  const page = { classList: { add() {}, remove() {}, toggle() {} } };
   const tabs = [{ dataset: { view: 'audit' }, classList: { toggle() {} }, setAttribute() {} }];
   const switchView = extractFunction('switchView', {
-    state, els: { auditView, standardsView, setupView, page, uploadButton: button, viewTabs: tabs }, loadStandards() {},
+    state, els: { auditView, standardsView, setupView, page, uploadButton: button, viewTabs: tabs }, loadStandards() {}, loadAccessRoles: async () => {},
   });
   switchView('standards');
   assert.equal(button.hidden, true);
@@ -46,75 +47,77 @@ test('the global upload is scoped to audit while shared materials keeps its own 
   assert.equal(auditView.hidden, false);
 });
 
-test('document row keeps result links in Result and audit actions in Actions', () => {
+test('document row puts previews in Result and workflow actions under Status', () => {
   const locale = {
-    startAudit: 'Start audit', viewProgress: 'View progress', viewResult: 'View result',
-    viewDetails: 'View details', downloadDesensitizedPdf: 'Download desensitized PDF',
-    downloadReportPdf: 'Download audit PDF', downloadReport: 'Download report',
-    retry: 'Retry', reaudit: 'Re-audit', delete: 'Delete',
+    startAudit: 'Start audit', viewProgress: 'View progress',
+    previewDesensitizedPdf: '脱敏文档', auditFindingsReport: '审核问题报告',
+    retry: 'Retry', reaudit: 'Re-audit',
+    resultIssue: 'Findings detected', resultPass: 'Audit passed', resultReview: 'Review required',
   };
   const escapeHtml = extractFunction('escapeHtml');
   const t = key => locale[key] || key;
-  const serverUrl = value => value || '';
-  const resultText = extractFunction('resultText', { t });
-  const resultActions = extractFunction('resultActions', { escapeHtml, serverUrl, t });
-  const actionButtons = extractFunction('actionButtons', { escapeHtml, t });
+  const reportPreviewUrl = document => document.urls?.report_preview || '';
+  const resultActions = extractFunction('resultActions', { escapeHtml, reportPreviewUrl, serverUrl: value => value || '', t });
+  const statusActions = extractFunction('statusActions', { escapeHtml, t });
+  const resultIndicator = extractFunction('resultIndicator', { escapeHtml, t });
+  const auditAttachmentNames = extractFunction('auditAttachmentNames', { escapeHtml });
   const fileBadge = extractFunction('fileBadge', { escapeHtml });
   const renderDocumentRow = extractFunction('renderDocumentRow', {
-    resultText, resultActions, actionButtons, escapeHtml, fileBadge,
-    formatTime: () => 'time', statusLabel: () => 'Completed',
+    state: { selectedDocuments: new Set() },
+    statusActions, resultIndicator, auditAttachmentNames, resultActions, escapeHtml, fileBadge,
+    t,
+    formatTime: value => `time:${value}`, statusLabel: () => 'Completed',
   });
   const row = renderDocumentRow({
-    id: 'doc-1', file_name: 'sample.pdf', status: 'completed', created_at: '',
-    findings_total: 2, findings_review: 1, report_available: true, desensitized_available: true,
-    report_format: 'pdf', urls: { report_download: '/report.pdf', desensitized_download: '/safe.pdf' },
-    actions: ['view_result', 'reaudit', 'delete'],
+    id: 'doc-1', file_name: 'sample.pdf', status: 'completed', created_at: 'uploaded',
+    report_generated_at: 'audited', findings_total: 0, findings_review: 0,
+    audit_rule_counts: { PASS: 8, FAIL: 1, REVIEW: 0, NA: 0 },
+    audit_attachments: [{ id: 'att-1', file_name: 'plan.pdf' }],
+    urls: { report_preview: '/report/preview', desensitized: '/safe.pdf' },
+    actions: ['view_result', 'preview_desensitized', 'reaudit', 'delete'],
   });
 
-  assert.match(row, /class="result-cell"[\s\S]*findings[\s\S]*data-action="result"[\s\S]*data-action="download-desensitized"[\s\S]*data-action="download-report"/);
-  const actionsCell = row.match(/<td class="actions-cell">([\s\S]*?)<\/td>/)?.[1] || '';
-  assert.deepEqual([...actionsCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['reaudit', 'delete']);
+  assert.match(row, /class="audit-attachments-cell"[\s\S]*plan\.pdf/);
+  assert.match(row, /class="audit-time-cell"[\s\S]*time:audited/);
+  assert.doesNotMatch(row, /class="actions-cell"|data-action="result"|data-action="download-report"/);
   const resultCell = row.match(/<td class="result-cell">([\s\S]*?)<\/td>/)?.[1] || '';
-  assert.deepEqual([...resultCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['result', 'download-desensitized', 'download-report']);
-
-  const legacyReport = resultActions({
-    status: 'running', actions: ['view_progress'], report_available: true, desensitized_available: false,
-    report_format: 'html', urls: { report_download: '/legacy-report' },
-  });
-  assert.match(legacyReport, /View progress[\s\S]*Download report/);
+  assert.deepEqual([...resultCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['preview-desensitized', 'preview-report']);
+  assert.match(resultCell, /脱敏文档[\s\S]*审核问题报告/);
+  assert.doesNotMatch(resultCell, /0 finding|No findings|Download Word/);
+  const statusCell = row.match(/<td><span class="status[\s\S]*?<\/td>/)?.[0] || '';
+  assert.match(statusCell, /data-action="reaudit"/);
+  assert.match(html, /<th id="thResult">/);
+  assert.doesNotMatch(html, /<th[^>]*>Actions<\/th>|id="thActions"/);
 
   const pendingRow = renderDocumentRow({
     id: 'doc-pending', file_name: 'prepared.pdf', status: 'pending', actions: ['start_audit'],
-    report_available: true, desensitized_available: false, urls: { report_download: '/prepared.pdf' },
+    report_generated_at: 'must-not-show', audit_rule_counts: null, urls: {},
   });
-  assert.match(pendingRow, /class="result-cell"[\s\S]*data-action="download-report"/);
-  const pendingActions = pendingRow.match(/<td class="actions-cell">([\s\S]*?)<\/td>/)?.[1] || '';
-  assert.match(pendingActions, /data-action="audit"/);
+  assert.match(pendingRow, /data-action="audit"/);
+  assert.doesNotMatch(pendingRow, /must-not-show|data-action="preview-report"/);
 
-  const failedResult = resultActions({ status: 'failed', actions: [], report_available: false, desensitized_available: false });
-  assert.match(failedResult, /View details/);
+  const statusHtml = statusActions({ status: 'failed', actions: ['start_audit', 'retry'] });
+  assert.match(statusHtml, /data-action="audit"/);
+  assert.match(statusHtml, /data-action="retry"/);
+  assert.match(statusActions({ status: 'failed', actions: ['retry'] }), /data-action="retry"/);
+  assert.match(statusActions({ status: 'completed', actions: ['reaudit'] }), /data-action="reaudit"/);
+  assert.match(statusActions({ status: 'running', actions: ['view_progress'] }), /data-action="result"/);
 });
 
 test('small screens retain the Result column and table links remain delegated', () => {
   assert.doesNotMatch(css, /\.document-table th:nth-child\(4\),\s*\.document-table td:nth-child\(4\)\s*\{\s*display:\s*none;/);
-  assert.match(source, /els\.rows\.addEventListener\('click',[\s\S]*?data-action[\s\S]*?download-desensitized[\s\S]*?download-report/);
+  assert.match(source, /els\.rows\.addEventListener\('click',[\s\S]*?preview-desensitized[\s\S]*?preview-report/);
 });
 
-test('zero confirmed findings with pending findings shows the review count', () => {
-  const locale = {
-    noFindings: 'No findings',
-    findings: '{total} finding(s) · {review} to review',
-    incompleteFindings: '0 confirmed findings · {review} to review',
-    incompleteNoFindings: 'Report generated; some conclusions are unclear. Review the pending items.',
-  };
-  const t = (key, values = {}) => Object.entries(values).reduce(
-    (text, [name, value]) => text.replaceAll(`{${name}}`, value), locale[key] || key,
-  );
-  const resultText = extractFunction('resultText', { t });
-
-  assert.equal(resultText({ status: 'completed', findings_total: 0, findings_review: 46 }), '0 confirmed findings · 46 to review');
-  assert.equal(resultText({ status: 'completed', completion_status: 'needs_review', findings_total: 3, findings_review: 1 }), '3 finding(s) · 1 to review');
-  assert.notEqual(resultText({ status: 'completed', findings_total: 0, findings_review: 0 }), '0 confirmed findings · 0 to review');
+test('result indicator uses rule counts even when detailed finding counts are zero', () => {
+  const labels = { resultIssue: 'issue', resultPass: 'pass', resultReview: 'review' };
+  const t = key => labels[key] || key;
+  const indicator = extractFunction('resultIndicator', { escapeHtml: extractFunction('escapeHtml'), t });
+  assert.match(indicator({ findings_total: 0, findings_review: 0, audit_rule_counts: { PASS: 0, FAIL: 1, REVIEW: 0, NA: 0 } }), /result-indicator-issue/);
+  assert.match(indicator({ findings_total: 1, findings_review: 0, audit_rule_counts: { PASS: 8, FAIL: 0, REVIEW: 0, NA: 0 } }), /result-indicator-issue/);
+  assert.match(indicator({ completion_status: 'complete', findings_total: 0, findings_review: 0, audit_rule_counts: { PASS: 8, FAIL: 0, REVIEW: 0, NA: 2 } }), /result-indicator-pass/);
+  assert.match(indicator({ completion_status: 'complete', findings_total: 0, findings_review: 0, audit_rule_counts: { PASS: 0, FAIL: 0, REVIEW: 0, NA: 8 } }), /result-indicator-review/);
+  assert.match(indicator({ completion_status: 'complete', findings_total: 0, findings_review: 2, audit_rule_counts: null }), /result-indicator-review/);
 });
 
 test('incomplete result cannot render green on a Pass verdict and keeps result table', () => {

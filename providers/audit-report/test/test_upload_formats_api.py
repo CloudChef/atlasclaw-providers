@@ -52,7 +52,7 @@ def _context(tmp_path: Path) -> SimpleNamespace:
     )
     return SimpleNamespace(
         host=host, user_id="alice", provider_type="audit-report", provider_instance="default",
-        path_params={},
+        path_params={}, is_admin=True,
     )
 
 

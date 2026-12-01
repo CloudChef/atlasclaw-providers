@@ -50,10 +50,10 @@ def _context(tmp_path: Path, user_id: str = "alice") -> SimpleNamespace:
     host = SimpleNamespace(
         data_dir=tmp_path / "data" / user_id,
         config={"reports_dir": str(tmp_path / "reports"), "standards_dir": str(tmp_path / "shared")},
-        user=SimpleNamespace(user_id=user_id, tenant_id="tenant-a"),
+        user=SimpleNamespace(user_id=user_id, tenant_id="tenant-a", is_admin=True),
     )
     return SimpleNamespace(
-        host=host, user_id=user_id, provider_type="audit-report", provider_instance="default",
+        host=host, user_id=user_id, is_admin=True, provider_type="audit-report", provider_instance="default",
         path_params={},
     )
 
@@ -77,14 +77,69 @@ async def test_attachment_names_are_distinct_and_other_owner_cannot_download(tmp
     second = await handlers.upload_attachment(Request({"file": Upload("plan.txt", b"second")}), context)
     assert first["id"] != second["id"]
     assert first["file_name"] == second["file_name"] == "plan.txt"
+    other = _context(tmp_path, "bob")
+    assert handlers.report_data_dir(context.host) != handlers.report_data_dir(other.host)
+    assert Path(handlers._store(context).get_attachment(document["id"], first["id"], "alice")["file_path"]).is_relative_to(
+        handlers.report_data_dir(context.host))
     materials = await handlers.get_document_materials(Request(), context)
     assert [item["id"] for item in materials["attachments"]] == [first["id"], second["id"]]
 
-    other = _context(tmp_path, "bob")
     other.path_params = {"document_id": document["id"], "attachment_id": first["id"]}
     with pytest.raises(ProviderError) as error:
         await handlers.download_attachment(Request(), other)
     assert error.value.status_code == 404
+    with pytest.raises(ProviderError) as wrong_document:
+        await handlers.get_document(Request(), other)
+    assert wrong_document.value.status_code == 404
+    with pytest.raises(ProviderError) as wrong_delete:
+        await handlers.delete_document(Request(), other)
+    assert wrong_delete.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["running", "completed", "failed"])
+async def test_document_dto_uses_frozen_manifest_attachment_filenames(tmp_path: Path, status: str) -> None:
+    context = _context(tmp_path)
+    document = _create_document(context)
+    store = handlers._store(context)
+    store.update(document["id"], status=status, snapshot_attempt_id="attempt-1")
+    manifest = (handlers.report_data_dir(context.host) / "documents" / document["id"] / "runs"
+                / "attempt-1" / "library" / "audit-library-snapshot.json")
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"materials": [
+        {"attachment_id": "used-1", "source": "report_attachment", "filename": "used-in-audit.docx"},
+        {"standard_id": "shared-1", "source": "shared_standard", "filename": "shared-standard.xlsx"},
+        {"attachment_id": "used-2", "source": "report_attachment", "filename": "second-used.txt"},
+    ]}), encoding="utf-8")
+
+    context.path_params = {"document_id": document["id"]}
+    response = await handlers.get_document(Request(), context)
+
+    assert response["audit_attachments"] == [
+        {"id": "used-1", "file_name": "used-in-audit.docx"},
+        {"id": "used-2", "file_name": "second-used.txt"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pending_document_dto_uses_only_current_selected_attachments(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    document = _create_document(context)
+    context.path_params = {"document_id": document["id"]}
+    first = await handlers.upload_attachment(Request({"file": Upload("first.txt", b"first")}), context)
+    second = await handlers.upload_attachment(Request({"file": Upload("second.txt", b"second")}), context)
+    handlers._store(context).set_material_selection(document["id"], "alice", [], [second["id"]])
+
+    response = handlers._document_response(context, handlers._store(context).get(document["id"], "alice"))
+
+    assert response["audit_attachments"] == [{"id": second["id"], "file_name": "second.txt"}]
+    assert first["id"] not in {item["id"] for item in response["audit_attachments"]}
+
+    unconfigured = _create_document(context, "pending-unconfigured")
+    context.path_params = {"document_id": unconfigured["id"]}
+    attached = await handlers.upload_attachment(Request({"file": Upload("available.txt", b"available")}), context)
+    default_response = handlers._document_response(context, handlers._store(context).get(unconfigured["id"], "alice"))
+    assert default_response["audit_attachments"] == [{"id": attached["id"], "file_name": "available.txt"}]
 
 
 @pytest.mark.asyncio
@@ -94,9 +149,8 @@ async def test_material_configuration_empty_selection_stays_empty(tmp_path: Path
     standard_file = tmp_path / "shared" / "standards" / "std-1" / "original.pdf"
     standard_file.parent.mkdir(parents=True)
     standard_file.write_bytes(b"%PDF-shared")
-    monkeypatch.setattr(standards_service, "list_standards", lambda _host: [
-        {"id": "std-1", "file_name": "shared.pdf", "file_path": str(standard_file), "size": 12},
-    ])
+    standards_service.create_standard(context.host, standard_id="std-1", file_name="shared.pdf",
+        file_path=standard_file, extension=".pdf", size=12, sha256="hash", pages=None, uploader="alice")
     context.path_params = {"document_id": document["id"]}
     initial = await handlers.get_document_materials(Request(), context)
     assert initial["configured"] is False
@@ -107,6 +161,98 @@ async def test_material_configuration_empty_selection_stays_empty(tmp_path: Path
     again = await handlers.get_document_materials(Request(), context)
     assert again["configured"] is True
     assert again["standard_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_material_draft_filter_add_remove_covers_all_acl_filtered_pages(tmp_path: Path) -> None:
+    admin = _context(tmp_path)
+    reader = _context(tmp_path, "reader")
+    reader.is_admin = False
+    reader.host.user.is_admin = False
+    reader.effective_role_ids = ("reader-role",)
+    alpha_ids: list[str] = []
+    for index in range(25):
+        ident = f"alpha-{index:02d}"
+        alpha_ids.append(ident)
+        directory = standards_service.standard_dir(admin.host, ident)
+        directory.mkdir(parents=True, exist_ok=True)
+        source = directory / "original.md"
+        source.write_text("reference", encoding="utf-8")
+        standards_service.create_standard(admin.host, standard_id=ident, file_name=f"alpha-{index:02d}.md",
+            file_path=source, extension=".md", size=9, sha256=f"hash-{index}", pages=None, uploader="alice")
+    beta_dir = standards_service.standard_dir(admin.host, "beta-00")
+    beta_dir.mkdir(parents=True, exist_ok=True)
+    beta_source = beta_dir / "original.md"
+    beta_source.write_text("reference", encoding="utf-8")
+    standards_service.create_standard(admin.host, standard_id="beta-00", file_name="beta-00.md",
+        file_path=beta_source, extension=".md", size=9, sha256="beta-hash", pages=None, uploader="alice")
+    allowed_alpha = alpha_ids[:23]
+    for ident in allowed_alpha + ["beta-00"]:
+        standards_service.batch_update(admin, [ident], action="access", role_ids=[
+            {"id": "reader-role", "scope": "tenant-a", "add": True},
+        ])
+    document = _create_document(reader, "reader-report")
+    reader.path_params = {"document_id": document["id"]}
+
+    draft = await handlers.create_or_load_material_draft(Request(), reader)
+    cleared = await handlers.update_material_draft(Request(payload={
+        "draft_id": draft["draft_id"], "revision": draft["revision"], "clear": True,
+    }), reader)
+    alpha_added = await handlers.update_material_draft(Request(payload={
+        "draft_id": draft["draft_id"], "revision": cleared["revision"],
+        "add_with_filter": {"q": "alpha", "tag_ids": [], "untagged": False},
+        # IDs supplied by a client are ignored; the server resolves the trusted filter.
+        "ids": ["alpha-23", "alpha-24"],
+    }), reader)
+    assert alpha_added["selected_count"] == 23
+
+    beta_added = await handlers.update_material_draft(Request(payload={
+        "draft_id": draft["draft_id"], "revision": alpha_added["revision"],
+        "add_with_filter": {"q": "beta", "tag_ids": [], "untagged": False},
+    }), reader)
+    page_request = Request()
+    page_request.query_params = {"draft_id": draft["draft_id"], "q": "alpha", "page": "1", "page_size": "5"}
+    page = await handlers.list_draft_standards(page_request, reader)
+    assert page["total"] == 23
+    assert len(page["items"]) == 5
+    assert page["selected_count"] == 24
+    assert page["filtered_selected_count"] == 23
+
+    alpha_removed = await handlers.update_material_draft(Request(payload={
+        "draft_id": draft["draft_id"], "revision": beta_added["revision"],
+        "remove_with_filter": {"q": "alpha", "tag_ids": [], "untagged": False},
+    }), reader)
+    assert alpha_removed["selected_count"] == 1
+    assert alpha_removed["revision"] == beta_added["revision"] + 1
+
+    with pytest.raises(ProviderError) as stale:
+        await handlers.update_material_draft(Request(payload={
+            "draft_id": draft["draft_id"], "revision": beta_added["revision"],
+            "remove_with_filter": {"q": "beta", "tag_ids": [], "untagged": False},
+        }), reader)
+    assert stale.value.code == "draft_revision_conflict"
+
+
+@pytest.mark.asyncio
+async def test_material_draft_filter_modes_reject_mixed_and_invalid_payloads(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    document = _create_document(context)
+    context.path_params = {"document_id": document["id"]}
+    draft = await handlers.create_or_load_material_draft(Request(), context)
+
+    with pytest.raises(ProviderError) as mixed:
+        await handlers.update_material_draft(Request(payload={
+            "draft_id": draft["draft_id"], "revision": draft["revision"],
+            "add_with_filter": {"q": "one"}, "remove_with_filter": {"q": "two"},
+        }), context)
+    assert mixed.value.status_code == 422
+
+    with pytest.raises(ProviderError) as invalid:
+        await handlers.update_material_draft(Request(payload={
+            "draft_id": draft["draft_id"], "revision": draft["revision"],
+            "add_with_filter": {"q": "x", "tag_ids": "forged"},
+        }), context)
+    assert invalid.value.status_code == 422
 
 
 @pytest.mark.asyncio

@@ -2,63 +2,58 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const source = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
 
-const appPath = path.join(__dirname, '..', 'ui', 'app.js');
-const source = fs.readFileSync(appPath, 'utf8');
-const signature = 'async function fetchAllDocuments()';
-const start = source.indexOf(signature);
-assert.notEqual(start, -1, 'fetchAllDocuments must remain a standalone helper');
-const open = source.indexOf('{', start);
-let depth = 0;
-let end = -1;
-for (let index = open; index < source.length; index += 1) {
-  if (source[index] === '{') depth += 1;
-  if (source[index] === '}') depth -= 1;
-  if (depth === 0) {
-    end = index + 1;
-    break;
+function extractSync(name) {
+  const start = source.indexOf(`function ${name}(`);
+  assert.notEqual(start, -1, `${name} must exist`);
+  const open = source.indexOf('{', start);
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1;
+    if (source[i] === '}') depth -= 1;
+    if (!depth) return source.slice(start, i + 1);
   }
+  assert.fail(`${name} must be complete`);
 }
-assert.notEqual(end, -1, 'fetchAllDocuments must have a complete body');
-const helperSource = `return (${source.slice(start, end)});`;
 
-test('document loader fetches every page in page-size batches', async () => {
-  const allItems = Array.from({ length: 237 }, (_, index) => ({ id: `doc-${index + 1}` }));
+function extract(name) {
+  const start = source.indexOf(`async function ${name}(`);
+  assert.notEqual(start, -1, `${name} must exist`);
+  const open = source.indexOf('{', start);
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1;
+    if (source[i] === '}') depth -= 1;
+    if (!depth) return source.slice(start, i + 1);
+  }
+  assert.fail(`${name} must be complete`);
+}
+
+test('document loader fetches only the active server page and uses server totals', async () => {
   const calls = [];
   const api = async query => {
     calls.push(query);
-    const page = Number(new URLSearchParams(query.split('?')[1]).get('page'));
-    const pageSize = Number(new URLSearchParams(query.split('?')[1]).get('page_size'));
-    const offset = (page - 1) * pageSize;
-    return { items: allItems.slice(offset, offset + pageSize), total: allItems.length, page, page_size: pageSize };
+    return { items: [{ id: 'doc-21' }], total: 237, page: 2, page_size: 20 };
   };
-  const load = new Function('api', helperSource)(api);
-
-  const result = await load();
-
-  assert.equal(result.length, 237);
-  assert.equal(result.at(-1).id, 'doc-237');
-  assert.deepEqual(calls, [
-    '/documents?page=1&page_size=100',
-    '/documents?page=2&page_size=100',
-    '/documents?page=3&page_size=100',
-  ]);
+  const load = new Function('api', 'state', `return (${extract('fetchDocumentPage')});`)(api, { query: '', filter: '' });
+  const result = await load(2, 20);
+  assert.deepEqual(calls, ['/documents?page=2&page_size=20']);
+  assert.deepEqual(result, { items: [{ id: 'doc-21' }], total: 237, page: 2, page_size: 20 });
 });
 
-test('pagination failure rejects before replacing the prior document list', async () => {
-  const previousItems = [{ id: 'existing' }];
-  const api = async query => {
-    if (query.includes('page=1')) return { items: Array(100).fill({}), total: 101 };
-    throw new Error('page unavailable');
-  };
-  const load = new Function('api', helperSource)(api);
-  let displayedItems = previousItems;
+test('search and status are sent to the server instead of filtering all client pages', async () => {
+  let requested = '';
+  const api = async query => { requested = query; return { items: [], total: 0, page: 1, page_size: 20 }; };
+  const load = new Function('api', 'state', `return (${extract('fetchDocumentPage')});`)(api, { query: '  lot  ', filter: 'completed' });
+  await load(1, 20);
+  assert.equal(requested, '/documents?page=1&page_size=20&q=lot&status=completed');
+});
 
-  try {
-    displayedItems = await load();
-  } catch (_) {
-    // The caller assigns only after all pages resolve, preserving prior state.
-  }
-
-  assert.equal(displayedItems, previousItems);
+test('queued report setup resolves its uploaded document after the list page changes', () => {
+  const find = new Function('state', `return (${extractSync('findDocument')});`)({
+    items: [{ id: 'page-one', file_name: 'one.pdf' }],
+    uploadedDocuments: { 'queued-two': { id: 'queued-two', file_name: 'two.pdf' } },
+  });
+  assert.equal(find('queued-two').file_name, 'two.pdf');
 });

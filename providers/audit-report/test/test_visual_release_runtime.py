@@ -125,7 +125,7 @@ async def test_provider_audit_submits_prepared_pages_through_the_visual_skill_br
         model_calls.append(("visual", kwargs))
         return "### Page 1\nPrepared page observation"
 
-    async def audit_prepared(text_pdf, _materials, attempt_dir: Path, submit, **kwargs) -> None:
+    async def audit_prepared(text_pdf, _materials, attempt_dir: Path, submit, **kwargs) -> dict:
         assert Path(text_pdf) == prepared_pdf
         assert Path(kwargs["visual_pdf"]) == visual_pdf
         await submit("text stage")
@@ -134,8 +134,16 @@ async def test_provider_audit_submits_prepared_pages_through_the_visual_skill_br
             "identifier": "page-1", "page": 1,
         }])
         attempt_dir.mkdir(parents=True, exist_ok=True)
-        (attempt_dir / "audit-report.pdf").write_bytes(b"%PDF-report")
+        from docx import Document
+
+        report_docx = attempt_dir / "audit-report.docx"
+        word = Document()
+        word.add_paragraph("Visual audit report")
+        word.save(report_docx)
         (attempt_dir / "audit-raw.md").write_text("complete report", encoding="utf-8")
+        path = str(report_docx.resolve())
+        return {"report_file": path, "report_docx": path, "report_format": "docx",
+                "report_generated_at": "2026-12-01T08:30:00+00:00", "report_pdf": None}
 
     monkeypatch.setattr(run_document_audit, "audit_prepared", audit_prepared)
     context = SimpleNamespace(host=host, run_text=run_text, run_visual=run_visual)
@@ -154,7 +162,7 @@ async def test_provider_audit_submits_prepared_pages_through_the_visual_skill_br
 
 
 @pytest.mark.asyncio
-async def test_missing_model_bridges_publish_downloadable_pending_pdf(
+async def test_missing_model_bridges_publish_downloadable_pending_word_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host = SimpleNamespace(data_dir=tmp_path, shared_data_dir=tmp_path / "shared")
@@ -211,9 +219,16 @@ async def test_required_visual_stage_missing_becomes_pending_report(tmp_path: Pa
         ids=["R01"], severity={"R01": "C"}, rules={},
     )))
 
-    def deliver(markdown_path: Path, _source_pdf: Path, output_pdf: Path) -> dict:
-        output_pdf.write_bytes(b"%PDF incomplete")
-        return {"report_pdf": str(output_pdf), "errors": [], "evidence_errors": [], "findings": []}
+    def deliver(markdown_path: Path, _source_pdf: Path, output_docx: Path) -> dict:
+        from docx import Document
+
+        word = Document()
+        word.add_paragraph(markdown_path.read_text(encoding="utf-8"))
+        word.save(output_docx)
+        path = str(output_docx.resolve())
+        return {"report_file": path, "report_docx": path, "report_format": "docx",
+                "report_generated_at": "2026-12-01T08:30:00+00:00", "report_pdf": None,
+                "errors": [], "evidence_errors": [], "findings": []}
 
     monkeypatch.setattr(audit_delivery, "deliver_report", deliver)
     result = await run_document_audit.audit_prepared(

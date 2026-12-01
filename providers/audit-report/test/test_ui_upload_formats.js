@@ -32,7 +32,7 @@ test('all upload inputs advertise the same document whitelist', () => {
 
 test('all upload paths share a case-insensitive suffix check', () => {
   assert.match(appSource, /hasSupportedUploadExtension\(file\.name\)/);
-  assert.equal((appSource.match(/hasSupportedUploadExtension\(file\.name\)/g) || []).length, 3);
+  assert.equal((appSource.match(/= partitionUploadFiles\(fileList\)/g) || []).length, 3);
   const extensions = [
     '.pdf', '.doc', '.docx', '.md', '.markdown', '.txt', '.xls', '.xlsx', '.xlsm', '.json', '.xml',
     '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif',
@@ -54,13 +54,15 @@ test('shared library copy and uploader column replace purpose and refresh contro
   assert.match(appSource, /Shared test standards library/);
   assert.match(appSource, /Uploaded by/);
   assert.match(appSource, /standard\.uploaded_by/);
-  assert.match(appSource, /standard\.uploaded_by \? escapeHtml\(standard\.uploaded_by\) : '—'/);
+  assert.match(appSource, /escapeHtml\(standard\.uploaded_by \|\| ''\)/);
   assert.doesNotMatch(appSource, /function refreshStandard\(/);
   assert.doesNotMatch(appSource, /data-standard-action="refresh"/);
   assert.doesNotMatch(appSource, /Read again|重新读取/);
 });
 
-test('main report and shared library badges show each actual extension', () => {
+test('report rows retain extension badges while shared library filenames are plain download links', () => {
   assert.match(appSource, /fileBadge\(document\.file_name\)/);
-  assert.match(appSource, /fileBadge\(standard\.extension \|\| standard\.file_name\)/);
+  assert.match(appSource, /class="standard-download" href=/);
+  assert.match(appSource, /escapeHtml\(standard\.file_name\)/);
+  assert.doesNotMatch(appSource, /fileBadge\(standard\.extension/);
 });

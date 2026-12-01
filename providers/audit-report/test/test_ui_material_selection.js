@@ -56,38 +56,85 @@ function sectionBlock(id) {
 
 test('material drafts retain explicit empty choices and isolate documents', () => {
   const createDraft = loadHelper('createMaterialDraft');
-  const firstPayload = {
-    configured: true,
-    standard_ids: [],
-    attachment_ids: ['attachment-a'],
-    attachments: [{ id: 'attachment-a', file_name: 'plan.pdf', size: 12 }],
-  };
+  const firstPayload = { draft_id: 'draft-a', revision: 3, selected_count: 0, attachment_count: 2, attachment_ids: ['attachment-a'] };
   const first = createDraft(firstPayload);
-  const second = createDraft({
-    configured: true,
-    standard_ids: ['standard-b'],
-    attachment_ids: [],
-    attachments: [{ id: 'attachment-b', file_name: 'minutes.docx' }],
-  });
+  const second = createDraft({ draft_id: 'draft-b', revision: 1, selected_count: 1, attachment_count: 2, attachment_ids: ['attachment-b', 'attachment-c'] });
 
-  first.standardIds.push('standard-c');
-  first.attachments[0].file_name = 'edited.pdf';
+  first.attachmentIds.push('attachment-extra');
+  first.selectedCount = 5;
 
-  assert.deepEqual(first.standardIds, ['standard-c']);
-  assert.deepEqual(first.attachmentIds, ['attachment-a']);
-  assert.deepEqual(second.standardIds, ['standard-b']);
-  assert.deepEqual(second.attachmentIds, ['attachment-b']);
-  assert.equal(second.attachments.length, 1);
+  assert.equal(first.draftId, 'draft-a');
+  assert.equal(first.selectedCount, 5);
+  assert.deepEqual(second.attachmentIds, ['attachment-b', 'attachment-c']);
+  assert.equal(second.selectedCount, 1);
 });
 
-test('audit request sends explicit lists even when both are empty', () => {
-  const payloadForDraft = loadHelper('auditSelectionPayload');
-  assert.deepEqual(payloadForDraft({ standardIds: [], attachmentIds: [] }), {
-    standard_ids: [],
-    attachment_ids: [],
+test('shared standards setup uses table columns and compact filter with filtered-result selection', () => {
+  const setup = sectionBlock('setupView').html;
+  assert.match(setup, /id="materialTagFilterButton"/);
+  assert.match(setup, /id="materialTagFilterMenu"/);
+  assert.match(setup, /id="materialSelectPage"/);
+  assert.match(setup, /id="materialTagsHeading"/);
+  assert.match(setup, /id="materialUploaderHeading"/);
+  assert.match(setup, /id="materialStatusHeading"/);
+  assert.match(setup, /id="materialUploadedHeading"/);
+  assert.doesNotMatch(setup, /id="replaceWithFilter"|id="materialUntagged"|id="materialTagFilter"[^>]*multiple/);
+  assert.doesNotMatch(setup, /data-material-kind="attachment"/);
+});
+
+test('every literal DOM lookup in app.js resolves in the shipped HTML', () => {
+  const ids = [...appSource.matchAll(/document\.getElementById\(['"]([^'"]+)['"]\)/g)].map(match => match[1]);
+  for (const id of new Set(ids)) {
+    assert.match(htmlSource, new RegExp(`\\bid="${id}"`), `${id} must exist in index.html`);
+  }
+});
+
+test('attachment setup has no paging controls and hides selection controls separately from retry', () => {
+  const setup = sectionBlock('setupView').html;
+  const attachments = setup.slice(setup.indexOf('id="reportAttachmentsTitle"'), setup.indexOf('</section>', setup.indexOf('id="reportAttachmentsTitle"')));
+  assert.match(attachments, /id="attachmentSelectionControls"/);
+  assert.match(attachments, /id="attachmentRetryFailed"/);
+  assert.doesNotMatch(attachments, /attachmentPrevious|attachmentNext|attachmentPageSize|attachmentPageLabel|attachmentSelectPage/);
+});
+
+test('filtered select-all uses add/remove filter patch fields with the current query and tags', () => {
+  const makeChange = loadHelper('materialFilterSelectionChange');
+  const filter = { q: 'heat', tag_ids: ['tag-a', 'tag-b'], untagged: false };
+  assert.deepEqual(makeChange(filter, true), { add_with_filter: filter });
+  assert.deepEqual(makeChange(filter, false), { remove_with_filter: filter });
+});
+
+test('attachment loader fetches every API page and retains every attachment ID', async () => {
+  const ids = Array.from({ length: 203 }, (_, index) => `attachment-${index + 1}`);
+  const pages = [];
+  const draft = { attachmentIds: ids, attachments: [], attachmentTotal: 0, attachmentSelected: new Set(['attachment-202']) };
+  const state = { setupDocumentId: 'doc-1', attachmentRequestVersion: 0 };
+  const load = loadAsyncHelper('loadAllAttachments', {
+    state,
+    materialDraft: () => draft,
+    api: async url => {
+      const parsed = new URL(url, 'http://local');
+      const page = Number(parsed.searchParams.get('page'));
+      pages.push(page);
+      return { items: ids.slice((page - 1) * 100, page * 100).map(id => ({ id })), total: ids.length, page, page_size: 100 };
+    },
+    isCurrentPageRequest: (request, active, requestDocument, activeDocument) => request === active && requestDocument === activeDocument,
+    renderMaterialSetup() {},
   });
-  assert.deepEqual(payloadForDraft({ standardIds: ['s1'], attachmentIds: ['a1', 'a2'] }), {
-    standard_ids: ['s1'],
+  await load();
+  assert.deepEqual(pages, [1, 2, 3]);
+  assert.equal(draft.attachments.length, 203);
+  assert.deepEqual(draft.attachmentIds, ids);
+  assert.equal(draft.attachmentSelected.has('attachment-202'), true);
+});
+
+test('audit request sends the persisted draft revision and every attachment ID', () => {
+  const payloadForDraft = loadHelper('auditSelectionPayload');
+  assert.deepEqual(payloadForDraft({ draftId: 'draft-1', revision: 7, attachmentIds: [] }), {
+    draft_id: 'draft-1', revision: 7, attachment_ids: [],
+  });
+  assert.deepEqual(payloadForDraft({ draftId: 'draft-1', revision: 8, attachmentIds: ['a1', 'a2'] }), {
+    draft_id: 'draft-1', revision: 8,
     attachment_ids: ['a1', 'a2'],
   });
 });
@@ -109,7 +156,8 @@ test('setup DOM is minimal, puts shared standards before report-only attachments
   assert.match(setup, /共享检测标准库/);
   assert.match(setup, /您可以按需使用本次审核报告所需要的共享检测标准库，用于交叉验证。/);
   assert.match(setup, /您可以上传额外试验大纲、测试计划、原始记录、委托单等文件用于交叉验证\./);
-  assert.doesNotMatch(setup, /type="checkbox"[^>]*attachment|data-material-kind="attachment"/);
+  assert.match(appSource, /data-attachment-select/);
+  assert.doesNotMatch(setup, /data-material-kind="attachment"/);
   assert.doesNotMatch(setup, /AI报告审核规则|46 条|基础规则|stepper|scenario|drawer/i);
 });
 
@@ -129,7 +177,7 @@ test('HTML tags are fully closed and properly nested', () => {
 });
 
 test('attachment rows keep filenames flexible beside remove controls at narrow widths', () => {
-  assert.match(cssSource, /\.attachment-choices \.material-choice\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/);
+  assert.match(cssSource, /\.attachment-choices \.material-choice\s*\{[^}]*grid-template-columns:\s*22px\s+minmax\(0,\s*1fr\)/);
   assert.match(cssSource, /\.attachment-choices \.material-choice\s*>\s*span\s*\{[^}]*min-width:\s*0/);
 });
 
@@ -143,9 +191,22 @@ test('new setup copy has English translations', () => {
     'resultMaterialsTitle', 'resultMaterialsLoading', 'resultMaterialsEmpty',
     'resultMaterialsUnavailable', 'newAudit',
     'baseRulesSource', 'rulePackSource',
+    'previewDesensitizedPdf', 'auditFindingsReport', 'resultIssue', 'resultPass', 'resultReview',
+    'selectedCount', 'pageOf',
+    'selectPage', 'clearSelection', 'batchDelete', 'pageSize', 'nameSearch', 'tagFilter',
+    'untagged', 'noAccessStandards', 'manageTags', 'assignRoles', 'addTags', 'removeTags',
+    'tagName', 'createTag', 'renameTag', 'deleteTag', 'roleAssignment', 'selectRoles',
+    'addAccess', 'removeAccess', 'anyTagHelp', 'replaceWithFilter', 'selectedMaterials',
+    'attachmentsSelected', 'confirmDeleteMany', 'confirmReplaceFilter', 'confirmButton',
+    'uploadResults', 'retryFailed', 'uploadSuccessOne', 'progressUpload', 'partialFailure',
+    'conflictReloaded', 'currentRoleNoDocs', 'invalidMaterials', 'previewUnavailable',
+    'reportGeneratedAt', 'librarySelection', 'noPermission',
+    'selectDocument', 'attachmentFileError',
   ]) {
     assert.match(appSource, new RegExp(`'en-US':[\\s\\S]*?${key}:`), `${key} needs English copy`);
   }
+  assert.match(appSource, /previewDesensitizedPdf:\s*'脱敏文档'/);
+  assert.match(appSource, /auditFindingsReport:\s*'审核问题报告'/);
 });
 
 test('audit action uses setup for new audits and frozen retry for failures', () => {
@@ -153,22 +214,24 @@ test('audit action uses setup for new audits and frozen retry for failures', () 
   assert.match(appSource, /function retryAudit\(/);
   assert.match(appSource, /JSON\.stringify\(\{ retry: true \}\)/);
   assert.match(appSource, /JSON\.stringify\(auditSelectionPayload\(draft\)\)/);
-  assert.match(appSource, /\/documents\/\$\{encodeURIComponent\(documentId\)\}\/materials/);
+  assert.match(appSource, /\/documents\/\$\{encodeURIComponent\(documentId\)\}\/material-draft/);
   assert.match(appSource, /els\.setupBack\.addEventListener\('click', cancelMaterialSetup\)/);
   assert.match(appSource, /els\.standardChoices\.addEventListener\('change', changeMaterialSelection\)/);
   assert.match(appSource, /els\.attachmentInput\.addEventListener\('change'/);
-  assert.match(appSource, /data-remove-attachment/);
+  assert.match(appSource, /attachments\/batch-delete/);
 });
 
 test('start handler sends live selections and keeps them after a failed request', async () => {
   const draft = {
-    standardIds: ['standard-1'], attachmentIds: ['attachment-1'],
+    draftId: 'draft-1', revision: 4, selectedCount: 1,
+    invalidSelectionCount: 0, invalidAttachmentCount: 0,
+    attachmentIds: ['attachment-1'],
     attachments: [{ id: 'attachment-1', file_name: 'plan.pdf' }],
   };
   const calls = [];
   const state = {
-    setupDocumentId: 'doc-1', setupQueue: [], attachmentUploads: 0, auditStarting: false,
-    materialLoadError: '', standards: [{ id: 'standard-1', status: 'active' }],
+    setupDocumentId: 'doc-1', setupQueue: [], attachmentUploads: 0, auditStarting: false, draftPending: false,
+    materialLoadError: '',
     materialDrafts: { 'doc-1': draft },
   };
   const elements = { cancelSetup: {}, setupBack: {}, startConfiguredAudit: {} };
@@ -178,12 +241,11 @@ test('start handler sends live selections and keeps them after a failed request'
     state,
     els: elements,
     materialDraft: () => draft,
-    materialIsAvailable: () => true,
     setMaterialError: value => { requestError = value; },
     auditSelectionPayload: loadHelper('auditSelectionPayload'),
     t,
     api: async (url, options) => { calls.push({ url, options }); throw new Error('service unavailable'); },
-    showToast() {}, notifyCore() {}, loadDocuments() {}, switchView() {}, openMaterialSetup() {},
+    showToast() {}, notifyCore() {}, loadDocuments() {}, switchView() {}, openMaterialSetup() {}, renderMaterialSetup() {},
   });
 
   await run();
@@ -191,10 +253,21 @@ test('start handler sends live selections and keeps them after a failed request'
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/documents/doc-1/audit');
   assert.deepEqual(JSON.parse(calls[0].options.body), {
-    standard_ids: ['standard-1'], attachment_ids: ['attachment-1'],
+    draft_id: 'draft-1', revision: 4, attachment_ids: ['attachment-1'],
   });
   assert.equal(state.materialDrafts['doc-1'], draft);
   assert.equal(requestError, 'service unavailable');
+});
+
+test('audit cannot start while a draft selection update is still pending', async () => {
+  let requests = 0;
+  const run = loadAsyncHelper('startConfiguredAudit', {
+    state: { setupDocumentId: 'doc-1', materialDrafts: { 'doc-1': {} }, materialLoading: false, materialLoadError: '', attachmentUploads: 0, auditStarting: false, draftPending: true },
+    materialDraft: () => ({}), els: {}, setMaterialError() {}, t: key => key,
+    api: async () => { requests += 1; },
+  });
+  await run();
+  assert.equal(requests, 0);
 });
 
 test('retry handler requests the frozen attempt without reading setup selections', async () => {

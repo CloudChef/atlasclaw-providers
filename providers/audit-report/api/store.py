@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS audit_documents (
   grade_summary   TEXT,
   report_path     TEXT,
   report_name     TEXT,
+  report_format   TEXT NOT NULL DEFAULT '',
+  report_generated_at TEXT,
   desensitized_path TEXT,
   desensitized_name TEXT,
   material_configured INTEGER NOT NULL DEFAULT 0,
@@ -105,11 +107,13 @@ class DocumentStore:
                 for name in (
                     "desensitized_path", "desensitized_name", "material_configured",
                     "standard_ids", "attachment_ids", "snapshot_attempt_id",
+                    "report_format", "report_generated_at",
                 ):
                     if name not in columns:
                         declaration = "INTEGER NOT NULL DEFAULT 0" if name == "material_configured" else (
                             "TEXT NOT NULL DEFAULT '[]'" if name in {"standard_ids", "attachment_ids"}
-                            else "TEXT NOT NULL DEFAULT ''"
+                            else "TEXT NOT NULL DEFAULT ''" if name in {"desensitized_path", "desensitized_name", "snapshot_attempt_id", "report_format"}
+                            else "TEXT"
                         )
                         connection.execute(f"ALTER TABLE audit_documents ADD COLUMN {name} {declaration}")
                 connection.execute(
@@ -122,6 +126,18 @@ class DocumentStore:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS ix_audit_attachments_owner "
                     "ON audit_attachments(document_id, user_id, created_at)"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS audit_material_drafts ("
+                    "id TEXT PRIMARY KEY, document_id TEXT NOT NULL, user_id TEXT NOT NULL, "
+                    "revision INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+                    "UNIQUE(document_id,user_id))"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS audit_material_draft_items ("
+                    "draft_id TEXT NOT NULL, standard_id TEXT NOT NULL, "
+                    "PRIMARY KEY(draft_id,standard_id), FOREIGN KEY(draft_id) "
+                    "REFERENCES audit_material_drafts(id) ON DELETE CASCADE)"
                 )
                 connection.commit()
             except BaseException:
@@ -151,6 +167,8 @@ class DocumentStore:
             "grade_summary": json.dumps(document.get("grade_summary") or {}, ensure_ascii=False),
             "report_path": document.get("report_path") or "",
             "report_name": document.get("report_name") or "",
+            "report_format": document.get("report_format") or Path(str(document.get("report_path") or "")).suffix.lstrip("."),
+            "report_generated_at": document.get("report_generated_at"),
             "desensitized_path": document.get("desensitized_path") or "",
             "desensitized_name": document.get("desensitized_name") or "",
             "material_configured": int(bool(document.get("material_configured", False))),
@@ -210,7 +228,7 @@ class DocumentStore:
             ).fetchone()[0]
             rows = connection.execute(
                 f"SELECT * FROM audit_documents WHERE {where_sql} "
-                "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 tuple(params + [page_size, (page - 1) * page_size]),
             ).fetchall()
         return {
@@ -257,6 +275,87 @@ class DocumentStore:
                 return None
         return self.get(document_id, user_id)
 
+    def reserve_audit(self, document_id: str, user_id: str) -> bool:
+        """Atomically reserve a non-running owned report before snapshot I/O."""
+        with self._connect() as connection:
+            cursor = connection.execute("UPDATE audit_documents SET status='running',progress=1,"
+                "progress_text='正在准备审核',updated_at=? WHERE id=? AND user_id=? AND status!='running'",
+                (_now(), document_id, user_id))
+            return cursor.rowcount == 1
+
+    def get_or_create_material_draft(self, document_id: str, user_id: str,
+                                     default_ids: list[str]) -> dict[str, Any] | None:
+        """Load or create one persistent material draft, preserving explicit empty selection."""
+        now = _now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM audit_material_drafts WHERE document_id=? AND user_id=?",
+                                     (document_id, user_id)).fetchone()
+            if row is None:
+                draft_id = uuid.uuid4().hex
+                connection.execute("INSERT INTO audit_material_drafts VALUES(?,?,?,?,?,?)",
+                                   (draft_id, document_id, user_id, 1, now, now))
+                connection.executemany("INSERT INTO audit_material_draft_items(draft_id,standard_id) VALUES(?,?)",
+                                       [(draft_id, ident) for ident in dict.fromkeys(default_ids)])
+                row = connection.execute("SELECT * FROM audit_material_drafts WHERE id=?", (draft_id,)).fetchone()
+            items = connection.execute("SELECT standard_id FROM audit_material_draft_items WHERE draft_id=? ORDER BY standard_id",
+                                       (row["id"],)).fetchall()
+        return {**dict(row), "standard_ids": [item[0] for item in items]}
+
+    def update_material_draft(self, draft_id: str, document_id: str, user_id: str, revision: int,
+                              *, add_ids: list[str] = (), remove_ids: list[str] = (),
+                              replace_ids: list[str] | None = None) -> dict[str, Any]:
+        """Update a draft only at its current revision, returning 409 on stale writers."""
+        from errors import ProviderError
+        now = _now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT revision FROM audit_material_drafts WHERE id=? AND document_id=? AND user_id=?",
+                                     (draft_id, document_id, user_id)).fetchone()
+            if row is None:
+                raise ProviderError("Material draft not found.", status_code=404, code="draft_not_found")
+            parent = connection.execute("SELECT status FROM audit_documents WHERE id=? AND user_id=?",
+                                        (document_id, user_id)).fetchone()
+            if parent is None:
+                raise ProviderError("Document not found.", status_code=404, code="document_not_found")
+            if parent["status"] == "running":
+                raise ProviderError("Material selection is frozen while the audit is running.",
+                                    status_code=409, code="document_running")
+            if int(row[0]) != int(revision):
+                raise ProviderError("Material draft changed in another window; reload it.", status_code=409, code="draft_revision_conflict")
+            if replace_ids is not None:
+                connection.execute("DELETE FROM audit_material_draft_items WHERE draft_id=?", (draft_id,))
+                connection.executemany("INSERT INTO audit_material_draft_items(draft_id,standard_id) VALUES(?,?)",
+                                       [(draft_id, ident) for ident in dict.fromkeys(replace_ids)])
+            else:
+                connection.executemany("INSERT OR IGNORE INTO audit_material_draft_items(draft_id,standard_id) VALUES(?,?)",
+                                       [(draft_id, ident) for ident in dict.fromkeys(add_ids)])
+                connection.executemany("DELETE FROM audit_material_draft_items WHERE draft_id=? AND standard_id=?",
+                                       [(draft_id, ident) for ident in dict.fromkeys(remove_ids)])
+            connection.execute("UPDATE audit_material_drafts SET revision=revision+1,updated_at=? WHERE id=?", (now, draft_id))
+            row = connection.execute("SELECT * FROM audit_material_drafts WHERE id=?", (draft_id,)).fetchone()
+            items = connection.execute("SELECT standard_id FROM audit_material_draft_items WHERE draft_id=? ORDER BY standard_id",
+                                       (draft_id,)).fetchall()
+        return {**dict(row), "standard_ids": [item[0] for item in items]}
+
+    def material_draft(self, document_id: str, user_id: str, draft_id: str) -> dict[str, Any] | None:
+        """Return a draft owned by the requesting report owner."""
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM audit_material_drafts WHERE id=? AND document_id=? AND user_id=?",
+                                     (draft_id, document_id, user_id)).fetchone()
+            if row is None:
+                return None
+            items = connection.execute("SELECT standard_id FROM audit_material_draft_items WHERE draft_id=? ORDER BY standard_id",
+                                       (draft_id,)).fetchall()
+        return {**dict(row), "standard_ids": [item[0] for item in items]}
+
+    def current_material_draft(self, document_id: str, user_id: str) -> dict[str, Any] | None:
+        """Return the single active draft for an owned report, if one exists."""
+        with self._connect() as connection:
+            row = connection.execute("SELECT id FROM audit_material_drafts WHERE document_id=? AND user_id=?",
+                                     (document_id, user_id)).fetchone()
+        return self.material_draft(document_id, user_id, row[0]) if row else None
+
     def create_attachment(self, record: dict[str, Any]) -> dict[str, Any]:
         """Register one file owned by a report and its owner."""
         value = {**record, "created_at": record.get("created_at") or _now()}
@@ -281,6 +380,19 @@ class DocumentStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_attachments_page(self, document_id: str, user_id: str, *, page: int = 1,
+                              page_size: int = 20) -> dict[str, Any]:
+        """Return one owner-scoped attachment page and total."""
+        page = max(1, int(page))
+        page_size = max(1, min(int(page_size), 100))
+        with self._connect() as connection:
+            total = connection.execute("SELECT COUNT(*) FROM audit_attachments WHERE document_id=? AND user_id=?",
+                                       (document_id, user_id)).fetchone()[0]
+            rows = connection.execute("SELECT * FROM audit_attachments WHERE document_id=? AND user_id=? "
+                "ORDER BY created_at,id LIMIT ? OFFSET ?",
+                (document_id, user_id, page_size, (page - 1) * page_size)).fetchall()
+        return {"items": [dict(row) for row in rows], "total": total, "page": page, "page_size": page_size}
+
     def get_attachment(self, document_id: str, attachment_id: str, user_id: str) -> Optional[dict[str, Any]]:
         """Return one owned attachment, or None when it belongs elsewhere."""
         with self._connect() as connection:
@@ -292,10 +404,21 @@ class DocumentStore:
 
     def delete_attachment(self, document_id: str, attachment_id: str, user_id: str) -> Optional[dict[str, Any]]:
         """Remove an attachment row and return its record for current-file cleanup."""
-        record = self.get_attachment(document_id, attachment_id, user_id)
-        if record is None:
-            return None
+        from errors import ProviderError
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            parent = connection.execute("SELECT status FROM audit_documents WHERE id=? AND user_id=?",
+                                        (document_id, user_id)).fetchone()
+            if parent is None:
+                return None
+            if parent["status"] == "running":
+                raise ProviderError("Cannot change attachments while the audit is running.",
+                                    status_code=409, code="document_running")
+            row = connection.execute("SELECT * FROM audit_attachments WHERE id=? AND document_id=? AND user_id=?",
+                                     (attachment_id, document_id, user_id)).fetchone()
+            if row is None:
+                return None
+            record = dict(row)
             connection.execute(
                 "DELETE FROM audit_attachments WHERE id = ? AND document_id = ? AND user_id = ?",
                 (attachment_id, document_id, user_id),
@@ -354,4 +477,12 @@ class DocumentStore:
                 "DELETE FROM audit_documents WHERE id = ? AND user_id = ? AND status != 'running'",
                 (document_id, user_id),
             )
+            if cursor.rowcount:
+                draft_rows = connection.execute("SELECT id FROM audit_material_drafts WHERE document_id=? AND user_id=?",
+                                                (document_id, user_id)).fetchall()
+                draft_ids = [row[0] for row in draft_rows]
+                if draft_ids:
+                    marks = ",".join("?" for _ in draft_ids)
+                    connection.execute(f"DELETE FROM audit_material_draft_items WHERE draft_id IN ({marks})", draft_ids)
+                    connection.execute(f"DELETE FROM audit_material_drafts WHERE id IN ({marks})", draft_ids)
             return cursor.rowcount > 0
