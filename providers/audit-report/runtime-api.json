@@ -184,7 +184,8 @@
       "success_status": 201,
       "response": "json",
       "timeout_seconds": 600,
-      "max_body_bytes": 268435456
+      "max_body_bytes": 268435456,
+      "required_operation": "library.manage"
     },
     {
       "id": "standards.file",
@@ -205,7 +206,8 @@
       "capability": "documents",
       "access": "user",
       "success_status": 202,
-      "response": "json"
+      "response": "json",
+      "required_operation": "library.manage"
     },
     {
       "id": "standards.delete",
@@ -215,7 +217,8 @@
       "handler": "delete_standard",
       "capability": "documents",
       "access": "user",
-      "response": "json"
+      "response": "json",
+      "required_operation": "library.manage"
     },
     {
       "response": "binary",
@@ -246,7 +249,187 @@
       "response": "json",
       "capability": "documents",
       "handler": "refresh_standard",
-      "id": "standards.refresh"
+      "id": "standards.refresh",
+      "required_operation": "library.manage"
+    },
+    {
+      "id": "library.access",
+      "method": "GET",
+      "path": "library/access",
+      "module": "api/handlers.py",
+      "handler": "library_access",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "standards.batch_delete",
+      "method": "POST",
+      "path": "standards/batch-delete",
+      "module": "api/handlers.py",
+      "handler": "batch_delete_standards",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.manage",
+      "response": "json"
+    },
+    {
+      "id": "standards.batch_tags",
+      "method": "POST",
+      "path": "standards/batch-tags",
+      "module": "api/handlers.py",
+      "handler": "batch_standard_tags",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.manage",
+      "response": "json"
+    },
+    {
+      "id": "standards.batch_access",
+      "method": "POST",
+      "path": "standards/batch-access",
+      "module": "api/handlers.py",
+      "handler": "batch_standard_access",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.access.manage",
+      "response": "json"
+    },
+    {
+      "id": "standards.access.roles",
+      "method": "GET",
+      "path": "access/roles/{role_id}/standards",
+      "module": "api/handlers.py",
+      "handler": "role_standards",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.access.manage",
+      "response": "json"
+    },
+    {
+      "id": "tags.list",
+      "method": "GET",
+      "path": "tags",
+      "module": "api/handlers.py",
+      "handler": "list_tags",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "tags.create",
+      "method": "POST",
+      "path": "tags",
+      "module": "api/handlers.py",
+      "handler": "create_tag",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.tags.manage",
+      "response": "json"
+    },
+    {
+      "id": "tags.update",
+      "method": "PATCH",
+      "path": "tags/{tag_id}",
+      "module": "api/handlers.py",
+      "handler": "update_tag",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.tags.manage",
+      "response": "json"
+    },
+    {
+      "id": "tags.delete",
+      "method": "DELETE",
+      "path": "tags/{tag_id}",
+      "module": "api/handlers.py",
+      "handler": "delete_tag",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.tags.manage",
+      "response": "json"
+    },
+    {
+      "id": "documents.material_draft.create",
+      "method": "POST",
+      "path": "documents/{document_id}/material-draft",
+      "module": "api/handlers.py",
+      "handler": "create_or_load_material_draft",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "documents.material_draft.list",
+      "method": "GET",
+      "path": "documents/{document_id}/material-draft/standards",
+      "module": "api/handlers.py",
+      "handler": "list_draft_standards",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "documents.material_draft.update",
+      "method": "PATCH",
+      "path": "documents/{document_id}/material-draft",
+      "module": "api/handlers.py",
+      "handler": "update_material_draft",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "documents.batch_delete",
+      "method": "POST",
+      "path": "documents/batch-delete",
+      "module": "api/handlers.py",
+      "handler": "batch_delete_documents",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "documents.attachments.list",
+      "method": "GET",
+      "path": "documents/{document_id}/attachments",
+      "module": "api/handlers.py",
+      "handler": "list_attachments",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "documents.attachments.batch_delete",
+      "method": "POST",
+      "path": "documents/{document_id}/attachments/batch-delete",
+      "module": "api/handlers.py",
+      "handler": "batch_delete_attachments",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "standards.update",
+      "method": "PATCH",
+      "path": "standards/{standard_id}",
+      "module": "api/handlers.py",
+      "handler": "update_standard",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.manage",
+      "response": "json"
+    },
+    {
+      "id": "standards.access.roles_list",
+      "method": "GET",
+      "path": "access/roles",
+      "module": "api/handlers.py",
+      "handler": "access_roles",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.access.manage",
+      "response": "json"
     }
   ]
 }

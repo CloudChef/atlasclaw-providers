@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from string import Template
 from pathlib import Path
 from typing import Any
@@ -411,6 +412,26 @@ def _missing_local_evidence_refs(markdown: str, report_dir: Path) -> list[str]:
     return missing
 
 
+def _missing_evidence_finding_ids(markdown: str, report_dir: Path) -> set[str]:
+    """Return findings with unresolved local image references after capture updates Markdown."""
+    evidence_root = (report_dir / "evidence").resolve()
+    matches = list(FINDING_RE.finditer(markdown))
+    missing: set[str] = set()
+    for index, heading in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(markdown)
+        block = markdown[heading.start():end]
+        for image in IMAGE_RE.finditer(block):
+            reference = Path(image.group(2).strip())
+            if (reference.is_absolute() or reference.parts[:1] != ("evidence",)
+                    or len(reference.parts) != 2 or not SAFE_EVIDENCE_RE.fullmatch(reference.name)):
+                missing.add(heading.group(1))
+                continue
+            target = (report_dir / reference).resolve()
+            if target.parent != evidence_root or not target.is_file() or target.stat().st_size <= 0:
+                missing.add(heading.group(1))
+    return missing
+
+
 def _mark_pdf_object_table(html: str) -> str:
     """Give the source metadata table a readable PDF-only column split."""
     table_re = re.compile(r"(<table\b[^>]*>)(.*?</table>)", re.I | re.S)
@@ -539,27 +560,28 @@ def _subset_and_validate_pdf(path: Path) -> None:
     optimized.replace(path)
 
 
-def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, output_pdf: str | Path) -> dict[str, Any]:
-    """Generate screenshots, enriched Markdown, HTML, and a Chinese-capable PDF locally.
+def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path) -> dict[str, Any]:
+    """Generate screenshots, publication-safe HTML, and PDF or editable DOCX locally.
 
     Args:
         markdown_path: Path to the untouched Markdown returned by the model.
         desensitized_pdf: PDF used for evidence capture.
-        output_pdf: Destination PDF path; sibling `.enriched.md` and `.html` files are created.
+        output_path: PDF for historical callers or DOCX for new audits; sibling Markdown/HTML are created.
 
     Returns:
         Metadata containing artifact paths, per-finding capture status, and technical errors.
     """
     source = Path(markdown_path).resolve()
     source_pdf = Path(desensitized_pdf).resolve()
-    pdf_path = Path(output_pdf).resolve()
-    report_dir = pdf_path.parent
+    requested_path = Path(output_path).resolve()
+    is_docx = requested_path.suffix.lower() == ".docx"
+    report_dir = requested_path.parent
     report_dir.mkdir(parents=True, exist_ok=True)
     evidence_dir = report_dir / "evidence"
     evidence_dir.mkdir(parents=True, exist_ok=True)
-    enriched_path = pdf_path.with_name(pdf_path.stem + ".enriched.md")
+    enriched_path = requested_path.with_name(requested_path.stem + ".enriched.md")
     published_path = enriched_path
-    html_path = pdf_path.with_suffix(".html")
+    html_path = requested_path.with_suffix(".html")
     original = source.read_text(encoding="utf-8")
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
@@ -863,6 +885,16 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         markdown = markdown[:heading.start()] + block + markdown[end:]
     findings.reverse()
 
+    unresolved_image_findings = _missing_evidence_finding_ids(markdown, report_dir)
+    for finding in findings:
+        if finding.get("id") in unresolved_image_findings:
+            finding["evidence_verified"] = False
+            finding["verification_reason"] = (
+                SCRIPT_DIR.parent / "references" / "report" / "missing-evidence-pending.md"
+            ).read_text(encoding="utf-8").strip()
+            finding["status"] = "error"
+            finding["error"] = "Evidence image is missing or outside the report evidence directory"
+
     reference_errors = _missing_local_evidence_refs(markdown, report_dir)
     errors.extend(reference_errors)
     comparison_capture_errors = [
@@ -875,13 +907,14 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
     published_path.write_text(published_markdown, encoding="utf-8")
     render_script = SCRIPT_DIR / "render_report.py"
     html_temp = report_dir / f".{html_path.stem}.{os.getpid()}.{id(findings)}.tmp.html"
-    pdf_temp = report_dir / f".{pdf_path.stem}.{os.getpid()}.{id(findings)}.tmp.pdf"
+    pdf_temp = report_dir / f".{requested_path.stem}.{os.getpid()}.{id(findings)}.tmp.pdf"
+    html_source = published_path if is_docx else enriched_path
     render_result = None
     pdf_success = False
     html_success = False
     try:
         render_result = subprocess.run(
-            [sys.executable, str(render_script), str(enriched_path), "--out", str(html_temp)],
+            [sys.executable, str(render_script), str(html_source), "--out", str(html_temp)],
             capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as exc:
         errors.append(f"HTML 渲染失败：无法启动渲染脚本：{exc}")
@@ -890,7 +923,19 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         html_success = True
     elif render_result is not None:
         errors.append(f"HTML 渲染失败：{render_result.stderr.strip() or render_result.stdout.strip() or '渲染脚本未生成 HTML'}")
-    if html_success:
+    docx_success = False
+    report_generated_at = None
+    if is_docx:
+        try:
+            from render_docx import render_docx
+
+            render_docx(published_path, requested_path)
+            docx_success = requested_path.is_file() and requested_path.stat().st_size > 0
+            if docx_success:
+                report_generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        except Exception as exc:
+            errors.append(f"DOCX 渲染失败：{exc}")
+    elif not is_docx and html_success:
         try:
             _render_pdf(html_path, pdf_temp)
             _subset_and_validate_pdf(pdf_temp)
@@ -898,17 +943,24 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             if rendered.page_count < 1:
                 raise RuntimeError("PDF 没有页面")
             rendered.close()
-            pdf_temp.replace(pdf_path)
+            pdf_temp.replace(requested_path)
             pdf_success = True
         except Exception as exc:
             errors.append(f"PDF 转换失败：{exc}")
     html_temp.unlink(missing_ok=True)
     pdf_temp.unlink(missing_ok=True)
-    delivered_pdf = str(pdf_path) if pdf_success else None
+    delivered_pdf = str(requested_path) if pdf_success else None
+    delivered_docx = str(requested_path) if docx_success else None
     return {"markdown": str(enriched_path), "raw_markdown": str(source), "enriched_markdown": str(enriched_path),
             "published_markdown": str(published_path),
             "html": str(html_path) if html_success else None,
-            "pdf": delivered_pdf, "report_pdf": delivered_pdf, "findings": findings, "errors": errors,
+            "report_html": str(html_path) if html_success else None,
+            "pdf": delivered_pdf, "report_pdf": delivered_pdf,
+            "report_file": delivered_docx if is_docx else delivered_pdf,
+            "report_format": "docx" if is_docx else "pdf",
+            "report_docx": delivered_docx,
+            "report_generated_at": report_generated_at,
+            "findings": findings, "errors": errors,
             "evidence_errors": [item["error"] for item in findings if item["error"]]
             + comparison_capture_errors + reference_errors}
 

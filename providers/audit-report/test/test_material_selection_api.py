@@ -50,10 +50,10 @@ def _context(tmp_path: Path, user_id: str = "alice") -> SimpleNamespace:
     host = SimpleNamespace(
         data_dir=tmp_path / "data" / user_id,
         config={"reports_dir": str(tmp_path / "reports"), "standards_dir": str(tmp_path / "shared")},
-        user=SimpleNamespace(user_id=user_id, tenant_id="tenant-a"),
+        user=SimpleNamespace(user_id=user_id, tenant_id="tenant-a", is_admin=True),
     )
     return SimpleNamespace(
-        host=host, user_id=user_id, provider_type="audit-report", provider_instance="default",
+        host=host, user_id=user_id, is_admin=True, provider_type="audit-report", provider_instance="default",
         path_params={},
     )
 
@@ -94,9 +94,8 @@ async def test_material_configuration_empty_selection_stays_empty(tmp_path: Path
     standard_file = tmp_path / "shared" / "standards" / "std-1" / "original.pdf"
     standard_file.parent.mkdir(parents=True)
     standard_file.write_bytes(b"%PDF-shared")
-    monkeypatch.setattr(standards_service, "list_standards", lambda _host: [
-        {"id": "std-1", "file_name": "shared.pdf", "file_path": str(standard_file), "size": 12},
-    ])
+    standards_service.create_standard(context.host, standard_id="std-1", file_name="shared.pdf",
+        file_path=standard_file, extension=".pdf", size=12, sha256="hash", pages=None, uploader="alice")
     context.path_params = {"document_id": document["id"]}
     initial = await handlers.get_document_materials(Request(), context)
     assert initial["configured"] is False

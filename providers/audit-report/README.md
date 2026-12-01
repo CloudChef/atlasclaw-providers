@@ -18,23 +18,39 @@ Prefix: `/api/providers/audit-report/default`
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/documents` | List (`q`, `status`, `page`, `page_size`) |
-| POST | `/documents` | Upload PDF/DOCX (`multipart/form-data`, field `file`) |
+| POST | `/documents` | Upload a supported report file (`multipart/form-data`, field `file`) |
 | GET | `/documents/{id}` | Detail, progress, result summary |
 | POST | `/documents/{id}/audit` | Start or retry the audit |
+| POST | `/documents/{id}/material-draft` | Create or load a persistent, revisioned shared-material selection |
+| GET | `/documents/{id}/material-draft/standards` | Get a paginated, filtered library page with selection state |
+| PATCH | `/documents/{id}/material-draft` | Update the draft, including selecting all of a filter or clearing it |
+| GET/POST | `/documents/{id}/attachments` | List paginated report attachments or upload one |
+| POST | `/documents/{id}/attachments/batch-delete` | Delete selected report attachments |
 | GET | `/documents/{id}/file` | Original file |
 | GET | `/documents/{id}/results` | Per-rule verdicts for in-page result view |
 | GET | `/documents/{id}/evidence/{name}` | Rendered evidence screenshot for one finding |
 | GET | `/documents/{id}/desensitized` | Prepared PDF (inline preview) |
-| GET | `/documents/{id}/desensitized/download` | Prepared PDF (attachment) |
-| GET | `/documents/{id}/report` | Audit PDF, or legacy HTML (inline preview) |
-| GET | `/documents/{id}/report/download` | Audit PDF, or legacy HTML (attachment) |
-| DELETE | `/documents/{id}` | Delete record and files |
-| GET | `/standards` | List uploaded audit standards |
-| POST | `/standards` | Upload shared references (PDF/DOCX/MD/TXT/Excel) for local reading |
+| GET | `/documents/{id}/desensitized/download` | Compatibility route for inline prepared-PDF preview |
+| GET | `/documents/{id}/report` | Audit HTML preview (inline); historical HTML remains readable |
+| GET | `/documents/{id}/report/download` | Editable DOCX report (attachment) |
+| POST | `/documents/{id}/report/regenerate` | Regenerate DOCX from saved model output without another LLM call |
+| POST | `/documents/batch-delete` | Delete selected report records and their document trees |
+| DELETE | `/documents/{id}` | Delete a report record and its document tree |
+| GET | `/standards` | Paginated list of documents the current user may read, with tag filters |
+| POST | `/standards` | Upload supported shared reference formats for local reading |
+| PATCH | `/standards/{id}` | Update shared-document metadata |
 | POST | `/standards/{id}/refresh` | Read a shared reference again |
 | POST | `/standards/{id}/recompile` | Recompile one standard into a rule pack |
 | GET | `/standards/{id}/file` | Download a standard file |
-| DELETE | `/standards/{id}` | Delete a standard, its pack and config entry |
+| DELETE | `/standards/{id}` | Tombstone a shared document from new selections |
+| GET | `/library/access` | Current user's library operations |
+| GET | `/access/roles` | Core role directory for library access management |
+| GET | `/access/roles/{role_id}/standards` | Paginated role assignment catalog with optional tag filters |
+| POST | `/standards/batch-tags` | Add or remove tags on selected shared documents |
+| POST | `/standards/batch-access` | Grant or revoke stable Core role IDs on selected documents |
+| POST | `/standards/batch-delete` | Tombstone selected shared documents |
+| GET/POST | `/tags` | List tags or create a tag |
+| PATCH/DELETE | `/tags/{tag_id}` | Rename or delete a tag; tags do not grant document access |
 
 ## Storage
 
@@ -42,14 +58,17 @@ Prefix: `/api/providers/audit-report/default`
 - With `reports_dir`: `<reports_dir>/<tenant>/<user>/` containing `audit.db` and `documents/<id>/`
 - Prepared PDF: `documents/<id>/prepared/desensitized.pdf`
 - Each new attempt: `documents/<id>/runs/<attempt-id>/` containing the private
-  library snapshot, model originals, workflow manifests, screenshots, and PDF.
+  library snapshot, model originals, workflow manifests, screenshots, DOCX report,
+  and HTML preview.
 - Historical `documents/<id>/report.html` and legacy results remain readable.
 - Shared library: `context.host.shared_data_dir` by default, or the configured `standards_dir`
-  - `standards/<id>/original.*` + `standard.json` (reference, read state, and optional legacy compile state)
+  - `standards/library.db` is the canonical shared metadata and ACL index; legacy `standard.json` records are migrated once.
+  - `standards/<id>/original.*` keeps source bytes for shared records, including tombstoned records; each audit attempt has its own frozen snapshot.
   - `rules/config.json` (active packs) and `rules/packs/<pack>/` (compiled rules)
   - With a configured shared root, `rules/builtin/rules.json` stores the builtin 46 AI rules; an existing file is kept.
-- The shared library is visible to every user who can open the provider; it is
-  never stored under a user directory.
+- Shared-library content is visible only to users whose stable Core role IDs are
+  granted access to each document. Role management and library maintenance use
+  separate Core-granted operations. Tags support organization and filtering only.
 
 To store provider documents and standards outside the workspace, set these optional
 absolute paths on the `default` instance in `/opt/atlasclaw/atlasclaw.json`:
@@ -77,15 +96,17 @@ stop AtlasClaw and migrate the provider index and files before enabling new root
 ## Dependencies
 
 Python dependencies (`pymupdf`, `python-docx`, `openpyxl`, `httpx`, and
-`python-dotenv`) come from AtlasClaw's runtime/build. LibreOffice converts Word;
-CJK fonts support Chinese PDF output. The Provider does not install packages.
+`python-dotenv`) come from AtlasClaw's runtime/build; Core provides `python-docx`.
+LibreOffice converts Word; CJK fonts support Chinese PDF output. The Provider does
+not install packages.
 
 ## Notes
 
 - Single audit per user at a time; concurrent requests return `409`.
 - In a deployment with one AtlasClaw worker per workspace, interrupted audits are
   marked `failed` with `host_restarted` when viewed or when the user starts another audit.
-- After report upload, users select shared documents and optional report-owned
+- Supported upload formats include PDF, Word, Markdown/text, Excel, JSON/XML, and
+  supported image files. After report upload, users select shared documents and optional report-owned
   attachments. Each audit freezes those files and relevant rule packs; base rules
   always apply, including when no references are selected. Retry reuses the frozen
   inputs. Reports are desensitized and Excel is parsed locally. All business checking is done
@@ -94,12 +115,13 @@ CJK fonts support Chinese PDF output. The Provider does not install packages.
   with its full native text, preceding text, parsed materials, and all enabled
   rules, then requests a global Markdown report. Every accepted project original
   is appended. Numeric and other business judgments remain with the LLM.
-- LLM requests use the configured Core model. The audit sends text and parsed
-  source positions only; it does not submit report-page images. Findings that
+- LLM requests use the configured Core model. Text audit requests send text and
+  parsed source positions; the separate visual stage sends page images rendered
+  from the original report file. Findings that
   require visual evidence are marked as evidence-limited, without claiming the
   original lacks content merely because it was redacted or not extracted.
   If a model call or processing stage cannot finish, the provider preserves its
-  available raw responses and publishes a clearly marked incomplete PDF. Missing
+  available raw responses and publishes a clearly marked incomplete Word report. Missing
   conclusions and coverage remain pending review; no page or rule is silently
   treated as passed.
 - Each uploaded standard owns its compiled pack. A failed recompile preserves the
@@ -110,10 +132,13 @@ CJK fonts support Chinese PDF output. The Provider does not install packages.
   packs listed in `rules/config.json` are loaded; draft packs stay inactive.
   Ordinary shared references do not need compilation. Missing selected files fail
   snapshot preparation explicitly. Unreadable selected references remain visible
-  to the model as unavailable evidence and do not prevent a pending PDF report.
+  to the model as unavailable evidence and do not prevent a pending Word report.
 - Evidence screenshots use model-cited physical PDF pages, including listed
   page ranges and continuation headers. Failed quote positioning falls back to
-  the cited full page. Local code inserts screenshots and converts Markdown to
-  PDF without changing the model's business findings.
-- The prepared PDF remains downloadable after a later audit failure. A re-audit
-  clears the prior report reference and publishes only its own successful PDF.
+  the cited full page. Local code inserts screenshots and converts the report to
+  editable DOCX without changing the model's business findings. HTML is served
+  inline as the report preview; DOCX is the download format. Historical PDF or
+  HTML reports remain readable when their stored preview files are available.
+- The prepared PDF remains available for inline preview after a later audit
+  failure. A re-audit clears the prior report reference and publishes its own
+  DOCX report and HTML preview.

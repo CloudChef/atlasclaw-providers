@@ -116,7 +116,7 @@ html, body {
 
 .filters {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(140px, 0.8fr) minmax(140px, 0.8fr);
+  grid-template-columns: minmax(0, 2fr) minmax(160px, 0.8fr);
   gap: 12px;
   margin-bottom: 18px;
 }
@@ -461,6 +461,71 @@ select {
   margin-bottom: 12px;
 }
 
+.selection-toolbar,
+.library-bulk-toolbar,
+.pagination-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.selection-toolbar {
+  min-height: 42px;
+  margin: 0 0 10px;
+  color: var(--audit-muted);
+}
+
+.selection-toolbar label,
+.check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.selection-toolbar input[type="checkbox"],
+.check-label input[type="checkbox"] { accent-color: var(--audit-accent); }
+
+.library-filters,
+.material-toolbar {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(180px, 1fr) auto minmax(160px, 1fr);
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0;
+}
+
+.library-filters select,
+.material-toolbar select { min-height: 40px; height: auto; max-height: 84px; padding: 7px 10px; }
+.material-toolbar .search-field { height: 40px; }
+.library-filters .muted { font-size: 12px; line-height: 1.4; }
+.library-bulk-toolbar { margin: 10px 0; }
+.library-bulk-toolbar .btn { padding: 7px 11px; }
+.pagination-controls { justify-content: flex-end; }
+.pagination-controls select { width: 82px; height: 34px; }
+.page-footer { align-items: center; gap: 14px; }
+.danger-button { color: var(--audit-danger); border-color: #fecaca; }
+.danger-button:hover { background: #fef2f2; }
+.material-selection-toolbar { margin: 0 0 10px; }
+.attachment-selection-toolbar { justify-content: flex-start; margin: 10px 0 0; }
+.attachment-choices .material-choice { grid-template-columns: 22px minmax(0, 1fr); }
+.attachment-choices .material-choice > span { min-width: 0; }
+.attachment-choices .material-choice input { width: 17px; height: 17px; accent-color: var(--audit-accent); }
+.attachment-selection-toolbar .action { font-size: 12px; }
+.tag-admin-list { margin-top: 14px; max-height: 260px; overflow: auto; }
+.tag-admin-row { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--audit-border); padding: 8px 0; }
+.tag-admin-row > span { flex: 1; }
+#managementBody label { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; color: #334155; }
+#managementBody input[type="text"], #managementBody select { width: 100%; min-height: 40px; border: 1px solid var(--audit-border); border-radius: 7px; padding: 8px 10px; background: #fff; }
+#managementBody select[multiple] { min-height: 100px; }
+.upload-results { list-style: none; padding: 0; margin: 0; max-height: 300px; overflow: auto; }
+.upload-result { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--audit-border); }
+.upload-result span:last-child { color: var(--audit-muted); text-align: right; }
+.upload-result.failed span:last-child { color: var(--audit-danger); }
+.upload-result.success span:last-child { color: var(--audit-success); }
+.upload-error-list { margin-top: 10px; padding: 10px 12px; border: 1px solid #fecaca; border-radius: 8px; background: #fffafa; }
+.attachment-upload-error { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 0; color: var(--audit-danger); }
+
 .standards-hint {
   margin: 0;
   color: var(--audit-muted);
@@ -545,10 +610,18 @@ select {
 @media (max-width: 860px) {
   .audit-page { padding: 16px; }
   .filters { grid-template-columns: 1fr; }
-  .document-table th:nth-child(2),
-  .document-table td:nth-child(2) { display: none; }
+  .document-table:not(.standards-table) th:nth-child(2),
+  .document-table:not(.standards-table) td:nth-child(2),
+  .standards-table th:nth-child(3),
+  .standards-table td:nth-child(3) { display: none; }
   .setup-section { padding: 18px 14px; }
   .setup-section-heading { align-items: flex-start; flex-wrap: wrap; }
   .setup-footer { position: static; align-items: flex-start; flex-direction: column; }
   .setup-footer .modal-actions { width: 100%; justify-content: flex-end; }
+  .library-filters, .material-toolbar { grid-template-columns: 1fr; }
+  .page-footer { align-items: flex-start; flex-direction: column; }
+  .pagination-controls { justify-content: flex-start; }
+  .library-bulk-toolbar { align-items: flex-start; }
+  .upload-result { flex-direction: column; gap: 3px; }
+  .upload-result span:last-child { text-align: left; }
 }

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pymupdf
 import pytest
+from docx import Document
 from PIL import Image
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/audit-report/scripts"
@@ -26,11 +27,26 @@ from run_document_audit import configured_model, validate_markdown
 from desensitize_report import desensitize_pdf
 
 
-def _successful_delivery(_markdown: Path, _source_pdf: Path, output_pdf: Path) -> dict:
-    output_pdf.parent.mkdir(parents=True, exist_ok=True)
-    output_pdf.write_bytes(b"%PDF-1.7 test")
+def _write_test_docx(path: Path, image_paths: list[Path] | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = Document()
+    document.add_paragraph("Audit report")
+    for image_path in image_paths or []:
+        if image_path.is_file():
+            try:
+                Image.open(image_path).verify()
+            except OSError:
+                continue
+            document.add_picture(str(image_path))
+    document.save(path)
+
+
+def _successful_delivery(_markdown: Path, _source_pdf: Path, output_docx: Path) -> dict:
+    _write_test_docx(output_docx)
     return {
-        "report_pdf": str(output_pdf), "errors": [], "evidence_errors": [], "findings": [],
+        "report_file": str(output_docx), "report_docx": str(output_docx), "report_format": "docx",
+        "report_generated_at": "2026-12-01T00:00:00+00:00",
+        "errors": [], "evidence_errors": [], "findings": [],
     }
 
 
@@ -383,7 +399,7 @@ async def test_audit_prepared_uses_text_only_workflow_and_keeps_full_materials(
     submission = json.loads((tmp_path / "submission.json").read_text(encoding="utf-8"))
     assert submission["materials"][0]["characters"] == len("full workbook body")
     assert not any(key.startswith("visual_") or "image" in key for key in submission)
-    assert (tmp_path / "audit-report.pdf").is_file()
+    assert (tmp_path / "audit-report.docx").is_file()
 
 
 @pytest.mark.asyncio
@@ -402,7 +418,7 @@ async def test_audit_prepared_uses_text_only_workflow_and_keeps_full_materials(
                        "reference": "evidence/missing.png"}]}], [], [], False),
     ],
 )
-async def test_audit_prepared_publishes_pdf_for_incomplete_evidence_delivery(
+async def test_audit_prepared_publishes_docx_for_incomplete_evidence_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     findings: list[dict], errors: list[str], evidence_errors: list[str], should_complete: bool,
 ) -> None:
@@ -419,9 +435,8 @@ async def test_audit_prepared_publishes_pdf_for_incomplete_evidence_delivery(
         )
         return f"# 报告\n\n**总评：通过**\n\n## 5. 检查覆盖表\n{rows}\n"
 
-    def fake_delivery(markdown_path: Path, _source_pdf: Path, output_pdf: Path) -> dict:
-        output_pdf.parent.mkdir(parents=True, exist_ok=True)
-        output_pdf.write_bytes(b"%PDF-1.7 diagnostic")
+    def fake_delivery(markdown_path: Path, _source_pdf: Path, output_docx: Path) -> dict:
+        image_paths = []
         for finding in findings:
             if isinstance(finding, dict) and finding.get("evidence_verified") is False:
                 for image in [finding.get("image"), *[
@@ -431,13 +446,16 @@ async def test_audit_prepared_publishes_pdf_for_incomplete_evidence_delivery(
                     if image:
                         image_path = Path(image)
                         if not image_path.is_absolute():
-                            image_path = output_pdf.parent / image_path
+                            image_path = output_docx.parent / image_path
                         image_path.parent.mkdir(parents=True, exist_ok=True)
-                        image_path.write_bytes(b"comparison pending image")
-        published_path = output_pdf.parent / "audit-published.md"
+                        Image.new("RGB", (8, 8), "red").save(image_path, format="PNG")
+                        image_paths.append(image_path)
+        _write_test_docx(output_docx, image_paths)
+        published_path = output_docx.parent / "audit-published.md"
         published_path.write_text(markdown_path.read_text(encoding="utf-8"), encoding="utf-8")
         return {
-            "report_pdf": str(output_pdf), "errors": errors,
+            "report_file": str(output_docx), "report_docx": str(output_docx), "report_format": "docx",
+            "report_generated_at": "2026-12-01T00:00:00+00:00", "errors": errors,
             "evidence_errors": evidence_errors, "findings": findings,
             "published_markdown": str(published_path),
         }
@@ -449,34 +467,173 @@ async def test_audit_prepared_publishes_pdf_for_incomplete_evidence_delivery(
         raise AssertionError("mocked workflow should not submit model requests")
 
     result = await run_document_audit.audit_prepared(Path("prepared.pdf"), [], tmp_path, submit)
-    assert result["report_pdf"] == str(tmp_path / "audit-report.pdf")
+    assert result["report_docx"] == str(tmp_path / "audit-report.docx")
     assert result["completion_status"] == ("complete" if should_complete else "needs_review")
     if not should_complete:
         assert "delivery_evidence_incomplete" in result["warnings"]
         assert "证据截图未完整生成" in (tmp_path / "audit.md").read_text(encoding="utf-8")
-        import pymupdf
-        with pymupdf.open(result["report_pdf"]) as report_pdf:
-            assert report_pdf.page_count > 0
-
     saved = json.loads((tmp_path / "delivery.json").read_text(encoding="utf-8"))
     assert saved["findings"] == findings
-    assert (tmp_path / "audit-report.pdf").is_file()
+    assert (tmp_path / "audit-report.docx").is_file()
+
+
+@pytest.mark.asyncio
+async def test_missing_final_recaptured_png_downgrades_finding_and_publishes_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _rules import load_rules
+
+    source_pdf = tmp_path / "source.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 70), "Prepared report content")
+        pdf.save(source_pdf)
+    finding = (
+        "### F-R29-0001 [B] Missing evidence reference\n\n"
+        "- **规则号**：`R29`\n- **页码**：第 1 页\n"
+        "- **证据类型**：图像\n- **证据区域**：[0.1, 0.1, 0.8, 0.8]\n"
+        "- **不规范说明**：证据引用的本地图片不存在。\n"
+        "![F-R29-0001 证据：第 88 页](evidence/F-R29-0001-p88.png)\n"
+    )
+
+    async def execute(*_args, **_kwargs):
+        rows = "\n".join(
+            f"| {rule_id} | 模块 | 检查项 | B | 通过 | 来源依据 |"
+            for rule_id in load_rules().ids
+        )
+        return (
+            "# 审核报告\n\n**总评：不通过**\n\n## 5. 检查覆盖表\n" + rows
+            + "\n\n## 问题清单\n\n| 问题编号 | 规则号 | 复核结果 | 问题摘要 | 页码 |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| F-R29-0001 | R29 | 成立 | 引用缺失图片 | 第 1 页 |\n\n" + finding
+        )
+
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("## Page 1\nreport", 1))
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute)
+    real_delivery = audit_delivery.deliver_report
+
+    def delete_fresh_evidence(markdown: Path, source: Path, output: Path) -> dict:
+        result = real_delivery(markdown, source, output)
+        for finding in result["findings"]:
+            for image in [finding.get("image"), *[
+                entry.get("image") for entry in finding.get("images", []) if isinstance(entry, dict)
+            ]]:
+                if image:
+                    Path(image).unlink(missing_ok=True)
+        return result
+
+    monkeypatch.setattr(audit_delivery, "deliver_report", delete_fresh_evidence)
+
+    async def submit(_prompt: str) -> str:
+        raise AssertionError("the mocked workflow should not call the model bridge")
+
+    result = await run_document_audit.audit_prepared(source_pdf, [], tmp_path / "out", submit)
+
+    report = (tmp_path / "out" / "audit.md").read_text(encoding="utf-8")
+    document = Document(result["report_docx"])
+    docx_text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    docx_text += "\n" + "\n".join(cell.text for table in document.tables for row in table.rows for cell in row.cells)
+    assert result["completion_status"] == "needs_review"
+    assert "待复核" in report and "F-R29-0001" in report
+    assert "未嵌入" in docx_text or "待复核" in docx_text
+    assert Path(result["report_docx"]).is_file()
+    assert result["findings"][0]["evidence_verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_initial_missing_png_recaptured_with_redbox_remains_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _rules import load_rules
+
+    source_pdf = tmp_path / "source.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 70), "Prepared report content")
+        pdf.save(source_pdf)
+
+    async def execute(*_args, **_kwargs):
+        rows = "\n".join(
+            f"| {rule_id} | 模块 | 检查项 | B | 通过 | 来源依据 |" for rule_id in load_rules().ids
+        )
+        return (
+            "# 审核报告\n\n**总评：不通过**\n\n## 5. 检查覆盖表\n" + rows
+            + "\n\n## 问题清单\n\n| 问题编号 | 规则号 | 复核结果 | 问题摘要 | 页码 |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| F-R29-0001 | R29 | 成立 | 引用缺失图片 | 第 1 页 |\n\n"
+            "### F-R29-0001 [B] Missing evidence reference\n\n"
+            "- **规则号**：`R29`\n- **页码**：第 1 页\n- **证据类型**：图像\n"
+            "- **证据区域**：[0.1, 0.1, 0.8, 0.8]\n"
+            "- **不规范说明**：初始证据引用尚无对应文件。\n"
+            "![F-R29-0001 证据：第 88 页](evidence/F-R29-0001-p88.png)\n"
+        )
+
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("## Page 1\nreport", 1))
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute)
+
+    async def submit(_prompt: str) -> str:
+        raise AssertionError("the mocked workflow should not call the model bridge")
+
+    result = await run_document_audit.audit_prepared(source_pdf, [], tmp_path / "out", submit)
+
+    report = (tmp_path / "out" / "audit.md").read_text(encoding="utf-8")
+    assert result["findings"][0]["evidence_verified"] is True
+    assert "| F-R29-0001 | R29 | 成立 |" in report
+    assert "delivery_evidence_incomplete" not in result["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_failed_html_fallback_does_not_expose_stale_preview_but_keeps_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from _rules import load_rules
+
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("report", 1))
+
+    async def execute(*_args, **_kwargs):
+        rows = "\n".join(
+            f"| {rule_id} | 模块 | 检查项 | B | 通过 | 来源依据 |" for rule_id in load_rules().ids
+        )
+        return f"# 审核报告\n\n## 5. 检查覆盖表\n{rows}\n"
+
+    def failed_delivery(_markdown: Path, _source_pdf: Path, output_docx: Path) -> dict:
+        output_docx.with_suffix(".html").write_text("stale preview", encoding="utf-8")
+        return {"report_file": None, "report_docx": None, "report_format": "docx",
+                "report_generated_at": None, "errors": ["render failed"],
+                "evidence_errors": [], "findings": []}
+
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute)
+    monkeypatch.setattr(audit_delivery, "deliver_report", failed_delivery)
+    monkeypatch.setattr(run_document_audit.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=1))
+
+    async def submit(_prompt: str) -> str:
+        raise AssertionError("the mocked workflow should not call the model bridge")
+
+    result = await run_document_audit.audit_prepared(
+        tmp_path / "source.pdf", [], tmp_path / "out", submit,
+    )
+
+    assert Path(result["report_docx"]).is_file()
+    assert result["report_html"] is None
+    assert "HTML 预览不可用；可编辑 Word 报告已生成。" in result["warnings"]
+    assert not (tmp_path / "out" / "audit-report.html").exists()
 
 
 def test_delivery_gate_accepts_real_capture_path_shape(tmp_path: Path) -> None:
     report_dir = tmp_path / "report"
     evidence_dir = report_dir / "evidence"
     evidence_dir.mkdir(parents=True)
-    report_pdf = report_dir / "audit-report.pdf"
+    report_docx = report_dir / "audit-report.docx"
     primary = evidence_dir / "F-021001.png"
     page_image = evidence_dir / "F-021001-p33.png"
     comparison_image = evidence_dir / "F-021001-compare1-p32.png"
-    report_pdf.write_bytes(b"%PDF-1.7")
-    primary.write_bytes(b"primary image")
-    page_image.write_bytes(b"page image")
-    comparison_image.write_bytes(b"comparison image")
+    for path, color in ((primary, "red"), (page_image, "green"), (comparison_image, "blue")):
+        Image.new("RGB", (8, 8), color).save(path, format="PNG")
+    _write_test_docx(report_docx, [primary, page_image, comparison_image])
     result = {
-        "report_pdf": str(report_pdf), "errors": [], "evidence_errors": [],
+        "report_file": str(report_docx), "report_docx": str(report_docx), "report_format": "docx",
+        "report_generated_at": "2026-12-01T00:00:00+00:00", "errors": [], "evidence_errors": [],
         "findings": [{
             "id": "F-021001", "status": "captured", "image": str(primary),
             "images": [{"page": 33, "image": str(page_image),
@@ -492,14 +649,15 @@ def test_delivery_gate_rejects_missing_comparison_image(tmp_path: Path) -> None:
     report_dir = tmp_path / "report"
     evidence_dir = report_dir / "evidence"
     evidence_dir.mkdir(parents=True)
-    report_pdf = report_dir / "audit-report.pdf"
+    report_docx = report_dir / "audit-report.docx"
     primary = evidence_dir / "F-021003.png"
     comparison = evidence_dir / "F-021003-compare1-p52.png"
-    report_pdf.write_bytes(b"%PDF-1.7")
-    primary.write_bytes(b"primary image")
-    comparison.write_bytes(b"comparison image")
+    Image.new("RGB", (8, 8), "red").save(primary, format="PNG")
+    Image.new("RGB", (8, 8), "blue").save(comparison, format="PNG")
+    _write_test_docx(report_docx, [primary, comparison])
     result = {
-        "report_pdf": str(report_pdf), "errors": [], "evidence_errors": [],
+        "report_file": str(report_docx), "report_docx": str(report_docx), "report_format": "docx",
+        "report_generated_at": "2026-12-01T00:00:00+00:00", "errors": [], "evidence_errors": [],
         "findings": [{
             "id": "F-021003", "status": "captured", "image": str(primary),
             "images": [{"page": 53, "image": str(primary), "reference": "evidence/F-021003.png"}],
@@ -597,7 +755,7 @@ async def test_unreadable_selected_attachment_is_kept_for_model_and_report_deliv
     assert item["source"] == "report_attachment" and item["attachment_id"] == "A9"
     assert item["read_error"] == "ValueError" and "unavailable" in item["content"]
     assert run_document_audit._next_material_reference_id(observed["materials"]) == "M03"
-    assert result["report_pdf"] == str(tmp_path / "audit-report.pdf")
+    assert result["report_docx"] == str(tmp_path / "audit-report.docx")
 
 
 @pytest.mark.parametrize("bad_path_kind", ["escape", "empty"])
@@ -607,14 +765,15 @@ def test_delivery_gate_rejects_escaped_or_empty_evidence(
     report_dir = tmp_path / "report"
     evidence_dir = report_dir / "evidence"
     evidence_dir.mkdir(parents=True)
-    report_pdf = report_dir / "audit-report.pdf"
+    report_docx = report_dir / "audit-report.docx"
     primary = evidence_dir / "F-021002.png"
     bad_file = tmp_path / "external.png" if bad_path_kind == "escape" else evidence_dir / "empty.png"
-    report_pdf.write_bytes(b"%PDF-1.7")
-    primary.write_bytes(b"primary image")
+    Image.new("RGB", (8, 8), "red").save(primary, format="PNG")
     bad_file.write_bytes(b"outside evidence") if bad_path_kind == "escape" else bad_file.write_bytes(b"")
+    _write_test_docx(report_docx, [primary])
     result = {
-        "report_pdf": str(report_pdf), "errors": [], "evidence_errors": [],
+        "report_file": str(report_docx), "report_docx": str(report_docx), "report_format": "docx",
+        "report_generated_at": "2026-12-01T00:00:00+00:00", "errors": [], "evidence_errors": [],
         "findings": [{
             "id": "F-021002", "status": "captured", "image": str(primary),
             "images": [{"page": 33, "image": str(bad_file),

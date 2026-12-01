@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import pymupdf
+from docx import Document
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "api"))
@@ -20,6 +20,13 @@ import audit_workflow  # noqa: E402
 import run_document_audit  # noqa: E402
 from errors import ProviderError  # noqa: E402
 from store import DocumentStore  # noqa: E402
+
+
+def _write_minimal_docx(path: Path, text: str = "Editable audit report") -> None:
+    """Write a minimal valid editable Word document for delivery tests."""
+    document = Document()
+    document.add_paragraph(text)
+    document.save(path)
 
 
 def _context(reports: Path, user_id: str = "alice") -> SimpleNamespace:
@@ -88,11 +95,20 @@ async def test_regenerate_report_uses_saved_outputs_and_preserves_old_attempt(
         ),
     ))
 
-    def local_delivery(markdown_path: Path, _source: Path, output_pdf: Path) -> dict:
+    generated_at = "2026-12-01T08:30:00+00:00"
+
+    def local_delivery(markdown_path: Path, _source: Path, output_docx: Path) -> dict:
         assert "known-source-name.pdf" in markdown_path.read_text(encoding="utf-8")
-        output_pdf.write_bytes(b"%PDF-regenerated")
-        output_pdf.with_suffix(".html").write_text("<html>report</html>", encoding="utf-8")
-        return {"report_pdf": str(output_pdf), "errors": [], "evidence_errors": [], "findings": []}
+        from docx import Document
+
+        document = Document()
+        document.add_paragraph("Regenerated editable Word report")
+        document.save(output_docx)
+        output_docx.with_suffix(".html").write_text("<html>report</html>", encoding="utf-8")
+        path = str(output_docx.resolve())
+        return {"report_file": path, "report_docx": path, "report_format": "docx",
+                "report_generated_at": generated_at, "report_pdf": None,
+                "errors": [], "evidence_errors": [], "findings": []}
 
     monkeypatch.setattr(audit_delivery, "deliver_report", local_delivery)
     request = SimpleNamespace()
@@ -106,6 +122,10 @@ async def test_regenerate_report_uses_saved_outputs_and_preserves_old_attempt(
     new_report = Path(updated["report_path"])
     assert result["id"] == "doc-1"
     assert updated["status"] == "completed"
+    assert updated["report_format"] == "docx"
+    delivery_metadata = json.loads((new_report.parent / "delivery.json").read_text(encoding="utf-8"))
+    assert updated["report_generated_at"] == delivery_metadata["report_generated_at"]
+    assert new_report.suffix == ".docx"
     assert new_report != old_pdf and new_report.is_file()
     assert old_pdf.is_file() and (old_attempt / "workflow.json").is_file()
     assert (new_report.parent / "visual" / "001-raw.md").read_text(encoding="utf-8") == "saved visual observation"
@@ -234,29 +254,30 @@ async def test_saved_report_fallback_gates_canonical_markdown_and_renders_it(
     fallback_sources: list[Path] = []
     monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
 
-    def render_fallback(markdown_path: Path, output_pdf: Path) -> None:
+    original_fallback = run_document_audit._render_report_docx_fallback
+
+    def render_fallback(markdown_path: Path, output_docx: Path) -> None:
         fallback_sources.append(markdown_path)
         source = markdown_path.read_text(encoding="utf-8")
         assert "| R01 | 文件 | 页码唯一性 | A | 待复核 |" in source
-        document = pymupdf.open()
-        document.new_page().insert_text((72, 72), "Review required", fontname="helv")
-        document.save(output_pdf)
-        document.close()
+        original_fallback(markdown_path, output_docx)
 
-    monkeypatch.setattr(run_document_audit, "_render_report_pdf_fallback", render_fallback)
+    monkeypatch.setattr(run_document_audit, "_render_report_docx_fallback", render_fallback)
 
-    def local_delivery(_markdown_path: Path, _source: Path, output_pdf: Path):
+    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path):
         if delivery_mode == "raises":
             raise RuntimeError("delivery failed")
         if delivery_mode == "invalid":
             return "invalid delivery result"
         result = {
-            "report_pdf": None, "errors": [], "evidence_errors": [], "findings": [],
+            "report_file": None, "report_docx": None, "report_format": "docx",
+            "report_generated_at": "2026-12-01T08:30:00+00:00", "report_pdf": None,
+            "errors": [], "evidence_errors": [], "findings": [],
             "enriched_markdown": str(stale_enriched),
         }
         if delivery_mode.startswith("valid_pdf"):
-            output_pdf.write_bytes(b"%PDF-old-ungated")
-            result["report_pdf"] = str(output_pdf)
+            _write_minimal_docx(output_docx, "Ungated delivery")
+            result.update({"report_file": str(output_docx.resolve()), "report_docx": str(output_docx.resolve())})
         if delivery_mode in {"missing_file", "valid_pdf_missing_file"}:
             result["published_markdown"] = str(output_dir / "missing-published.md")
         if delivery_mode == "empty_file":
@@ -277,8 +298,11 @@ async def test_saved_report_fallback_gates_canonical_markdown_and_renders_it(
     assert "**总评：需补充材料**" in published
     assert "F-R01-9999" not in published
     assert fallback_sources == [output_dir / "audit.md"]
-    with pymupdf.open(result["report_pdf"]) as report_pdf:
-        assert report_pdf.page_count == 1
+    assert result["report_format"] == "docx"
+    assert result["report_pdf"] is None
+    assert Path(result["report_file"]).is_file()
+    report_doc = Document(result["report_file"])
+    assert any("审核报告" in paragraph.text for paragraph in report_doc.paragraphs)
     assert result["completion_status"] == "needs_review"
 
 
@@ -303,12 +327,15 @@ async def test_audit_prepared_syncs_existing_published_markdown_without_gating_r
     monkeypatch.setattr(audit_workflow, "execute_audit", execute_audit)
     published_path = output_dir / "published.md"
 
-    def local_delivery(_markdown_path: Path, _source: Path, output_pdf: Path):
-        output_pdf.write_bytes(b"%PDF-published")
-        output_pdf.with_suffix(".html").write_text("<html />", encoding="utf-8")
+    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path):
+        _write_minimal_docx(output_docx, "Published editable report")
+        output_docx.with_suffix(".html").write_text("<html />", encoding="utf-8")
         published_path.write_text(published, encoding="utf-8")
+        docx_path = str(output_docx.resolve())
         return {
-            "report_pdf": str(output_pdf), "errors": [], "evidence_errors": [], "findings": [],
+            "report_file": docx_path, "report_docx": docx_path, "report_format": "docx",
+            "report_generated_at": "2026-12-01T08:30:00+00:00", "report_pdf": None,
+            "errors": [], "evidence_errors": [], "findings": [],
             "published_markdown": str(published_path),
         }
 
@@ -338,13 +365,16 @@ async def test_saved_report_syncs_existing_published_markdown_without_regating_r
     published_path.write_text(published, encoding="utf-8")
     monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
     monkeypatch.setattr(run_document_audit, "_gate_after_delivery_failure", lambda *_args: pytest.fail("published Markdown should be reused"))
-    monkeypatch.setattr(run_document_audit, "_render_report_pdf_fallback", lambda *_args: pytest.fail("valid delivery should not fall back"))
+    monkeypatch.setattr(run_document_audit, "_render_report_docx_fallback", lambda *_args: pytest.fail("valid delivery should not fall back"))
 
-    def local_delivery(_markdown_path: Path, _source: Path, output_pdf: Path):
-        output_pdf.write_bytes(b"%PDF-published")
-        output_pdf.with_suffix(".html").write_text("<html />", encoding="utf-8")
+    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path):
+        _write_minimal_docx(output_docx, "Published editable report")
+        output_docx.with_suffix(".html").write_text("<html />", encoding="utf-8")
+        docx_path = str(output_docx.resolve())
         return {
-            "report_pdf": str(output_pdf), "errors": [], "evidence_errors": [], "findings": [],
+            "report_file": docx_path, "report_docx": docx_path, "report_format": "docx",
+            "report_generated_at": "2026-12-01T08:30:00+00:00", "report_pdf": None,
+            "errors": [], "evidence_errors": [], "findings": [],
             "published_markdown": str(published_path),
         }
 
@@ -368,20 +398,30 @@ async def test_fallback_gate_uses_delivery_findings_when_published_markdown_is_m
     output_dir.mkdir()
     monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
     rendered_sources: list[str] = []
+    gate_inputs: list[dict] = []
+    original_gate = run_document_audit._gate_after_delivery_failure
 
-    def render_fallback(markdown_path: Path, output_pdf: Path) -> None:
+    def gate(markdown: str, delivery_result: dict) -> str:
+        gate_inputs.append(delivery_result)
+        return original_gate(markdown, delivery_result)
+
+    monkeypatch.setattr(run_document_audit, "_gate_after_delivery_failure", gate)
+
+    original_fallback = run_document_audit._render_report_docx_fallback
+
+    def render_fallback(markdown_path: Path, output_docx: Path) -> None:
         rendered_sources.append(markdown_path.read_text(encoding="utf-8"))
-        document = pymupdf.open()
-        document.new_page().insert_text((72, 72), "Confirmed evidence", fontname="helv")
-        document.save(output_pdf)
-        document.close()
+        original_fallback(markdown_path, output_docx)
 
-    monkeypatch.setattr(run_document_audit, "_render_report_pdf_fallback", render_fallback)
+    monkeypatch.setattr(run_document_audit, "_render_report_docx_fallback", render_fallback)
 
-    def local_delivery(_markdown_path: Path, _source: Path, output_pdf: Path):
-        output_pdf.write_bytes(b"%PDF-old")
+    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path):
+        _write_minimal_docx(output_docx, "Legacy delivery cannot satisfy the Word contract")
+        docx_path = str(output_docx.resolve())
         return {
-            "report_pdf": str(output_pdf), "errors": [], "evidence_errors": [],
+            "report_file": docx_path, "report_docx": docx_path, "report_format": "docx",
+            "report_generated_at": "2026-12-01T08:30:00+00:00", "report_pdf": None,
+            "errors": [], "evidence_errors": [],
             "findings": [{"id": "F-R01-0001", "evidence_verified": True}],
         }
 
@@ -391,7 +431,13 @@ async def test_fallback_gate_uses_delivery_findings_when_published_markdown_is_m
     )
 
     assert len(rendered_sources) == 1
-    assert "| F-R01-0001 | R01 | 成立 | A |" in rendered_sources[0]
-    assert "| R01 | 文件 | 页码唯一性 | A | 不通过 |" in rendered_sources[0]
-    with pymupdf.open(result["report_pdf"]) as report_pdf:
-        assert report_pdf.page_count == 1
+    assert gate_inputs[0]["findings"] == [{
+        "id": "F-R01-0001", "evidence_verified": False, "status": "error",
+        "verification_reason": "本地证据图片缺失或路径不安全，需人工复核。",
+    }]
+    assert "| F-R01-0001 | R01 | 待复核 | — |" in rendered_sources[0]
+    assert "| R01 | 文件 | 页码唯一性 | A | 待复核 |" in rendered_sources[0]
+    assert result["report_format"] == "docx" and result["report_pdf"] is None
+    assert Path(result["report_file"]).is_file()
+    fallback_doc = Document(result["report_file"])
+    assert any("审核报告" in paragraph.text for paragraph in fallback_doc.paragraphs)

@@ -14,11 +14,11 @@ keywords:
   - 报告复核
 
 capabilities:
-  - Upload PDF/Word inspection reports
+  - Upload supported inspection reports and references (PDF, Word, Markdown/text, Excel, JSON/XML, and image formats)
   - Run the builtin AI-rule compliance audit (46 rules) plus active rule packs linked to selected shared documents through the audit-report skill
   - Track audit progress and review findings
-  - Share locally parsed test standards and equipment ledgers
-  - Preview and download the desensitized PDF and audit PDF
+  - Share tagged reference documents with role-based read access and paginated selection
+  - Preview the desensitized PDF inline, preview the audit HTML inline, and download the editable Word report
 
 use_when:
   - User wants to upload or review third-party test/inspection reports
@@ -49,19 +49,24 @@ It contributes:
   desensitized PDF; visual pages are rendered from the original report file. The
   Provider neither reads nor forwards model credentials.
 
-The provider owns its SQLite index under its report data root and never writes
-to core tables. By default, the report data root is `context.host.data_dir`.
+The provider owns its SQLite indexes and never writes to core tables. By default,
+the report data root is `context.host.data_dir`.
 An instance can set absolute `reports_dir` and `standards_dir` roots to place
-the user index, document files, and shared standards library outside the
-workspace. The report root is partitioned by tenant and user; standards remain
-shared.
+the per-user index and documents, and the shared standards library outside the
+workspace. The report root is partitioned by tenant and user; standards metadata
+is shared in the canonical `standards/library.db` index under the shared root.
+The provider migrates legacy `standard.json` records into this index once;
+subsequent reads use the index as authoritative metadata.
 
 ## Audit pipeline
 
 1. Reuse local desensitization, convert Word to PDF, and make the prepared PDF
-   independently available for download before any model submission.
-2. After upload, select shared-library documents (initially checked) and optionally
-   add attachments belonging only to this report. Freeze those files and the base
+   available for inline preview before any model submission.
+2. Select only shared-library documents authorized by the current user's stable
+   Core role IDs. Tags organize and filter documents but never grant access.
+   Selection lists and role assignment catalogs are server-paginated; persistent,
+   revisioned drafts select across the complete filtered result, not just the open
+   page. Optionally add attachments belonging only to this report. Freeze those files and the base
    rules plus rule packs linked to selected documents. Empty selections use base
    rules only; retries reuse the prior frozen inputs. Parse Excel locally with
    physical cell positions. Filenames containing 台账 identify ledgers;
@@ -78,12 +83,16 @@ shared.
    comparisons, are made by the LLM. Local code validates structure and fixed
    rule metadata.
 6. Capture the model-cited pages from the prepared, desensitized PDF locally,
-   insert screenshots, and render a PDF.
+   insert screenshots, render the inline HTML preview, and deliver an editable
+   DOCX report. Word regeneration uses the saved model output and does not invoke
+   the LLM.
    Markdown originals, provenance, and intermediate HTML stay available locally
    for traceability. Legacy HTML reports remain readable.
 
 The standards library uses the provider-wide `context.host.shared_data_dir` by
-default, or `standards_dir` when configured.
+default, or `standards_dir` when configured. Document reads require an explicit
+role grant; library maintainers can manage documents, tags, and access through
+separate Core-granted operations. Tag management does not provide content access.
 Ordinary reference uploads are read locally and do not automatically create
 rule packs. Readability is separate from rule compilation and audit verdicts.
 
@@ -136,5 +145,6 @@ paths; stop AtlasClaw and migrate the provider data before enabling new roots.
 ## Runtime dependencies
 
 Python dependencies are supplied by the AtlasClaw runtime: `pymupdf`,
-`python-docx`, `openpyxl`, `httpx`, and `python-dotenv`. Word conversion uses
-LibreOffice; PDF rendering uses an installed CJK font or MuPDF's CJK fallback.
+`python-docx`, `openpyxl`, `httpx`, and `python-dotenv`. `python-docx` is provided
+by Core; Word conversion uses LibreOffice. PDF rendering uses an installed CJK
+font or MuPDF's CJK fallback.

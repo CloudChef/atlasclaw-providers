@@ -35,7 +35,7 @@ test('the global upload is scoped to audit while shared materials keeps its own 
   const page = { classList: { add() {}, remove() {} } };
   const tabs = [{ dataset: { view: 'audit' }, classList: { toggle() {} }, setAttribute() {} }];
   const switchView = extractFunction('switchView', {
-    state, els: { auditView, standardsView, setupView, page, uploadButton: button, viewTabs: tabs }, loadStandards() {},
+    state, els: { auditView, standardsView, setupView, page, uploadButton: button, viewTabs: tabs }, loadStandards() {}, loadAccessRoles: async () => {},
   });
   switchView('standards');
   assert.equal(button.hidden, true);
@@ -49,8 +49,8 @@ test('the global upload is scoped to audit while shared materials keeps its own 
 test('document row keeps result links in Result and audit actions in Actions', () => {
   const locale = {
     startAudit: 'Start audit', viewProgress: 'View progress', viewResult: 'View result',
-    viewDetails: 'View details', downloadDesensitizedPdf: 'Download desensitized PDF',
-    downloadReportPdf: 'Download audit PDF', downloadReport: 'Download report',
+    viewDetails: 'View details', previewDesensitizedPdf: 'Preview desensitized PDF',
+    downloadWord: 'Download Word',
     retry: 'Retry', reaudit: 'Re-audit', delete: 'Delete',
   };
   const escapeHtml = extractFunction('escapeHtml');
@@ -61,33 +61,36 @@ test('document row keeps result links in Result and audit actions in Actions', (
   const actionButtons = extractFunction('actionButtons', { escapeHtml, t });
   const fileBadge = extractFunction('fileBadge', { escapeHtml });
   const renderDocumentRow = extractFunction('renderDocumentRow', {
+    state: { selectedDocuments: new Set() },
     resultText, resultActions, actionButtons, escapeHtml, fileBadge,
+    t,
     formatTime: () => 'time', statusLabel: () => 'Completed',
   });
   const row = renderDocumentRow({
     id: 'doc-1', file_name: 'sample.pdf', status: 'completed', created_at: '',
-    findings_total: 2, findings_review: 1, report_available: true, desensitized_available: true,
-    report_format: 'pdf', urls: { report_download: '/report.pdf', desensitized_download: '/safe.pdf' },
-    actions: ['view_result', 'reaudit', 'delete'],
+    findings_total: 2, findings_review: 1, report_format: 'docx',
+    urls: { report_download: '/report.docx', desensitized: '/safe.pdf' },
+    actions: ['view_result', 'preview_desensitized', 'download_report', 'reaudit', 'delete'],
   });
 
-  assert.match(row, /class="result-cell"[\s\S]*findings[\s\S]*data-action="result"[\s\S]*data-action="download-desensitized"[\s\S]*data-action="download-report"/);
+  assert.match(row, /class="result-cell"[\s\S]*findings[\s\S]*data-action="result"[\s\S]*data-action="preview-desensitized"[\s\S]*data-action="download-report"/);
   const actionsCell = row.match(/<td class="actions-cell">([\s\S]*?)<\/td>/)?.[1] || '';
   assert.deepEqual([...actionsCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['reaudit', 'delete']);
   const resultCell = row.match(/<td class="result-cell">([\s\S]*?)<\/td>/)?.[1] || '';
-  assert.deepEqual([...resultCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['result', 'download-desensitized', 'download-report']);
+  assert.deepEqual([...resultCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['result', 'preview-desensitized', 'download-report']);
 
   const legacyReport = resultActions({
-    status: 'running', actions: ['view_progress'], report_available: true, desensitized_available: false,
+    status: 'running', actions: ['view_progress','download_report'], report_format: 'docx',
     report_format: 'html', urls: { report_download: '/legacy-report' },
   });
-  assert.match(legacyReport, /View progress[\s\S]*Download report/);
+  assert.match(legacyReport, /View progress/);
+  assert.doesNotMatch(legacyReport, /Download Word/);
 
   const pendingRow = renderDocumentRow({
     id: 'doc-pending', file_name: 'prepared.pdf', status: 'pending', actions: ['start_audit'],
     report_available: true, desensitized_available: false, urls: { report_download: '/prepared.pdf' },
   });
-  assert.match(pendingRow, /class="result-cell"[\s\S]*data-action="download-report"/);
+  assert.doesNotMatch(pendingRow, /data-action="download-report"/);
   const pendingActions = pendingRow.match(/<td class="actions-cell">([\s\S]*?)<\/td>/)?.[1] || '';
   assert.match(pendingActions, /data-action="audit"/);
 
@@ -97,7 +100,7 @@ test('document row keeps result links in Result and audit actions in Actions', (
 
 test('small screens retain the Result column and table links remain delegated', () => {
   assert.doesNotMatch(css, /\.document-table th:nth-child\(4\),\s*\.document-table td:nth-child\(4\)\s*\{\s*display:\s*none;/);
-  assert.match(source, /els\.rows\.addEventListener\('click',[\s\S]*?data-action[\s\S]*?download-desensitized[\s\S]*?download-report/);
+  assert.match(source, /els\.rows\.addEventListener\('click',[\s\S]*?data-action[\s\S]*?preview-desensitized[\s\S]*?download-report/);
 });
 
 test('zero confirmed findings with pending findings shows the review count', () => {

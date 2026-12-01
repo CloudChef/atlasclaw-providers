@@ -3,23 +3,31 @@
   "provider_type": "audit-report",
   "catalog": {
     "display_name": "文件审核",
-    "description": "上传检测报告、检测标准和台账，由 AI 审核并下载脱敏 PDF 与审核 PDF。",
+    "description": "Upload reports and shared audit materials for AI review, with editable Word delivery.",
     "badge": "AUDIT",
     "icon": "AR",
     "icon_path": "assets/icon.svg",
     "accent": "#1d4ed8",
     "extension_only": true
   },
-  "runtime_capabilities": ["documents", "audit"],
+  "runtime_capabilities": [
+    "documents",
+    "audit"
+  ],
   "extensions": {
     "version": 1,
-    "requires": { "host": ">=1.0 <2.0" },
+    "requires": {
+      "host": ">=1.0 <2.0"
+    },
     "ui": {
       "assets_root": "ui",
       "nav": [
         {
           "id": "file-audit",
-          "title": { "zh-CN": "文件审核", "en-US": "File Audit" },
+          "title": {
+            "zh-CN": "文件审核",
+            "en-US": "File Audit"
+          },
           "i18n_key": "ext.auditReport.fileAudit",
           "icon_path": "assets/icon.svg",
           "entry": "index.html",
@@ -56,5 +64,52 @@
         "placeholder": "/opt/atlasclaw/documents/provider/audit-report/standards"
       }
     ]
+  },
+  "runtime": {
+    "operation_permissions": [
+      {
+        "id": "library.manage",
+        "label": {
+          "zh-CN": "维护共享检测标准库",
+          "en-US": "Maintain shared audit library"
+        },
+        "description": {
+          "zh-CN": "查看和维护整个共享库中的资料。",
+          "en-US": "View and maintain all shared library documents."
+        }
+      },
+      {
+        "id": "library.tags.manage",
+        "label": {
+          "zh-CN": "管理 Tag",
+          "en-US": "Manage tags"
+        },
+        "description": {
+          "zh-CN": "创建、重命名和删除共享库 Tag。",
+          "en-US": "Create, rename, and delete shared library tags."
+        }
+      },
+      {
+        "id": "library.access.manage",
+        "label": {
+          "zh-CN": "分配共享资料可见范围",
+          "en-US": "Assign shared material access"
+        },
+        "description": {
+          "zh-CN": "为有效角色分配或撤销共享资料访问权。",
+          "en-US": "Grant or revoke shared document access for roles."
+        }
+      }
+    ],
+    "role_resource_scope": {
+      "label": {
+        "zh-CN": "共享资料范围",
+        "en-US": "Shared material scope"
+      },
+      "list_path": "/access/roles/{role_id}/standards",
+      "assign_path": "/standards/batch-access",
+      "manager_operation": "library.access.manage",
+      "tags_path": "/tags"
+    }
   }
 }

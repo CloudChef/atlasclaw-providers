@@ -6,11 +6,21 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from docx import Document
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import run_document_audit  # noqa: E402
+
+
+def _write_docx(path: Path, image: Path | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = Document()
+    document.add_paragraph("Audit report")
+    if image is not None and image.is_file():
+        document.add_picture(str(image))
+    document.save(path)
 
 
 def test_publishable_report_marks_missing_conclusions_without_inventing_passes() -> None:
@@ -131,11 +141,13 @@ async def test_audit_prepared_publishes_partial_report_after_model_failure(
 
     deliveries: list[str] = []
 
-    def deliver(markdown_path: Path, _source_pdf: Path, output_pdf: Path) -> dict:
+    def deliver(markdown_path: Path, _source_pdf: Path, output_docx: Path) -> dict:
         markdown = markdown_path.read_text(encoding="utf-8")
         deliveries.append(markdown)
-        output_pdf.write_bytes(b"%PDF incomplete shell")
-        return {"report_pdf": str(output_pdf), "errors": [], "evidence_errors": [], "findings": []}
+        _write_docx(output_docx)
+        return {"report_file": str(output_docx), "report_docx": str(output_docx), "report_format": "docx",
+                "report_generated_at": "2026-12-01T00:00:00+00:00",
+                "errors": [], "evidence_errors": [], "findings": []}
 
     monkeypatch.setattr(audit_delivery, "deliver_report", deliver)
 
@@ -144,7 +156,7 @@ async def test_audit_prepared_publishes_partial_report_after_model_failure(
         rules_dir=tmp_path / "rules",
     )
 
-    assert Path(result["report_pdf"]).is_file()
+    assert Path(result["report_docx"]).is_file()
     assert (tmp_path / "out" / "project-raw.md").is_file()
     assert (tmp_path / "out" / "audit-incomplete.md").is_file()
     report = (tmp_path / "out" / "audit.md").read_text(encoding="utf-8")
@@ -159,7 +171,7 @@ async def test_audit_prepared_publishes_partial_report_after_model_failure(
 
 
 @pytest.mark.asyncio
-async def test_delivery_evidence_errors_do_not_block_incomplete_pdf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_delivery_evidence_errors_do_not_block_incomplete_docx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import audit_delivery
     import audit_workflow
     from PIL import Image
@@ -199,11 +211,12 @@ async def test_delivery_evidence_errors_do_not_block_incomplete_pdf(tmp_path: Pa
         encoding="utf-8",
     )
 
-    def deliver(markdown_path: Path, _source_pdf: Path, output_pdf: Path) -> dict:
+    def deliver(markdown_path: Path, _source_pdf: Path, output_docx: Path) -> dict:
         calls.append(markdown_path.read_text(encoding="utf-8"))
-        output_pdf.write_bytes(b"%PDF incomplete shell")
+        _write_docx(output_docx, good_image)
         return {
-            "report_pdf": str(output_pdf),
+            "report_file": str(output_docx), "report_docx": str(output_docx), "report_format": "docx",
+            "report_generated_at": "2026-12-01T00:00:00+00:00",
             "enriched_markdown": enriched.name,
             "published_markdown": enriched.name,
             "errors": ["F-001: raw screenshot error"],
@@ -222,14 +235,12 @@ async def test_delivery_evidence_errors_do_not_block_incomplete_pdf(tmp_path: Pa
         rules_dir=tmp_path / "rules",
     )
 
-    assert Path(result["report_pdf"]).is_file()
+    assert Path(result["report_docx"]).is_file()
     assert len(calls) == 1
     assert "raw screenshot error" not in calls[-1]
-    import pymupdf
-    with pymupdf.open(result["report_pdf"]) as report_pdf:
-        assert report_pdf.page_count > 0
-        assert "证据截图未完整生成" in "\n".join(page.get_text() for page in report_pdf)
-        assert sum(len(page.get_images(full=True)) for page in report_pdf) >= 1
+    rendered = Document(result["report_docx"])
+    assert "证据截图未完整生成" in "\n".join(paragraph.text for paragraph in rendered.paragraphs)
+    assert len(rendered.inline_shapes) >= 1
 
 
 @pytest.mark.asyncio
@@ -260,9 +271,11 @@ async def test_unreadable_reference_keeps_model_verdict_but_marks_pdf_incomplete
         ids=["R01"], severity={"R01": "C"}, rules={},
     )))
 
-    def deliver(_markdown_path: Path, _source_pdf: Path, output_pdf: Path) -> dict:
-        output_pdf.write_bytes(b"%PDF")
-        return {"report_pdf": str(output_pdf), "errors": [], "evidence_errors": [], "findings": []}
+    def deliver(_markdown_path: Path, _source_pdf: Path, output_docx: Path) -> dict:
+        _write_docx(output_docx)
+        return {"report_file": str(output_docx), "report_docx": str(output_docx), "report_format": "docx",
+                "report_generated_at": "2026-12-01T00:00:00+00:00",
+                "errors": [], "evidence_errors": [], "findings": []}
 
     monkeypatch.setattr(audit_delivery, "deliver_report", deliver)
 

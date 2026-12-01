@@ -56,7 +56,8 @@ RULE_DOC = """
 def _host(tmp_path: Path) -> SimpleNamespace:
     data_dir = tmp_path / "workspace" / ".provider-data" / "audit-report" / "default" / "alice"
     data_dir.mkdir(parents=True, exist_ok=True)
-    return SimpleNamespace(data_dir=str(data_dir), shared_data_dir=data_dir.parents[1] / "_shared")
+    return SimpleNamespace(data_dir=str(data_dir), shared_data_dir=data_dir.parents[1] / "_shared",
+                           user=SimpleNamespace(user_id="alice", tenant_id="default", is_admin=True))
 
 
 def _legacy_builtin_pack() -> dict:
@@ -359,7 +360,7 @@ def test_compile_keeps_activated_pack_when_record_update_fails(tmp_path: Path, m
     assert standards_service.read_json(pack_path)["status"] == standards_service.STATUS_ACTIVE
 
 
-def test_delete_standard_removes_pack_and_config_entry(tmp_path: Path) -> None:
+def test_delete_standard_tombstones_record_and_deactivates_but_retains_pack_bytes(tmp_path: Path) -> None:
     host = _host(tmp_path)
     _create(host)
     asyncio.run(standards_service.compile_standard(host, "std-1"))
@@ -369,7 +370,7 @@ def test_delete_standard_removes_pack_and_config_entry(tmp_path: Path) -> None:
 
     config = json.loads((standards_service.rules_root(host) / "config.json").read_text(encoding="utf-8"))
     assert config["packs"] == []
-    assert not (standards_service.rules_root(host) / "packs" / pack).exists()
+    assert (standards_service.rules_root(host) / "packs" / pack / "pack.json").is_file()
     assert standards_service.list_standards(host) == []
 
 
@@ -540,19 +541,15 @@ def test_snapshot_rejects_missing_or_hash_changed_shared_material(tmp_path: Path
         raise AssertionError("changed shared source must fail the snapshot")
 
 
-def test_snapshot_fails_instead_of_skipping_invalid_record_json(tmp_path: Path) -> None:
+def test_v1_index_does_not_rescan_json_created_after_migration(tmp_path: Path) -> None:
     host = _host(tmp_path)
     _create_excel(host, "valid", "有效台账.xlsx")
     invalid_dir = standards_service.standard_dir(host, "broken-record")
     invalid_dir.mkdir(parents=True, exist_ok=True)
     (invalid_dir / "standard.json").write_text("{bad json", encoding="utf-8")
 
-    try:
-        standards_service.snapshot_audit_library(host, tmp_path / "run")
-    except ValueError as exc:
-        assert "broken-record/standard.json" in str(exc)
-    else:
-        raise AssertionError("invalid shared record JSON must fail the snapshot")
+    snapshot = standards_service.snapshot_audit_library(host, tmp_path / "run")
+    assert [item["standard_id"] for item in snapshot["manifest"]["materials"]] == ["valid"]
 
 
 def test_snapshot_copies_enabled_rule_pack_without_mutating_shared_config(tmp_path: Path) -> None:

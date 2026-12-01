@@ -159,9 +159,16 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
     metadata_inputs: list[str] = []
     async def audit_prepared(prepared_pdf, _materials, attempt_dir, _submit, **_kwargs):
         assert Path(prepared_pdf).is_relative_to(user_root)
-        Path(attempt_dir, "audit-report.pdf").write_bytes(b"%PDF-report")
+        from docx import Document
+
+        report_path = Path(attempt_dir, "audit-report.docx")
+        word = Document()
+        word.add_paragraph("Editable audit report")
+        word.save(report_path)
         Path(attempt_dir, "audit-raw.md").write_text("audited", encoding="utf-8")
         Path(attempt_dir, "audit.md").write_text("published normalized report", encoding="utf-8")
+        return {"report_file": str(report_path.resolve()), "report_docx": str(report_path.resolve()),
+                "report_format": "docx", "report_generated_at": "2026-12-01T08:30:00+00:00"}
 
     monkeypatch.setitem(sys.modules, "audit_preparation", preparation)
     monkeypatch.setitem(sys.modules, "run_document_audit", types.SimpleNamespace(audit_prepared=audit_prepared))
@@ -183,7 +190,8 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
 
     updated = store.get("doc-2", "alice")
     assert updated["status"] == "completed"
-    assert Path(updated["report_path"]) == attempt / "audit-report.pdf"
+    assert Path(updated["report_path"]) == attempt / "audit-report.docx"
+    assert updated["report_format"] == "docx"
     assert Path(updated["desensitized_path"]).is_relative_to(user_root)
     assert metadata_inputs == ["published normalized report"]
 
@@ -575,7 +583,7 @@ def test_document_response_and_actions(tmp_path: Path) -> None:
     assert payload["report_available"] is True
     assert payload["report_format"] == "pdf"
     assert payload["desensitized_available"] is True
-    assert payload["actions"] == ["view_result", "download_report", "reaudit", "delete", "download_desensitized"]
+    assert payload["actions"] == ["view_result", "reaudit", "delete", "preview_desensitized"]
     assert payload["urls"]["report"].endswith("/documents/doc-1/report")
     assert "/qa-instance/" in payload["urls"]["report_download"]
     assert payload["urls"]["report_preview"].endswith("/report?preview=html")
@@ -833,20 +841,24 @@ def test_document_results_reads_verification_json(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pdf_and_desensitized_downloads_have_separate_utf8_responses(tmp_path: Path) -> None:
-    report = tmp_path / "documents" / "doc-1" / "runs" / "attempt" / "审核报告.pdf"
+async def test_word_report_and_desensitized_preview_have_separate_utf8_responses(tmp_path: Path) -> None:
+    report = tmp_path / "documents" / "doc-1" / "runs" / "attempt" / "audit-report.docx"
     desensitized = tmp_path / "documents" / "doc-1" / "prepared" / "脱敏报告.pdf"
     report.parent.mkdir(parents=True)
     desensitized.parent.mkdir(parents=True)
-    report.write_bytes(b"%PDF report")
-    fixed_mtime = 1_801_234_567
-    os.utime(report, (fixed_mtime, fixed_mtime))
+    from docx import Document
+
+    word = Document()
+    word.add_paragraph("Editable audit report")
+    word.save(report)
+    generated_at = "2026-12-01T08:30:00+00:00"
     (report.parent / "audit-report.html").write_text("<html>same audit</html>", encoding="utf-8")
     desensitized.write_bytes(b"%PDF prepared")
     store = DocumentStore(tmp_path)
     store.create({"id": "doc-1", "user_id": "alice", "file_name": "原件.pdf",
                   "file_path": str(tmp_path / "original.pdf"), "extension": ".pdf", "sha256": "",
-                  "status": "running", "report_path": str(report), "report_name": "审核报告.pdf",
+                  "status": "running", "report_path": str(report), "report_name": report.name,
+                  "report_format": "docx", "report_generated_at": generated_at,
                   "desensitized_path": str(desensitized), "desensitized_name": "脱敏报告.pdf"})
     context = SimpleNamespace(user_id="alice", path_params={"document_id": "doc-1"},
                               provider_type="audit-report", provider_instance="tenant-a",
@@ -858,14 +870,17 @@ async def test_pdf_and_desensitized_downloads_have_separate_utf8_responses(tmp_p
     prepared_inline = await handlers.download_desensitized(None, context)
     prepared_attachment = await handlers.download_desensitized_file(None, context)
 
-    assert inline.media_type == "application/pdf"
-    assert attachment.media_type == "application/pdf"
+    assert inline.media_type == "text/html; charset=utf-8"
+    assert attachment.media_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     assert preview.media_type == "text/html; charset=utf-8"
     assert preview.body == b"<html>same audit</html>"
-    timestamp = datetime.fromtimestamp(fixed_mtime).strftime("%Y%m%d_%H%M%S")
-    assert _content_filename(inline) == _content_filename(attachment) == f"原件_审核报告_{timestamp}.pdf"
+    timestamp = "20261201_163000"
+    assert _content_filename(inline) == f"原件_审核报告_{timestamp}.html"
+    assert _content_filename(attachment) == f"原件_审核报告_{timestamp}.docx"
     assert _content_filename(preview) == f"原件_审核报告_{timestamp}.html"
-    assert prepared_inline.media_type == prepared_attachment.media_type == "application/pdf"
+    assert prepared_inline.media_type == "application/pdf"
+    assert prepared_attachment.media_type == "application/pdf"
+    assert "inline" in prepared_inline.headers["content-disposition"]
     assert "filename*=utf-8''%E8%84%B1%E6%95%8F%E6%8A%A5%E5%91%8A.pdf" in prepared_attachment.headers["content-disposition"]
 
 
@@ -874,37 +889,43 @@ async def test_pdf_and_desensitized_downloads_have_separate_utf8_responses(tmp_p
 async def test_report_download_name_uses_source_stem_and_report_mtime(
     tmp_path: Path, source_name: str,
 ) -> None:
-    report = tmp_path / "documents" / "doc-1" / "runs" / "attempt" / "audit-report.pdf"
+    report = tmp_path / "documents" / "doc-1" / "runs" / "attempt" / "audit-report.docx"
     report.parent.mkdir(parents=True)
-    report.write_bytes(b"%PDF")
-    fixed_mtime = 1_801_234_567
-    os.utime(report, (fixed_mtime, fixed_mtime))
+    from docx import Document
+
+    Document().save(report)
+    report.with_suffix(".html").write_text("<html />", encoding="utf-8")
     DocumentStore(tmp_path).create({
         "id": "doc-1", "user_id": "alice", "file_name": source_name,
         "file_path": str(tmp_path / "original"), "extension": Path(source_name).suffix,
         "sha256": "", "status": "completed", "report_path": str(report),
-        "report_name": "stale-stored-name.pdf",
+        "report_name": "stale-stored-name.docx", "report_format": "docx",
+        "report_generated_at": "2026-12-01T08:30:00+00:00",
     })
     context = SimpleNamespace(user_id="alice", path_params={"document_id": "doc-1"},
                               host=SimpleNamespace(data_dir=tmp_path))
 
     first = await handlers.download_report(None, context)
     second = await handlers.download_report_file(None, context)
-    timestamp = datetime.fromtimestamp(fixed_mtime).strftime("%Y%m%d_%H%M%S")
+    timestamp = "20261201_163000"
 
-    expected = f"设备.复测 报告_审核报告_{timestamp}.pdf"
-    assert _content_filename(first) == _content_filename(second) == expected
+    expected = f"设备.复测 报告_审核报告_{timestamp}"
+    assert _content_filename(first) == f"{expected}.html"
+    assert _content_filename(second) == f"{expected}.docx"
 
 
 @pytest.mark.asyncio
 async def test_report_download_name_replaces_windows_illegal_and_control_characters(tmp_path: Path) -> None:
-    report = tmp_path / "documents" / "doc-1" / "report.pdf"
+    report = tmp_path / "documents" / "doc-1" / "report.docx"
     report.parent.mkdir(parents=True)
-    report.write_bytes(b"%PDF")
+    from docx import Document
+
+    Document().save(report)
     DocumentStore(tmp_path).create({
         "id": "doc-1", "user_id": "alice", "file_name": 'bad<>:"/\\|?*\x01name.final.pdf',
         "file_path": str(tmp_path / "original"), "extension": ".pdf", "sha256": "",
-        "status": "completed", "report_path": str(report), "report_name": "old.pdf",
+        "status": "completed", "report_path": str(report), "report_name": "old.docx",
+        "report_format": "docx", "report_generated_at": "2026-12-01T08:30:00+00:00",
     })
     context = SimpleNamespace(user_id="alice", path_params={"document_id": "doc-1"},
                               host=SimpleNamespace(data_dir=tmp_path))

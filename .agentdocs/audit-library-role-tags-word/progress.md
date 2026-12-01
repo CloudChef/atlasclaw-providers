@@ -1,0 +1,21 @@
+# SDD ledger — plan: .agentdocs/audit-library-role-tags-word/implementation-plan.md
+
+## 2026-12-01
+
+- Approved design and spec read. Provider branch codex/audit-library-role-tags-word-design contains only approved documentation changes at start.
+- Core original checkout contains unrelated in-flight model-policy changes. Clean Core worktree created from origin/main f2fb491 at C:/Projects/atlas/.worktrees/audit-library-role-tags-word-core, branch codex/audit-library-role-tags-word.
+- Native worktree creation did not complete; read-only git inventory confirmed no new checkout before fallback to git worktree add.
+- Tasks 1-3 dispatched to fresh Luna agents with separate file ownership. Root retains review, integration and deployment.
+- Shared field contract: report_file/report_docx identify DOCX, report_format=docx, report_generated_at UTC fixed at generation. Legacy report_pdf is never repurposed.
+- Task 4 UI pending an implementation slot; tasks 5-6 pending implementation and review.
+- Baseline provider material-selection/materials/regeneration suite: 34 passed before implementation changes.
+- Server read-only preflight: service active, no running audits, three legacy shared records, python-docx 1.2.0. Saved source inventory under C:/Projects/atlas/outputs/audit-library-word-release/remote-before. Core has twelve independently deployed files differing from baseline (model-key policy/logging, extension title); preserve them when preparing release, do not overwrite with main blindly. One quoted Unicode path in initial inventory was a tooling issue, not an actual missing rule workbook; corrected inventory script to use core.quotepath=false.
+- Root early review corrections dispatched: one-time SQLite migration/connection closure, service-level ACL, batch mutation atomicity, metadata-only role catalog, true filtered-selection count, stale ACL/draft conflicts, declared operation validation, heading/font/width constraints, presentation-filter reuse, paired Word evidence and unused screenshot handling.
+- Actual saved report audit.md rendered locally to editable DOCX (3,291,071 bytes); retrieved actual missing evidence aliases from server, no model call. Visual QA via isolated LibreOffice conversion is in progress. This is not final acceptance yet.
+- Root Core regression: 89 Python tests passed; Role Management Jest 34 passed before the final operation-button permission correction.
+- Provider full first pass: 478 passed, 41 failed. Failures identify legacy PDF fixtures/assertions, ordinary-user shared-upload fixtures, and fallback expectations requiring DOCX updates. Luna is correcting those contracts; root will rerun the entire suite after implementation settles.
+- Root review additionally requires request-sequence guards, draft mutation serialization, zero-selection handling, explicit per-item failure preservation, active role ACL checks for internal snapshots, and graceful Word publication when an evidence image is absent.
+- Release tooling outside repositories is prepared under C:/Projects/atlas/outputs/audit-library-word-release. It packages immutable Git revisions, preserves independent deployed edits by three-way merge, backs up source/database/shared metadata, and rolls back on readiness failure. No deployment has run yet.
+- Core commit bde4fab is submitted as CloudChef/atlasclaw PR #171. Root verification: 89 Python and 35 frontend tests passed. GitHub reports MERGEABLE but REVIEW_REQUIRED; normal merge is blocked and automatic merge is disabled. No branch-protection bypass was used. Deployment remains authorized independently by the user's latest request and will identify exact tested PR commits while merge awaits another member's approval.
+- Provider final Python run: 536 passed and one test failed only because its exact evidence-notice text expectation preceded the externalized resource. The expectation was corrected and the exact regression passed separately. No runtime failure remains from that run.
+- Final root rerun: Provider Python 537 passed; Provider UI 44 passed; Core Python 89 passed and Core UI 35 passed. Runtime schema resolves 40 routes and three operation permissions. Provider branch is current with origin/main 064a13a. Deployment and live acceptance follow the submitted immutable commits.
