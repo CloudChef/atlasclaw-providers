@@ -559,6 +559,10 @@ def test_document_response_and_actions(tmp_path: Path) -> None:
     desensitized.parent.mkdir(parents=True)
     report.write_bytes(b"%PDF")
     desensitized.write_bytes(b"%PDF")
+    (report.parent / "verification.json").write_text(json.dumps({
+        "completion_status": "needs_review",
+        "counts": {"PASS": 12, "FAIL": 2, "REVIEW": 3, "NA": 1},
+    }), encoding="utf-8")
     context = SimpleNamespace(user_id="alice", provider_type="audit-report", provider_instance="qa-instance",
                               host=SimpleNamespace(data_dir=tmp_path))
     document = {
@@ -580,6 +584,7 @@ def test_document_response_and_actions(tmp_path: Path) -> None:
     payload = handlers._document_response(context, document)
 
     assert payload["status"] == "completed"
+    assert payload["audit_rule_counts"] == {"PASS": 12, "FAIL": 2, "REVIEW": 3, "NA": 1}
     assert payload["report_available"] is True
     assert payload["report_format"] == "pdf"
     assert payload["desensitized_available"] is True
@@ -592,6 +597,7 @@ def test_document_response_and_actions(tmp_path: Path) -> None:
     unavailable = handlers._document_response(context, document)
     assert unavailable["report_available"] is False
     assert unavailable["desensitized_available"] is False
+    assert unavailable["audit_rule_counts"] is None
 
 
 def test_legacy_standard_without_read_state_keeps_empty_read_status() -> None:

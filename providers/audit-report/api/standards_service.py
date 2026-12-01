@@ -283,8 +283,10 @@ def mutate_tags(context: Any, action: str, *, tag_id: str = "", name: str = "") 
 
 
 def batch_update(context: Any, ids: list[str], *, action: str,
-                 tag_ids: Any = None, role_ids: list[dict[str, str]] | None = None) -> dict[str, Any]:
-    """Apply explicit tag or role additions/removals with item-level results."""
+                 tag_ids: Any = None, role_ids: list[dict[str, str]] | None = None,
+                 replace_role_ids: list[dict[str, str]] | None = None,
+                 replace_tag_names: list[str] | None = None) -> dict[str, Any]:
+    """Apply tag changes or incremental/replacement role updates with item-level results."""
     from errors import ProviderError
     _require_operation(context, "library.manage" if action == "tags" else "library.access.manage")
     host = getattr(context, "host", context)
@@ -293,39 +295,92 @@ def batch_update(context: Any, ids: list[str], *, action: str,
     actor = str(getattr(context, "user_id", "") or getattr(getattr(host, "user", None), "user_id", ""))
     results = []
     with _connect(host) as db:
+        if action == "tags" and replace_tag_names is not None:
+            db.execute("BEGIN IMMEDIATE")
         if action == "tags":
-            add_tags, remove_tags = tag_ids or ([], [])
-            requested_tags = set(add_tags) | set(remove_tags)
-            if requested_tags:
-                present = {row[0] for row in db.execute(
-                    f"SELECT id FROM library_tags WHERE scope=? AND id IN ({','.join('?' for _ in requested_tags)})",
-                    [scope, *sorted(requested_tags)]).fetchall()}
-                if present != requested_tags:
-                    raise ProviderError("One or more tags are unavailable.", status_code=422, code="invalid_tags")
+            if replace_tag_names is not None:
+                normalized_names = [name.casefold() for name in replace_tag_names]
+                if normalized_names:
+                    present_names = {row[0] for row in db.execute(
+                        f"SELECT normalized_name FROM library_tags WHERE scope=? AND normalized_name IN ({','.join('?' for _ in normalized_names)})",
+                        [scope, *normalized_names]).fetchall()}
+                else:
+                    present_names = set()
+                missing_tag_names = [name for name in replace_tag_names if name.casefold() not in present_names]
+                has_valid_document = any(db.execute(
+                    "SELECT 1 FROM library_documents WHERE scope=? AND id=? AND deleted_at IS NULL",
+                    (scope, ident)).fetchone() for ident in ids)
+                if missing_tag_names and has_valid_document:
+                    _require_operation(context, "library.tags.manage")
+            else:
+                add_tags, remove_tags = tag_ids or ([], [])
+                requested_tags = set(add_tags) | set(remove_tags)
+                if requested_tags:
+                    present = {row[0] for row in db.execute(
+                        f"SELECT id FROM library_tags WHERE scope=? AND id IN ({','.join('?' for _ in requested_tags)})",
+                        [scope, *sorted(requested_tags)]).fetchall()}
+                    if present != requested_tags:
+                        raise ProviderError("One or more tags are unavailable.", status_code=422, code="invalid_tags")
         for ident in ids:
             exists = db.execute("SELECT 1 FROM library_documents WHERE scope=? AND id=? AND deleted_at IS NULL",
                                 (scope, ident)).fetchone()
             if not exists:
                 results.append({"id": ident, "success": False, "error_code": "not_found", "message": "Document not found."})
                 continue
+            replace_savepoint = False
             try:
                 if action == "tags":
-                    add, remove = tag_ids or ([], [])
-                    for tag in add:
-                        db.execute("INSERT OR IGNORE INTO library_document_tags(scope,document_id,tag_id) VALUES(?,?,?)", (scope, ident, tag))
-                    for tag in remove:
-                        db.execute("DELETE FROM library_document_tags WHERE scope=? AND document_id=? AND tag_id=?", (scope, ident, tag))
-                elif action == "access":
-                    for entry in role_ids or []:
-                        role_id, role_scope = str(entry["id"]), str(entry["scope"])
-                        if entry.get("add"):
-                            db.execute("INSERT OR IGNORE INTO library_document_roles(scope,document_id,role_scope,role_id,granted_by,granted_at) VALUES(?,?,?,?,?,?)",
-                                       (scope, ident, role_scope, role_id, actor, _now()))
+                    if replace_tag_names is not None:
+                        db.execute("SAVEPOINT replace_document_tags")
+                        replace_savepoint = True
+                        for name in missing_tag_names:
+                            db.execute("INSERT OR IGNORE INTO library_tags(scope,id,name,normalized_name,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                                       (scope, uuid.uuid4().hex, name, name.casefold(), actor, _now(), _now()))
+                        if replace_tag_names:
+                            rows = db.execute(
+                                f"SELECT id,normalized_name FROM library_tags WHERE scope=? AND normalized_name IN ({','.join('?' for _ in replace_tag_names)})",
+                                [scope, *[name.casefold() for name in replace_tag_names]]).fetchall()
+                            tag_by_name = {row["normalized_name"]: row["id"] for row in rows}
+                            tag_ids_to_add = [tag_by_name[name.casefold()] for name in replace_tag_names]
                         else:
-                            db.execute("DELETE FROM library_document_roles WHERE scope=? AND document_id=? AND role_scope=? AND role_id=?",
-                                       (scope, ident, role_scope, role_id))
+                            tag_ids_to_add = []
+                        db.execute("DELETE FROM library_document_tags WHERE scope=? AND document_id=?", (scope, ident))
+                        for tag_id in tag_ids_to_add:
+                            db.execute("INSERT INTO library_document_tags(scope,document_id,tag_id) VALUES(?,?,?)",
+                                       (scope, ident, tag_id))
+                        db.execute("RELEASE SAVEPOINT replace_document_tags")
+                        replace_savepoint = False
+                    else:
+                        add, remove = tag_ids or ([], [])
+                        for tag in add:
+                            db.execute("INSERT OR IGNORE INTO library_document_tags(scope,document_id,tag_id) VALUES(?,?,?)", (scope, ident, tag))
+                        for tag in remove:
+                            db.execute("DELETE FROM library_document_tags WHERE scope=? AND document_id=? AND tag_id=?", (scope, ident, tag))
+                elif action == "access":
+                    if replace_role_ids is not None:
+                        db.execute("SAVEPOINT replace_document_roles")
+                        replace_savepoint = True
+                        db.execute("DELETE FROM library_document_roles WHERE scope=? AND document_id=?", (scope, ident))
+                        for entry in replace_role_ids:
+                            db.execute("INSERT INTO library_document_roles(scope,document_id,role_scope,role_id,granted_by,granted_at) VALUES(?,?,?,?,?,?)",
+                                       (scope, ident, str(entry["scope"]), str(entry["id"]), actor, _now()))
+                        db.execute("RELEASE SAVEPOINT replace_document_roles")
+                        replace_savepoint = False
+                    else:
+                        for entry in role_ids or []:
+                            role_id, role_scope = str(entry["id"]), str(entry["scope"])
+                            if entry.get("add"):
+                                db.execute("INSERT OR IGNORE INTO library_document_roles(scope,document_id,role_scope,role_id,granted_by,granted_at) VALUES(?,?,?,?,?,?)",
+                                           (scope, ident, role_scope, role_id, actor, _now()))
+                            else:
+                                db.execute("DELETE FROM library_document_roles WHERE scope=? AND document_id=? AND role_scope=? AND role_id=?",
+                                           (scope, ident, role_scope, role_id))
                 results.append({"id": ident, "success": True, "error_code": "", "message": ""})
-            except sqlite3.Error as exc:
+            except sqlite3.Error:
+                if replace_savepoint:
+                    savepoint = "replace_document_tags" if action == "tags" else "replace_document_roles"
+                    db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    db.execute(f"RELEASE SAVEPOINT {savepoint}")
                 results.append({"id": ident, "success": False, "error_code": "storage_error", "message": "Update failed."})
         if results:
             db.execute("INSERT INTO library_changes(actor_id,action,affected_ids,created_at) VALUES(?,?,?,?)",
@@ -507,6 +562,7 @@ def list_standards(host: Any, *, context: Any = None, page: int = 1, page_size: 
     page_size = max(1, min(int(page_size or 20), 100))
     scope = _scope(host)
     admin, role_ids, _ = access_values(context) if context is not None else (False, set(), set())
+    show_role_ids = context is not None and (admin or can_operation(context, "library.access.manage"))
     tag_ids = list(dict.fromkeys(str(i) for i in (tag_ids or [])))
     if untagged and tag_ids:
         from errors import ProviderError
@@ -545,6 +601,12 @@ def list_standards(host: Any, *, context: Any = None, page: int = 1, page_size: 
                               (scope, row["id"])).fetchall()
             item["tag_ids"] = [tag["id"] for tag in tags]
             item["tags"] = [{"id": tag["id"], "name": tag["name"]} for tag in tags]
+            if show_role_ids:
+                assignments = db.execute(
+                    "SELECT role_id FROM library_document_roles WHERE scope=? AND document_id=? ORDER BY role_id",
+                    (scope, row["id"]),
+                ).fetchall()
+                item["role_ids"] = [assignment["role_id"] for assignment in assignments]
             items.append(item)
     if include_total:
         return {"items": items, "total": total, "page": page, "page_size": page_size}

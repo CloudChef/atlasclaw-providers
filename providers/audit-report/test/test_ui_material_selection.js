@@ -69,6 +69,65 @@ test('material drafts retain explicit empty choices and isolate documents', () =
   assert.equal(second.selectedCount, 1);
 });
 
+test('shared standards setup uses table columns and compact filter with filtered-result selection', () => {
+  const setup = sectionBlock('setupView').html;
+  assert.match(setup, /id="materialTagFilterButton"/);
+  assert.match(setup, /id="materialTagFilterMenu"/);
+  assert.match(setup, /id="materialSelectPage"/);
+  assert.match(setup, /id="materialTagsHeading"/);
+  assert.match(setup, /id="materialUploaderHeading"/);
+  assert.match(setup, /id="materialStatusHeading"/);
+  assert.match(setup, /id="materialUploadedHeading"/);
+  assert.doesNotMatch(setup, /id="replaceWithFilter"|id="materialUntagged"|id="materialTagFilter"[^>]*multiple/);
+  assert.doesNotMatch(setup, /data-material-kind="attachment"/);
+});
+
+test('every literal DOM lookup in app.js resolves in the shipped HTML', () => {
+  const ids = [...appSource.matchAll(/document\.getElementById\(['"]([^'"]+)['"]\)/g)].map(match => match[1]);
+  for (const id of new Set(ids)) {
+    assert.match(htmlSource, new RegExp(`\\bid="${id}"`), `${id} must exist in index.html`);
+  }
+});
+
+test('attachment setup has no paging controls and hides selection controls separately from retry', () => {
+  const setup = sectionBlock('setupView').html;
+  const attachments = setup.slice(setup.indexOf('id="reportAttachmentsTitle"'), setup.indexOf('</section>', setup.indexOf('id="reportAttachmentsTitle"')));
+  assert.match(attachments, /id="attachmentSelectionControls"/);
+  assert.match(attachments, /id="attachmentRetryFailed"/);
+  assert.doesNotMatch(attachments, /attachmentPrevious|attachmentNext|attachmentPageSize|attachmentPageLabel|attachmentSelectPage/);
+});
+
+test('filtered select-all uses add/remove filter patch fields with the current query and tags', () => {
+  const makeChange = loadHelper('materialFilterSelectionChange');
+  const filter = { q: 'heat', tag_ids: ['tag-a', 'tag-b'], untagged: false };
+  assert.deepEqual(makeChange(filter, true), { add_with_filter: filter });
+  assert.deepEqual(makeChange(filter, false), { remove_with_filter: filter });
+});
+
+test('attachment loader fetches every API page and retains every attachment ID', async () => {
+  const ids = Array.from({ length: 203 }, (_, index) => `attachment-${index + 1}`);
+  const pages = [];
+  const draft = { attachmentIds: ids, attachments: [], attachmentTotal: 0, attachmentSelected: new Set(['attachment-202']) };
+  const state = { setupDocumentId: 'doc-1', attachmentRequestVersion: 0 };
+  const load = loadAsyncHelper('loadAllAttachments', {
+    state,
+    materialDraft: () => draft,
+    api: async url => {
+      const parsed = new URL(url, 'http://local');
+      const page = Number(parsed.searchParams.get('page'));
+      pages.push(page);
+      return { items: ids.slice((page - 1) * 100, page * 100).map(id => ({ id })), total: ids.length, page, page_size: 100 };
+    },
+    isCurrentPageRequest: (request, active, requestDocument, activeDocument) => request === active && requestDocument === activeDocument,
+    renderMaterialSetup() {},
+  });
+  await load();
+  assert.deepEqual(pages, [1, 2, 3]);
+  assert.equal(draft.attachments.length, 203);
+  assert.deepEqual(draft.attachmentIds, ids);
+  assert.equal(draft.attachmentSelected.has('attachment-202'), true);
+});
+
 test('audit request sends the persisted draft revision and every attachment ID', () => {
   const payloadForDraft = loadHelper('auditSelectionPayload');
   assert.deepEqual(payloadForDraft({ draftId: 'draft-1', revision: 7, attachmentIds: [] }), {
@@ -132,7 +191,8 @@ test('new setup copy has English translations', () => {
     'resultMaterialsTitle', 'resultMaterialsLoading', 'resultMaterialsEmpty',
     'resultMaterialsUnavailable', 'newAudit',
     'baseRulesSource', 'rulePackSource',
-    'previewDesensitizedPdf', 'downloadWord', 'generateWord', 'selectedCount', 'pageOf',
+    'previewDesensitizedPdf', 'auditFindingsReport', 'resultIssue', 'resultPass', 'resultReview',
+    'selectedCount', 'pageOf',
     'selectPage', 'clearSelection', 'batchDelete', 'pageSize', 'nameSearch', 'tagFilter',
     'untagged', 'noAccessStandards', 'manageTags', 'assignRoles', 'addTags', 'removeTags',
     'tagName', 'createTag', 'renameTag', 'deleteTag', 'roleAssignment', 'selectRoles',
@@ -140,11 +200,13 @@ test('new setup copy has English translations', () => {
     'attachmentsSelected', 'confirmDeleteMany', 'confirmReplaceFilter', 'confirmButton',
     'uploadResults', 'retryFailed', 'uploadSuccessOne', 'progressUpload', 'partialFailure',
     'conflictReloaded', 'currentRoleNoDocs', 'invalidMaterials', 'previewUnavailable',
-    'needsAuditForWord', 'reportGeneratedAt', 'librarySelection', 'noPermission',
+    'reportGeneratedAt', 'librarySelection', 'noPermission',
     'selectDocument', 'attachmentFileError',
   ]) {
     assert.match(appSource, new RegExp(`'en-US':[\\s\\S]*?${key}:`), `${key} needs English copy`);
   }
+  assert.match(appSource, /previewDesensitizedPdf:\s*'脱敏文档'/);
+  assert.match(appSource, /auditFindingsReport:\s*'审核问题报告'/);
 });
 
 test('audit action uses setup for new audits and frozen retry for failures', () => {

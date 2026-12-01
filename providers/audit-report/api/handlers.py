@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import mimetypes
 import re
 import shutil
@@ -91,6 +92,23 @@ def _selection_ids(value: Any, field: str) -> list[str]:
     return normalized
 
 
+def _replacement_tag_names(value: Any) -> list[str]:
+    """Validate and normalize explicit replacement tag names."""
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ProviderError("tag_names must be a list of names.", status_code=422, code="invalid_tags")
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        name = item.strip()
+        if not name:
+            raise ProviderError("Tag names cannot be empty.", status_code=422, code="invalid_tags")
+        normalized = name.casefold()
+        if normalized not in seen:
+            seen.add(normalized)
+            names.append(name)
+    return names
+
+
 def _query_int(params: Any, name: str, default: int, *, minimum: int = 1, maximum: int = 100) -> int:
     """Parse and bound a pagination parameter with a client error for malformed values."""
     try:
@@ -133,6 +151,35 @@ def _snapshot_manifest(context: Any, document: dict[str, Any]) -> dict[str, Any]
             if key != "rules_dir"
         } if isinstance(payload.get("rules"), dict) else {},
     }
+
+
+def _audit_attachment_dto(
+    context: Any, document: dict[str, Any], snapshot: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Return only supplementary attachments used by this audit or selected while pending."""
+    if str(document.get("status") or "pending") in {"running", "completed", "failed"}:
+        if snapshot is None:
+            return []
+        result: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in snapshot["materials"]:
+            attachment_id = str(item.get("attachment_id") or "")
+            if item.get("source") != "report_attachment" or not attachment_id or attachment_id in seen:
+                continue
+            seen.add(attachment_id)
+            result.append({"id": attachment_id, "file_name": str(item.get("filename") or "")})
+        return result
+
+    records = _store(context).list_attachments(str(document["id"]), _user_id(context))
+    records_by_id = {str(item["id"]): item for item in records}
+    if document.get("material_configured"):
+        selected_ids = [str(ident) for ident in document.get("attachment_ids", [])]
+    else:
+        selected_ids = [str(item["id"]) for item in records]
+    return [
+        {"id": ident, "file_name": str(records_by_id[ident].get("file_name") or "")}
+        for ident in selected_ids if ident in records_by_id
+    ]
 
 
 def _validate_upload(path: Path, name: str) -> str:
@@ -237,7 +284,9 @@ def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]
     report_available = _owned_file_exists(context, report_path)
     desensitized_available = _owned_file_exists(context, desensitized_path)
     report_format = (str(document.get("report_format") or "") or Path(report_path).suffix.lstrip(".").lower()) if report_available else ""
+    snapshot = _snapshot_manifest(context, document)
     completion_status = None
+    verification = None
     if document.get("status") == "completed" and report_path:
         verification_path = str(Path(report_path).parent / "verification.json")
         if _owned_file_exists(context, verification_path):
@@ -248,6 +297,14 @@ def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]
                 verification = None
             if isinstance(verification, dict) and verification.get("completion_status") in {"complete", "needs_review"}:
                 completion_status = verification["completion_status"]
+    audit_rule_counts = None
+    raw_counts = verification.get("counts") if isinstance(verification, dict) else None
+    if isinstance(raw_counts, dict):
+        count_keys = ("PASS", "FAIL", "REVIEW", "NA")
+        values = [raw_counts.get(key) for key in count_keys]
+        if all(isinstance(value, (int, float)) and not isinstance(value, bool)
+               and math.isfinite(value) and value >= 0 for value in values):
+            audit_rule_counts = dict(zip(count_keys, values))
     response = {
         "id": document["id"],
         "file_name": document["file_name"],
@@ -259,6 +316,7 @@ def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]
         "progress_text": document.get("progress_text") or "",
         "findings_total": int(document.get("findings_total") or 0),
         "findings_review": int(document.get("findings_review") or 0),
+        "audit_rule_counts": audit_rule_counts,
         "grade_summary": document.get("grade_summary") or {},
         "error_code": document.get("error_code") or "",
         "error_message": document.get("error_message") or "",
@@ -268,13 +326,14 @@ def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]
         "report_generated_at": document.get("report_generated_at"),
         "created_at": document.get("created_at") or "",
         "updated_at": document.get("updated_at") or "",
+        "audit_attachments": _audit_attachment_dto(context, document, snapshot),
         "actions": _actions({
             **document,
             "can_regenerate_word": bool(report_path and Path(report_path).suffix.lower() in {".pdf", ".docx"}
                 and _owned_file_exists(context, str(Path(report_path).parent / "audit-raw.md"))
                 and _owned_file_exists(context, str(Path(report_path).parent / "audit-main-raw.md"))
                 and _owned_file_exists(context, str(document.get("desensitized_path") or ""))),
-            "has_frozen_snapshot": bool(_snapshot_manifest(context, document)),
+            "has_frozen_snapshot": bool(snapshot),
         }),
         "urls": {
             "detail": base,
@@ -593,7 +652,9 @@ async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
         revision = int(payload.get("revision", -1))
     except (TypeError, ValueError) as exc:
         raise ProviderError("revision must be an integer.", status_code=422, code="invalid_revision") from exc
-    modes = int("add_ids" in payload or "remove_ids" in payload) + int("replace_with_filter" in payload) + int("clear" in payload)
+    modes = (int("add_ids" in payload or "remove_ids" in payload)
+             + int("replace_with_filter" in payload) + int("add_with_filter" in payload)
+             + int("remove_with_filter" in payload) + int("clear" in payload))
     if modes != 1:
         raise ProviderError("Choose exactly one draft mutation.", status_code=422, code="invalid_selection")
     add = _selection_ids(payload.get("add_ids", []), "add_ids") if "add_ids" in payload else []
@@ -601,6 +662,22 @@ async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
     if set(add) & set(remove):
         raise ProviderError("A material cannot be both added and removed.", status_code=422, code="invalid_selection")
     replace = None
+    for field, target in (("add_with_filter", add), ("remove_with_filter", remove)):
+        if field not in payload:
+            continue
+        filt = payload[field]
+        if not isinstance(filt, dict):
+            raise ProviderError(f"{field} must be an object.", status_code=422, code="invalid_selection")
+        query = filt.get("q", "")
+        tag_ids = filt.get("tag_ids", [])
+        untagged = filt.get("untagged", False)
+        if (not isinstance(query, str) or not isinstance(tag_ids, list)
+                or any(not isinstance(tag_id, str) or not tag_id.strip() for tag_id in tag_ids)
+                or not isinstance(untagged, bool)):
+            raise ProviderError(f"{field} contains an invalid filter.", status_code=422, code="invalid_selection")
+        resolved_ids = await asyncio.to_thread(standards_service.list_standard_ids, context.host, context=context,
+            query=query, tag_ids=[tag_id.strip() for tag_id in tag_ids], untagged=untagged)
+        target.extend(resolved_ids)
     if "replace_with_filter" in payload:
         filt = payload["replace_with_filter"]
         if not isinstance(filt, dict):
@@ -1023,6 +1100,10 @@ def _standard_response(context: Any, standard: dict[str, Any]) -> dict[str, Any]
     for key in ("tag_ids", "tags", "selected"):
         if key in standard:
             response[key] = standard[key]
+    if (standards_service.access_values(context)[0]
+            or standards_service.can_operation(context, "library.access.manage")):
+        if "role_ids" in standard:
+            response["role_ids"] = standard["role_ids"]
     return response
 
 
@@ -1085,10 +1166,18 @@ async def delete_tag(request: Any, context: Any) -> dict[str, Any]:
 
 
 async def batch_standard_tags(request: Any, context: Any) -> dict[str, Any]:
-    """Explicitly add or remove tags from submitted document IDs."""
+    """Replace tags by name or apply legacy explicit tag additions/removals."""
     standards_service._require_operation(context, "library.manage")
     payload = await request.json()
     ids = _selection_ids(payload.get("ids"), "ids")
+    replace_mode = "tag_names" in payload
+    incremental_mode = "add_tag_ids" in payload or "remove_tag_ids" in payload
+    if replace_mode and incremental_mode:
+        raise ProviderError("Replace and incremental tag updates cannot be combined.", status_code=422, code="invalid_tags")
+    if replace_mode:
+        names = _replacement_tag_names(payload.get("tag_names"))
+        return await asyncio.to_thread(standards_service.batch_update, context, ids, action="tags",
+            replace_tag_names=names)
     add = _selection_ids(payload.get("add_tag_ids", []), "add_tag_ids")
     remove = _selection_ids(payload.get("remove_tag_ids", []), "remove_tag_ids")
     if set(add) & set(remove):
@@ -1117,6 +1206,11 @@ async def batch_standard_access(request: Any, context: Any) -> dict[str, Any]:
     standards_service._require_operation(context, "library.access.manage")
     payload = await request.json()
     ids = _selection_ids(payload.get("ids"), "ids")
+    replace_mode = "role_ids" in payload
+    incremental_mode = "add_role_ids" in payload or "remove_role_ids" in payload
+    if replace_mode and incremental_mode:
+        raise ProviderError("Replace and incremental role updates cannot be combined.", status_code=422, code="invalid_roles")
+    replace_ids = _selection_ids(payload.get("role_ids"), "role_ids") if replace_mode else None
     add_ids = _selection_ids(payload.get("add_role_ids", []), "add_role_ids")
     remove_ids = _selection_ids(payload.get("remove_role_ids", []), "remove_role_ids")
     if set(add_ids) & set(remove_ids):
@@ -1127,8 +1221,13 @@ async def batch_standard_access(request: Any, context: Any) -> dict[str, Any]:
     directory = await listing()
     role_by_id = {str(item.get("id")): {"id": str(item.get("id")), "scope": str(item.get("scope") or "")}
                   for item in directory if isinstance(item, dict)}
-    if set(add_ids + remove_ids) - set(role_by_id):
+    requested_ids = replace_ids if replace_mode else add_ids + remove_ids
+    if set(requested_ids or []) - set(role_by_id):
         raise ProviderError("One or more roles are unavailable.", status_code=422, code="invalid_roles")
+    if replace_mode:
+        entries = [role_by_id[item] for item in replace_ids or []]
+        return await asyncio.to_thread(standards_service.batch_update, context, ids, action="access",
+            replace_role_ids=entries)
     entries = [{**role_by_id[item], "add": True} for item in add_ids] + [
         {**role_by_id[item], "add": False} for item in remove_ids]
     return await asyncio.to_thread(standards_service.batch_update, context, ids, action="access", role_ids=entries)

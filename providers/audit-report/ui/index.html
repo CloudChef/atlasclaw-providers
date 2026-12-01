@@ -4,14 +4,14 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=13" />
+  <link rel="stylesheet" href="style.css?v=19" />
 </head>
 <body>
   <main class="audit-page">
     <header class="page-header">
       <div>
         <h1>文档审核</h1>
-        <p class="page-subtitle">您可以上传检测或试验报告，平台将依据标准库中的审核规范、检测标准和设备台账审核文档，并生成包含审核结论、问题说明及定位依据的审核报告，供您核查和下载。</p>
+        <p class="page-subtitle" id="pageSubtitle">您可以上传检测或试验报告，平台将依据标准库中的审核规范、检测标准和设备台账审核文档，并生成包含审核结论、问题说明及定位依据的审核报告，供您在线核查。</p>
       </div>
       <button type="button" class="btn btn-primary" id="uploadButton">
         <span class="btn-icon" aria-hidden="true">↑</span>
@@ -43,7 +43,7 @@
       <label><input type="checkbox" id="documentSelectPage"> <span id="documentSelectPageLabel">选中本页</span></label>
       <span id="selectedDocumentCount" class="muted">已选 0 项</span>
       <button type="button" class="action" id="documentClearSelection">清空选择</button>
-      <button type="button" class="btn danger-button" id="documentBatchDelete" disabled>批量删除</button>
+      <button type="button" class="btn danger-button" id="documentBatchDelete" disabled>删除</button>
     </section>
 
     <section class="table-wrap">
@@ -52,9 +52,10 @@
           <tr>
             <th id="thName">文档名称</th>
             <th id="thUploadedAt">上传时间</th>
+            <th id="thAuditAttachments">补充材料</th>
             <th id="thStatus">处理状态</th>
             <th id="thResult">审核结果</th>
-            <th id="thActions" class="actions-column">操作</th>
+            <th id="thAuditTime">审核时间</th>
           </tr>
         </thead>
         <tbody id="documentRows"></tbody>
@@ -92,25 +93,38 @@
               <h2 id="sharedStandardsTitle">共享检测标准库</h2>
               <p id="sharedStandardsDescription">您可以按需使用本次审核报告所需要的共享检测标准库，用于交叉验证。</p>
             </div>
-            <span class="muted" id="standardSelectionCount"></span>
+            <div class="material-selection-summary"><span class="muted" id="standardSelectionCount"></span><button type="button" class="action" id="materialClearSelection">清空选择</button></div>
           </div>
           <div id="materialError" class="material-error" role="alert" hidden></div>
-          <div class="material-toolbar">
+          <div class="library-toolbar material-library-toolbar">
             <label class="search-field"><span class="search-icon" aria-hidden="true">⌕</span><input type="search" id="materialSearch" placeholder="搜索文件名" autocomplete="off"></label>
-            <select id="materialTagFilter" multiple aria-label="按 Tag 筛选"></select>
-            <label class="check-label"><input type="checkbox" id="materialUntagged"> <span id="materialUntaggedLabel">未设置 Tag</span></label>
-            <span id="materialSelectionTotal" class="muted"></span>
+            <div class="tag-filter-wrap">
+              <button type="button" class="btn tag-filter-button" id="materialTagFilterButton" aria-haspopup="true" aria-expanded="false">标签筛选</button>
+              <div class="tag-filter-menu" id="materialTagFilterMenu" hidden></div>
+            </div>
           </div>
-          <div class="selection-toolbar material-selection-toolbar">
-            <label><input type="checkbox" id="materialSelectPage"> <span id="materialSelectPageLabel">选中本页</span></label>
-            <button type="button" class="action" id="materialClearSelection">清空选择</button>
-            <button type="button" class="action" id="replaceWithFilter">仅使用当前筛选结果</button>
+          <div class="table-wrap material-table-wrap">
+            <table class="document-table standards-table material-standards-table">
+              <thead><tr>
+                <th><label class="material-select-all"><input type="checkbox" id="materialSelectPage" aria-label="全选当前筛选结果"><span id="materialSelectAllLabel">全选</span></label></th>
+                <th id="materialFilenameHeading">文件名</th>
+                <th id="materialTagsHeading">标签</th>
+                <th id="materialUploaderHeading">上传用户</th>
+                <th id="materialStatusHeading">状态</th>
+                <th id="materialUploadedHeading">上传时间</th>
+              </tr></thead>
+              <tbody id="standardChoices"></tbody>
+            </table>
+            <div class="empty-state" id="materialStandardsEmpty" hidden><h2>暂无可选择的资料</h2></div>
+          </div>
+          <footer class="page-footer" id="materialPager">
             <span id="materialPageLabel" class="muted"></span>
-            <button type="button" class="action" id="materialPrevious">上一页</button>
-            <button type="button" class="action" id="materialNext">下一页</button>
-            <select id="materialPageSize" aria-label="每页条数"><option>20</option><option>50</option><option>100</option></select>
-          </div>
-          <div id="standardChoices" class="material-choices"></div>
+            <div class="pagination-controls">
+              <button type="button" class="action" id="materialPrevious">上一页</button>
+              <button type="button" class="action" id="materialNext">下一页</button>
+              <select id="materialPageSize" aria-label="每页条数"><option>20</option><option>50</option><option>100</option></select>
+            </div>
+          </footer>
         </section>
         <section class="setup-section" aria-labelledby="reportAttachmentsTitle">
           <div class="setup-section-heading">
@@ -123,15 +137,13 @@
           </div>
           <div id="attachmentChoices" class="material-choices attachment-choices"></div>
           <div id="attachmentUploadErrors" class="upload-error-list" hidden></div>
-          <div class="selection-toolbar attachment-selection-toolbar">
-            <label><input type="checkbox" id="attachmentSelectPage"> <span id="attachmentSelectPageLabel">选中本页</span></label>
-            <button type="button" class="action" id="attachmentClearSelection">清空选择</button>
-            <button type="button" class="action danger" id="attachmentBatchDelete">删除选中附件</button>
+          <div class="selection-toolbar attachment-selection-toolbar" id="attachmentToolbar">
+            <div id="attachmentSelectionControls">
+              <label><input type="checkbox" id="attachmentSelectAll"> <span id="attachmentSelectAllLabel">全选</span></label>
+              <button type="button" class="action" id="attachmentClearSelection">清空选择</button>
+              <button type="button" class="action danger" id="attachmentBatchDelete">删除选中附件</button>
+            </div>
             <button type="button" class="action" id="attachmentRetryFailed" hidden>重试失败项</button>
-            <span id="attachmentPageLabel" class="muted"></span>
-            <button type="button" class="action" id="attachmentPrevious">上一页</button>
-            <button type="button" class="action" id="attachmentNext">下一页</button>
-            <select id="attachmentPageSize" aria-label="每页条数"><option>20</option><option>50</option><option>100</option></select>
           </div>
         </section>
       </div>
@@ -145,39 +157,34 @@
     </section>
 
     <section id="standardsView" hidden>
-      <section class="standards-toolbar">
-        <p class="standards-hint" id="standardHint">支持 PDF、Word、Markdown、文本、Excel、JSON、XML 和图片格式。检测标准库在所有用户间共享。</p>
-        <button type="button" class="btn btn-primary" id="standardUploadButton" hidden>
-          <span class="btn-icon" aria-hidden="true">↑</span>
-          <span>上传检测标准</span>
-        </button>
+      <header class="library-heading"><h2 id="libraryTitle">共享检测标准库</h2></header>
+      <section class="library-toolbar">
+        <label class="search-field"><span class="search-icon" aria-hidden="true">⌕</span><input type="search" id="librarySearch" placeholder="搜索文件名" autocomplete="off"></label>
+        <div class="tag-filter-wrap">
+          <button type="button" class="btn tag-filter-button" id="libraryTagFilterButton" aria-haspopup="true" aria-expanded="false">标签筛选</button>
+          <div class="tag-filter-menu" id="libraryTagFilterMenu" hidden></div>
+        </div>
+        <div class="library-actions" id="libraryActions"></div>
         <input type="file" id="standardInput" accept=".pdf,.doc,.docx,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif" multiple hidden />
       </section>
-      <section class="library-filters">
-        <label class="search-field"><span class="search-icon" aria-hidden="true">⌕</span><input type="search" id="librarySearch" placeholder="搜索文件名" autocomplete="off"></label>
-        <select id="libraryTagFilter" multiple aria-label="按 Tag 筛选"></select>
-        <label class="check-label"><input type="checkbox" id="libraryUntagged"><span id="libraryUntaggedLabel">未设置 Tag</span></label>
-        <span class="muted" id="libraryFilterHelp">多个 Tag 按匹配任一筛选；文件名与 Tag 条件取交集。</span>
-      </section>
-      <section class="library-bulk-toolbar" id="libraryBulkToolbar"></section>
-      <button type="button" class="action" id="libraryClearSelection">清空选择</button>
       <section class="table-wrap">
         <table class="document-table standards-table">
           <thead>
             <tr>
-              <th><input type="checkbox" id="librarySelectPage" aria-label="选中本页"></th>
+              <th id="librarySelectHeading" hidden><label class="checkbox-hit-area"><input type="checkbox" id="librarySelectPage" aria-label="选中本页"></label></th>
               <th id="thStandardName">资料文件</th>
+              <th id="thStandardTags">标签</th>
+              <th id="thStandardRoles">适用角色</th>
               <th id="thStandardUploadedBy">上传用户</th>
-              <th id="thStandardStatus">读取/编译状态</th>
+              <th id="thStandardStatus">状态</th>
               <th id="thStandardUploadedAt">上传时间</th>
-              <th id="thStandardActions" class="actions-column">操作</th>
             </tr>
           </thead>
           <tbody id="standardRows"></tbody>
         </table>
         <div class="empty-state" id="standardEmpty" hidden>
           <h2>共享检测标准库暂无文件</h2>
-          <p>点击右上角“上传检测标准”添加文件。</p>
+          <p>暂无可显示的资料。</p>
         </div>
       </section>
       <footer class="page-footer">
@@ -221,10 +228,8 @@
       <div class="modal-actions">
         <button type="button" class="btn" id="closeResult">关闭</button>
         <button type="button" class="btn" id="reauditResult" hidden>更换资料重新审核</button>
-        <button type="button" class="btn" id="openReport" hidden>打开报告</button>
-        <button type="button" class="btn" id="downloadDesensitized" hidden>预览脱敏 PDF</button>
-        <button type="button" class="btn" id="generateWord" hidden>生成 Word 报告</button>
-        <button type="button" class="btn btn-primary" id="downloadAudit" hidden>下载 Word</button>
+        <button type="button" class="btn" id="openReport" hidden>审核问题报告</button>
+        <button type="button" class="btn" id="downloadDesensitized" hidden>脱敏文档</button>
       </div>
     </div>
   </div>
@@ -237,6 +242,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=13"></script>
+  <script type="module" src="app.js?v=21"></script>
 </body>
 </html>

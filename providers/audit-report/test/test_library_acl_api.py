@@ -85,6 +85,171 @@ async def test_library_filters_access_before_pagination_and_tags_do_not_grant_ac
     assert standards_service.standard_authorized_for_retry(reader, "doc-a") is False
 
 
+@pytest.mark.asyncio
+async def test_replace_access_sets_exact_role_ids_and_returns_updated_metadata(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.access.manage",)
+    manager.host.list_roles = lambda: asyncio.sleep(0, result=[
+        {"id": "role-a", "name": "A", "scope": "tenant-a"},
+        {"id": "role-b", "name": "B", "scope": "tenant-b"},
+    ])
+    _create(manager, "doc-a")
+    standards_service.batch_update(manager, ["doc-a"], action="access", role_ids=[
+        {"id": "old-role", "scope": "tenant-a", "add": True},
+    ])
+
+    result = await handlers.batch_standard_access(Request(payload={
+        "ids": ["doc-a"], "role_ids": ["role-a", "role-b"],
+    }), manager)
+    page = await handlers.list_standards(Request(), _context(tmp_path, admin=True))
+
+    assert result["succeeded"] == 1
+    assert page["items"][0]["role_ids"] == ["role-a", "role-b"]
+
+
+@pytest.mark.asyncio
+async def test_replace_access_empty_array_revokes_all_roles(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.access.manage",)
+    manager.host.list_roles = lambda: asyncio.sleep(0, result=[])
+    _create(manager, "doc-a")
+    standards_service.batch_update(manager, ["doc-a"], action="access", role_ids=[
+        {"id": "old-role", "scope": "tenant-a", "add": True},
+    ])
+
+    result = await handlers.batch_standard_access(Request(payload={"ids": ["doc-a"], "role_ids": []}), manager)
+
+    assert result["succeeded"] == 1
+    with standards_service._connect(manager.host) as db:
+        assert db.execute("SELECT COUNT(*) FROM library_document_roles WHERE document_id='doc-a'").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_replace_access_rejects_invalid_role_without_changing_assignments(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.access.manage",)
+    manager.host.list_roles = lambda: asyncio.sleep(0, result=[{"id": "role-a", "scope": "tenant-a"}])
+    _create(manager, "doc-a")
+    standards_service.batch_update(manager, ["doc-a"], action="access", role_ids=[
+        {"id": "old-role", "scope": "tenant-a", "add": True},
+    ])
+
+    with pytest.raises(ProviderError) as invalid:
+        await handlers.batch_standard_access(Request(payload={"ids": ["doc-a"], "role_ids": ["forged"]}), manager)
+
+    assert invalid.value.code == "invalid_roles"
+    with standards_service._connect(manager.host) as db:
+        assert [row[0] for row in db.execute(
+            "SELECT role_id FROM library_document_roles WHERE document_id='doc-a'").fetchall()] == ["old-role"]
+
+
+@pytest.mark.asyncio
+async def test_replace_access_requires_role_ids_array(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.access.manage",)
+    manager.host.list_roles = lambda: asyncio.sleep(0, result=[])
+
+    with pytest.raises(ProviderError) as invalid:
+        await handlers.batch_standard_access(Request(payload={"ids": ["doc-a"], "role_ids": "role-a"}), manager)
+
+    assert invalid.value.status_code == 422
+    assert invalid.value.code == "invalid_selection"
+
+
+@pytest.mark.asyncio
+async def test_incremental_batch_access_contract_remains_compatible(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.access.manage",)
+    manager.host.list_roles = lambda: asyncio.sleep(0, result=[{"id": "role-a", "scope": "tenant-a"}])
+    _create(manager, "doc-a")
+
+    granted = await handlers.batch_standard_access(Request(payload={
+        "ids": ["doc-a"], "add_role_ids": ["role-a"],
+    }), manager)
+    revoked = await handlers.batch_standard_access(Request(payload={
+        "ids": ["doc-a"], "remove_role_ids": ["role-a"],
+    }), manager)
+
+    assert granted["succeeded"] == revoked["succeeded"] == 1
+    with standards_service._connect(manager.host) as db:
+        assert db.execute("SELECT COUNT(*) FROM library_document_roles WHERE document_id='doc-a'").fetchone()[0] == 0
+
+
+def test_replace_access_rolls_back_one_document_when_role_insert_fails(tmp_path: Path) -> None:
+    manager = _context(tmp_path, admin=True)
+    _create(manager, "doc-a")
+    standards_service.batch_update(manager, ["doc-a"], action="access", role_ids=[
+        {"id": "old-role", "scope": "tenant-a", "add": True},
+    ])
+    with standards_service._connect(manager.host) as db:
+        db.execute("CREATE TRIGGER reject_new_role BEFORE INSERT ON library_document_roles "
+                   "WHEN NEW.role_id='new-role' BEGIN SELECT RAISE(ABORT, 'rejected'); END")
+
+    result = standards_service.batch_update(manager, ["doc-a"], action="access", replace_role_ids=[
+        {"id": "new-role", "scope": "tenant-a"},
+    ])
+
+    assert result["failed"] == 1
+    with standards_service._connect(manager.host) as db:
+        assert [row[0] for row in db.execute(
+            "SELECT role_id FROM library_document_roles WHERE document_id='doc-a'").fetchall()] == ["old-role"]
+
+
+@pytest.mark.asyncio
+async def test_batch_access_rejects_mixed_replace_and_incremental_modes(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.access.manage",)
+
+    with pytest.raises(ProviderError) as mixed:
+        await handlers.batch_standard_access(Request(payload={
+            "ids": ["doc-a"], "role_ids": [], "add_role_ids": [],
+        }), manager)
+
+    assert mixed.value.status_code == 422
+    assert mixed.value.code == "invalid_roles"
+
+
+@pytest.mark.asyncio
+async def test_readers_receive_no_role_grant_metadata_and_cannot_read_unassigned_files(tmp_path: Path) -> None:
+    admin = _context(tmp_path, admin=True)
+    _create(admin, "doc-a")
+    standards_service.batch_update(admin, ["doc-a"], action="access", role_ids=[
+        {"id": "role-a", "scope": "tenant-a", "add": True},
+    ])
+    reader = _context(tmp_path, roles=("role-a",))
+    listed = await handlers.list_standards(Request(), reader)
+    assert "role_ids" not in listed["items"][0]
+
+    reader.path_params = {"standard_id": "doc-a"}
+    response = await handlers.download_standard(Request(), reader)
+    assert response.status_code == 200
+    reader.path_params = {"standard_id": "unassigned"}
+    with pytest.raises(ProviderError) as denied:
+        await handlers.download_standard(Request(), reader)
+    assert denied.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_access_roles_reports_current_assignable_core_roles(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.access.manage",)
+    manager.host.list_roles = lambda: asyncio.sleep(0, result=[{"id": "active", "name": "Active", "scope": "tenant-a"}])
+
+    assert await handlers.access_roles(Request(), manager) == {"items": [
+        {"id": "active", "name": "Active", "scope": "tenant-a"},
+    ]}
+
+
+@pytest.mark.asyncio
+async def test_access_role_directory_is_forbidden_without_access_manage(tmp_path: Path) -> None:
+    reader = _context(tmp_path, roles=("reader-role",))
+
+    with pytest.raises(ProviderError) as denied:
+        await handlers.access_roles(Request(), reader)
+
+    assert denied.value.status_code == 403
+
+
 def test_legacy_library_migration_is_idempotent_and_does_not_rescan_after_version_one(tmp_path: Path) -> None:
     host = _context(tmp_path, admin=True).host
     legacy = standards_service.standard_dir(host, "legacy-id")
@@ -270,3 +435,153 @@ def test_batch_tag_results_are_per_document_atomic_and_tag_deletion_keeps_acl(tm
     standards_service.mutate_tags(admin, "delete", tag_id=tag["id"])
     reader = _context(tmp_path, roles=("reader-role",))
     assert standards_service.standard_accessible(reader, "doc-valid") is True
+
+
+@pytest.mark.asyncio
+async def test_batch_tag_replacement_trims_deduplicates_and_replaces_existing_tags(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.manage",)
+    _create(manager, "doc-a")
+    old = standards_service.mutate_tags(_context(tmp_path, admin=True), "create", name="Old")
+    keep = standards_service.mutate_tags(_context(tmp_path, admin=True), "create", name="Keep")
+    standards_service.batch_update(manager, ["doc-a"], action="tags", tag_ids=([old["id"]], []))
+
+    result = await handlers.batch_standard_tags(Request(payload={
+        "ids": ["doc-a"], "tag_names": [" Keep ", "Keep", "keep"],
+    }), manager)
+
+    assert result["succeeded"] == 1
+    with standards_service._connect(manager.host) as db:
+        assert [row[0] for row in db.execute(
+            "SELECT tag_id FROM library_document_tags WHERE document_id='doc-a'").fetchall()] == [keep["id"]]
+
+
+@pytest.mark.asyncio
+async def test_batch_tag_replacement_creates_missing_names_when_tag_manager(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.manage", "library.tags.manage")
+    _create(manager, "doc-a")
+
+    result = await handlers.batch_standard_tags(Request(payload={
+        "ids": ["doc-a"], "tag_names": [" New Tag ", "New Tag"],
+    }), manager)
+
+    assert result["succeeded"] == 1
+    tags = standards_service.tag_list(_context(tmp_path, admin=True), manageable=True)
+    assert [item["name"] for item in tags] == ["New Tag"]
+    assert tags[0]["document_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_tag_replacement_existing_names_need_only_library_manage(tmp_path: Path) -> None:
+    admin = _context(tmp_path, admin=True)
+    _create(admin, "doc-a")
+    tag = standards_service.mutate_tags(admin, "create", name="Existing")
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.manage",)
+
+    result = await handlers.batch_standard_tags(Request(payload={
+        "ids": ["doc-a"], "tag_names": [" Existing "],
+    }), manager)
+
+    assert result["succeeded"] == 1
+    with standards_service._connect(manager.host) as db:
+        assert db.execute("SELECT tag_id FROM library_document_tags WHERE document_id='doc-a'").fetchone()[0] == tag["id"]
+
+
+@pytest.mark.asyncio
+async def test_batch_tag_replacement_requires_tag_manage_before_any_change(tmp_path: Path) -> None:
+    admin = _context(tmp_path, admin=True)
+    _create(admin, "doc-a")
+    existing = standards_service.mutate_tags(admin, "create", name="Existing")
+    old = standards_service.mutate_tags(admin, "create", name="Old")
+    standards_service.batch_update(admin, ["doc-a"], action="tags", tag_ids=([old["id"]], []))
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.manage",)
+
+    with pytest.raises(ProviderError) as denied:
+        await handlers.batch_standard_tags(Request(payload={
+            "ids": ["doc-a"], "tag_names": ["Existing", "Missing"],
+        }), manager)
+
+    assert denied.value.status_code == 403
+    with standards_service._connect(manager.host) as db:
+        assert [row[0] for row in db.execute(
+            "SELECT tag_id FROM library_document_tags WHERE document_id='doc-a'").fetchall()] == [old["id"]]
+        assert db.execute("SELECT COUNT(*) FROM library_tags WHERE normalized_name='missing'").fetchone()[0] == 0
+    assert existing["id"] != old["id"]
+
+
+@pytest.mark.asyncio
+async def test_batch_tag_replacement_empty_clears_links_but_keeps_global_tags(tmp_path: Path) -> None:
+    admin = _context(tmp_path, admin=True)
+    _create(admin, "doc-a")
+    tag = standards_service.mutate_tags(admin, "create", name="Global")
+    standards_service.batch_update(admin, ["doc-a"], action="tags", tag_ids=([tag["id"]], []))
+
+    result = await handlers.batch_standard_tags(Request(payload={"ids": ["doc-a"], "tag_names": []}), admin)
+
+    assert result["succeeded"] == 1
+    with standards_service._connect(admin.host) as db:
+        assert db.execute("SELECT COUNT(*) FROM library_document_tags WHERE document_id='doc-a'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM library_tags WHERE id=?", (tag["id"],)).fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_tag_replacement_rejects_mixed_or_invalid_payload_before_changes(tmp_path: Path) -> None:
+    admin = _context(tmp_path, admin=True)
+    _create(admin, "doc-a")
+    tag = standards_service.mutate_tags(admin, "create", name="Old")
+    standards_service.batch_update(admin, ["doc-a"], action="tags", tag_ids=([tag["id"]], []))
+
+    for payload in (
+        {"ids": ["doc-a"], "tag_names": [], "add_tag_ids": []},
+        {"ids": ["doc-a"], "tag_names": "invalid"},
+        {"ids": ["doc-a"], "tag_names": ["  "]},
+    ):
+        with pytest.raises(ProviderError) as invalid:
+            await handlers.batch_standard_tags(Request(payload=payload), admin)
+        assert invalid.value.status_code == 422
+        with standards_service._connect(admin.host) as db:
+            assert [row[0] for row in db.execute(
+                "SELECT tag_id FROM library_document_tags WHERE document_id='doc-a'").fetchall()] == [tag["id"]]
+
+
+@pytest.mark.asyncio
+async def test_batch_tag_replacement_failure_rolls_back_links_and_new_tag(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.manage", "library.tags.manage")
+    _create(manager, "doc-a")
+    _create(manager, "doc-b")
+    old = standards_service.mutate_tags(_context(tmp_path, admin=True), "create", name="Old")
+    standards_service.batch_update(manager, ["doc-a"], action="tags", tag_ids=([old["id"]], []))
+    with standards_service._connect(manager.host) as db:
+        db.execute("CREATE TRIGGER reject_tag_link BEFORE INSERT ON library_document_tags "
+                   "WHEN NEW.document_id='doc-a' AND NEW.tag_id IN "
+                   "(SELECT id FROM library_tags WHERE normalized_name='new') "
+                   "BEGIN SELECT RAISE(ABORT, 'rejected'); END")
+
+    result = await handlers.batch_standard_tags(Request(payload={
+        "ids": ["doc-a", "doc-b"], "tag_names": ["New"],
+    }), manager)
+
+    assert result["failed"] == 1
+    with standards_service._connect(manager.host) as db:
+        assert [row[0] for row in db.execute(
+            "SELECT tag_id FROM library_document_tags WHERE document_id='doc-a'").fetchall()] == [old["id"]]
+        new_tag = db.execute("SELECT id FROM library_tags WHERE normalized_name='new'").fetchone()[0]
+        assert db.execute("SELECT tag_id FROM library_document_tags WHERE document_id='doc-b'").fetchone()[0] == new_tag
+
+
+@pytest.mark.asyncio
+async def test_batch_tag_replacement_does_not_create_tags_for_all_missing_documents(tmp_path: Path) -> None:
+    manager = _context(tmp_path)
+    manager.allowed_operations = ("library.manage", "library.tags.manage")
+
+    result = await handlers.batch_standard_tags(Request(payload={
+        "ids": ["missing-doc"], "tag_names": ["Orphan"],
+    }), manager)
+
+    assert result["failed"] == 1
+    with standards_service._connect(manager.host) as db:
+        assert db.execute("SELECT COUNT(*) FROM library_tags WHERE normalized_name='orphan'").fetchone()[0] == 0

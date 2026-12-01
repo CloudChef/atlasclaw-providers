@@ -206,32 +206,147 @@ test('material draft carries all attachment IDs even when attachments span pages
 });
 
 test('permissions determine whether library mutations are rendered', () => {
-  const render = helper('renderLibraryToolbar', { escapeHtml: value => String(value), t: (key, params = {}) => `${key}:${params.count ?? ''}` });
+  const render = helper('renderLibraryToolbar', { state: { libraryBusy: false }, escapeHtml: value => String(value), t: key => ({ authorize: '授权', updateTags: '更新', delete: '删除' }[key] || key) });
   const readonly = render({ operations: { 'library.manage': false, 'library.tags.manage': false, 'library.access.manage': false } }, 4);
-  assert.match(readonly, /4/);
+  assert.equal(readonly, '');
   assert.doesNotMatch(readonly, /data-library-action="(?:upload|delete|tags|assign)"/);
   const manager = render({ operations: { 'library.manage': true, 'library.tags.manage': false, 'library.access.manage': true } }, 4);
-  assert.doesNotMatch(manager, /data-library-action="upload"/);
+  assert.match(manager, /data-library-action="upload"/);
+  assert.match(manager, /data-library-action="delete"[^>]*>删除</);
+  assert.match(manager, /data-library-action="assign"[^>]*>授权</);
+  assert.match(manager, /data-library-action="update-tags"[^>]*>更新</);
   assert.match(manager, /data-library-action="assign"/);
   assert.doesNotMatch(manager, /data-library-action="tags"/);
 });
 
+test('shared library rows show linked names and at most three non-editable tag chips', () => {
+  const render = helper('renderStandardRow', {
+    state: { operations: { 'library.manage': true, 'library.tags.manage': true, 'library.access.manage': true }, accessRoles: [{ id: 'r1', name: '审核员' }], selectedStandards: new Set(), editingStandardTags: '', tags: [] },
+    escapeHtml: value => String(value),
+    t: key => ({ removeTag: '移除标签', addTag: '添加标签', untagged: '未设置标签', allRoles: '所有角色', unassigned: '未授权', rolesUnavailable: '授权角色暂不可用', moreTags: '更多标签' }[key] || key),
+    formatTime: () => '2026-01-01', standardStatusLabel: () => '可用', standardBadge: () => 'completed',
+    apiBase: () => '/api',
+    roleLabels: () => '审核员',
+  });
+  const row = render({ id: 'doc1', file_name: '标准.pdf', tags: [{ id: 't1', name: '防火' }, { id: 't2', name: '低温' }, { id: 't3', name: '拉伸' }, { id: 't4', name: '冲击' }], role_ids: ['r1'], uploaded_by: '甲', status: 'active' });
+  assert.match(row, /data-standard-action="download"/);
+  assert.match(row, /href=/);
+  assert.equal((row.match(/class="tag-chip"/g) || []).length, 3);
+  assert.match(row, /冲击/);
+  assert.match(row, /审核员/);
+  assert.doesNotMatch(row, /data-tag-remove|data-tag-edit|data-tag-save|file-badge|actions-cell|data-standard-action="recompile"/);
+});
+
+test('readonly shared library hides row selection and tag controls', () => {
+  const render = helper('renderStandardRow', {
+    state: { operations: { 'library.manage': false, 'library.tags.manage': false, 'library.access.manage': false }, accessRoles: [], selectedStandards: new Set(), editingStandardTags: '', tags: [] },
+    escapeHtml: value => String(value), t: key => ({ untagged: '未设置标签' }[key] || key),
+    formatTime: () => '2026-01-01', standardStatusLabel: () => '可用', standardBadge: () => 'completed',
+    apiBase: () => '/api',
+  });
+  const row = render({ id: 'doc1', file_name: '标准.pdf', tags: [], uploaded_by: '甲', status: 'active' });
+  assert.doesNotMatch(row, /type="checkbox"|data-tag-edit|data-tag-remove|data-standard-action="delete"/);
+  assert.match(row, /标准\.pdf/);
+  assert.match(row, /未设置标签/);
+});
+
+test('role access save replaces all selected documents with explicit role IDs', async () => {
+  const calls = [];
+  const save = asyncHelper('replaceStandardAccess', {
+    state: { selectedStandards: new Set(['doc1', 'doc2']), libraryBusy: false },
+    api: async (url, options) => { calls.push({ url, body: JSON.parse(options.body) }); return { items: [], succeeded: 2, failed: 0 }; },
+    showBatchResult() {}, loadStandards: async () => {}, renderStandards() {}, closeManagementDialog() {}, showToast() {}, t: key => key,
+  });
+  await save(['role-a', 'role-b']);
+  assert.deepEqual(calls, [{ url: '/standards/batch-access', body: { ids: ['doc1', 'doc2'], role_ids: ['role-a', 'role-b'] } }]);
+});
+
+test('cross-page role prefill unions cached grants and reports any missing selection metadata', () => {
+  const prefill = helper('selectedRolePrefill');
+  assert.deepEqual(prefill(['doc1', 'doc2'], { doc1: ['r1'], doc2: ['r2', 'r1'] }), { roleIds: ['r1', 'r2'], missing: false });
+  assert.deepEqual(prefill(['doc1', 'off-page'], { doc1: ['r1'] }), { roleIds: ['r1'], missing: true });
+});
+
+test('cross-page tag prefill unions cached names and reports missing metadata', () => {
+  const prefill = helper('selectedTagPrefill');
+  assert.deepEqual(prefill(['doc1', 'doc2'], { doc1: ['防火'], doc2: ['低温', '防火'] }), { tagNames: ['防火', '低温'], missing: false });
+  assert.deepEqual(prefill(['doc1', 'off-page'], { doc1: ['防火'] }), { tagNames: ['防火'], missing: true });
+});
+
+test('bulk tag update parses English and Chinese commas and line breaks', () => {
+  const parse = helper('parseTagNames');
+  assert.deepEqual(parse('防火, 低温，拉伸\n冲击'), ['防火', '低温', '拉伸', '冲击']);
+  assert.deepEqual(parse(' , ， \n '), []);
+});
+
+test('bulk tag replacement posts captured IDs and tag names, including an empty list to clear', async () => {
+  const calls = [];
+  const update = asyncHelper('replaceStandardTags', {
+    state: { libraryBusy: false, standardTagNameAssignments: Object.create(null), managementDialogVersion: 1 },
+    els: { managementSave: { disabled: false } },
+    api: async (url, options) => { calls.push({ url, body: JSON.parse(options.body) }); return { items: [{ id: 'doc1', success: true }, { id: 'doc2', success: true }] }; },
+    showBatchResult() {}, loadStandards: async () => {}, renderStandards() {}, showToast() {}, closeManagementDialog() {}, t: key => key,
+  });
+  const capturedIds = ['doc1', 'doc2'];
+  await update(capturedIds, ['防火', '低温'], 1);
+  await update(capturedIds, [], 1);
+  assert.deepEqual(calls, [
+    { url: '/standards/batch-tags', body: { ids: capturedIds, tag_names: ['防火', '低温'] } },
+    { url: '/standards/batch-tags', body: { ids: capturedIds, tag_names: [] } },
+  ]);
+});
+
+test('role dialog offers current roles as a named choice without exposing technical scope', () => {
+  const body = helper('roleAssignmentBody', {
+    state: { accessRoles: [{ id: 'r1', name: '审核员', scope: 'workspace' }, { id: 'r2', name: '管理员' }], selectedStandards: new Set(['doc1', 'doc2']) },
+    escapeHtml: value => String(value), t: key => ({ currentRolesNote: '仅当前角色', allRoles: '所有角色', unifyRolesNote: '统一角色' }[key] || key),
+  });
+  const markup = body(['r1', 'r2']);
+  assert.match(markup, /id="assignmentAllRoles" checked/);
+  assert.match(markup, /审核员/);
+  assert.match(markup, /管理员/);
+  assert.match(markup, /统一角色/);
+  assert.doesNotMatch(markup, /workspace/);
+});
+
+test('assigned role IDs missing from the live role catalog are not mislabeled as unassigned', () => {
+  const render = helper('roleLabels', {
+    state: { accessRoles: [] }, escapeHtml: value => String(value),
+    t: key => ({ unassigned: '未授权', rolesUnavailable: '授权角色暂不可用' }[key] || key),
+  });
+  assert.match(render({ role_ids: ['removed-role'] }), /授权角色暂不可用/);
+  assert.match(render({ role_ids: [] }), /未授权/);
+});
+
 test('library and material selection views expose only explicit page and filter actions', () => {
   assert.match(html, /id="librarySelectPage"/);
-  assert.match(html, /id="libraryClearSelection"/);
   assert.match(html, /id="libraryPageSize"/);
   assert.match(html, /id="materialSelectPage"/);
   assert.match(html, /id="materialClearSelection"/);
-  assert.match(html, /id="replaceWithFilter"/);
+  assert.match(html, /id="materialPager"/);
+  assert.doesNotMatch(html, /id="replaceWithFilter"/);
   assert.doesNotMatch(html, /select[^>]*all[^<]*all/i);
 });
 
+test('shared library has compact tag filter and business columns without legacy controls', () => {
+  assert.match(html, /id="libraryTagFilterButton"/);
+  assert.match(html, /id="libraryTagFilterMenu"/);
+  assert.match(html, /id="thStandardRoles"/);
+  assert.match(html, /id="thStandardTags"/);
+  assert.match(source, /data-library-action="update-tags"/);
+  assert.match(source, /id="libraryTagNames"/);
+  assert.doesNotMatch(source, /data-tag-remove|data-tag-edit|data-tag-save|data-tag-create-inline/);
+  assert.match(html, /id="managementDialog"/);
+  const libraryHtml = html.slice(html.indexOf('<section id="standardsView"'), html.indexOf('</section>', html.indexOf('<footer class="page-footer">', html.indexOf('<section id="standardsView"'))));
+  assert.doesNotMatch(libraryHtml, /id="libraryBulkToolbar"|id="libraryClearSelection"|id="thStandardActions"|id="replaceWithFilter"/);
+  assert.doesNotMatch(html, /id="libraryTagFilterMenu"[^>]*multiple/);
+});
+
 test('shared library renders one permission-gated Upload standards entry', () => {
-  const render = helper('renderLibraryToolbar', { escapeHtml: value => String(value), t: (key, params = {}) => `${key}:${params.count ?? ''}` });
+  const render = helper('renderLibraryToolbar', { state: { libraryBusy: false }, escapeHtml: value => String(value), t: key => key });
   const toolbar = render({ operations: { 'library.manage': true } }, 0);
-  assert.equal((html.match(/id="standardUploadButton"/g) || []).length, 1);
-  assert.doesNotMatch(toolbar, /data-library-action="upload"/);
-  assert.match(source, /els\.standardUploadButton\.addEventListener\('click', openStandardUploadDialog\)/);
+  assert.equal((toolbar.match(/data-library-action="upload"/g) || []).length, 1);
+  assert.match(source, /action === 'upload'\) openStandardUploadDialog/);
 });
 
 test('standard upload carries selected tags and roles on each file and a failed-file retry', async () => {
@@ -275,26 +390,59 @@ test('standard upload carries selected tags and roles on each file and a failed-
   assert.deepEqual(state.standardUploadRoleIds, ['role-a']);
 });
 
-test('desensitized output is exposed as a preview and Word delivery has explicit actions', () => {
+test('completed results expose only inline previews and obsolete Word controls are gone', () => {
   assert.match(source, /preview_desensitized/);
-  assert.match(source, /generate_word/);
-  assert.match(source, /report_format === 'docx'/);
-  assert.doesNotMatch(source, /downloadDesensitizedPdf|data-action="download-desensitized"/);
+  assert.doesNotMatch(source, /function (?:generateWord|downloadReport)\(/);
+  assert.doesNotMatch(source, /data-action="(?:generate-word|download-report|download-desensitized)"/);
+  assert.doesNotMatch(html, /id="(?:generateWord|downloadAudit)"/);
+  assert.match(source, /function downloadDocumentArtifact\(/);
+  assert.match(source, /function openInlineReport\(/);
 });
 
-test('completed Word results expose preview and download, historic results expose regeneration', () => {
+test('completed results expose desensitized and report previews without download actions', () => {
   const render = helper('resultActions', {
     escapeHtml: value => String(value),
     serverUrl: value => value || '',
-    t: key => ({ previewDesensitizedPdf: 'Preview PDF', downloadWord: 'Download Word', generateWord: 'Generate Word' }[key] || key),
+    reportPreviewUrl: document => document?.urls?.report_preview || '',
+    t: key => ({ previewDesensitizedPdf: '脱敏文档', auditFindingsReport: '审核问题报告' }[key] || key),
   });
-  const current = render({ id: 'current', status: 'completed', report_format: 'docx', actions: ['view_result', 'preview_desensitized', 'download_report'], urls: { desensitized: '/inline.pdf', report_download: '/report/download' } });
+  const current = render({ id: 'current', status: 'completed', actions: ['view_result', 'preview_desensitized', 'download_report'], urls: { desensitized: '/inline.pdf', report_preview: '/report/preview', report_download: '/report/download' } });
   assert.match(current, /data-action="preview-desensitized"/);
-  assert.match(current, /data-action="download-report"/);
-  assert.doesNotMatch(current, /data-action="generate-word"/);
-  const historic = render({ id: 'historic', status: 'completed', report_format: 'pdf', actions: ['view_result', 'generate_word'], urls: { report_regenerate: '/report/regenerate' } });
-  assert.match(historic, /data-action="generate-word"/);
-  assert.doesNotMatch(historic, /data-action="download-report"/);
+  assert.match(current, /data-action="preview-report"/);
+  assert.match(current, /脱敏文档[\s\S]*审核问题报告/);
+  assert.doesNotMatch(current, /data-action="(?:download-report|generate-word)"/);
+});
+
+test('artifact handler only opens the inline desensitized preview', () => {
+  const opened = [];
+  const messages = [];
+  const downloadArtifact = helper('downloadDocumentArtifact', {
+    state: { items: [{ id: 'doc-1', actions: ['preview_desensitized', 'download_report'],
+      urls: { desensitized: '/inline.pdf', report_download: '/report.docx' } }] },
+    serverUrl: value => value,
+    showToast: (message, kind) => messages.push([message, kind]),
+    t: key => key,
+    window: { open: (...args) => opened.push(args) },
+  });
+  downloadArtifact('doc-1', 'desensitized');
+  downloadArtifact('doc-1', 'report');
+  assert.deepEqual(opened, [['/inline.pdf', '_blank', 'noopener']]);
+  assert.deepEqual(messages, [['previewUnavailable', 'error']]);
+});
+
+test('report preview handler uses reportPreviewUrl and view_result authorization', () => {
+  const opened = [];
+  const messages = [];
+  const openReport = helper('openInlineReport', {
+    state: { items: [{ id: 'doc-1', actions: ['view_result'], urls: { report_preview: '/inline.html' } }] },
+    reportPreviewUrl: document => document?.urls?.report_preview || '',
+    showToast: (message, kind) => messages.push([message, kind]),
+    t: key => key,
+    window: { open: (...args) => opened.push(args) },
+  });
+  openReport('doc-1');
+  assert.deepEqual(opened, [['/inline.html', '_blank', 'noopener']]);
+  assert.deepEqual(messages, []);
 });
 
 test('management confirmations use the in-app dialog rather than browser prompts', () => {
