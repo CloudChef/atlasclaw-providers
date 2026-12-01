@@ -32,14 +32,19 @@ PAGE_RANGE_RE = re.compile(r"第\s*([\d\s,，;；、\-–—~～至到]+?)\s*页
 PAGE_SPEC_RE = re.compile(r"^\s*\d+(?:\s*(?:[,，;；、]\s*\d+|[-–—~～至到]\s*\d+))*\s*(?:页)?\s*$")
 PAGE_PART_RE = re.compile(r"(\d+)\s*(?:([-–—~～至到])\s*(\d+))?")
 CONTINUATION_RE = re.compile(r"续表|跨页|续页")
-SAFE_EVIDENCE_RE = re.compile(rf"{FINDING_ID_PATTERN}(?:-p[1-9]\d*)?\.png")
+SAFE_EVIDENCE_RE = re.compile(
+    rf"{FINDING_ID_PATTERN}(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png"
+)
 CONTEXT_FIELD_START_RE = re.compile(r"(?m)^\s*-\s+\*\*原文上下文\*\*(?:[ \t]*[（(][^）)\n]*[）)])?[ \t]*[：:][ \t]*(.*)$")
 FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 OUTER_CONTEXT_METADATA_RE = re.compile(
-    r"^\s*-\s+\*\*(?:页码|规则号|等级|位置|判定依据|对照依据|证据类型|证据区域|不规范说明|违反要求|影响|整改建议|关联问题|证据截图|证据)\*\*[：:]"
+    r"^\s*-\s+\*\*(?:页码|规则号|等级|位置|判定依据|对照依据|对照证据区域|证据类型|证据区域|不规范说明|违反要求|影响|整改建议|关联问题|证据截图|证据)\*\*[：:]"
 )
 EVIDENCE_TYPE_RE = re.compile(r"(?m)^\s*-\s+\*\*证据类型\*\*[：:]\s*(.*?)\s*$")
 EVIDENCE_AREA_RE = re.compile(r"(?m)^\s*-\s+\*\*证据区域\*\*[：:]\s*(.*)$")
+COMPARISON_AREA_RE = re.compile(r"(?m)^\s*-\s+\*\*对照证据区域\*\*[：:]\s*(.*)$")
+COMPARISON_BASIS_RE = re.compile(r"(?m)^\s*-\s+\*\*对照依据\*\*[：:]\s*(.*)$")
+RULE_FIELD_RE = re.compile(r"(?m)^\s*-\s+\*\*规则号\*\*[：:]\s*`?([^`\s]+)")
 FINDING_REFERENCE_RE = re.compile(
     rf"(?:同|见)\s*`?({FINDING_ID_PATTERN})(?![A-Za-z0-9-])"
 )
@@ -51,17 +56,63 @@ def _evidence_area(block: str) -> tuple[bool, tuple[float, float, float, float] 
     field = EVIDENCE_AREA_RE.search(block)
     if not field:
         return False, None
-    match = re.search(r"\[\s*([^\]]+)\s*\]", field.group(1))
+    return True, _normalized_area(field.group(1))
+
+
+def _normalized_area(value: str) -> tuple[float, float, float, float] | None:
+    """Parse a normalized four-coordinate evidence rectangle."""
+    match = re.search(r"\[\s*([^\]]+)\s*\]", value)
     if not match:
-        return True, None
+        return None
     try:
         values = tuple(float(part.strip()) for part in match.group(1).split(","))
     except ValueError:
-        return True, None
+        return None
     if (len(values) != 4 or not all(0 <= value <= 1 for value in values)
             or values[2] <= values[0] or values[3] <= values[1]):
-        return True, None
-    return True, values
+        return None
+    return values
+
+
+def _comparison_evidence_areas(
+    block: str,
+) -> tuple[bool, list[tuple[int | None, tuple[float, float, float, float] | None]], bool]:
+    """Read page-bound comparison rectangles from new fields or legacy comparison text."""
+    fields = list(COMPARISON_AREA_RE.finditer(block))
+    if fields:
+        areas = []
+        valid = True
+        for field in fields:
+            page_match = re.search(r"第\s*(\d+)\s*页", field.group(1))
+            area = _normalized_area(field.group(1))
+            page_mentions = re.findall(r"第\s*\d+\s*页", field.group(1))
+            boxes = re.findall(r"\[[^\]]*\]", field.group(1))
+            if len(page_mentions) != 1 or len(boxes) != 1 or not page_match or area is None:
+                valid = False
+            areas.append((int(page_match.group(1)) if page_match else None, area))
+        return True, areas, valid
+
+    basis = COMPARISON_BASIS_RE.search(block)
+    if not basis:
+        return False, [], True
+    text = basis.group(1)
+    page_mentions = list(re.finditer(r"第\s*(\d+)\s*页", text))
+    areas = []
+    invalid_bound_region = False
+    for index, page_match in enumerate(page_mentions):
+        end = page_mentions[index + 1].start() if index + 1 < len(page_mentions) else len(text)
+        segment = text[page_match.end():end]
+        regions = list(re.finditer(r"区域\s*(\[[^\]]*\])?", segment))
+        if not regions:
+            continue
+        if len(regions) != 1 or len(re.findall(r"\[[^\]]*\]", segment)) != 1:
+            invalid_bound_region = True
+        region = regions[0]
+        area = _normalized_area(region.group(1) or "")
+        if area is None:
+            invalid_bound_region = True
+        areas.append((int(page_match.group(1)), area))
+    return bool(areas or invalid_bound_region), areas, not invalid_bound_region
 
 
 def _evidence_verification_reason(key: str) -> str:
@@ -126,6 +177,28 @@ def _evidence_verification_state(
         return False, _evidence_verification_reason("verification_text_not_found")
     if capture.get("capture_mode") != "quote" or not capture.get("annotation_verified"):
         return False, _evidence_verification_reason("verification_unmarked")
+    return True, None
+
+
+def _comparison_verification_state(
+    evidence_type: str | None, base_verified: bool, present: bool, valid: bool,
+    regions: list[tuple[int | None, tuple[float, float, float, float] | None]],
+    images: list[dict[str, Any]], errors: list[str], issue_page: int | None,
+    issue_area: tuple[float, float, float, float] | None,
+) -> tuple[bool, str | None]:
+    """Require a distinct, visibly annotated comparison region for R32 findings."""
+    if evidence_type != "图像":
+        return False, _evidence_verification_reason("verification_comparison_type")
+    if not base_verified:
+        return False, _evidence_verification_reason("verification_unmarked")
+    if not present or not regions:
+        return False, _evidence_verification_reason("verification_comparison_missing")
+    if not valid or any(page is None or area is None for page, area in regions):
+        return False, _evidence_verification_reason("verification_comparison_invalid")
+    if any(page == issue_page and area == issue_area for page, area in regions):
+        return False, _evidence_verification_reason("verification_comparison_self_reference")
+    if errors or len(images) != len(regions) or any(not item.get("annotation_verified") for item in images):
+        return False, _evidence_verification_reason("verification_comparison_capture_failed")
     return True, None
 
 
@@ -531,6 +604,16 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         evidence_type_match = EVIDENCE_TYPE_RE.search(block)
         evidence_type = evidence_type_match.group(1).strip(" `*") if evidence_type_match else None
         evidence_area_present, normalized_area = _evidence_area(block)
+        rule_match = RULE_FIELD_RE.search(block)
+        finding_heading = block.splitlines()[0]
+        is_r32 = (
+            finding_id.startswith("F-R32-")
+            or bool(rule_match and rule_match.group(1) == "R32")
+            or bool(re.search(r"[（(]R32[）)]", finding_heading))
+        )
+        comparison_regions_present, comparison_regions, comparison_regions_valid = (
+            _comparison_evidence_areas(block) if is_r32 else (False, [], True)
+        )
         text_search_allowed = evidence_type in {None, "文字"}
         image_path = evidence_dir / f"{finding_id}.png"
         for stale in evidence_dir.glob(f"{finding_id}-p*.png"):
@@ -538,8 +621,13 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             stale.with_suffix(stale.suffix + ".json").unlink(missing_ok=True)
         image_path.unlink(missing_ok=True)
         image_path.with_suffix(image_path.suffix + ".json").unlink(missing_ok=True)
+        for stale in evidence_dir.glob(f"{finding_id}-compare*-p*.png"):
+            stale.unlink(missing_ok=True)
+            stale.with_suffix(stale.suffix + ".json").unlink(missing_ok=True)
         capture_errors: list[str] = []
         captures: list[dict[str, Any]] = []
+        comparison_errors: list[str] = []
+        comparison_images: list[dict[str, Any]] = []
         requested_pages: list[int] = []
         if not page_intervals:
             capture_errors.append("缺少可解析的页码")
@@ -549,8 +637,17 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             try:
                 with pymupdf.open(source_pdf) as source_doc:
                     page_count = source_doc.page_count
-                    page_bounds = {number: tuple(source_doc[number - 1].rect) for first, last in page_intervals
-                                   for number in range(max(first, 1), min(last, page_count) + 1)}
+                    needed_pages = {
+                        number for first, last in page_intervals
+                        for number in range(max(first, 1), min(last, page_count) + 1)
+                    }
+                    needed_pages.update(
+                        number for number, _area in comparison_regions
+                        if number is not None and 1 <= number <= page_count
+                    )
+                    page_bounds = {
+                        number: tuple(source_doc[number - 1].rect) for number in needed_pages
+                    }
                 seen_pages: set[int] = set()
                 for first, last in page_intervals:
                     if last < first:
@@ -644,6 +741,55 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                                 expected_rect if capture_mode == "evidence-region" else None,
                             ) if capture_mode in {"evidence-region", "quote"} else False,
                         })
+                if is_r32:
+                    for comparison_index, (comparison_page, comparison_area) in enumerate(
+                        comparison_regions, start=1,
+                    ):
+                        if comparison_page is None or comparison_area is None:
+                            comparison_errors.append(f"对照区域 {comparison_index} 缺少有效页码或坐标")
+                            continue
+                        if comparison_page < 1 or comparison_page > page_count:
+                            comparison_errors.append(f"对照页 {comparison_page} 超出脱敏 PDF 页数范围")
+                            continue
+                        if comparison_page == page and comparison_area == normalized_area:
+                            comparison_errors.append(f"对照区域 {comparison_index} 与问题区域相同")
+                            continue
+                        bounds = page_bounds.get(comparison_page)
+                        if not bounds:
+                            comparison_errors.append(f"对照页 {comparison_page} 无法读取页面尺寸")
+                            continue
+                        x0, y0, x1, y1 = bounds
+                        expected_rect = (
+                            x0 + comparison_area[0] * (x1 - x0),
+                            y0 + comparison_area[1] * (y1 - y0),
+                            x0 + comparison_area[2] * (x1 - x0),
+                            y0 + comparison_area[3] * (y1 - y0),
+                        )
+                        comparison_image = evidence_dir / (
+                            f"{finding_id}-compare{comparison_index}-p{comparison_page}.png"
+                        )
+                        command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                   "--page", str(comparison_page), "--highlight-rect",
+                                   ",".join(f"{coordinate:.2f}" for coordinate in expected_rect),
+                                   "--out", str(comparison_image)]
+                        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                                errors="replace")
+                        if result.returncode != 0 or not comparison_image.is_file():
+                            comparison_image.unlink(missing_ok=True)
+                            comparison_image.with_suffix(comparison_image.suffix + ".json").unlink(missing_ok=True)
+                            message = (result.stderr or result.stdout or "截图脚本未生成图片").strip().splitlines()[-1]
+                            comparison_errors.append(f"第 {comparison_page} 页：{message}")
+                            continue
+                        comparison_images.append({
+                            "page": comparison_page,
+                            "region": list(comparison_area),
+                            "image": str(comparison_image),
+                            "reference": f"evidence/{comparison_image.name}",
+                            "capture_mode": "evidence-region",
+                            "annotation_verified": _sidecar_annotation_is_valid(
+                                comparison_image, comparison_page, "highlight_rect", expected_rect,
+                            ),
+                        })
             except OSError as exc:
                 capture_errors.append(f"无法启动截图脚本：{exc}")
         if captures:
@@ -657,6 +803,18 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             )
         else:
             capture_references = []
+        if is_r32:
+            language = json.loads(EVIDENCE_PUBLICATION_RESOURCE.read_text(encoding="utf-8"))
+            capture_references = [
+                f"![{finding_id} {language['comparison_issue_caption'].format(page=item['page'])}]"
+                f"({item['reference']})"
+                for item in captures
+            ]
+            capture_references.extend(
+                f"![{finding_id} {language['comparison_reference_caption'].format(page=item['page'])}]"
+                f"({item['reference']})"
+                for item in comparison_images
+            )
         if capture_errors:
             error = "；".join(capture_errors)
             errors.append(f"{finding_id}: {error}")
@@ -668,8 +826,14 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         evidence_verified, verification_reason = _evidence_verification_state(
             evidence_type, normalized_area, page_intervals, captures, status, quote,
         )
+        if is_r32:
+            evidence_verified, verification_reason = _comparison_verification_state(
+                evidence_type, evidence_verified, comparison_regions_present,
+                comparison_regions_valid, comparison_regions, comparison_images,
+                comparison_errors, page, normalized_area,
+            )
         block = re.sub(
-            rf"!\[[^\]]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*)?\.png\)",
+            rf"!\[[^\]]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png\)",
             "", block,
         )
         if capture_references:
@@ -688,6 +852,8 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             "page": page,
             "image": str(image_path) if captures else None,
             "images": captures,
+            "comparison_images": comparison_images,
+            "comparison_errors": comparison_errors,
             "status": status,
             "capture_mode": primary_capture_mode,
             "error": error,
@@ -699,6 +865,11 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
 
     reference_errors = _missing_local_evidence_refs(markdown, report_dir)
     errors.extend(reference_errors)
+    comparison_capture_errors = [
+        f"{finding['id']}: {message}"
+        for finding in findings
+        for message in finding.get("comparison_errors", [])
+    ]
     from evidence_publication import apply_evidence_publication_gate
     published_markdown = apply_evidence_publication_gate(markdown, findings)
     published_path.write_text(published_markdown, encoding="utf-8")
@@ -738,7 +909,8 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             "published_markdown": str(published_path),
             "html": str(html_path) if html_success else None,
             "pdf": delivered_pdf, "report_pdf": delivered_pdf, "findings": findings, "errors": errors,
-            "evidence_errors": [item["error"] for item in findings if item["error"]] + reference_errors}
+            "evidence_errors": [item["error"] for item in findings if item["error"]]
+            + comparison_capture_errors + reference_errors}
 
 
 if __name__ == "__main__":

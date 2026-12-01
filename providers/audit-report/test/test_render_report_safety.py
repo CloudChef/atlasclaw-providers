@@ -64,6 +64,69 @@ def test_main_findings_show_field_table_and_embedded_screenshot_before_appendix(
     assert "模型的最终理由" in rendered
 
 
+def test_r32_issue_and_comparison_images_render_as_paired_columns_in_main_and_appendix(tmp_path: Path):
+    import audit_delivery
+    import pymupdf
+    from PIL import Image, ImageDraw
+
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    for name, color, label in (
+        ("F-R32-0001-p53.png", "#d92d20", "ISSUE PHOTO"),
+        ("F-R32-0001-compare1-p52.png", "#175cd3", "COMPARISON 1"),
+        ("F-R32-0001-compare2-p51.png", "#067647", "COMPARISON 2"),
+    ):
+        image = Image.new("RGB", (655, 580), color)
+        ImageDraw.Draw(image).text((24, 24), label, fill="white")
+        image.save(evidence_dir / name)
+    markdown = (
+        "# Audit report\n## 1. Findings\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 位置 | 问题摘要 | 理由/依据 | 规则来源 |\n"
+        "|---|---|---|---|---|---|---|---|---|\n"
+        "| F-R32-0001 | R32 | 成立 | A | 第 53 页 | 冲击试验照片 | 照片重复使用 | 视觉比对确认 | 内置 |\n"
+        "# 附录：分项目审核原文\n"
+        "![issue](evidence/F-R32-0001-p53.png)\n"
+        "![compare one](evidence/F-R32-0001-compare1-p52.png)\n"
+        "![issue](evidence/F-R32-0001-p53.png)\n"
+        "![compare two](evidence/F-R32-0001-compare2-p51.png)\n"
+    )
+    body = markdown_to_html(markdown, tmp_path)
+    assert body.count('class="evidence-pair"') == 4
+    (evidence_dir / "F-021001-p53.png").write_bytes((evidence_dir / "F-R32-0001-p53.png").read_bytes())
+    (evidence_dir / "F-021001-compare1-p52.png").write_bytes(
+        (evidence_dir / "F-R32-0001-compare1-p52.png").read_bytes()
+    )
+    legacy = markdown_to_html(
+        "| 问题编号 | 最终规则号 | 复核结果 | 最终等级 | 页码 | 问题标题 | 理由/依据 |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| F-021001 | R32 | 成立 | A | 第 53 页 | 照片复用 | 视觉比对确认 |\n",
+        tmp_path,
+    )
+    assert legacy.count('class="evidence-pair"') == 1
+    assert "F-021001 问题照片：第 53 页" in legacy
+
+    html_path = tmp_path / "paired.html"
+    pdf_path = tmp_path / "paired.pdf"
+    html_path.write_text(render_report.build_html("Pair layout", body, ""), encoding="utf-8")
+    audit_delivery._render_pdf(html_path, pdf_path)
+    audit_delivery._subset_and_validate_pdf(pdf_path)
+
+    with pymupdf.open(pdf_path) as document:
+        page = next(
+            page for page in document
+            if "F-R32-0001 问题照片：第 53 页" in " ".join(page.get_text().split())
+            and "F-R32-0001 对照照片：第 52 页" in " ".join(page.get_text().split())
+        )
+        issue_caption = page.search_for("F-R32-0001 问题照片：第 53 页")[0]
+        comparison_caption = page.search_for("F-R32-0001 对照照片：第 52 页")[0]
+        image_blocks = [block["bbox"] for block in page.get_text("dict")["blocks"] if block.get("type") == 1]
+        assert abs(issue_caption.y0 - comparison_caption.y0) <= 3
+        assert issue_caption.x0 < comparison_caption.x0
+        assert any(left[0] < right[0] and abs(left[1] - right[1]) < 3
+                   for left in image_blocks for right in image_blocks if left != right)
+        assert max(block[2] for block in image_blocks) <= 553.28
+
+
 def test_each_rule_has_its_own_table_while_numeric_readings_stay_in_grid(tmp_path: Path):
     rendered = markdown_to_html(
         "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n|---|---|---|---|---|---|\n"
@@ -163,17 +226,29 @@ def test_appendix_removes_only_the_configured_metadata_note_prefix():
     assert "项目 2.1 的问题及证据内容保留。" in result
 
 
-def test_evidence_type_and_area_are_hidden_from_display_but_remain_in_source():
+def test_evidence_type_and_area_are_hidden_from_display_but_remain_in_source(tmp_path: Path):
+    from PIL import Image
+
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    Image.new("RGB", (2, 2), "white").save(evidence_dir / "problem.png")
+    Image.new("RGB", (2, 2), "white").save(evidence_dir / "comparison.png")
     source = (
         "# 报告\n# 附录：分项目审核原文\n"
         "- **证据类型**：图像\n- **证据区域**：[0.1,0.2,0.3,0.4]\n"
+        "- **对照证据区域**：第 52 页，照片：[0.2,0.3,0.4,0.5]\n"
         "- **问题说明**：设备读数不一致。\n"
+        "![问题照片：第 51 页，设备照片](evidence/problem.png)\n"
+        "![对照照片：第 52 页，设备照片](evidence/comparison.png)\n"
     )
-    rendered = markdown_to_html(source, Path.cwd())
+    rendered = markdown_to_html(source, tmp_path)
 
     assert "**证据类型**" in source and "**证据区域**" in source
+    assert "**对照证据区域**" in source
     assert "证据类型" not in rendered and "证据区域" not in rendered
+    assert "对照证据区域" not in rendered and "[0.2,0.3,0.4,0.5]" not in rendered
     assert "设备读数不一致" in rendered
+    assert "问题照片：第 51 页" in rendered and "对照照片：第 52 页" in rendered
 
 
 def test_publication_filters_audit_object_and_execution_rows_without_changing_other_blocks(tmp_path: Path):

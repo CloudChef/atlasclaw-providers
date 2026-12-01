@@ -48,7 +48,7 @@
   "original_appendix_heading": "附录：分项目审核原文",
   "omitted_section_headings": ["审核范围", "审核方式"],
   "metadata_order": ["文件名", "报告编号"],
-  "internal_field_labels": ["证据类型", "证据区域"],
+  "internal_field_labels": ["证据类型", "证据区域", "对照证据区域"],
   "appendix_internal_prefixes": ["元数据说明："],
   "record_rows_to_remove": ["提取工具", "图像提交/取证", "计算校验"],
   "table_header_replacements": {"序号/FID": "问题编号", "候选 FID": "问题编号", "候选FID": "问题编号"},

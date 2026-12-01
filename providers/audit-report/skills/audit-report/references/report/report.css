@@ -136,6 +136,27 @@ figure.evidence figcaption {
   font-size: 12px;
   text-align: center;
 }
+table.evidence-pair {
+  width: 100%;
+  table-layout: fixed;
+  margin: 12px 0 16px;
+  border-collapse: collapse;
+}
+table.evidence-pair td {
+  width: 50%;
+  padding: 4px;
+  border: 0;
+  vertical-align: top;
+}
+table.evidence-pair figure.evidence {
+  margin: 0;
+  padding: 6px;
+}
+table.evidence-pair figure.evidence img {
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+}
 .missing-evidence {
   padding: 8px 12px;
   color: #b42318;

@@ -123,6 +123,19 @@ def _validate_delivery_result(result: Any, report_dir: Path, *, allow_incomplete
                     problems.append(f"{label} evidence image is missing or empty")
                 if not _delivery_file_exists(image.get("reference"), report_dir):
                     problems.append(f"{label} evidence reference is missing or empty")
+            comparison_images = finding.get("comparison_images")
+            if comparison_images is not None:
+                if not isinstance(comparison_images, list):
+                    problems.append(f"{label} comparison images are invalid")
+                else:
+                    for image in comparison_images:
+                        if not isinstance(image, dict):
+                            problems.append(f"{label} has an invalid comparison image entry")
+                            continue
+                        if not _delivery_file_exists(image.get("image"), report_dir):
+                            problems.append(f"{label} comparison image is missing or empty")
+                        if not _delivery_file_exists(image.get("reference"), report_dir):
+                            problems.append(f"{label} comparison reference is missing or empty")
     if problems and not allow_incomplete:
         raise RuntimeError("Local report delivery is incomplete: " + "; ".join(problems))
     return problems

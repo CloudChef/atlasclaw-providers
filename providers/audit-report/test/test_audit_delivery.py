@@ -162,6 +162,17 @@ def _finding(
 """
 
 
+def _r32_finding(
+    fid: str = "F-R32-0001", page: str = "2", issue_area: str = "[0.1,0.1,0.3,0.3]",
+    comparison_fields: str = "- **对照证据区域**：第 1 页，右下照片：[0.5,0.5,0.8,0.8]\n",
+    rule: str = "R32",
+) -> str:
+    finding = _finding(
+        fid, page, "冲击试验照片", rule=rule, evidence_type="图像", evidence_area=issue_area,
+    )
+    return finding.replace("- **不规范说明**", comparison_fields + "- **不规范说明**")
+
+
 def test_deliver_report_captures_same_rule_findings_and_preserves_raw_markdown(tmp_path: Path) -> None:
     raw_path = tmp_path / "raw.md"
     raw = "# 审核报告\n\n## 5. 检查覆盖表\n\n| # | 结果 |\n|---|---|\n| R05 | 不通过 |\n\n" + _finding("F-01", "1", "封面编号 JC-2026-001") + "\n" + _finding("F-02", "2", "检测数据：温升 25℃")
@@ -281,6 +292,169 @@ def test_typed_image_region_is_verified_from_its_highlight_sidecar(tmp_path: Pat
         round(bounds.x0 + bounds.width * 0.1, 2), round(bounds.y0 + bounds.height * 0.05, 2),
         round(bounds.x0 + bounds.width * 0.6, 2), round(bounds.y0 + bounds.height * 0.25, 2),
     ]]
+
+
+def test_r32_captures_separate_question_and_comparison_photo_regions(tmp_path: Path) -> None:
+    raw = tmp_path / "raw.md"
+    raw.write_text("# Report\n\n" + _r32_finding(), encoding="utf-8")
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    finding = result["findings"][0]
+    assert finding["evidence_verified"] is True
+    assert [item["page"] for item in finding["images"]] == [2]
+    assert [item["page"] for item in finding["comparison_images"]] == [1]
+    assert finding["images"][0]["annotation_verified"]
+    assert finding["comparison_images"][0]["annotation_verified"]
+    assert Path(finding["comparison_images"][0]["image"]).name == "F-R32-0001-compare1-p1.png"
+    published = Path(result["published_markdown"]).read_text(encoding="utf-8")
+    assert "问题照片：第 2 页" in published and "对照照片：第 1 页" in published
+    untouched_other_finding = tmp_path / "evidence" / "F-R32-9999-compare1-p1.png"
+    untouched_other_finding.write_bytes(b"other finding")
+
+    repeated = audit_delivery.deliver_report(
+        Path(result["enriched_markdown"]), _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+    repeated_markdown = Path(repeated["published_markdown"]).read_text(encoding="utf-8")
+    assert repeated_markdown.count("evidence/F-R32-0001-p2.png") == 1
+    assert repeated_markdown.count("evidence/F-R32-0001-compare1-p1.png") == 1
+    assert untouched_other_finding.read_bytes() == b"other finding"
+
+
+def test_r32_allows_two_distinct_photo_regions_on_the_same_page(tmp_path: Path) -> None:
+    raw = tmp_path / "raw.md"
+    raw.write_text("# Report\n\n" + _r32_finding(
+        page="2", issue_area="[0.1,0.1,0.3,0.3]",
+        comparison_fields="- **对照证据区域**：第 2 页，另一张照片：[0.55,0.55,0.85,0.85]\n",
+    ), encoding="utf-8")
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    finding = result["findings"][0]
+    assert finding["evidence_verified"] is True
+    assert finding["images"][0]["page"] == finding["comparison_images"][0]["page"] == 2
+    assert finding["images"][0]["annotation_verified"]
+    assert finding["comparison_images"][0]["annotation_verified"]
+
+
+@pytest.mark.parametrize(("comparison_fields", "issue_area", "expected_reason"), [
+    ("", "[0.1,0.1,0.3,0.3]", "未提供可定位的对照照片区域"),
+    ("- **对照证据区域**：第 1 页：[0.8,0.8,0.3,0.3]\n",
+     "[0.1,0.1,0.3,0.3]", "对照照片区域坐标无效"),
+    ("- **对照证据区域**：第 2 页：[0.1,0.1,0.3,0.3]\n",
+     "[0.1,0.1,0.3,0.3]", "对照区域与问题区域相同"),
+    ("- **对照证据区域**：第 3 页：[0.5,0.5,0.8,0.8]\n",
+     "[0.1,0.1,0.3,0.3]", "至少一处对照照片未能完成红框标注"),
+])
+def test_r32_incomplete_comparison_region_stays_pending(
+    tmp_path: Path, comparison_fields: str, issue_area: str, expected_reason: str,
+) -> None:
+    raw = tmp_path / "raw.md"
+    raw.write_text("# Report\n\n" + _r32_finding(
+        comparison_fields=comparison_fields, issue_area=issue_area,
+    ), encoding="utf-8")
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    finding = result["findings"][0]
+    assert finding["status"] == "captured" and finding["evidence_verified"] is False
+    assert expected_reason in finding["verification_reason"]
+    assert result["pdf"] is not None
+
+
+def test_r32_failed_comparison_capture_keeps_pdf_and_remains_pending(tmp_path: Path, monkeypatch) -> None:
+    original_run = audit_delivery.subprocess.run
+
+    def fail_comparison(command, *args, **kwargs):
+        if isinstance(command, list) and "-compare" in Path(command[command.index("--out") + 1]).name:
+            return SimpleNamespace(returncode=2, stdout="", stderr="synthetic comparison failure")
+        return original_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(audit_delivery.subprocess, "run", fail_comparison)
+    raw = tmp_path / "raw.md"
+    raw.write_text("# Report\n\n" + _r32_finding(), encoding="utf-8")
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    finding = result["findings"][0]
+    assert finding["status"] == "captured" and finding["evidence_verified"] is False
+    assert finding["comparison_errors"]
+    assert any("F-R32-0001:" in error and "synthetic comparison failure" in error
+               for error in result["evidence_errors"])
+    assert result["pdf"] is not None
+
+
+@pytest.mark.parametrize(("finding_id", "rule"), [
+    ("F-R32-0001", "R05"),
+    ("F-000-001", "R32"),
+])
+def test_r32_requires_comparison_when_rule_field_is_missing_but_id_or_heading_marks_rule(
+    tmp_path: Path, finding_id: str, rule: str,
+) -> None:
+    raw = tmp_path / "raw.md"
+    finding = _r32_finding(fid=finding_id, rule=rule, comparison_fields="").replace(
+        f"- **规则号**：`{rule}`\n", "",
+    )
+    raw.write_text("# Report\n\n" + finding, encoding="utf-8")
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    assert result["findings"][0]["evidence_verified"] is False
+
+
+def test_comparison_area_parser_supports_explicit_legacy_binding_and_rejects_ambiguous_line() -> None:
+    legacy = "### F-R32-0001 issue\n- **对照依据**：第 52 页右下区域[0.52,0.61,0.91,0.81]；第 53 页左侧区域[0.1,0.2,0.3,0.4]\n"
+    ambiguous = "### F-R32-0001 issue\n- **对照证据区域**：第 52 页[0.1,0.2,0.3,0.4]；第 53 页[0.5,0.6,0.7,0.8]\n"
+
+    assert audit_delivery._comparison_evidence_areas(legacy) == (
+        True, [(52, (0.52, 0.61, 0.91, 0.81)), (53, (0.1, 0.2, 0.3, 0.4))], True,
+    )
+    present, regions, valid = audit_delivery._comparison_evidence_areas(ambiguous)
+    assert present and not valid and regions[0][0] == 52
+
+
+def test_r32_legacy_comparison_basis_is_captured(tmp_path: Path) -> None:
+    raw = tmp_path / "raw.md"
+    finding = _r32_finding(comparison_fields="").replace(
+        "- **不规范说明**",
+        "- **对照依据**：第 1 页右下照片区域[0.5,0.5,0.8,0.8]\n- **不规范说明**",
+    )
+    raw.write_text("# Report\n\n" + finding, encoding="utf-8")
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    delivered = result["findings"][0]
+    assert delivered["evidence_verified"] is True
+    assert [image["page"] for image in delivered["comparison_images"]] == [1]
+
+
+def test_non_r32_ignores_comparison_regions(tmp_path: Path) -> None:
+    raw = tmp_path / "raw.md"
+    finding = _finding(
+        "F-R05-0001", "1", "封面编号 JC-2026-001", rule="R05",
+        evidence_type="图像", evidence_area="[0.1,0.1,0.3,0.3]",
+    ).replace("- **不规范说明**", "- **对照证据区域**：第 2 页：[0.5,0.5,0.8,0.8]\n- **不规范说明**")
+    raw.write_text("# Report\n\n" + finding, encoding="utf-8")
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    delivered = result["findings"][0]
+    assert delivered["evidence_verified"] is True
+    assert delivered["comparison_images"] == []
 
 
 def test_image_without_locatable_area_keeps_auxiliary_pdf_but_remains_pending(tmp_path: Path) -> None:

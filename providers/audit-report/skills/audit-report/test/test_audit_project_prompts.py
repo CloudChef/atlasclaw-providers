@@ -189,6 +189,9 @@ def test_project_prompt_contains_complete_rules_native_text_all_materials_and_ta
     assert '  - 问题处：「<问题页中实际问题的逐字连续原文' in prompt
     assert "`**证据类型**`：`文字` 或 `图像`" in prompt
     assert "图像区域缺失时“证据区域”写“无法定位”" in prompt
+    assert "**对照证据区域**" in prompt
+    assert "缺少任一问题照片/对照照片的视觉观察或区域时只能待复核" in prompt
+    assert "同页有多张照片时也逐张分行" in prompt
     assert "视觉核查原始结果" not in prompt
     assert "小页组数值核查原始记录" not in prompt
     assert "待复核候选" not in prompt and "INITIAL_DRAFT" not in prompt
@@ -228,10 +231,15 @@ def test_summary_prompt_keeps_all_source_materials_reviews_and_reference_index()
     assert "不得编造缺失文本" in prompt
     assert "机器字段 `**证据类型**`（文字/图像）" in prompt
     assert "图像坐标缺失时写“无法定位”" in prompt
+    assert "问题照片和对照照片都必须有各自页面视觉记录支持的可定位区域" in prompt
+    assert "同页多张照片逐张列出" in prompt
+    assert "截图图注分别标明“问题照片”或“对照照片”、物理页码和可辨位置" in prompt
     report_template = (REFERENCES / "report-template.md").read_text(encoding="utf-8")
     assert "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 |" in report_template
     assert "**对照依据**" in report_template and "**页码**" in report_template
     assert "**证据类型**" in report_template and "**证据区域**" in report_template
+    assert "**对照证据区域**" in report_template
+    assert "evidence/F-000-001.png" in report_template
     assert "**证据截图**" in report_template and "evidence/F-000-001.png" in report_template
     assert prompt.index(report) < prompt.index(materials[0]["content"])
     assert prompt.index(materials[-1]["content"]) < prompt.index(reviews[0]["markdown"])
