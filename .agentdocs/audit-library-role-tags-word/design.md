@@ -1,6 +1,6 @@
 # 文件审核：共享库权限、Tag、分页与 Word 交付设计
 
-日期：2026-12-01。状态：实施与验证中。需求依据：[spec.md](spec.md)。本文保留批准的实现边界；实际验证和发布状态见 [progress.md](progress.md)。
+日期：2026-12-01。状态：已实现并部署验证；GitHub PR 待合并。需求依据：[spec.md](spec.md)。本文保留批准的实现边界；实际验证和发布状态见 [progress.md](progress.md)。
 
 ## 1. 代码现状与设计选择
 
