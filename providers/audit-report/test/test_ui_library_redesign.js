@@ -55,6 +55,13 @@ test('shared library query serializes search, any-tag filters, and untagged as e
     '?page=1&page_size=20&untagged=true');
 });
 
+test('empty tag selectors show a disabled localized option without selecting a tag ID', () => {
+  const render = helper('renderTagOptions', { state: { tags: [] }, escapeHtml: String, t: () => 'No tags yet' });
+  const html = render(['stale-id']);
+  assert.match(html, /<option value="" disabled>No tags yet<\/option>/);
+  assert.doesNotMatch(html, /selected/);
+});
+
 test('page selection updates explicit IDs without losing selections from other pages', () => {
   const update = helper('updateExplicitSelection');
   assert.deepEqual(update(['a', 'b', 'c'], ['b', 'd'], true), ['a', 'b', 'c', 'd']);
@@ -132,6 +139,7 @@ test('report upload processes success, failure, success, failure without requeue
     t: (key, values = {}) => `${key}:${values.name || ''}`,
     showToast() {},
     FormData: FakeFormData,
+    showToast() {},
     api: async (_url, options) => {
       const file = options.body.file;
       requests.push(file.name);
@@ -203,7 +211,7 @@ test('permissions determine whether library mutations are rendered', () => {
   assert.match(readonly, /4/);
   assert.doesNotMatch(readonly, /data-library-action="(?:upload|delete|tags|assign)"/);
   const manager = render({ operations: { 'library.manage': true, 'library.tags.manage': false, 'library.access.manage': true } }, 4);
-  assert.match(manager, /data-library-action="upload"/);
+  assert.doesNotMatch(manager, /data-library-action="upload"/);
   assert.match(manager, /data-library-action="assign"/);
   assert.doesNotMatch(manager, /data-library-action="tags"/);
 });
@@ -216,6 +224,55 @@ test('library and material selection views expose only explicit page and filter 
   assert.match(html, /id="materialClearSelection"/);
   assert.match(html, /id="replaceWithFilter"/);
   assert.doesNotMatch(html, /select[^>]*all[^<]*all/i);
+});
+
+test('shared library renders one permission-gated Upload standards entry', () => {
+  const render = helper('renderLibraryToolbar', { escapeHtml: value => String(value), t: (key, params = {}) => `${key}:${params.count ?? ''}` });
+  const toolbar = render({ operations: { 'library.manage': true } }, 0);
+  assert.equal((html.match(/id="standardUploadButton"/g) || []).length, 1);
+  assert.doesNotMatch(toolbar, /data-library-action="upload"/);
+  assert.match(source, /els\.standardUploadButton\.addEventListener\('click', openStandardUploadDialog\)/);
+});
+
+test('standard upload carries selected tags and roles on each file and a failed-file retry', async () => {
+  const firstFile = { name: 'first.pdf' };
+  const failedFile = { name: 'retry.pdf' };
+  const requests = [];
+  const attempts = new Map();
+  const state = { standardUploadTagIds: ['tag-a', 'tag-b'], standardUploadRoleIds: ['role-a'], retryingStandardUploads: false };
+  class FakeFormData {
+    constructor() { this.fields = {}; }
+    append(key, value) { this.fields[key] = value; }
+  }
+  const upload = asyncHelper('uploadStandardFiles', {
+    state,
+    partitionUploadFiles: files => ({ accepted: files, rejected: [] }),
+    t: key => key,
+    FormData: FakeFormData,
+    showToast() {},
+    api: async (_url, options) => {
+      const file = options.body.fields.file;
+      requests.push({ file: file.name, tags: options.body.fields.tag_ids, roles: options.body.fields.role_ids });
+      attempts.set(file.name, (attempts.get(file.name) || 0) + 1);
+      if (file === failedFile && attempts.get(file.name) === 1) throw new Error('temporary');
+      return {};
+    },
+    renderUploadResults() {},
+    loadStandards: async () => {},
+  });
+
+  await upload([firstFile, failedFile]);
+  assert.deepEqual(state.lastStandardUploadFailures, [failedFile]);
+  state.retryingStandardUploads = true;
+  await upload(state.lastStandardUploadFailures);
+
+  assert.deepEqual(requests, [
+    { file: 'first.pdf', tags: '["tag-a","tag-b"]', roles: '["role-a"]' },
+    { file: 'retry.pdf', tags: '["tag-a","tag-b"]', roles: '["role-a"]' },
+    { file: 'retry.pdf', tags: '["tag-a","tag-b"]', roles: '["role-a"]' },
+  ]);
+  assert.deepEqual(state.standardUploadTagIds, ['tag-a', 'tag-b']);
+  assert.deepEqual(state.standardUploadRoleIds, ['role-a']);
 });
 
 test('desensitized output is exposed as a preview and Word delivery has explicit actions', () => {

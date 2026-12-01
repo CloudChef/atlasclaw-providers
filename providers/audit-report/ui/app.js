@@ -423,6 +423,8 @@ const state = {
   standardUntagged: false,
   selectedStandards: new Set(),
   tags: [],
+  standardUploadTagIds: [],
+  standardUploadRoleIds: [],
   operations: { 'library.manage': false, 'library.tags.manage': false, 'library.access.manage': false },
   accessRoles: [],
   view: 'audit',
@@ -833,7 +835,6 @@ function renderLibraryToolbar(access, selectedCount) {
   const operations = access?.operations || {};
   const buttons = [`<span class="muted">${escapeHtml(t('librarySelection', { count: selectedCount }))}</span>`];
   if (operations['library.manage']) {
-    buttons.push(`<button type="button" class="btn btn-primary" data-library-action="upload">${escapeHtml(t('uploadStandard'))}</button>`);
     buttons.push(`<button type="button" class="btn danger-button" data-library-action="delete" ${selectedCount ? '' : 'disabled'}>${escapeHtml(t('batchDelete'))}</button>`);
     buttons.push(`<button type="button" class="btn" data-library-action="add-tags" ${selectedCount ? '' : 'disabled'}>${escapeHtml(t('addTags'))}</button>`);
     buttons.push(`<button type="button" class="btn" data-library-action="remove-tags" ${selectedCount ? '' : 'disabled'}>${escapeHtml(t('removeTags'))}</button>`);
@@ -844,6 +845,7 @@ function renderLibraryToolbar(access, selectedCount) {
 }
 
 function renderTagOptions(selectedIds = []) {
+  if (!state.tags.length) return `<option value="" disabled>${escapeHtml(t('noTags'))}</option>`;
   return state.tags.map(tag => `<option value="${escapeHtml(tag.id)}" ${selectedIds.includes(String(tag.id)) ? 'selected' : ''}>${escapeHtml(tag.name)} (${Number(tag.document_count) || 0})</option>`).join('');
 }
 
@@ -911,10 +913,6 @@ async function loadStandards() {
 
 async function uploadStandardFiles(fileList) {
   const { accepted: files, rejected } = partitionUploadFiles(fileList);
-  if (!state.retryingStandardUploads) {
-    state.standardUploadTagIds = [...(els.uploadTagIds?.selectedOptions || [])].map(option => option.value);
-    state.standardUploadRoleIds = [...(els.uploadRoleIds?.selectedOptions || [])].map(option => option.value);
-  }
   const results = rejected.map(file => ({ file: file.name, success: false, error: t('unsupportedStandard') }));
   const failures = [];
   for (const file of files) {
@@ -1028,6 +1026,21 @@ async function openRoleAssignment() {
     try { await loadAccessRoles(); } catch (error) { showToast(error.message, 'error'); return; }
   }
   openManagementDialog(t('roleAssignment'), `<label>${escapeHtml(t('selectRoles'))}<select id="assignmentRoleIds" multiple>${roleOptions()}</select></label><div class="modal-actions"><button type="button" class="btn" data-access-change="add">${escapeHtml(t('addAccess'))}</button><button type="button" class="btn" data-access-change="remove">${escapeHtml(t('removeAccess'))}</button></div>`, null, t('close'));
+}
+
+async function openStandardUploadDialog() {
+  if (!state.operations['library.manage']) return;
+  try {
+    if (state.operations['library.access.manage']) await loadAccessRoles();
+    state.standardUploadTagIds = [];
+    state.standardUploadRoleIds = [];
+    openManagementDialog(t('uploadStandard'), `<label>${escapeHtml(t('tagName'))}<select id="uploadTagIds" multiple>${renderTagOptions()}</select></label>${state.operations['library.access.manage'] ? `<label>${escapeHtml(t('selectRoles'))}<select id="uploadRoleIds" multiple>${roleOptions()}</select></label>` : ''}`, () => {
+      state.standardUploadTagIds = [...(els.managementBody.querySelector('#uploadTagIds')?.selectedOptions || [])].map(option => option.value);
+      state.standardUploadRoleIds = [...(els.managementBody.querySelector('#uploadRoleIds')?.selectedOptions || [])].map(option => option.value);
+      closeManagementDialog();
+      els.standardInput.click();
+    });
+  } catch (error) { showToast(error.message, 'error'); }
 }
 
 function showBatchResult(result) {
@@ -1947,7 +1960,7 @@ function bindEvents() {
   els.viewTabs.forEach(tab => {
     tab.addEventListener('click', () => switchView(tab.dataset.view));
   });
-  els.standardUploadButton.addEventListener('click', () => els.standardInput.click());
+  els.standardUploadButton.addEventListener('click', openStandardUploadDialog);
   els.standardInput.addEventListener('change', async () => {
     await uploadStandardFiles(els.standardInput.files);
     els.standardInput.value = '';
@@ -1963,10 +1976,7 @@ function bindEvents() {
     const button = event.target.closest('[data-library-action]');
     if (!button) return;
     const action = button.dataset.libraryAction;
-    if (action === 'clear-selection') { state.selectedStandards.clear(); renderStandards(); }
-    else if (action === 'upload') {
-      Promise.resolve(state.operations['library.access.manage'] ? loadAccessRoles() : null).then(() => openManagementDialog(t('uploadStandard'), `<label>${escapeHtml(t('tagName'))}<select id="uploadTagIds" multiple>${renderTagOptions()}</select></label>${state.operations['library.access.manage'] ? `<label>${escapeHtml(t('selectRoles'))}<select id="uploadRoleIds" multiple>${roleOptions()}</select></label>` : ''}`, () => { els.standardInput.click(); closeManagementDialog(); }));
-    } else if (action === 'delete') showConfirm(t('confirmDeleteMany', { count: state.selectedStandards.size }), deleteSelectedStandards);
+    if (action === 'delete') showConfirm(t('confirmDeleteMany', { count: state.selectedStandards.size }), deleteSelectedStandards);
     else if (action === 'add-tags' || action === 'remove-tags') openTagBatchDialog(action);
     else if (action === 'assign') openRoleAssignment();
     else if (action === 'tags') tagsManagementDialog();

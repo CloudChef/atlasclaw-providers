@@ -586,7 +586,7 @@ select {
 .material-choice small { display: block; color: var(--audit-muted); margin-top: 3px; }
 .material-choice .status { justify-self: end; }
 .material-choice .attachment-remove { justify-self: end; }
-.attachment-choices .material-choice { grid-template-columns: minmax(0, 1fr) auto; }
+.attachment-choices .material-choice { grid-template-columns: 22px minmax(0, 1fr); }
 .attachment-choices .material-choice > span { min-width: 0; }
 .material-choice.unavailable { background: #fffbeb; }
 .material-empty { margin: 0; padding: 18px; color: var(--audit-muted); text-align: center; }
