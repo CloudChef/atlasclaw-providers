@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import asyncio
@@ -66,6 +67,18 @@ def _create_document(context: SimpleNamespace, document_id: str = "doc-1") -> di
         "id": document_id, "user_id": context.user_id, "file_name": "report.pdf",
         "file_path": str(source), "extension": ".pdf", "sha256": "source-hash",
     })
+
+
+def _create_audit_rule(context: SimpleNamespace, standard_id: str = "rules-1") -> dict:
+    source = standards_service.standard_dir(context.host, standard_id) / "rules.md"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    content = "1. 检查记录。".encode("utf-8")
+    source.write_bytes(content)
+    return standards_service.create_standard(
+        context.host, standard_id=standard_id, file_name="审核规范.md", file_path=source,
+        extension=".md", size=len(content), sha256=hashlib.sha256(content).hexdigest(),
+        pages=None, uploader=context.user_id, material_type="audit_rules",
+    )
 
 
 @pytest.mark.asyncio
@@ -259,13 +272,14 @@ async def test_material_draft_filter_modes_reject_mixed_and_invalid_payloads(tmp
 async def test_rejected_audit_start_does_not_replace_saved_selection(tmp_path: Path) -> None:
     context = _context(tmp_path)
     document = _create_document(context)
+    rule = _create_audit_rule(context)
     store = handlers._store(context)
     store.set_material_selection(document["id"], "alice", ["keep-me"], ["keep-attachment"])
     store.update(document["id"], status="running")
     context.path_params = {"document_id": document["id"]}
 
     with pytest.raises(ProviderError) as error:
-        await handlers.start_audit(Request(payload={"standard_ids": [], "attachment_ids": []}), context)
+        await handlers.start_audit(Request(payload={"standard_ids": [rule["id"]], "attachment_ids": []}), context)
     assert error.value.code == "audit_already_running"
     current = store.get(document["id"], "alice")
     assert current["standard_ids"] == ["keep-me"]
@@ -276,6 +290,7 @@ async def test_rejected_audit_start_does_not_replace_saved_selection(tmp_path: P
 async def test_missing_selected_attachment_fails_explicitly_without_saving_selection(tmp_path: Path) -> None:
     context = _context(tmp_path)
     document = _create_document(context)
+    rule = _create_audit_rule(context)
     context.path_params = {"document_id": document["id"]}
     attachment = await handlers.upload_attachment(
         Request({"file": Upload("plan.txt", b"plan")}), context,
@@ -286,7 +301,7 @@ async def test_missing_selected_attachment_fails_explicitly_without_saving_selec
 
     with pytest.raises(ProviderError) as error:
         await handlers.start_audit(Request(payload={
-            "standard_ids": [], "attachment_ids": [attachment["id"]],
+            "standard_ids": [rule["id"]], "attachment_ids": [attachment["id"]],
         }), context)
     assert error.value.code == "selected_attachment_unavailable"
     current = store.get(document["id"], "alice")
@@ -300,6 +315,7 @@ async def test_concurrent_starts_reserve_document_before_snapshot_io(tmp_path: P
 
     context = _context(tmp_path)
     document = _create_document(context)
+    rule = _create_audit_rule(context)
     context.path_params = {"document_id": document["id"]}
     entered = threading.Event()
     release = threading.Event()
@@ -308,7 +324,12 @@ async def test_concurrent_starts_reserve_document_before_snapshot_io(tmp_path: P
         entered.set()
         assert release.wait(timeout=3)
         destination.mkdir(parents=True, exist_ok=True)
-        return {"manifest": {}}
+        manifest = {"materials": [], "rules": {
+            "selection_mode": "authorized_documents",
+            "sources": [{"document_id": rule["id"]}],
+        }}
+        (destination / "audit-library-snapshot.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return {"manifest": manifest}
 
     async def fake_run(_context, _store, _document, _attempt_dir):
         return None
@@ -316,12 +337,12 @@ async def test_concurrent_starts_reserve_document_before_snapshot_io(tmp_path: P
     monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", slow_snapshot)
     monkeypatch.setattr(audit_service, "_run_document_audit", fake_run)
     first = asyncio.create_task(handlers.start_audit(
-        Request(payload={"standard_ids": [], "attachment_ids": []}), context,
+        Request(payload={"standard_ids": [rule["id"]], "attachment_ids": []}), context,
     ))
     assert await asyncio.to_thread(entered.wait, 2)
     try:
         with pytest.raises(ProviderError) as error:
-            await handlers.start_audit(Request(payload={"standard_ids": [], "attachment_ids": []}), context)
+            await handlers.start_audit(Request(payload={"standard_ids": [rule["id"]], "attachment_ids": []}), context)
         assert error.value.code == "audit_already_running"
     finally:
         release.set()
@@ -339,6 +360,7 @@ async def test_retry_reuses_frozen_attachment_after_current_attachment_is_remove
 
     context = _context(tmp_path)
     document = _create_document(context)
+    rule = _create_audit_rule(context)
     context.path_params = {"document_id": document["id"]}
     attachment = await handlers.upload_attachment(
         Request({"file": Upload("plan.txt", b"frozen retry plan")}), context,
@@ -357,7 +379,8 @@ async def test_retry_reuses_frozen_attachment_after_current_attachment_is_remove
             "materials": [{"reference_id": "M01", "attachment_id": attachment["id"],
                            "source": "report_attachment", "filename": "plan.txt", "kind": "supplement",
                            "sha256": attachment_records[0]["sha256"]}],
-            "rules": {"rules_dir": str(rules), "packs": []},
+            "rules": {"rules_dir": str(rules), "packs": [], "selection_mode": "authorized_documents",
+                      "sources": [{"document_id": rule["id"]}]},
             "material_paths": [str(frozen)], "rules_dir": str(rules), "prepared": False,
         }
         (destination / "audit-library-snapshot.json").write_text(json.dumps(payload), encoding="utf-8")
@@ -375,7 +398,7 @@ async def test_retry_reuses_frozen_attachment_after_current_attachment_is_remove
 
     monkeypatch.setattr(audit_service, "_run_document_audit", finish_run)
     await handlers.start_audit(Request(payload={
-        "standard_ids": [], "attachment_ids": [attachment["id"]],
+        "standard_ids": [rule["id"]], "attachment_ids": [attachment["id"]],
     }), context)
     await asyncio.wait_for(run_done.wait(), 2)
     await asyncio.sleep(0)
@@ -432,42 +455,42 @@ def test_selected_standard_snapshot_excludes_unselected_global_pack(tmp_path: Pa
     (rules / "config.json").write_text(json.dumps({
         "builtin": "builtin/rules.json", "packs": ["packs/legacy-pack", "packs/missing-pack"],
     }), encoding="utf-8")
+    rule = _create_audit_rule(_context(tmp_path), "explicit-rule")
     corrupt_standard = shared / "standards" / "not-selected"
     corrupt_standard.mkdir(parents=True)
     (corrupt_standard / "standard.json").write_text("{broken", encoding="utf-8")
-    monkeypatch.setattr(standards_service, "ensure_rules_config", lambda _host: rules / "config.json")
-    monkeypatch.setattr(standards_service, "rules_root", lambda _host: rules)
     monkeypatch.setattr(standards_service, "skill_root", lambda: ROOT / "skills" / "audit-report")
-    monkeypatch.setattr(standards_service.batch_audit, "load_rule_set", lambda *_args, **_kwargs: (
-        [SimpleNamespace(rule_id="R46")], ["内置规则"],
-    ))
+    with pytest.raises(ValueError, match="at least one authorized audit rule"):
+        standards_service.snapshot_audit_library(host, tmp_path / "no-rules", standard_ids=[])
 
-    snapshot = standards_service.snapshot_audit_library(host, tmp_path / "snapshot", standard_ids=[])
-    assert snapshot["manifest"]["rules"]["packs"] == []
-    assert json.loads((Path(snapshot["rules_dir"]) / "config.json").read_text(encoding="utf-8"))["packs"] == []
+    snapshot = standards_service.snapshot_audit_library(
+        host, tmp_path / "snapshot", standard_ids=[rule["id"]],
+    )
+    assert snapshot["manifest"]["rules"]["selection_mode"] == "authorized_documents"
+    assert snapshot["manifest"]["rules"]["sources"][0]["document_id"] == rule["id"]
+    assert all(pack["pack"] != "legacy-pack" for pack in snapshot["manifest"]["rules"]["packs"])
+    private_config = json.loads((Path(snapshot["rules_dir"]) / "config.json").read_text(encoding="utf-8"))
+    assert private_config["builtin"] is None
+    assert private_config["packs"] == ["selected/pack.json"]
 
 
-def test_attachment_snapshot_survives_current_attachment_removal(tmp_path: Path, monkeypatch) -> None:
+def test_attachment_snapshot_survives_current_attachment_removal(tmp_path: Path) -> None:
     context = _context(tmp_path)
     document = _create_document(context)
+    rule = _create_audit_rule(context)
     context.path_params = {"document_id": document["id"]}
     attachment = asyncio.run(handlers.upload_attachment(
         Request({"file": Upload("plan.txt", b"frozen plan")}), context,
     ))
     record = handlers._store(context).get_attachment(document["id"], attachment["id"], "alice")
-    def fake_snapshot_rules(_host, destination, _selected=None):
-        destination.mkdir(parents=True, exist_ok=True)
-        (destination / "config.json").write_text("{}", encoding="utf-8")
-        return {"rules_dir": str(destination), "builtin_sha256": "base", "packs": [],
-                "rule_ids": ["R46"], "labels": ["内置"]}
-
-    monkeypatch.setattr(standards_service, "_snapshot_rules", fake_snapshot_rules)
     snapshot = standards_service.snapshot_audit_library(
-        context.host, tmp_path / "attempt" / "library", standard_ids=[], attachment_records=[record],
+        context.host, tmp_path / "attempt" / "library", standard_ids=[rule["id"]], attachment_records=[record],
         prepare_materials=False,
     )
-    assert snapshot["manifest"]["materials"][0]["source"] == "report_attachment"
-    frozen_file = snapshot["material_paths"][0]
+    attachment_index = next(index for index, item in enumerate(snapshot["manifest"]["materials"])
+                            if item["source"] == "report_attachment")
+    assert snapshot["manifest"]["materials"][attachment_index]["source"] == "report_attachment"
+    frozen_file = snapshot["material_paths"][attachment_index]
     assert frozen_file.read_bytes() == b"frozen plan"
 
     context.path_params["attachment_id"] = attachment["id"]
@@ -502,26 +525,21 @@ def test_retry_rebases_nested_snapshot_manifest_paths(tmp_path: Path) -> None:
     assert (copied / "rules" / "pack.json").read_bytes() == rules_json.read_bytes()
 
 
-def test_prequeue_snapshot_freezes_unreadable_selected_file_without_parsing(tmp_path: Path, monkeypatch) -> None:
+def test_prequeue_snapshot_freezes_unreadable_selected_file_without_parsing(tmp_path: Path) -> None:
     context = _context(tmp_path)
+    rule = _create_audit_rule(context)
     standard_dir = Path(context.host.config["standards_dir"]) / "standards" / "broken-pdf"
     standard_dir.mkdir(parents=True)
     original = standard_dir / "original.pdf"
     original.write_bytes(b"not actually a pdf")
-    (standard_dir / "standard.json").write_text(json.dumps({
-        "id": "broken-pdf", "file_name": "broken.pdf", "file_path": str(original),
-        "sha256": "", "kind": "supplement",
-    }), encoding="utf-8")
+    standards_service.create_standard(
+        context.host, standard_id="broken-pdf", file_name="broken.pdf", file_path=original,
+        extension=".pdf", size=original.stat().st_size, sha256="", pages=None, uploader="alice",
+        material_type="reference",
+    )
 
-    def fake_snapshot_rules(_host, destination, _selected=None):
-        destination.mkdir(parents=True, exist_ok=True)
-        (destination / "config.json").write_text("{}", encoding="utf-8")
-        return {"rules_dir": str(destination), "builtin_sha256": "base", "packs": [],
-                "rule_ids": ["R46"], "labels": ["内置"]}
-
-    monkeypatch.setattr(standards_service, "_snapshot_rules", fake_snapshot_rules)
     snapshot = standards_service.snapshot_audit_library(
-        context.host, tmp_path / "frozen" / "library", standard_ids=["broken-pdf"],
+        context.host, tmp_path / "frozen" / "library", standard_ids=["broken-pdf", rule["id"]],
         prepare_materials=False,
     )
     assert snapshot["material_paths"][0].read_bytes() == b"not actually a pdf"

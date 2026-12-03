@@ -97,6 +97,27 @@ def _create(host: SimpleNamespace, standard_id: str = "std-1") -> dict:
     )
 
 
+def _create_rule_doc(
+    host: SimpleNamespace, standard_id: str = "audit-rules", content: str = RULE_DOC,
+) -> dict:
+    directory = standards_service.standard_dir(host, standard_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    source = directory / "original.md"
+    source.write_text(content, encoding="utf-8")
+    return standards_service.create_standard(
+        host,
+        standard_id=standard_id,
+        file_name="授权审核规则.md",
+        file_path=source,
+        extension=".md",
+        size=source.stat().st_size,
+        sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        pages=None,
+        uploader="alice",
+        material_type="audit_rules",
+    )
+
+
 def test_shared_root_is_outside_the_user_directory(tmp_path: Path) -> None:
     host = _host(tmp_path)
 
@@ -218,28 +239,28 @@ def test_refresh_changes_new_snapshots_but_keeps_historical_rules_pinned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = _host(tmp_path)
-    configured = tmp_path / "configured-standards"
-    host.config = {"standards_dir": str(configured)}
-    old_package = tmp_path / "old-package"
-    old_rules = old_package / "rules" / "builtin"
-    old_rules.mkdir(parents=True)
-    (old_rules / "rules.json").write_text(
-        json.dumps(_legacy_builtin_pack(), ensure_ascii=False), encoding="utf-8"
+    record = _create_rule_doc(host, "rules", RULE_DOC)
+    historical = standards_service.snapshot_audit_library(
+        host, tmp_path / "run-old", standard_ids=["rules"]
     )
-    monkeypatch.setattr(standards_service, "skill_root", lambda: old_package)
-    historical = standards_service.snapshot_audit_library(host, tmp_path / "run-old")
-    historical_json = historical["rules_dir"] / "builtin" / "rules.json"
-    historical_hash = hashlib.sha256(historical_json.read_bytes()).hexdigest()
-    assert len(json.loads(historical_json.read_text(encoding="utf-8"))["rules"]) == 19
+    historical_pack_path = historical["rules_dir"] / "selected" / "pack.json"
+    historical_bytes = historical_pack_path.read_bytes()
+    updated_content = RULE_DOC.replace("未附试验箱温度曲线原始记录", "未附新版温度曲线原始记录")
+    source = Path(record["file_path"])
+    source.write_text(updated_content, encoding="utf-8")
+    standards_service.update_standard(
+        host, "rules", sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        size=source.stat().st_size,
+    )
+    current = standards_service.snapshot_audit_library(
+        host, tmp_path / "run-new", standard_ids=["rules"]
+    )
+    current_pack = json.loads((current["rules_dir"] / "selected" / "pack.json").read_text(encoding="utf-8"))
 
-    bundled_skill = Path(__file__).resolve().parents[1] / "skills" / "audit-report"
-    monkeypatch.setattr(standards_service, "skill_root", lambda: bundled_skill)
-    current = standards_service.snapshot_audit_library(host, tmp_path / "run-new")
-    current_json = current["rules_dir"] / "builtin" / "rules.json"
-
-    assert len(json.loads(current_json.read_text(encoding="utf-8"))["rules"]) == 46
-    assert hashlib.sha256(historical_json.read_bytes()).hexdigest() == historical_hash
-    assert len(json.loads(historical_json.read_text(encoding="utf-8"))["rules"]) == 19
+    assert "未附试验箱温度曲线原始记录" in historical_bytes.decode("utf-8")
+    assert "未附新版温度曲线原始记录" not in historical_bytes.decode("utf-8")
+    assert "未附新版温度曲线原始记录" in current_pack["rules"][0]["fail_when"]
+    assert historical_pack_path.read_bytes() == historical_bytes
 
 
 def test_configured_library_preserves_custom_builtin_pointer(tmp_path: Path) -> None:
@@ -445,6 +466,7 @@ def test_unparsable_document_is_reported_as_failed(tmp_path: Path) -> None:
 def test_material_classification_and_prepare_excel_are_independent_of_compile_status(tmp_path: Path) -> None:
     host = _host(tmp_path)
     record = _create_excel(host, "excel-1", "检测标准与设备台账.xlsx", kind_status="failed")
+    standards_service.update_standard(host, "excel-1", material_type="equipment_ledger")
 
     assert standards_service.classify_material("检测标准与设备台账.xlsx") == "ledger"
     assert standards_service.classify_material("客户检测标准.xlsx") == "standard"
@@ -498,6 +520,9 @@ def test_snapshot_includes_old_failed_and_duplicate_names_without_overwrite(tmp_
     host = _host(tmp_path)
     first = _create_excel(host, "legacy-failed", "检测标准台账.xlsx", kind_status="failed")
     second = _create_excel(host, "another-id", "检测标准台账.xlsx", kind_status="failed")
+    standards_service.update_standard(host, "legacy-failed", material_type="equipment_ledger")
+    standards_service.update_standard(host, "another-id", material_type="equipment_ledger")
+    _create_rule_doc(host, "audit-rules")
     # Emulate a pre-read-state record that failed historical rule compilation.
     legacy_record = standards_service.get_standard(host, "legacy-failed")
     legacy_record.pop("read_status", None)
@@ -505,17 +530,20 @@ def test_snapshot_includes_old_failed_and_duplicate_names_without_overwrite(tmp_
     standards_service.write_json(standards_service.standard_dir(host, "legacy-failed") / "standard.json", legacy_record)
 
     destination = tmp_path / "runs" / "attempt-1"
-    snapshot = standards_service.snapshot_audit_library(host, destination)
+    snapshot = standards_service.snapshot_audit_library(
+        host, destination, standard_ids=["another-id", "audit-rules", "legacy-failed"]
+    )
 
-    assert [item["reference_id"] for item in snapshot["materials"]] == ["M01", "M02"]
-    assert [item["standard_id"] for item in snapshot["materials"]] == ["another-id", "legacy-failed"]
-    assert snapshot["material_paths"][0].name == snapshot["material_paths"][1].name == "检测标准台账.xlsx"
-    assert snapshot["material_paths"][0] != snapshot["material_paths"][1]
+    assert [item["reference_id"] for item in snapshot["materials"]] == ["M01", "M02", "M03"]
+    assert [item["standard_id"] for item in snapshot["materials"]] == ["another-id", "audit-rules", "legacy-failed"]
+    assert snapshot["material_paths"][0].name == snapshot["material_paths"][2].name == "检测标准台账.xlsx"
+    assert snapshot["material_paths"][0] != snapshot["material_paths"][2]
     assert all(path.is_file() for path in snapshot["material_paths"])
     assert snapshot["materials"][0]["kind"] == "ledger"
     assert snapshot["rules_dir"].is_dir()
     private_config = json.loads((snapshot["rules_dir"] / "config.json").read_text(encoding="utf-8"))
-    assert Path(private_config["builtin"]).is_absolute() is False
+    assert private_config["builtin"] is None
+    assert private_config["selection_mode"] == "authorized_documents"
 
     # The attempt snapshot remains usable when shared records are deleted later.
     assert standards_service.delete_standard(host, "legacy-failed")
@@ -523,7 +551,7 @@ def test_snapshot_includes_old_failed_and_duplicate_names_without_overwrite(tmp_
     from audit_materials import read_material
     assert all(read_material(path)["sha256"] == item["sha256"]
                for path, item in zip(snapshot["material_paths"], snapshot["materials"]))
-    assert snapshot["materials"][1]["sha256"] == first["sha256"]
+    assert snapshot["materials"][2]["sha256"] == first["sha256"]
     assert snapshot["materials"][0]["sha256"] == second["sha256"]
     assert json.loads((destination / "audit-library-snapshot.json").read_text(encoding="utf-8"))["materials"][0]["reference_id"] == "M01"
 
@@ -531,10 +559,13 @@ def test_snapshot_includes_old_failed_and_duplicate_names_without_overwrite(tmp_
 def test_snapshot_rejects_missing_or_hash_changed_shared_material(tmp_path: Path) -> None:
     host = _host(tmp_path)
     record = _create_excel(host, "changed", "设备台账.xlsx")
+    _create_rule_doc(host, "audit-rules")
     Path(record["file_path"]).write_bytes(b"changed after upload")
 
     try:
-        standards_service.snapshot_audit_library(host, tmp_path / "run")
+        standards_service.snapshot_audit_library(
+            host, tmp_path / "run", standard_ids=["audit-rules", "changed"]
+        )
     except ValueError as exc:
         assert "hash differs" in str(exc)
     else:
@@ -544,31 +575,39 @@ def test_snapshot_rejects_missing_or_hash_changed_shared_material(tmp_path: Path
 def test_v1_index_does_not_rescan_json_created_after_migration(tmp_path: Path) -> None:
     host = _host(tmp_path)
     _create_excel(host, "valid", "有效台账.xlsx")
+    _create_rule_doc(host, "audit-rules")
     invalid_dir = standards_service.standard_dir(host, "broken-record")
     invalid_dir.mkdir(parents=True, exist_ok=True)
     (invalid_dir / "standard.json").write_text("{bad json", encoding="utf-8")
 
-    snapshot = standards_service.snapshot_audit_library(host, tmp_path / "run")
-    assert [item["standard_id"] for item in snapshot["manifest"]["materials"]] == ["valid"]
+    snapshot = standards_service.snapshot_audit_library(
+        host, tmp_path / "run", standard_ids=["audit-rules", "valid"]
+    )
+    identifiers = [item["standard_id"] for item in snapshot["manifest"]["materials"]]
+    assert identifiers == ["audit-rules", "valid"]
+    assert "broken-record" not in identifiers
 
 
 def test_snapshot_copies_enabled_rule_pack_without_mutating_shared_config(tmp_path: Path) -> None:
     host = _host(tmp_path)
     _create(host, "compiled")
     asyncio.run(standards_service.compile_standard(host, "compiled"))
+    _create_rule_doc(host, "audit-rules")
     shared_config = json.loads((standards_service.rules_root(host) / "config.json").read_text(encoding="utf-8"))
 
-    snapshot = standards_service.snapshot_audit_library(host, tmp_path / "run-private")
+    snapshot = standards_service.snapshot_audit_library(
+        host, tmp_path / "run-private", standard_ids=["audit-rules"]
+    )
 
     private_config = json.loads((snapshot["rules_dir"] / "config.json").read_text(encoding="utf-8"))
     assert all(not Path(entry).is_absolute() for entry in private_config["packs"])
-    private_rules, _ = batch_audit.load_rule_set(ROOT / "skills" / "audit-report", rules_dir=snapshot["rules_dir"])
-    assert "X01" in {rule.rule_id for rule in private_rules}
+    selected_pack = json.loads((snapshot["rules_dir"] / "selected" / "pack.json").read_text(encoding="utf-8"))
+    assert selected_pack["selection_mode"] == "authorized_documents"
+    assert selected_pack["rules"][0]["source_rule_id"] == "X01"
     assert json.loads((standards_service.rules_root(host) / "config.json").read_text(encoding="utf-8")) == shared_config
 
     assert standards_service.delete_standard(host, "compiled")
-    still_private, _ = batch_audit.load_rule_set(ROOT / "skills" / "audit-report", rules_dir=snapshot["rules_dir"])
-    assert "X01" in {rule.rule_id for rule in still_private}
+    assert (snapshot["rules_dir"] / "selected" / "pack.json").is_file()
 
 
 def test_prepare_bad_excel_sets_read_failed_without_changing_compile_fields(tmp_path: Path) -> None:

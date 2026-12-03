@@ -1,5 +1,7 @@
 # Agent notes
 
+- [Role-selected audit rules](role-selected-audit-rules.md): explicit shared material categories, role-authorized rule document selection, frozen rule sources, and no implicit bundled rules for Provider runs.
+
 - [Material selection table refinement](material-selection-table.md): role-scoped read-only shared-library table, cross-page filtered select-all, empty pagination hiding and unpaginated attachment display.
 
 - [Shared library table refinement](library-table-toolbar.md): approved compact toolbar, inline document tags, current-role bulk authorization, and read-only visibility requirements; supersedes the earlier shared-library page layout.

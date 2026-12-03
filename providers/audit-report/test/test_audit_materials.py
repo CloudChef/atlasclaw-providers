@@ -93,6 +93,38 @@ def test_excel_formula_without_cached_value_is_preserved_with_coordinate(tmp_pat
     assert result["source_position"][1] == {"sheet": "Sheet", "row": 2, "columns": ["A"]}
 
 
+def test_excel_embedded_images_keep_sheet_cell_provenance_and_are_extracted(tmp_path: Path) -> None:
+    openpyxl = pytest.importorskip("openpyxl")
+    pil_image = pytest.importorskip("PIL.Image")
+    from openpyxl.drawing.image import Image as ExcelImage
+
+    source = tmp_path / "rules.xlsx"
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Sheet1"
+    sheet["A1"] = "规则"
+    image_path = tmp_path / "source.png"
+    pil_image.new("RGB", (3, 2), (255, 0, 0)).save(image_path)
+    image = ExcelImage(str(image_path))
+    image.anchor = "C4"
+    sheet.add_image(image)
+    other = workbook.create_sheet("Other")
+    other["A1"] = "ignored"
+    workbook.save(source)
+
+    result = read_material(source, tmp_path / "extracted", rule_sheets={"Sheet1"})
+
+    assert "Sheet1!A1:A1" in result["content"]
+    assert "Sheet: Other" not in result["content"]
+    assert len(result["embedded_images"]) == 1
+    record = result["embedded_images"][0]
+    assert record["sheet"] == "Sheet1"
+    assert record["cell"] == "C4"
+    assert record["row"] == 4 and record["column"] == 3
+    assert Path(record["path"]).is_file()
+    assert record["media_type"] == "image/png"
+
+
 def test_excel_cell_coordinates_use_physical_rows_not_sequence_values(tmp_path: Path) -> None:
     openpyxl = pytest.importorskip("openpyxl")
     source = tmp_path / "row-coordinates.xlsx"
@@ -163,3 +195,13 @@ def test_text_reader_returns_line_positions(tmp_path: Path) -> None:
     result = read_material(source)
     assert result["content"] == "line one\nline two\n"
     assert result["source_position"] == [{"line": 1}, {"line": 2}]
+
+
+@pytest.mark.parametrize("suffix", [".json", ".markdown"])
+def test_rule_document_can_also_be_read_as_audit_material(tmp_path, suffix):
+    source = tmp_path / ("rules" + suffix)
+    content = '{"rules": [{"id": "1", "requirement": "检查记录"}]}' if suffix == ".json" else "1. 检查记录。"
+    source.write_text(content, encoding="utf-8")
+    material = read_material(source)
+    assert "检查记录" in material["content"]
+    assert material["source_position"]

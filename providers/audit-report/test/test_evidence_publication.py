@@ -68,13 +68,13 @@ def test_unverified_established_finding_is_published_as_pending_without_changing
         raw, [_evidence("F-R01-0001", False, "未找到原文命中框")],
     )
 
-    assert "**总评：需补充材料**" in published
+    assert "**总评：待复核**" in published
     assert "| F-R01-0001 | R01 | 待复核 | — |" in published
     assert "### F-R01-0001 发现标题" in published
     assert "审核状态**：待复核" in published
     assert "原文事实保留。" in published
     assert "![问题证据](evidence/F-R01-0001.png)" in published
-    assert "问题区域未能定位确认" in published
+    assert "原因：" in published
     assert "原始模型判断" not in published
     assert "audit-raw.md" not in published
     assert "- **等级**：`—`" in published
@@ -82,6 +82,60 @@ def test_unverified_established_finding_is_published_as_pending_without_changing
     assert "| A · 严重 | 0 |" in published
     assert raw != published
     assert "### F-R01-0001 [A]" in raw
+
+
+def test_downgraded_rule_preserves_model_basis_and_specific_capture_failure_reason():
+    reason = "F-R01-0001 第1页原文引文未命中，未生成可核验红框"
+    published = evidence_publication.apply_evidence_publication_gate(
+        _report(), [_evidence("F-R01-0001", False, reason)],
+    )
+
+    row = next(line for line in published.splitlines() if line.startswith("| R01 |"))
+    assert "原始规则结论" in row
+    assert "系统取证未完成" in published
+    assert reason in published
+
+
+def test_downgraded_rule_detail_is_idempotent():
+    reason = "F-R01-0001 第1页问题区域坐标无效，未完成红框核验"
+    once = evidence_publication.apply_evidence_publication_gate(
+        _report(), [_evidence("F-R01-0001", False, reason)],
+    )
+    twice = evidence_publication.apply_evidence_publication_gate(
+        once, [_evidence("F-R01-0001", False, reason)],
+    )
+
+    assert twice.count(reason) == 3
+    once_row = next(line for line in once.splitlines() if line.startswith("| R01 |"))
+    twice_row = next(line for line in twice.splitlines() if line.startswith("| R01 |"))
+    assert once_row == twice_row
+
+
+def test_cross_rule_coverage_keeps_referenced_finding_capture_reason():
+    raw = _report().replace(
+        "| R01 | 内容 | 检查项 | A | 不通过 | 原始规则结论 |",
+        "| R01 | 内容 | 检查项 | A | 不通过 | 原始规则结论 |\n"
+        "| R02 | 内容 | 共享事实 | A | 不通过 | 详见 F-R01-0001 |",
+    )
+    reason = "F-R01-0001 第2页引文未命中，未完成文字证据核验"
+    published = evidence_publication.apply_evidence_publication_gate(
+        raw, [_evidence("F-R01-0001", False, reason)],
+    )
+
+    assert "规则 R02" not in published
+    assert reason in published
+
+
+def test_same_rule_multiple_findings_keep_each_capture_reason():
+    raw = _report(findings=("F-R01-0001", "F-R01-0002"))
+    first = "F-R01-0001 第1页坐标无效，未完成红框核验"
+    second = "F-R01-0002 第3页截图生成失败，未完成图像核验"
+    published = evidence_publication.apply_evidence_publication_gate(
+        raw, [_evidence("F-R01-0001", False, first), _evidence("F-R01-0002", False, second)],
+    )
+
+    assert first in published
+    assert second in published
 
 
 def test_downgraded_reason_fields_no_longer_assert_failure_but_source_quote_is_preserved():
@@ -156,12 +210,56 @@ def test_one_verified_finding_keeps_same_rule_failed_when_another_is_unverified(
     assert "**总评：不通过**" in published
 
 
+def test_coverage_failure_referencing_verified_finding_in_another_rule_stays_failed():
+    raw = _report().replace(
+        "| R01 | 内容 | 检查项 | A | 不通过 | 原始规则结论 |",
+        "| R01 | 内容 | 检查项 | A | 不通过 | 原始规则结论 |\n"
+        "| R02 | 内容 | 共享事实 | A | 不通过 | 详见 F-R01-0001 |",
+    )
+    published = evidence_publication.apply_evidence_publication_gate(
+        raw, [_evidence("F-R01-0001", True)],
+    )
+
+    assert "| R02 | 内容 | 共享事实 | A | 不通过 | 详见 F-R01-0001 |" in published
+
+
+def test_coverage_reference_adjacent_to_chinese_text_is_recognized():
+    raw = _report().replace(
+        "| R01 | 内容 | 检查项 | A | 不通过 | 原始规则结论 |",
+        "| R01 | 内容 | 检查项 | A | 不通过 | 原始规则结论 |\n"
+        "| R02 | 内容 | 共享事实 | A | 不通过 | 同一事实已在F-R01-0001按R01列示 |",
+    )
+    published = evidence_publication.apply_evidence_publication_gate(
+        raw, [_evidence("F-R01-0001", True)],
+    )
+
+    assert "| R02 | 内容 | 共享事实 | A | 不通过 | 同一事实已在F-R01-0001按R01列示 |" in published
+
+
+def test_finding_id_boundary_rejects_hyphen_prefixed_identifier():
+    assert evidence_publication.FINDING_ID_RE.findall("X-F-R01-0001") == []
+    assert evidence_publication.FINDING_ID_RE.findall("同源F-R01-0001按R01") == ["F-R01-0001"]
+
+
+def test_unknown_coverage_finding_reference_does_not_keep_failure():
+    raw = _report().replace(
+        "| R01 | 内容 | 检查项 | A | 不通过 | 原始规则结论 |",
+        "| R01 | 内容 | 检查项 | A | 不通过 | 原始规则结论 |\n"
+        "| R02 | 内容 | 共享事实 | A | 不通过 | 详见 F-R99-0001 |",
+    )
+    published = evidence_publication.apply_evidence_publication_gate(
+        raw, [_evidence("F-R01-0001", True)],
+    )
+
+    assert "| R02 | 内容 | 共享事实 | A | 待复核 |" in published
+
+
 def test_rule_fail_without_a_detailed_finding_becomes_review_not_pass():
     raw = _report(findings=(), coverage="不通过")
     published = evidence_publication.apply_evidence_publication_gate(raw, [])
 
     assert "| R01 | 内容 | 检查项 | A | 待复核 |" in published
-    assert "**总评：需补充材料**" in published
+    assert "**总评：待复核**" in published
     assert "| R01 | 内容 | 检查项 | A | 通过 |" not in published
 
 
@@ -234,7 +332,7 @@ def test_missing_disposition_table_is_created_for_detail_only_findings():
     assert "| 问题编号 | 最终规则号 | 复核结果 | 最终等级 | 页码 | 理由/依据 |" in published
     row = next(line for line in published.splitlines() if line.startswith("| F-R01-0001 |"))
     assert "| R01 | 待复核 | — | — |" in row
-    assert "缺少主处置记录，暂列待复核。" in row
+    assert "模型未给出该问题最终处置结论，需重新处理审核结果。" in row
     verification, summary = audit_service._llm_report_metadata(published, ["R01"])
     assert verification["finding_ids"] == []
     assert [item["id"] for item in verification["review_findings"]] == ["F-R01-0001"]
@@ -256,6 +354,18 @@ def test_duplicate_disposition_is_preserved_but_does_not_hold_rule_failed():
     assert verification["findings"] == []
     assert [item["id"] for item in verification["duplicate_findings"]] == ["F-R01-0001"]
     assert summary["grade_summary"] == {"A": 0, "B": 0, "C": 0}
+
+
+def test_reference_to_another_finding_not_duplicate_disposition():
+    assert evidence_publication._is_duplicate_decision(
+        "成立", "B", "章节号证据支持；页码差异已由F-R02-0001按R02计，不重复计数。"
+    ) is False
+    assert evidence_publication._is_duplicate_decision(
+        "成立", "B", "同一事实，本行不另计；与F-R02-0001重复候选。"
+    ) is True
+    assert evidence_publication._is_duplicate_decision(
+        "成立（与F-R02-0001重复，不另计）", "B", ""
+    ) is True
 
 
 def test_project_rule_rows_use_same_project_findings_not_another_project_annotation():
@@ -300,6 +410,8 @@ def test_project_rule_rows_use_same_project_findings_not_another_project_annotat
         _evidence("F-R02-0001", False), _evidence("F-R02-0002", True),
     ])
 
-    assert "| R02 | 待复核 | 项目甲不通过；未能核实与该规则关联的问题详情，暂列待复核。 |" in published
+    row = next(line for line in published.splitlines() if line.startswith("| R02 | 待复核 | 项目甲不通过"))
+    assert "系统取证未完成" in row
+    assert "F-R02-0001" in row
     assert "| R02 | 不通过 | 项目乙不通过 |" in published
     assert "| R02 | 不通过 | 总体不通过 |" in published

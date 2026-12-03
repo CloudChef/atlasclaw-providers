@@ -11,7 +11,10 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_RESOURCE = SCRIPT_DIR.parent / "references" / "report" / "evidence-publication.json"
-FINDING_ID_RE = re.compile(r"\bF-[A-Za-z0-9-]+\b")
+# Finding IDs may touch Chinese prose directly (e.g. ``F-R17-0001按R17``).
+# Boundaries are therefore ASCII identifier boundaries, not ``\b`` (whose
+# Unicode semantics reject a valid ID next to Chinese word characters).
+FINDING_ID_RE = re.compile(r"(?<![A-Za-z0-9-])F-[A-Za-z0-9-]+(?![A-Za-z0-9-])")
 DETAIL_HEADING_RE = re.compile(r"(?m)^(###\s+)(F-[A-Za-z0-9-]+)(?:\s+\[([ABC])\])?(\s+[^\n]*)$")
 
 
@@ -54,11 +57,9 @@ def _table_columns(header: list[str]) -> dict[str, int]:
 
 def _is_duplicate_decision(decision: str, grade: str, reason: str) -> bool:
     decision, grade, reason = map(_comparison_text, (decision, grade, reason))
-    combined = f"{decision} {grade} {reason}"
     return bool(
-        re.search(r"不另计|不再计|不重复计|合并计", combined)
-        or re.fullmatch(r"成立[（(]重复[）)]", decision)
-        or re.search(r"(?:本行|本条|该候选|该项)(?:不另计|不再计|不重复计)", reason)
+        re.fullmatch(r"成立[（(](?:与\s*F-[A-Za-z0-9-]+\s*)?重复(?:，|,)?(?:不另计|不再计|不重复计)?[）)]", decision)
+        or re.search(r"(?:本行|本条|该候选|该项)(?:不另计|不再计|不重复计|合并计)", reason)
     )
 
 
@@ -199,7 +200,7 @@ def _append_missing_dispositions(
 
 def _rule_status_cell(cells: list[str]) -> int | None:
     for index, cell in enumerate(cells[1:], 1):
-        if re.match(r"^(?:不通过|通过|不适用|待复核|证据不足)(?:$|[（(：:\s])", _comparison_text(cell)):
+        if re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:\s])", _comparison_text(cell)):
             return index
     return None
 
@@ -216,6 +217,7 @@ def _project_scope(lines: list[str], index: int) -> tuple[int, int] | None:
 def _update_rule_tables(
     lines: list[str], end: int, decisions: dict[str, dict[str, Any]],
     confirmed_rules: set[str], resource: dict[str, str],
+    review_details: dict[str, list[str]] | None = None,
 ) -> bool:
     changed = False
     for start, stop, _columns in _table_regions(lines[:end]):
@@ -233,22 +235,44 @@ def _update_rule_tables(
                 and record["has_detail"] and record.get("evidence_verified") is True
                 and record["rule"].strip("`*_ ")
             }
+            local_confirmed_findings = {
+                finding_id for finding_id, record in decisions.items()
+                if finding_id in project_ids and record.get("evidence_verified") is True
+            }
         else:
             local_confirmed_rules = confirmed_rules
+            local_confirmed_findings = {
+                finding_id for finding_id, record in decisions.items()
+                if record.get("evidence_verified") is True
+            }
         for index in range(start + 2, stop):
             cells = _cells(lines[index])
             if not cells or not re.fullmatch(r"R\d{2,}", cells[0].strip("`*_ ")):
                 continue
             status_col = _rule_status_cell(cells)
             rule = cells[0].strip("`*_ ")
-            if status_col is None or rule in local_confirmed_rules or not _starts_with(cells[status_col], "不通过"):
+            referenced_confirmed_finding = any(
+                finding_id in local_confirmed_findings
+                for finding_id in FINDING_ID_RE.findall(" | ".join(cells))
+            )
+            if (status_col is None or rule in local_confirmed_rules or referenced_confirmed_finding
+                    or not _starts_with(cells[status_col], "不通过")):
                 continue
             cells[status_col] = "待复核"
             reason_col = status_col + 1
             note = resource["coverage_review_note"]
             if reason_col < len(cells):
-                if note not in cells[reason_col]:
-                    cells[reason_col] = cells[reason_col].rstrip("。；; ") + "；" + note
+                referenced_ids = FINDING_ID_RE.findall(" | ".join(cells))
+                details = []
+                for finding_id in referenced_ids:
+                    details.extend((review_details or {}).get(finding_id, []))
+                details.extend((review_details or {}).get(rule, []))
+                note_parts = list(dict.fromkeys(details)) if details else [note]
+                existing = cells[reason_col].rstrip("。；; ")
+                for note_part in note_parts:
+                    if note_part not in cells[reason_col]:
+                        existing += "；" + note_part
+                cells[reason_col] = existing
             lines[index] = _replace_row(cells)
             changed = True
     return changed
@@ -432,12 +456,26 @@ def apply_evidence_publication_gate(
         record["rule"].strip("`*_ ") for record in decisions.values()
         if record.get("evidence_verified") and record["rule"].strip("`*_ ")
     }
+    review_details: dict[str, list[str]] = {}
+    for finding_id, record in decisions.items():
+        if finding_id not in downgraded:
+            continue
+        rule = record.get("rule", "").strip("`*_ ")
+        if not rule:
+            continue
+        detail = resource["coverage_review_detail_note"].format(
+            finding_id=finding_id, reason=downgraded[finding_id],
+        )
+        review_details.setdefault(finding_id, []).append(detail)
+        review_details.setdefault(rule, []).append(detail)
     original_overall_failure = bool(re.search(
         r"(?m)^\*\*总评(?:\*\*)?\s*[：:]\s*不通过\b", "\n".join(lines[:appendix_start]),
     ))
     has_confirmed_finding = any(record.get("evidence_verified") for record in decisions.values())
     _update_disposition_rows(lines, len(lines), decisions, downgraded, resource)
-    coverage_changed = _update_rule_tables(lines, len(lines), decisions, confirmed_rules, resource)
+    coverage_changed = _update_rule_tables(
+        lines, len(lines), decisions, confirmed_rules, resource, review_details,
+    )
     unsupported_overall_failure = original_overall_failure and not has_confirmed_finding
     if not downgraded and not coverage_changed and not unsupported_overall_failure:
         return _update_detail_headings(markdown, detail_statuses, resource)
@@ -479,9 +517,9 @@ def apply_evidence_publication_gate(
             if _starts_with(cells[result_index], "待复核") or _starts_with(cells[result_index], "证据不足"):
                 main_review_rules.add(cells[0].strip("`*_ "))
     review_rule_count = len(main_review_rules)
-    verdict = "不通过" if main_fail else "需补充材料" if review_count or review_rule_count else ""
+    verdict = "不通过" if main_fail else "待复核" if review_count or review_rule_count else ""
     if unsupported_overall_failure:
-        verdict = "需补充材料"
+        verdict = "待复核"
     if not verdict:
         original = re.search(r"(?m)^\*\*总评(?:\*\*)?\s*[：:]\s*([^*\n]+)\*\*?", "\n".join(lines[:appendix_start]))
         verdict = original.group(1).strip() if original else "待复核"

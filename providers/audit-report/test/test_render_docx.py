@@ -23,6 +23,64 @@ def _png(path: Path, color: str) -> None:
     Image.new("RGB", (320, 180), color).save(path)
 
 
+def test_field_table_keeps_only_short_metadata_group(tmp_path: Path):
+    document = render_docx.Document()
+    style = render_docx._style()
+    render_docx._add_field_table(
+        document,
+        [("规则号", "R01"), ("等级", "高"), ("页码", "第1页"), ("审核状态", "待复核")],
+        style,
+        6.5,
+    )
+    render_docx._add_field_table(document, [("判定依据", "长依据\n" * 2), ("整改建议", "长建议")], style, 6.5)
+    output = tmp_path / "fields.docx"
+    document.save(output)
+    namespace = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    root = ElementTree.fromstring(zipfile.ZipFile(output).read("word/document.xml"))
+    rows = root.findall(".//w:tbl/w:tr", namespace)
+    assert [row.find("w:trPr/w:cantSplit", namespace) is not None for row in rows[:4]] == [True] * 4
+    first_group = rows[:4]
+    assert [row.find("w:trPr/w:cantSplit", namespace) is not None for row in first_group] == [True] * 4
+    # keep-with-next is stored on the row's cell paragraphs; only the first 3 rows chain.
+    for row in first_group[:3]:
+        assert all(p.find("w:pPr/w:keepNext", namespace) is not None for p in row.findall("w:tc/w:p", namespace))
+    assert all(
+        (node := p.find("w:pPr/w:keepNext", namespace)) is None
+        or node.get("{%s}val" % namespace["w"]) in {"0", "false"}
+        for p in first_group[3].findall("w:tc/w:p", namespace)
+    )
+    long_rows = rows[4:]
+    assert all(
+        (node := p.find("w:pPr/w:keepNext", namespace)) is None
+        or node.get("{%s}val" % namespace["w"]) in {"0", "false"}
+        for row in long_rows for p in row.findall("w:tc/w:p", namespace)
+    )
+
+
+def test_finding_overview_only_keeps_explicit_confirmed_statuses():
+    document = render_docx.Document()
+    render_docx._add_finding_summary(
+        document,
+        [
+            "| 问题编号 | 问题摘要 | 复核结果 | 页码 |",
+            "| --- | --- | --- | --- |",
+            "| F-OK-0001 | confirmed | 成立 | 第1页 |",
+            "| F-NOT-0001 | not confirmed | 不成立 | 第2页 |",
+            "| F-REVIEW-0001 | review | 待复核 | 第3页 |",
+            "| F-WITHDRAWN-0001 | withdrawn | 撤回 | 第4页 |",
+            "| F-FAIL-0001 | failed | 不通过（明确） | 第5页 |",
+        ],
+        render_docx._style(),
+        ".",
+        6.5,
+        8.0,
+        False,
+    )
+    values = "\n".join(cell.text for table in document.tables for row in table.rows for cell in row.cells)
+    assert "F-OK-0001" in values and "F-FAIL-0001" in values
+    assert all(value not in values for value in ("F-NOT-0001", "F-REVIEW-0001", "F-WITHDRAWN-0001"))
+
+
 def test_docx_keeps_editable_content_pairs_evidence_and_compact_findings(tmp_path: Path):
     evidence = tmp_path / "evidence"
     evidence.mkdir()
@@ -76,8 +134,8 @@ def test_docx_keeps_editable_content_pairs_evidence_and_compact_findings(tmp_pat
     text += "\n" + "\n".join(cell.text for table in document.tables for row in table.rows for cell in row.cells)
     assert "重复照片" in text and "待复核" in text
     assert "审核对象" not in text
-    assert "F-R32-0001 问题照片：第 53 页" in text
-    assert "F-R32-0001 对照照片：第 52 页" in text
+    assert "F-R32-0001 问题证据：第 53 页" in text
+    assert "F-R32-0001 对照证据：第 52 页" in text
     assert len(document.tables) >= 3
     assert any(row._tr.xpath("./w:trPr/w:tblHeader") for table in document.tables for row in table.rows)
     heading_sizes = [run.font.size.pt for paragraph in document.paragraphs
@@ -89,7 +147,7 @@ def test_docx_keeps_editable_content_pairs_evidence_and_compact_findings(tmp_pat
     with zipfile.ZipFile(output) as package:
         assert len([name for name in package.namelist() if name.startswith("word/media/")]) == 2
         tree = ElementTree.fromstring(package.read("word/document.xml"))
-        assert len(tree.findall(".//{http://schemas.openxmlformats.org/drawingml/2006/main}blip")) == 4
+        assert len(tree.findall(".//{http://schemas.openxmlformats.org/drawingml/2006/main}blip")) == 2
         word_ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
         assert not tree.findall(".//w:br[@w:type='page']", word_ns)
 
@@ -106,6 +164,34 @@ def test_docx_allows_stale_unreferenced_evidence_images(tmp_path: Path):
     assert output.is_file()
     with zipfile.ZipFile(output) as package:
         assert not any(name.startswith("word/media/") for name in package.namelist())
+
+
+def test_docx_finding_overview_is_compact_and_detail_is_authoritative(tmp_path: Path):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    _png(evidence / "F-R01-0001.png", "red")
+    markdown = tmp_path / "published.md"
+    markdown.write_text(
+        "# Report\n\n## Findings\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 问题摘要 | 规则来源 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F-R01-0001 | R01 | 成立 | A | 第 1 页 | Summary title | rules.xlsx / R01 |\n\n"
+        "### F-R01-0001 [A] Canonical title\n"
+        "- **规则来源**：rules.xlsx / R01\n"
+        "- **问题说明**：Canonical detail\n"
+        "![evidence](evidence/F-R01-0001.png)\n",
+        encoding="utf-8",
+    )
+
+    output = render_docx.render_docx(markdown, tmp_path / "report.docx")
+    document = render_docx.Document(output)
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    text += "\n" + "\n".join(cell.text for table in document.tables for row in table.rows for cell in row.cells)
+
+    assert text.count("F-R01-0001") >= 2
+    assert "Summary title" in text and "Canonical detail" in text
+    with zipfile.ZipFile(output) as package:
+        assert len([name for name in package.namelist() if name.startswith("word/media/")]) == 1
 
 
 @pytest.mark.parametrize("reference", ["../secret.png", "https://example.invalid/secret.png",

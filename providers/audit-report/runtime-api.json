@@ -4,6 +4,17 @@
   "max_body_bytes": 33554432,
   "routes": [
     {
+      "id": "standards.batch_metadata",
+      "method": "POST",
+      "path": "standards/batch-update",
+      "module": "api/handlers.py",
+      "handler": "batch_standard_metadata",
+      "capability": "documents",
+      "access": "user",
+      "response": "json",
+      "required_operation": "library.manage"
+    },
+    {
       "id": "documents.list",
       "method": "GET",
       "path": "documents",
@@ -251,6 +262,16 @@
       "handler": "refresh_standard",
       "id": "standards.refresh",
       "required_operation": "library.manage"
+    },
+    {
+      "id": "standards.rule_sheets",
+      "method": "GET",
+      "path": "standards/{standard_id}/rule-sheets",
+      "module": "api/handlers.py",
+      "handler": "list_standard_rule_sheets",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
     },
     {
       "id": "library.access",

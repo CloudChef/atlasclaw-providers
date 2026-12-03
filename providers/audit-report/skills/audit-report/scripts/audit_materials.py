@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import sys
+import mimetypes
 import tempfile
 from datetime import date, datetime, time
 from pathlib import Path
@@ -70,21 +71,30 @@ def _cell_text(value: Any, number_format: str | None = None) -> str:
     return str(value)
 
 
-def _read_excel(path: Path) -> tuple[str, list[dict[str, Any]], str]:
+def _read_excel(
+    path: Path,
+    output_dir: Path | None = None,
+    rule_sheets: set[str] | None = None,
+) -> tuple[str, list[dict[str, Any]], str, list[dict[str, Any]]]:
     try:
         from openpyxl import load_workbook
         from openpyxl.utils import get_column_letter
     except ImportError as exc:
         raise RuntimeError("openpyxl is required to read Excel materials") from exc
 
-    workbook = load_workbook(path, read_only=True, data_only=False)
-    cached_workbook = load_workbook(path, read_only=True, data_only=True)
+    workbook = load_workbook(path, read_only=False, data_only=False)
+    cached_workbook = load_workbook(path, read_only=False, data_only=True)
     blocks: list[str] = []
     positions: list[dict[str, Any]] = []
     has_values = False
     header_kinds: set[str] = set()
+    embedded_images: list[dict[str, Any]] = []
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     try:
         for sheet, cached_sheet in zip(workbook.worksheets, cached_workbook.worksheets):
+            if rule_sheets is not None and sheet.title not in rule_sheets:
+                continue
             blocks.append(f"## Sheet: {sheet.title}")
             cached_rows = cached_sheet.iter_rows()
             for row_no, (row, cached_row) in enumerate(zip(sheet.iter_rows(), cached_rows), start=1):
@@ -112,13 +122,32 @@ def _read_excel(path: Path) -> tuple[str, list[dict[str, Any]], str]:
                 )
                 blocks.append(f"[{sheet.title}!A{row_no}:{get_column_letter(len(row))}{row_no}] {line}")
                 positions.append({"sheet": sheet.title, "row": row_no, "columns": [get_column_letter(index) for index in columns]})
+            for image_index, image in enumerate(getattr(sheet, "_images", []), start=1):
+                anchor = image.anchor
+                marker = getattr(anchor, "_from", None)
+                row = int(getattr(marker, "row", 0)) + 1 if marker is not None else None
+                column = int(getattr(marker, "col", 0)) + 1 if marker is not None else None
+                cell = f"{get_column_letter(column)}{row}" if row and column else None
+                extension = str(getattr(image, "format", "png") or "png").lower()
+                media_type = mimetypes.types_map.get(f".{extension}", f"image/{extension}")
+                record: dict[str, Any] = {
+                    "sheet": sheet.title, "cell": cell, "row": row, "column": column,
+                    "media_type": media_type, "filename": f"image{image_index}.{extension}",
+                }
+                if output_dir is not None:
+                    image_bytes = image._data()
+                    digest = hashlib.sha256(image_bytes).hexdigest()
+                    target = output_dir / f"{digest[:16]}-{image_index}.{extension}"
+                    target.write_bytes(image_bytes)
+                    record.update({"path": str(target), "sha256": digest, "bytes": len(image_bytes)})
+                embedded_images.append(record)
     finally:
         workbook.close()
         cached_workbook.close()
     if not has_values:
         raise ValueError("workbook contains no usable cell values")
     kind = "ledger" if "ledger" in header_kinds else "standard" if "standard" in header_kinds else "supplement"
-    return "\n".join(blocks), positions, kind
+    return "\n".join(blocks), positions, kind, embedded_images
 
 
 def _extractor() -> Any:
@@ -132,7 +161,7 @@ def _extractor() -> Any:
 
 def _read_document(path: Path, output_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
     suffix = path.suffix.lower()
-    if suffix in (".txt", ".md", ".csv"):
+    if suffix in (".txt", ".md", ".markdown", ".csv", ".json"):
         content = path.read_text(encoding="utf-8-sig")
         return content, [{"line": index} for index, _ in enumerate(content.splitlines(), start=1)]
     if suffix not in (".pdf", ".docx"):
@@ -161,7 +190,11 @@ def _read_document(path: Path, output_dir: Path | None) -> tuple[str, list[dict[
             temp.cleanup()
 
 
-def read_material(path: str | Path, output_dir: str | Path | None = None) -> dict[str, Any]:
+def read_material(
+    path: str | Path,
+    output_dir: str | Path | None = None,
+    rule_sheets: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """Read a material and return JSON-safe content and its source locations.
 
     Raises an OSError or ValueError with filename context when the file cannot be read.
@@ -171,10 +204,14 @@ def read_material(path: str | Path, output_dir: str | Path | None = None) -> dic
         if not source.is_file():
             raise FileNotFoundError("file does not exist")
         if source.suffix.lower() in (".xlsx", ".xlsm"):
-            content, positions, excel_header_kind = _read_excel(source)
+            content, positions, excel_header_kind, embedded_images = _read_excel(
+                source, Path(output_dir) if output_dir else None,
+                set(rule_sheets) if rule_sheets is not None else None,
+            )
         else:
             content, positions = _read_document(source, Path(output_dir) if output_dir else None)
             excel_header_kind = "supplement"
+            embedded_images = []
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
     except Exception as exc:
         raise ValueError(f"Failed to read material {source.name}: {exc}") from exc
@@ -187,6 +224,7 @@ def read_material(path: str | Path, output_dir: str | Path | None = None) -> dic
         "content": content,
         "sha256": digest,
         "source_position": positions,
+        "embedded_images": embedded_images,
     }
 
 

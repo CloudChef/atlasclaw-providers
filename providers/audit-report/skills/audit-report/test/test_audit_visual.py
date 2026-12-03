@@ -15,6 +15,29 @@ sys.path.insert(0, str(SKILL_ROOT / "scripts"))
 import audit_visual  # noqa: E402
 
 
+@pytest.mark.asyncio
+async def test_transcribe_material_images_sends_original_bytes_and_provenance(tmp_path: Path) -> None:
+    image_path = tmp_path / "rule.png"
+    image_path.write_bytes(b"original embedded image bytes")
+    calls: list[tuple[str, list[dict]]] = []
+
+    async def submit(prompt: str, images: list[dict]) -> str:
+        calls.append((prompt, images))
+        return "Image transcription: red formula marker at M01:rules.xlsx:Sheet1!C4."
+
+    result = await audit_visual.transcribe_material_images(
+        [{"path": str(image_path), "sheet": "Sheet1", "cell": "C4", "media_type": "image/png",
+          "identifier": "M01:rules.xlsx:Sheet1!C4"}],
+        submit,
+        tmp_path / "material-visual",
+    )
+
+    assert "Sheet1!C4" in calls[0][0]
+    assert calls[0][1][0]["data"] == b"original embedded image bytes"
+    assert calls[0][1][0]["identifier"] == "M01:rules.xlsx:Sheet1!C4"
+    assert result == "Image transcription: red formula marker at M01:rules.xlsx:Sheet1!C4."
+
+
 def _pdf(path: Path, page_count: int) -> None:
     with pymupdf.open() as pdf:
         for number in range(1, page_count + 1):

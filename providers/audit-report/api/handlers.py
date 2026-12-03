@@ -458,6 +458,8 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
     """Start a new audit with explicit materials or retry its frozen input snapshot."""
     store = _store(context)
     document = _require_document(context, store)
+    if document.get("status") == "running" or is_document_audit_active(store, document["id"]):
+        raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
     try:
         payload = await request.json()
     except (AttributeError, ValueError, TypeError):
@@ -519,6 +521,7 @@ def _validate_material_selection(
     standard_ids: list[str], attachment_ids: list[str],
 ) -> list[dict[str, Any]]:
     """Reject unknown or missing selected files before queueing model work."""
+    rule_sources = []
     for standard_id in standard_ids:
         standard = standards_service.get_standard(context.host, standard_id)
         if standard is None or not standards_service.standard_accessible(context, standard_id):
@@ -540,6 +543,8 @@ def _validate_material_selection(
                 f"Selected shared standard is missing: {standard_id}",
                 status_code=409, code="selected_standard_unavailable",
             )
+        if standards_service.material_type(standard) == "audit_rules":
+            rule_sources.append(standard_id)
     attachments = []
     for attachment_id in attachment_ids:
         record = store.get_attachment(document["id"], attachment_id, _user_id(context))
@@ -562,6 +567,9 @@ def _validate_material_selection(
                 status_code=409, code="selected_attachment_unavailable",
             )
         attachments.append(record)
+    if not rule_sources:
+        raise ProviderError("请选择审核规范；如无可用规范，请联系管理员授权。",
+                            status_code=422, code="audit_rules_required")
     return attachments
 
 
@@ -1086,6 +1094,7 @@ def _standard_response(context: Any, standard: dict[str, Any]) -> dict[str, Any]
         "pages": standard.get("pages"),
         "status": status,
         "kind": standard.get("kind") or "other",
+        "material_type": standards_service.material_type(standard),
         "read_status": standard.get("read_status") or "",
         "uploaded_by": standard.get("uploaded_by") or "",
         "shared": True,
@@ -1096,7 +1105,8 @@ def _standard_response(context: Any, standard: dict[str, Any]) -> dict[str, Any]
     if manageable:
         response.update({"read_error": str(standard.get("read_error") or "")[:400],
                          "error_message": str(standard.get("error_message") or "")[:400],
-                         "pack": standard.get("pack") or "", "rules": int(standard.get("rules") or 0)})
+                         "pack": standard.get("pack") or "", "rules": int(standard.get("rules") or 0),
+                         "rule_sheets": standard.get("rule_sheets")})
     for key in ("tag_ids", "tags", "selected"):
         if key in standard:
             response[key] = standard[key]
@@ -1185,12 +1195,43 @@ async def batch_standard_tags(request: Any, context: Any) -> dict[str, Any]:
     return await asyncio.to_thread(standards_service.batch_update, context, ids, action="tags", tag_ids=(add, remove))
 
 
+async def batch_standard_metadata(request: Any, context: Any) -> dict[str, Any]:
+    """Update selected library categories and optional tags under manager permissions."""
+    standards_service._require_operation(context, "library.manage")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise ProviderError("Metadata must be an object.", status_code=422, code="invalid_metadata")
+    ids = _selection_ids(payload.get("ids"), "ids")
+    category = standards_service.validate_material_type(payload["material_type"]) if "material_type" in payload else None
+    rule_sheets = payload.get("rule_sheets") if "rule_sheets" in payload else None
+    names = _replacement_tag_names(payload["tag_names"]) if "tag_names" in payload else None
+    if category is None and names is None and rule_sheets is None:
+        raise ProviderError("Choose a category or tags to update.", status_code=422, code="invalid_metadata")
+    result = await asyncio.to_thread(standards_service.batch_update, context, ids, action="metadata",
+                                     category=category, replace_tag_names=names, rule_sheets=rule_sheets)
+    if category is not None or rule_sheets is not None:
+        for item in result["items"]:
+            if item["success"]:
+                _schedule_prepare(context, item["id"])
+    return result
+
+
 async def update_standard(request: Any, context: Any) -> dict[str, Any]:
     """Update metadata for one shared document using explicit tag add/remove sets."""
     standards_service._require_operation(context, "library.manage")
     ident = str(context.path_params.get("standard_id") or "")
     standards_service.require_standard_access(context, ident)
     payload = await request.json()
+    if "rule_sheets" in payload:
+        result = await asyncio.to_thread(
+            standards_service.batch_update, context, [ident], action="metadata",
+            rule_sheets=payload.get("rule_sheets"),
+        )
+        if result["failed"]:
+            raise ProviderError("The document worksheet selection could not be updated.", status_code=409,
+                                code="update_failed")
+        _schedule_prepare(context, ident)
+        return _standard_response(context, standards_service.require_standard_access(context, ident))
     add = _selection_ids(payload.get("add_tag_ids", []), "add_tag_ids")
     remove = _selection_ids(payload.get("remove_tag_ids", []), "remove_tag_ids")
     if set(add) & set(remove):
@@ -1285,11 +1326,30 @@ def _form_id_list(form: Any, name: str) -> list[str]:
     return _selection_ids(value, name)
 
 
+def _form_rule_sheets(form: Any) -> list[str] | None:
+    """Read optional worksheet names from multipart metadata."""
+    value = form.get("rule_sheets") if hasattr(form, "get") else None
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError as exc:
+            raise ProviderError("rule_sheets must be a JSON array.", status_code=422,
+                                code="invalid_rule_sheets") from exc
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+        raise ProviderError("rule_sheets must be a list of worksheet names.", status_code=422,
+                            code="invalid_rule_sheets")
+    return list(dict.fromkeys(item.strip() for item in value))
+
+
 async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
     """Accept one shared audit reference and read it in the background."""
     standards_service._require_operation(context, "library.manage")
     form = await request.form()
     tag_ids = _form_id_list(form, "tag_ids")
+    category = standards_service.validate_material_type(form.get("material_type", "reference"))
+    rule_sheets = _form_rule_sheets(form)
     role_ids = _form_id_list(form, "role_ids")
     if tag_ids:
         standards_service._ensure_library(context.host)
@@ -1354,6 +1414,8 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
         sha256=sha256,
         pages=None,
         uploader=_user_id(context),
+        material_type=category,
+        rule_sheets=rule_sheets,
     )
     if tag_ids:
         await asyncio.to_thread(standards_service.batch_update, context, [standard_id], action="tags", tag_ids=(tag_ids, []))
@@ -1361,6 +1423,21 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
         await asyncio.to_thread(standards_service.batch_update, context, [standard_id], action="access", role_ids=role_entries)
     _schedule_prepare(context, standard_id)
     return _standard_response(context, standard)
+
+
+async def list_standard_rule_sheets(request: Any, context: Any) -> dict[str, Any]:
+    """List worksheet names and local rule recognizability for an Excel source."""
+    standard_id = str(context.path_params.get("standard_id") or "").strip()
+    standard = _require_standard(context, standard_id)
+    path = standards_service._contained_file(
+        Path(str(standard.get("file_path") or "")), standards_service.standard_dir(context.host, standard_id),
+    )
+    scripts = standards_service.skill_root() / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    from selected_rules import list_rule_sheets
+    return {"items": await asyncio.to_thread(list_rule_sheets, path),
+            "selected": standard.get("rule_sheets")}
 
 
 async def refresh_standard(request: Any, context: Any) -> dict[str, Any]:

@@ -77,6 +77,41 @@ def test_missing_candidate_disposition_is_a_completeness_warning() -> None:
     assert "candidate_disposition_missing" in warnings
 
 
+def test_complete_candidate_disposition_table_clears_stale_notice() -> None:
+    markdown = (
+        "# 审核报告\n**总评：不通过**\n\n"
+        "> 报告已生成，部分结果待复核：模型未提供部分候选处置结论；相关项已标为待复核。\n\n"
+        "### 2.1 候选处置表\n\n"
+        "| 原候选编号 | 规则号 | 原项目结论/等级 | 全局复核结果 | 最终问题编号 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | R19 | 不通过 / B | 成立 | F-000-001 | B | 已确认 |\n"
+        "| 新增 | R02 | — | 成立 | F-000-002 | C | 已确认 |\n\n"
+        "## 检查覆盖表\n"
+        "| 规则号 | 模块 | 检查项 | 等级 | 结论 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R19 | 设备 | 一致性 | B | 通过 | 第 6 页 |\n"
+    )
+
+    warnings = run_document_audit._report_completeness_warnings(markdown, ["R19"])
+
+    assert "candidate_disposition_missing" not in warnings
+    assert "coverage_row_missing:R19" not in warnings
+    normalized = run_document_audit.normalize_publishable_report(markdown, ["R19"])
+    assert "模型未提供部分候选处置结论" not in normalized
+
+
+def test成立_is_a_complete_coverage_status() -> None:
+    report = (
+        "# 审核报告\n**总评：不通过**\n\n## 检查覆盖表\n"
+        "| 规则号 | 模块 | 检查项 | 等级 | 结论 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R17 | 目录 | 页码 | B | 成立（并入 R02） | 第 2 页 |\n"
+    )
+
+    assert run_document_audit.validate_markdown(report, ["R17"])
+    assert run_document_audit._report_completeness_warnings(report, ["R17"]) == []
+
+
 def test_placeholder_overall_is_replaced_with_pending_status() -> None:
     report = "# 审核报告\n**总评：<通过 / 不通过>**\n\n## 检查覆盖表\n"
 
@@ -141,7 +176,7 @@ async def test_audit_prepared_publishes_partial_report_after_model_failure(
 
     deliveries: list[str] = []
 
-    def deliver(markdown_path: Path, _source_pdf: Path, output_docx: Path) -> dict:
+    def deliver(markdown_path: Path, _source_pdf: Path, output_docx: Path, **_kwargs) -> dict:
         markdown = markdown_path.read_text(encoding="utf-8")
         deliveries.append(markdown)
         _write_docx(output_docx)
@@ -211,7 +246,7 @@ async def test_delivery_evidence_errors_do_not_block_incomplete_docx(tmp_path: P
         encoding="utf-8",
     )
 
-    def deliver(markdown_path: Path, _source_pdf: Path, output_docx: Path) -> dict:
+    def deliver(markdown_path: Path, _source_pdf: Path, output_docx: Path, **_kwargs) -> dict:
         calls.append(markdown_path.read_text(encoding="utf-8"))
         _write_docx(output_docx, good_image)
         return {

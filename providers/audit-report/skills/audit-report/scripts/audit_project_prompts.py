@@ -68,7 +68,9 @@ def _rule_context(rules_dir: Path | None = None, ruleset: Any = None) -> tuple[s
     rules_markdown = builtin_json.with_name("rules.md") if builtin_json else None
     default_rule_json = RULES_DIR / "builtin" / "rules.json"
     reference_markdown = REFERENCE_DIR / "audit-rules.md"
-    if rules_markdown is not None and rules_markdown.is_file():
+    if getattr(ruleset, "selection_mode", "") == "authorized_documents":
+        explanatory_rules = ""
+    elif rules_markdown is not None and rules_markdown.is_file():
         explanatory_rules = rules_markdown.read_text(encoding="utf-8")
     elif (builtin_json is None or builtin_json.resolve() == default_rule_json.resolve()) and reference_markdown.is_file():
         explanatory_rules = reference_markdown.read_text(encoding="utf-8")
@@ -91,8 +93,21 @@ def _rule_checklist(ruleset: Any) -> str:
     return "\n".join(lines)
 
 
-def _system_text() -> str:
-    return (REFERENCE_DIR / "audit-system.md").read_text(encoding="utf-8")
+def _dynamic_rule_table(ruleset: Any) -> str:
+    """Render the report coverage table from the selected rule snapshot."""
+    rows = []
+    for rule_id, rule in ruleset.rules.items():
+        module = str(rule.get("module") or "未分类").replace("|", "&#124;")
+        title = str(rule.get("title", rule.get("name", "规则"))).replace("|", "&#124;")
+        severity = str(rule.get("severity", "未定义")).replace("|", "&#124;")
+        rows.append(f"| {rule_id} | {module} | {title} | {severity} | <结果> | <证据位置/说明> |")
+    return "\n".join(rows)
+
+
+def _system_text(ruleset: Any = None) -> str:
+    """Load generic system guidance for document-selected runs."""
+    name = "dynamic-audit-system.md" if getattr(ruleset, "selection_mode", "") == "authorized_documents" else "audit-system.md"
+    return (REFERENCE_DIR / name).read_text(encoding="utf-8")
 
 
 def _materials_text(materials: list[dict]) -> str:
@@ -130,16 +145,23 @@ def _current_material_manifest(materials: list[dict]) -> list[dict]:
     ]
 
 
-def _text_evidence_contract() -> str:
-    return (REFERENCE_DIR / "audit-text-evidence.md").read_text(encoding="utf-8")
+def _text_evidence_contract(ruleset: Any = None) -> str:
+    """Load evidence boundaries appropriate to the active rules snapshot."""
+    name = (
+        "dynamic-audit-text-evidence.md"
+        if getattr(ruleset, "selection_mode", "") == "authorized_documents"
+        else "audit-text-evidence.md"
+    )
+    return (REFERENCE_DIR / name).read_text(encoding="utf-8")
 
 
 def build_index_prompt(report_text: str, page_count: int, *, rules_dir: Path | None = None,
                        ruleset: Any = None) -> str:
     """Build a JSON-only prompt for project identification from native text."""
-    rules, _ = _rule_context(rules_dir, ruleset)
+    active_rules = ruleset or _load_rules(rules_dir)
+    rules, _ = _rule_context(rules_dir, active_rules)
     index_contract = (REFERENCE_DIR / "audit-project-index.md").read_text(encoding="utf-8")
-    return render_prompt_template("index.md", SYSTEM=_system_text(), TEXT_EVIDENCE=_text_evidence_contract(),
+    return render_prompt_template("index.md", SYSTEM=_system_text(active_rules), TEXT_EVIDENCE=_text_evidence_contract(active_rules),
                                   INDEX_CONTRACT=index_contract, PAGE_COUNT=str(page_count), RULES=rules,
                                   REPORT_TEXT=report_text)
 
@@ -153,6 +175,7 @@ def build_index_chunk_prompt(
     chunk_count: int,
     *,
     previous_scan_raw: str | None = None,
+    ruleset: Any = None,
 ) -> str:
     """Build a bounded text-only chunk scan prompt without full rules or materials."""
     contract = (REFERENCE_DIR / "audit-project-index-chunk.md").read_text(encoding="utf-8")
@@ -161,16 +184,16 @@ def build_index_chunk_prompt(
         f"### {'前一页' if page < formal_pages[0] else '后一页'}（仅上下文）\n{page_text[page]}"
         for page in context_pages
     )
-    return render_prompt_template("chunk.md", SYSTEM=_system_text(), TEXT_EVIDENCE=_text_evidence_contract(),
+    return render_prompt_template("chunk.md", SYSTEM=_system_text(ruleset), TEXT_EVIDENCE=_text_evidence_contract(ruleset),
         CHUNK_CONTRACT=contract, PAGE_COUNT=str(page_count), CHUNK_INDEX=str(chunk_index), CHUNK_COUNT=str(chunk_count),
         FORMAL_PAGE_NUMBERS=json.dumps(formal_pages), CONTEXT_PAGE_NUMBERS=json.dumps(context_pages),
         CONTEXT_TEXT=context_text, PREVIOUS_SCAN_RAW=previous_scan_raw or "（首段，无前段扫描）", FORMAL_TEXT=formal_text)
 
 
-def build_index_merge_prompt(scans: list[dict], page_count: int) -> str:
+def build_index_merge_prompt(scans: list[dict], page_count: int, *, ruleset: Any = None) -> str:
     """Build a compact text-directory merge request from validated chunk scans."""
     contract = (REFERENCE_DIR / "audit-project-index-merge.md").read_text(encoding="utf-8")
-    return render_prompt_template("merge.md", SYSTEM=_system_text(), TEXT_EVIDENCE=_text_evidence_contract(),
+    return render_prompt_template("merge.md", SYSTEM=_system_text(ruleset), TEXT_EVIDENCE=_text_evidence_contract(ruleset),
         MERGE_CONTRACT=contract, PAGE_COUNT=str(page_count), SCANS=json.dumps(scans, ensure_ascii=False, indent=2))
 
 
@@ -187,15 +210,16 @@ def build_project_prompt(
     """Build a complete text-only per-project review prompt with all source materials."""
     active_rules = ruleset or _load_rules(rules_dir)
     rules, _ = _rule_context(rules_dir, active_rules)
-    project_contract = (REFERENCE_DIR / "audit-project-review.md").read_text(encoding="utf-8")
-    materials_contract = (REFERENCE_DIR / "uploaded-materials-audit.md").read_text(encoding="utf-8")
-    text_evidence_contract = _text_evidence_contract()
+    dynamic = active_rules.selection_mode == "authorized_documents"
+    project_contract = (REFERENCE_DIR / ("dynamic-project-review.md" if dynamic else "audit-project-review.md")).read_text(encoding="utf-8")
+    materials_contract = (REFERENCE_DIR / ("dynamic-uploaded-materials-audit.md" if dynamic else "uploaded-materials-audit.md")).read_text(encoding="utf-8")
+    text_evidence_contract = _text_evidence_contract(active_rules)
     project_id = str(project["id"])
     title = str(project["title"])
     page_start = int(project["page_start"])
     page_end = int(project["page_end"])
     material_manifest = _current_material_manifest(materials)
-    return render_prompt_template("project.md", SYSTEM=_system_text(), PROJECT_ID=project_id,
+    return render_prompt_template("project.md", SYSTEM=_system_text(active_rules), PROJECT_ID=project_id,
         TITLE=title, PAGE_START=str(page_start), PAGE_END=str(page_end), PROJECT_INDEX=f"{project_index:03d}",
         RULES=rules, RULE_CHECKLIST=_rule_checklist(active_rules), MATERIALS=_materials_text(materials), FRONTMATTER=frontmatter,
         PROJECT_TEXT=project_text, TEXT_EVIDENCE=text_evidence_contract,
@@ -215,7 +239,8 @@ def build_visual_prompt(
     from _rules import load_rules
 
     ruleset = load_rules(root=rules_dir)
-    visual_rules = [
+    dynamic = ruleset.selection_mode == "authorized_documents"
+    visual_rules = list(ruleset.rules.values()) if dynamic else [
         rule for rule in ruleset.rules.values()
         if (rule.get("check") or {}).get("type") == "visual" or "image" in (rule.get("requires") or [])
     ]
@@ -229,10 +254,10 @@ def build_visual_prompt(
         ensure_ascii=False,
         indent=2,
     )
-    contract = (REFERENCE_DIR / "audit-visual-review.md").read_text(encoding="utf-8")
+    contract = (REFERENCE_DIR / ("dynamic-visual-review.md" if dynamic else "audit-visual-review.md")).read_text(encoding="utf-8")
     return render_prompt_template(
         "visual.md",
-        SYSTEM=_system_text(),
+        SYSTEM=_system_text(ruleset),
         PAGES=json.dumps(pages),
         CONTEXT_PAGES=json.dumps(context_pages),
         PAGE_COUNT=str(page_count or max(pages or [0])),
@@ -250,6 +275,18 @@ def build_visual_retry_prompt(base_prompt: str, format_error: str, previous_resp
     return f"{base_prompt}\n\n{retry}"
 
 
+def build_material_image_prompt(images: list[dict[str, Any]]) -> str:
+    """Build a source-image transcription prompt without making audit findings."""
+    locations = [
+        {
+            "location": str(item.get("identifier") or f"{item.get('sheet', '')}!{item.get('cell', '')}".strip("!")),
+            **{key: item.get(key) for key in ("source_filename", "source_reference_id", "source_document_id", "sheet", "cell", "row", "column", "sha256") if item.get(key)},
+        }
+        for item in images
+    ]
+    return render_prompt_template("material-images.md", LOCATIONS=json.dumps(locations, ensure_ascii=False, indent=2))
+
+
 def build_summary_prompt(
     report_text: str,
     materials: list[dict],
@@ -262,10 +299,13 @@ def build_summary_prompt(
     """Build a text-only global review prompt with complete source and project responses."""
     active_rules = ruleset or _load_rules(rules_dir)
     rules, _ = _rule_context(rules_dir, active_rules)
-    summary_contract = (REFERENCE_DIR / "audit-project-summary.md").read_text(encoding="utf-8")
-    materials_contract = (REFERENCE_DIR / "uploaded-materials-audit.md").read_text(encoding="utf-8")
-    template = (REFERENCE_DIR / "report-template.md").read_text(encoding="utf-8")
-    text_evidence_contract = _text_evidence_contract()
+    dynamic = active_rules.selection_mode == "authorized_documents"
+    summary_contract = (REFERENCE_DIR / ("dynamic-project-summary.md" if dynamic else "audit-project-summary.md")).read_text(encoding="utf-8")
+    materials_contract = (REFERENCE_DIR / ("dynamic-uploaded-materials-audit.md" if dynamic else "uploaded-materials-audit.md")).read_text(encoding="utf-8")
+    template = (REFERENCE_DIR / ("dynamic-report-template.md" if dynamic else "report-template.md")).read_text(encoding="utf-8")
+    if dynamic:
+        template = template.replace("{{DYNAMIC_RULE_TABLE}}", _dynamic_rule_table(active_rules))
+    text_evidence_contract = _text_evidence_contract(active_rules)
     runtime_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
     review_sections = [
         render_prompt_template("review.md", INDEX=str(index), PROJECT_ID=str(review["project_id"]),
@@ -282,7 +322,7 @@ def build_summary_prompt(
         }
         for review in reviews
     ]
-    return render_prompt_template("summary.md", SYSTEM=_system_text(), PAGE_COUNT=str(page_count),
+    return render_prompt_template("summary.md", SYSTEM=_system_text(active_rules), PAGE_COUNT=str(page_count),
         RUNTIME_TIMESTAMP=render_prompt_template("runtime_timestamp.md", TIMESTAMP=runtime_timestamp),
         RULES=rules, RULE_CHECKLIST=_rule_checklist(active_rules), REPORT_TEMPLATE=template, REPORT_TEXT=report_text, MATERIALS=_materials_text(materials),
         REVIEWS="\n\n---\n\n".join(review_sections) if review_sections else render_prompt_template("no-reviews.md"),

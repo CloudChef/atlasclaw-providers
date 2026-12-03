@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -23,9 +24,30 @@ sys.path.insert(0, str(ROOT / "skills" / "audit-report" / "scripts"))
 
 import handlers  # noqa: E402
 import batch_audit  # noqa: E402
+import standards_service  # noqa: E402
 from errors import ProviderError  # noqa: E402
 from report_no import extract_report_no  # noqa: E402
 from store import DocumentStore  # noqa: E402
+
+
+def _create_audit_rule(host: SimpleNamespace, standard_id: str = "test-audit-rules") -> str:
+    host.config = dict(getattr(host, "config", {}) or {})
+    host.config.setdefault("standards_dir", str(Path(host.data_dir) / "shared"))
+    user = getattr(host, "user", None)
+    if user is None:
+        host.user = SimpleNamespace(user_id="alice", tenant_id="tenant-a", is_admin=True)
+    else:
+        user.is_admin = True
+    source = standards_service.standard_dir(host, standard_id) / "rules.md"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    content = "1. 检查记录。".encode("utf-8")
+    source.write_bytes(content)
+    standards_service.create_standard(
+        host, standard_id=standard_id, file_name="审核规范.md", file_path=source,
+        extension=".md", size=len(content), sha256=hashlib.sha256(content).hexdigest(),
+        pages=None, uploader="alice", material_type="audit_rules",
+    )
+    return standard_id
 
 
 def _content_filename(response) -> str:
@@ -104,6 +126,7 @@ async def test_configured_report_storage_places_audit_attempts_under_user_root(t
         "file_path": str(source), "extension": ".pdf", "sha256": "",
     })
     context = SimpleNamespace(host=host, run_text=lambda **_kwargs: None, run_visual=_unused_visual)
+    rule_id = _create_audit_rule(host)
     started = asyncio.Event()
     observed: list[Path] = []
 
@@ -112,10 +135,7 @@ async def test_configured_report_storage_places_audit_attempts_under_user_root(t
         started.set()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", capture_attempt)
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
-        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
-    })
-    await audit_service.start_document_audit(context, store, document)
+    await audit_service.start_document_audit(context, store, document, standard_ids=[rule_id])
     await asyncio.wait_for(started.wait(), timeout=2)
     assert observed[0].is_relative_to(reports / "tenant-a" / "alice" / "documents" / "doc-1" / "runs")
 
@@ -132,6 +152,7 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
         config={"reports_dir": str(reports)},
         user=SimpleNamespace(user_id="alice", tenant_id="tenant-a"),
     )
+    rule_id = _create_audit_rule(host)
     store = DocumentStore(user_root)
     source = user_root / "documents" / "doc-2" / "original.pdf"
     source.parent.mkdir(parents=True)
@@ -172,9 +193,6 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
 
     monkeypatch.setitem(sys.modules, "audit_preparation", preparation)
     monkeypatch.setitem(sys.modules, "run_document_audit", types.SimpleNamespace(audit_prepared=audit_prepared))
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
-        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
-    })
     def capture_metadata(markdown, *_args, **_kwargs):
         metadata_inputs.append(markdown)
         return (
@@ -185,6 +203,9 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
     monkeypatch.setattr(audit_service, "_llm_report_metadata", capture_metadata)
     context = SimpleNamespace(host=host, run_text=lambda **_kwargs: "ok", run_visual=_unused_visual)
     attempt = user_root / "documents" / "doc-2" / "runs" / "attempt"
+    standards_service.snapshot_audit_library(
+        host, attempt / "library", standard_ids=[rule_id], prepare_materials=False,
+    )
 
     await audit_service._run_document_audit(context, store, document, attempt)
 
@@ -219,6 +240,7 @@ async def test_incomplete_skill_run_cannot_publish_report_but_keeps_prepared_pdf
         return ""
 
     host = SimpleNamespace(data_dir=tmp_path, agent=object(), run_text=unused_text, run_visual=_unused_visual)
+    rule_id = _create_audit_rule(host)
     prepare_outputs: list[Path] = []
 
     def prepare(source_path: str, output_dir: Path) -> dict:
@@ -234,16 +256,18 @@ async def test_incomplete_skill_run_cannot_publish_report_but_keeps_prepared_pdf
     monkeypatch.setattr(audit_preparation, "prepare_visual_pdf", lambda _source, _output: {
         "pdf": str(visual_source),
     })
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda *_args, **_kwargs: {
-        "material_paths": [], "rules_dir": tmp_path / "rules", "manifest": {"materials": [], "rules": {}},
-    })
+    context = SimpleNamespace(host=host)
 
     async def incomplete(*_args, **_kwargs):
         raise RuntimeError("LLM response incomplete: missing formal pages")
 
     monkeypatch.setattr(run_document_audit, "audit_prepared", incomplete)
-    await audit_service._run_document_audit(host, store, document, tmp_path / "runs" / "attempt-1")
-    await audit_service._run_document_audit(host, store, document, tmp_path / "runs" / "attempt-2")
+    for attempt_id in ("attempt-1", "attempt-2"):
+        attempt = tmp_path / "runs" / attempt_id
+        standards_service.snapshot_audit_library(
+            context.host, attempt / "library", standard_ids=[rule_id], prepare_materials=False,
+        )
+        await audit_service._run_document_audit(host, store, document, attempt)
 
     result = store.get(document["id"], "alice")
     assert result["status"] == "failed"
@@ -282,6 +306,7 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
             raise AssertionError("scripted text calls must not use the Host capability selector")
 
     host = SimpleNamespace(data_dir=tmp_path, agent=Agent())
+    rule_id = _create_audit_rule(host)
 
     async def run_text(**kwargs) -> str:
         text_calls.append(kwargs)
@@ -299,9 +324,6 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
     visual_source.write_bytes(b"%PDF visual source")
     monkeypatch.setattr(audit_preparation, "prepare_visual_pdf", lambda _source, _output: {
         "pdf": str(visual_source),
-    })
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda *_args, **_kwargs: {
-        "material_paths": [], "rules_dir": tmp_path / "rules", "manifest": {"materials": [], "rules": {}},
     })
     progress_updates: list[tuple[int | None, str]] = []
     original_progress = audit_service._progress
@@ -327,7 +349,11 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
         raise RuntimeError("test stopped after text bridge calls")
 
     monkeypatch.setattr(run_document_audit, "audit_prepared", call_submit)
-    await audit_service._run_document_audit(context, store, document, doc_dir / "runs" / "attempt-2")
+    attempt = doc_dir / "runs" / "attempt-2"
+    standards_service.snapshot_audit_library(
+        host, attempt / "library", standard_ids=[rule_id], prepare_materials=False,
+    )
+    await audit_service._run_document_audit(context, store, document, attempt)
     assert prepare_calls == [True]
     system_prompt = (ROOT / "skills" / "audit-report" / "references" / "audit-system.md").read_text(encoding="utf-8")
     assert len(text_calls) == 3
@@ -355,16 +381,14 @@ async def test_start_document_audit_without_model_bridges_still_claims_a_report_
         "file_path": str(source), "extension": ".pdf", "sha256": "",
     })
     context = SimpleNamespace(host=SimpleNamespace(data_dir=tmp_path))
+    rule_id = _create_audit_rule(context.host)
     started = asyncio.Event()
 
     async def record_run(*_args, **_kwargs) -> None:
         started.set()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", record_run)
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
-        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
-    })
-    await audit_service.start_document_audit(context, store, document)
+    await audit_service.start_document_audit(context, store, document, standard_ids=[rule_id])
     await asyncio.wait_for(started.wait(), timeout=1)
     assert store.get(document["id"], "alice")["status"] == "running"
 
@@ -377,6 +401,7 @@ async def test_different_documents_for_same_user_run_independently(tmp_path: Pat
     context = SimpleNamespace(
         host=SimpleNamespace(data_dir=tmp_path), run_text=lambda **_kwargs: None, run_visual=_unused_visual,
     )
+    rule_id = _create_audit_rule(context.host)
     documents = []
     for document_id in ("doc-a", "doc-b"):
         source = tmp_path / f"{document_id}.pdf"
@@ -400,12 +425,9 @@ async def test_different_documents_for_same_user_run_independently(tmp_path: Pat
             finished[document_id].set()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", hold_run)
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
-        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
-    })
     try:
-        await audit_service.start_document_audit(context, store, documents[0])
-        await audit_service.start_document_audit(context, store, documents[1])
+        await audit_service.start_document_audit(context, store, documents[0], standard_ids=[rule_id])
+        await audit_service.start_document_audit(context, store, documents[1], standard_ids=[rule_id])
         await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started.values())), timeout=2)
 
         with pytest.raises(ProviderError) as exc:
@@ -438,6 +460,7 @@ async def test_reconcile_only_fails_observed_orphan_not_other_active_document(
     context = SimpleNamespace(
         host=SimpleNamespace(data_dir=tmp_path), run_text=lambda **_kwargs: None, run_visual=_unused_visual,
     )
+    rule_id = _create_audit_rule(context.host)
     active_source = tmp_path / "active.pdf"
     orphan_source = tmp_path / "orphan.pdf"
     active_source.write_bytes(b"%PDF-1.4 active")
@@ -458,11 +481,8 @@ async def test_reconcile_only_fails_observed_orphan_not_other_active_document(
         await release.wait()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", hold_run)
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
-        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
-    })
     try:
-        await audit_service.start_document_audit(context, store, active)
+        await audit_service.start_document_audit(context, store, active, standard_ids=[rule_id])
         await asyncio.wait_for(started.wait(), timeout=2)
 
         reconciled = await audit_service.reconcile_document(store, orphan)
@@ -504,15 +524,14 @@ async def test_start_does_not_recover_other_documents_until_they_are_observed(tm
     context = SimpleNamespace(user_id="alice", provider_type="audit-report", provider_instance="default",
                               path_params={"document_id": new["id"]}, host=SimpleNamespace(data_dir=tmp_path, agent=object()),
                               run_text=unused_text, run_visual=_unused_visual)
+    rule_id = _create_audit_rule(context.host)
+    store.set_material_selection(new["id"], "alice", [rule_id], [])
     release = asyncio.Event()
 
     async def run(*args):
         await release.wait()
 
     monkeypatch.setattr(audit_service, "_run_document_audit", run)
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, target, **_kwargs: {
-        "material_paths": [], "rules_dir": target / "rules", "manifest": {"materials": [], "rules": {}},
-    })
     try:
         result = await handlers.start_audit(None, context)
         assert result["status"] == "running"

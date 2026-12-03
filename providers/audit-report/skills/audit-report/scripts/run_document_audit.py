@@ -27,6 +27,7 @@ import httpx
 from dotenv import dotenv_values
 
 from audit_preparation import prepare_report, prepare_visual_pdf, report_text
+from review_reason import normalize_review_coverage_reasons, normalize_review_detail_reasons
 
 
 async def _emit_progress(callback, stage: str, completed: int, total: int, message: str) -> None:
@@ -75,6 +76,21 @@ def _effective_max_tokens(model: dict[str, Any], explicit: int | None = None) ->
     if resolved < 1:
         raise ValueError("max_output_tokens must be a positive integer")
     return resolved
+
+
+def _read_material_for_audit(reader: Callable[..., dict[str, Any]], file: Path,
+                             output_dir: Path, rule_sheets: set[str] | None = None) -> dict[str, Any]:
+    """Read a material while preserving compatibility with injected legacy readers."""
+    parameters = inspect.signature(reader).parameters
+    if "output_dir" in parameters:
+        if not file.is_file():
+            return reader(file)
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        material_dir = output_dir / "material-images" / digest[:16]
+        if "rule_sheets" in parameters:
+            return reader(file, material_dir, rule_sheets=rule_sheets)
+        return reader(file, material_dir)
+    return reader(file)
 
 
 def _delivery_file_exists(value: Any, report_dir: Path) -> bool:
@@ -303,6 +319,7 @@ def validate_markdown(markdown: str, required_rule_ids: list[str] | None = None,
     )
     if outer_fence:
         text = outer_fence.group(2).strip()
+    text = normalize_review_detail_reasons(text)
     visible = re.sub(r"(?ms)^[ \t]{0,3}(```|~~~)[^\n]*\n.*?^[ \t]{0,3}\1[ \t]*$", "", text)
     if not re.search(r"(?m)^#{1,6}[ \t]+\S", visible):
         raise ValueError("Model response is not a complete Markdown report")
@@ -322,7 +339,7 @@ def validate_markdown(markdown: str, required_rule_ids: list[str] | None = None,
         rows = re.findall(rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|([^\n]*)$", coverage, re.MULTILINE)
         cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")] if rows else []
         if (len(rows) != 1 or len(cells) < 5
-                or not re.match(r"^(?:不通过|通过|不适用|待复核|证据不足)(?:$|[（(：:,，\s])", cells[3])
+                or not re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:,，\s])", cells[3])
                 or not cells[4] or re.search(r"<[^>]+>", "|".join(cells))):
             incomplete.append(rule_id)
     if incomplete:
@@ -334,13 +351,38 @@ def validate_markdown(markdown: str, required_rule_ids: list[str] | None = None,
     return text
 
 
+def _candidate_disposition_table_complete(markdown: str) -> bool:
+    """Return whether the explicit candidate table contains each disposition."""
+    header = re.search(
+        r"(?m)^\|\s*原候选编号\s*\|.*全局复核结果.*最终问题编号.*\|\s*$", markdown,
+    )
+    if not header:
+        return False
+    lines = markdown[header.end():].splitlines()
+    rows: list[list[str]] = []
+    for line in lines:
+        if not line.lstrip().startswith("|"):
+            if rows:
+                break
+            continue
+        cells = [cell.strip().strip("`* ") for cell in line.strip().strip("|").split("|")]
+        if not cells or all(re.fullmatch(r"-+", cell) for cell in cells):
+            continue
+        rows.append(cells)
+    return bool(rows) and all(
+        len(cells) >= 5 and cells[0] and cells[3] and cells[4]
+        for cells in rows
+    )
+
+
 def _report_completeness_warnings(markdown: str, required_rule_ids: list[str]) -> list[str]:
     """Describe missing model output without interpreting any business result."""
     warnings: list[str] = []
     overall_match = re.search(r"(?m)^\*\*总评\s*[：:]\s*([^*\n]+)\*\*", markdown)
     if not overall_match or not overall_match.group(1).strip() or "<" in overall_match.group(1):
         warnings.append("overall_verdict_missing")
-    if "模型未提供部分候选处置结论" in markdown:
+    if ("模型未提供部分候选处置结论" in markdown
+            and not _candidate_disposition_table_complete(markdown)):
         warnings.append("candidate_disposition_missing")
     coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*$", markdown)
     coverage = markdown[coverage_heading.end():] if coverage_heading else ""
@@ -354,7 +396,7 @@ def _report_completeness_warnings(markdown: str, required_rule_ids: list[str]) -
         rows = re.findall(rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|([^\n]*)$", coverage, re.MULTILINE)
         cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")] if len(rows) == 1 else []
         if (len(rows) != 1 or len(cells) < 5
-                or not re.match(r"^(?:不通过|通过|不适用|待复核|证据不足)(?:$|[（(：:,，\s])", cells[3])
+                or not re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:,，\s])", cells[3])
                 or not cells[4] or re.search(r"<[^>]+>", "|".join(cells))):
             warnings.append(f"coverage_row_missing:{rule_id}")
     return warnings
@@ -438,7 +480,7 @@ def _coverage_row_complete(rows: list[str]) -> bool:
     cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")[2:]]
     return (
         len(cells) >= 5
-        and bool(re.match(r"^(?:不通过|通过|不适用|待复核|证据不足)(?:$|[（(：:,，\s])", cells[3]))
+        and bool(re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:,，\s])", cells[3]))
         and bool(cells[4])
         and not re.search(r"<[^>]+>", "|".join(cells))
     )
@@ -465,6 +507,10 @@ def normalize_publishable_report(
     )
     if outer_fence:
         text = outer_fence.group(2).strip()
+
+    # Apply the same publish-time guard used by validation so saved/regenerated
+    # reports cannot retain a wholly generic REVIEW reason in finding details.
+    text = normalize_review_detail_reasons(text)
 
     from _rules import load_rules
     rule_set = ruleset or (load_rules(rules_dir) if rules_dir is not None else load_rules())
@@ -500,6 +546,8 @@ def normalize_publishable_report(
         coverage_end = len(text)
         coverage = ""
 
+    coverage = normalize_review_coverage_reasons(coverage)
+
     rows_by_rule: dict[str, list[str]] = {}
     preserved_source_rows = _coverage_rows(preserved_source_markdown or "", required_rule_ids)
     for rule_id in required_rule_ids:
@@ -526,7 +574,7 @@ def normalize_publishable_report(
                                   and cells[3].startswith("通过"))
         valid = not source_incomplete and not dependency_blocked and (
             len(rows) == 1 and len(cells) >= 5
-            and bool(re.match(r"^(?:不通过|通过|不适用|待复核|证据不足)(?:$|[（(：:,，\s])", cells[3]))
+            and bool(re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:,，\s])", cells[3]))
             and bool(cells[4]) and not re.search(r"<[^>]+>", "|".join(cells))
         )
         if valid:
@@ -612,6 +660,11 @@ def normalize_publishable_report(
     text = text[:coverage_heading.end()] + "\n\n" + clean_coverage + text[coverage_end:]
 
     warnings = _report_completeness_warnings(original, required_rule_ids)
+    if not warnings and _candidate_disposition_table_complete(original):
+        text = re.sub(
+            r"(?m)^>\s*报告已生成，部分结果待复核：模型未提供部分候选处置结论；[^\n]*\n?",
+            "", text,
+        )
     if warnings or verdict_missing:
         if "报告已生成，部分结果待复核" not in text:
             notice = _report_resource("incomplete-notice.md")
@@ -693,7 +746,11 @@ async def render_saved_report(
             prior_completion = {}
         prior_warnings = prior_completion.get("warnings") if isinstance(prior_completion, dict) else []
         if isinstance(prior_warnings, list):
-            warnings.extend(item for item in prior_warnings if isinstance(item, str))
+            delivery_only = {"delivery_evidence_incomplete", "docx_delivery_failed", "docx_render_fallback"}
+            warnings.extend(
+                item for item in prior_warnings
+                if isinstance(item, str) and item not in delivery_only
+            )
     warnings = list(dict.fromkeys(_display_warning(item) for item in warnings))
     materials_path = output_dir / "materials-used.json"
     try:
@@ -721,14 +778,18 @@ async def render_saved_report(
     if summary_markdown:
         warnings.extend(_input_dependency_warnings(summary_markdown, active_rules, saved_materials))
     warnings = list(dict.fromkeys(warnings))
+    from audit_workflow import canonicalize_combined_report_after_id_mapping
     normalized = normalize_publishable_report(
-        raw_markdown, required_rule_ids, rules_dir=rules_dir,
+        canonicalize_combined_report_after_id_mapping(raw_markdown), required_rule_ids, rules_dir=rules_dir,
         preserved_source_markdown=summary_markdown,
         materials=saved_materials,
         ruleset=active_rules,
     )
     from finding_ids import normalize_published_finding_ids
     normalized, id_warnings = normalize_published_finding_ids(normalized)
+    # Stable-ID mapping can make a main final finding and its project appendix
+    # share an ID.  Demote only that mapped appendix copy before delivery.
+    normalized = canonicalize_combined_report_after_id_mapping(normalized)
     warnings.extend(id_warnings)
     normalized = _apply_source_identity(normalized, source_metadata)
     normalized = normalized.replace("报告未完成", "报告已生成，部分结果待复核")
@@ -741,7 +802,10 @@ async def render_saved_report(
     markdown_path.write_text(normalized, encoding="utf-8")
     output_docx = output_dir / "audit-report.docx"
     try:
-        result = await asyncio.to_thread(deliver_report, markdown_path, source_pdf, output_docx)
+        result = await asyncio.to_thread(
+            deliver_report, markdown_path, source_pdf, output_docx,
+            selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
+        )
     except Exception as exc:  # noqa: BLE001 - report regeneration remains explicitly reviewable
         result = {"report_file": None, "report_docx": None, "report_format": "docx",
                   "report_pdf": None, "errors": [type(exc).__name__], "evidence_errors": [], "findings": []}
@@ -1023,6 +1087,16 @@ def _apply_material_manifest(materials: list[dict[str, Any]],
         for key in ("reference_id", "source", "attachment_id", "standard_id"):
             if entry.get(key) is not None:
                 item[key] = entry[key]
+        material_type = entry.get("material_type")
+        if material_type is not None:
+            item["material_type"] = material_type
+        kind = entry.get("kind")
+        if kind is None:
+            kind = {"test_standard": "standard", "equipment_ledger": "ledger"}.get(
+                str(material_type), material_type,
+            )
+        if kind is not None:
+            item["kind"] = kind
         expected_digest = str(entry.get("sha256") or "")
         if expected_digest:
             item["expected_sha256"] = expected_digest
@@ -1070,6 +1144,61 @@ def _next_material_reference_id(materials: list[dict[str, Any]]) -> str:
     while f"M{candidate:02d}" in existing:
         candidate += 1
     return f"M{candidate:02d}"
+
+
+def _annotate_embedded_image_identity(item: dict[str, Any], file: Path,
+                                      material_manifest: dict[str, Any] | None,
+                                      default_reference_id: str) -> dict[str, Any]:
+    """Attach collision-safe source identity to every embedded image record."""
+    entries = material_manifest.get("materials", []) if isinstance(material_manifest, dict) else []
+    matches = [entry for entry in entries if isinstance(entry, dict)
+               and str(entry.get("filename") or "") == file.name
+               and str(entry.get("sha256") or "") == str(item.get("sha256") or "")]
+    if len(matches) > 1:
+        parent_matches = [entry for entry in matches if str(entry.get("standard_id") or "") in file.parts]
+        matches = parent_matches
+    entry = matches[0] if len(matches) == 1 else {}
+    reference_id = str(entry.get("reference_id") or item.get("reference_id") or default_reference_id)
+    document_id = str(entry.get("document_id") or entry.get("standard_id") or entry.get("attachment_id") or reference_id)
+    for image in item.get("embedded_images") or []:
+        if isinstance(image, dict):
+            image.update({
+                "source_filename": item.get("filename") or file.name,
+                "source_reference_id": reference_id,
+                "source_document_id": document_id,
+                "identifier": f"{reference_id}:{item.get('filename') or file.name}:{image.get('sheet')}!{image.get('cell')}:{image.get('filename')}:{str(image.get('sha256') or '')[:12]}",
+            })
+    item["reference_id"] = reference_id
+    return item
+
+
+def _manifest_rule_sheets(file: Path, material_manifest: dict[str, Any] | None) -> set[str] | None:
+    """Resolve worksheet filters only from one unambiguous hash/name manifest entry."""
+    if not isinstance(material_manifest, dict):
+        return None
+    if not file.is_file():
+        return None
+    digest = hashlib.sha256(file.read_bytes()).hexdigest()
+    entries = [entry for entry in material_manifest.get("materials", [])
+               if isinstance(entry, dict)
+               and str(entry.get("filename") or "") == file.name
+               and str(entry.get("sha256") or "").lower() == digest.lower()]
+    if len(entries) > 1:
+        entries = [entry for entry in entries if str(entry.get("standard_id") or "") in file.parts]
+    if len(entries) != 1:
+        return None
+    standard_id = str(entries[0].get("standard_id") or "")
+    sources = material_manifest.get("rules", {}).get("sources", [])
+    source_matches = [source for source in sources if isinstance(source, dict)
+                      and str(source.get("document_id") or "") == standard_id
+                      and str(source.get("file_name") or source.get("filename") or "") == file.name
+                      and str(source.get("sha256") or "").lower() == digest.lower()]
+    if len(source_matches) != 1:
+        return None
+    sheets = source_matches[0].get("rule_sheets")
+    if not isinstance(sheets, list) or not sheets:
+        return None
+    return {str(sheet) for sheet in sheets if str(sheet).strip()}
 
 
 def _render_report_pdf_fallback(markdown_path: Path, output_pdf: Path) -> None:
@@ -1130,7 +1259,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                          require_visual: bool = False,
                          visual_prepare_error: str | None = None,
                          source_metadata: dict[str, Any] | None = None,
-                         material_manifest: dict[str, Any] | None = None) -> dict:
+                         material_manifest: dict[str, Any] | None = None,
+                         material_sheet_filters: dict[str, set[str] | list[str] | tuple[str, ...]] | None = None) -> dict:
     """Submit all supplied content to an LLM and deliver its report as a PDF."""
     from audit_materials import read_material
     from audit_delivery import deliver_report
@@ -1151,7 +1281,17 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     failed_materials: list[str] = []
     for file in material_paths:
         try:
-            item = await asyncio.to_thread(read_material, file)
+            sheet_filter = None
+            if material_sheet_filters:
+                sheet_filter = material_sheet_filters.get(str(file)) or material_sheet_filters.get(file.name)
+            if sheet_filter is None:
+                sheet_filter = _manifest_rule_sheets(Path(file), material_manifest)
+            item = await asyncio.to_thread(
+                _read_material_for_audit, read_material, file, output_dir, sheet_filter,
+            )
+            item = _annotate_embedded_image_identity(
+                item, Path(file), material_manifest, _next_material_reference_id(materials),
+            )
             materials.append(item)
         except Exception as exc:  # noqa: BLE001 - one unreadable reference must not block delivery
             filename = Path(file).name
@@ -1177,6 +1317,48 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
 
     if require_visual and (visual_pdf is None or submit_visual is None):
         incomplete_reasons.append("required_visual_stage_unavailable")
+
+    embedded_material_images = [
+        image
+        for material in materials
+        for image in (material.get("embedded_images") or [])
+        if isinstance(image, dict)
+    ]
+    if embedded_material_images:
+        if submit_visual is None:
+            incomplete_reasons.append("embedded_material_visual_stage_unavailable")
+        else:
+            try:
+                import audit_visual
+
+                transcription = await audit_visual.transcribe_material_images(
+                    embedded_material_images, submit_visual, output_dir / "material-visual",
+                    rules_dir=rules_dir,
+                )
+                if transcription.strip():
+                    materials.append({
+                        "filename": "embedded-material-images.md",
+                        "kind": "visual-facts",
+                        "content": transcription,
+                        "sha256": hashlib.sha256(transcription.encode("utf-8")).hexdigest(),
+                        "source_position": [
+                            {key: image.get(key) for key in ("source_filename", "source_reference_id",
+                                                             "source_document_id", "identifier", "sheet", "cell", "row", "column")
+                             if image.get(key) is not None}
+                            for image in embedded_material_images
+                        ],
+                        "reference_id": _next_material_reference_id(materials),
+                    })
+            except Exception as exc:  # noqa: BLE001 - preserve explicit partial-stage state
+                incomplete_reasons.append("embedded_material_visual_stage_failed")
+                partial_failure_type = partial_failure_type or type(exc).__name__
+                materials.append({
+                    "filename": "embedded-material-images.md", "kind": "visual-facts",
+                    "content": "[Embedded workbook image transcription unavailable.]",
+                    "sha256": hashlib.sha256(b"[Embedded workbook image transcription unavailable.]").hexdigest(),
+                    "source_position": [], "read_error": type(exc).__name__,
+                    "reference_id": _next_material_reference_id(materials),
+                })
 
     if submit_visual is not None and visual_pdf is not None:
         import audit_visual
@@ -1312,14 +1494,16 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         summary_markdown = summary_raw.read_text(encoding="utf-8")
         initial_warnings.extend(_report_completeness_warnings(summary_markdown, required_rule_ids))
         initial_warnings = list(dict.fromkeys(initial_warnings))
+    from audit_workflow import canonicalize_combined_report_after_id_mapping
     normalized = normalize_publishable_report(
-        markdown, required_rule_ids, rules_dir=rules_dir,
+        canonicalize_combined_report_after_id_mapping(markdown), required_rule_ids, rules_dir=rules_dir,
         preserved_source_markdown=summary_markdown,
         materials=materials,
         ruleset=active_rules,
     )
     from finding_ids import normalize_published_finding_ids
     normalized, finding_id_warnings = normalize_published_finding_ids(normalized)
+    normalized = canonicalize_combined_report_after_id_mapping(normalized)
     incomplete_reasons.extend(finding_id_warnings)
     normalized = _apply_source_identity(normalized, source_metadata)
     normalized = normalized.replace("报告未完成", "报告已生成，部分结果待复核")
@@ -1341,7 +1525,10 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     await _emit_progress(on_progress, "delivery", 0, 1, "正在生成审核报告 Word")
     output_docx = output_dir / "audit-report.docx"
     try:
-        result = await asyncio.to_thread(deliver_report, render_source, pdf_path, output_docx)
+        result = await asyncio.to_thread(
+            deliver_report, render_source, pdf_path, output_docx,
+            selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
+        )
     except Exception as exc:  # noqa: BLE001 - retry delivery after adding a visible technical status
         result = {"report_file": None, "report_docx": None, "report_format": "docx",
                   "report_pdf": None, "errors": [type(exc).__name__], "evidence_errors": [], "findings": []}
@@ -1484,6 +1671,7 @@ async def run_cli(args: argparse.Namespace) -> None:
         visual_pdf=Path(visual["pdf"]) if visual else None,
         submit_visual=submit_visual if visual else None,
         visual_dpi=getattr(args, "visual_dpi", 144),
+        rules_dir=getattr(args, "rules_dir", None),
     )
     print("Completed: " + str(output / "audit-report.docx"), flush=True)
 
@@ -1499,6 +1687,7 @@ def main() -> int:
     parser.add_argument("--visual-dpi", type=int, default=144, help="Page render DPI for visual review")
     parser.add_argument("--no-visual", action="store_true", help="Disable page-image visual review")
     parser.add_argument("--max-output-tokens", type=int)
+    parser.add_argument("--rules-dir", type=Path, help="Explicit frozen rules snapshot directory")
     args = parser.parse_args()
     try:
         asyncio.run(run_cli(args))

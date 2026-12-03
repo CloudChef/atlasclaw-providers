@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=19" />
+  <link rel="stylesheet" href="style.css?v=21" />
 </head>
 <body>
   <main class="audit-page">
@@ -13,10 +13,6 @@
         <h1>文档审核</h1>
         <p class="page-subtitle" id="pageSubtitle">您可以上传检测或试验报告，平台将依据标准库中的审核规范、检测标准和设备台账审核文档，并生成包含审核结论、问题说明及定位依据的审核报告，供您在线核查。</p>
       </div>
-      <button type="button" class="btn btn-primary" id="uploadButton">
-        <span class="btn-icon" aria-hidden="true">↑</span>
-        <span>上传文档</span>
-      </button>
     </header>
 
     <nav class="view-tabs" role="tablist">
@@ -40,10 +36,13 @@
     </section>
 
     <section class="selection-toolbar">
-      <label><input type="checkbox" id="documentSelectPage"> <span id="documentSelectPageLabel">选中本页</span></label>
       <span id="selectedDocumentCount" class="muted">已选 0 项</span>
       <button type="button" class="action" id="documentClearSelection">清空选择</button>
       <button type="button" class="btn danger-button" id="documentBatchDelete" disabled>删除</button>
+      <button type="button" class="btn btn-primary toolbar-upload" id="uploadButton">
+        <span class="btn-icon" aria-hidden="true">↑</span>
+        <span>上传文档</span>
+      </button>
     </section>
 
     <section class="table-wrap">
@@ -62,7 +61,7 @@
       </table>
       <div class="empty-state" id="emptyState" hidden>
         <h2>还没有文档</h2>
-        <p>点击右上角“上传文档”开始审核。</p>
+        <p>点击上方“上传文档”开始审核。</p>
       </div>
     </section>
 
@@ -108,6 +107,7 @@
               <thead><tr>
                 <th><label class="material-select-all"><input type="checkbox" id="materialSelectPage" aria-label="全选当前筛选结果"><span id="materialSelectAllLabel">全选</span></label></th>
                 <th id="materialFilenameHeading">文件名</th>
+                <th id="materialTypeHeading">资料类别</th>
                 <th id="materialTagsHeading">标签</th>
                 <th id="materialUploaderHeading">上传用户</th>
                 <th id="materialStatusHeading">状态</th>
@@ -173,6 +173,7 @@
             <tr>
               <th id="librarySelectHeading" hidden><label class="checkbox-hit-area"><input type="checkbox" id="librarySelectPage" aria-label="选中本页"></label></th>
               <th id="thStandardName">资料文件</th>
+              <th id="thStandardType">资料类别</th>
               <th id="thStandardTags">标签</th>
               <th id="thStandardRoles">适用角色</th>
               <th id="thStandardUploadedBy">上传用户</th>
@@ -242,6 +243,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=21"></script>
+  <script type="module" src="app.js?v=26"></script>
 </body>
 </html>

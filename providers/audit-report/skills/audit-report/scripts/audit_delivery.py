@@ -27,6 +27,9 @@ from finding_ids import FINDING_ID_PATTERN
 
 
 FINDING_RE = re.compile(rf"^###\s+({FINDING_ID_PATTERN})\b.*$", re.M)
+SECTION_RE = re.compile(
+    rf"^(?:#{{1,2}}\s+|###(?!\s+{FINDING_ID_PATTERN}\b)\s+)", re.M,
+)
 PAGE_RE = re.compile(r"^-\s+\*\*页码\*\*[：:]\s*(.+)$", re.M)
 IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 PAGE_RANGE_RE = re.compile(r"第\s*([\d\s,，;；、\-–—~～至到]+?)\s*页")
@@ -84,20 +87,42 @@ def _comparison_evidence_areas(
         areas = []
         valid = True
         for field in fields:
-            page_match = re.search(r"第\s*(\d+)\s*页", field.group(1))
-            area = _normalized_area(field.group(1))
-            page_mentions = re.findall(r"第\s*\d+\s*页", field.group(1))
-            boxes = re.findall(r"\[[^\]]*\]", field.group(1))
-            if len(page_mentions) != 1 or len(boxes) != 1 or not page_match or area is None:
+            text = field.group(1)
+            page_mentions = list(re.finditer(
+                r"(?:第\s*(\d+)\s*页|Page\s*(\d+))", text, re.IGNORECASE,
+            ))
+            # A single field may cite several independent comparison pages.  Bind
+            # each rectangle to the page mention before it; do not reject the
+            # whole field merely because it contains more than one pair.
+            if not page_mentions:
                 valid = False
-            areas.append((int(page_match.group(1)) if page_match else None, area))
+                areas.append((None, None))
+                continue
+            for index, page_match in enumerate(page_mentions):
+                end = page_mentions[index + 1].start() if index + 1 < len(page_mentions) else len(text)
+                segment = text[page_match.end():end]
+                boxes = re.findall(r"\[[^\]]*\]", segment)
+                area = _normalized_area(boxes[0]) if len(boxes) == 1 else None
+                if len(boxes) != 1 or area is None:
+                    valid = False
+                areas.append((int(page_match.group(1) or page_match.group(2)), area))
+        # A repeated citation of the issue rectangle is not a comparison
+        # rectangle.  Drop it here, while retaining the requirement that at
+        # least one distinct, valid comparison region remains downstream.
+        _present, issue_area = _evidence_area(block)
+        page_field = PAGE_RE.search(block)
+        issue_page = _page_intervals(page_field.group(1))[0][0] if page_field and _page_intervals(page_field.group(1)) else None
+        if issue_area is not None and issue_page is not None:
+            distinct = [item for item in areas if item != (issue_page, issue_area)]
+            if distinct:
+                areas = distinct
         return True, areas, valid
 
     basis = COMPARISON_BASIS_RE.search(block)
     if not basis:
         return False, [], True
     text = basis.group(1)
-    page_mentions = list(re.finditer(r"第\s*(\d+)\s*页", text))
+    page_mentions = list(re.finditer(r"(?:第\s*(\d+)\s*页|Page\s*(\d+))", text, re.IGNORECASE))
     areas = []
     invalid_bound_region = False
     for index, page_match in enumerate(page_mentions):
@@ -112,7 +137,7 @@ def _comparison_evidence_areas(
         area = _normalized_area(region.group(1) or "")
         if area is None:
             invalid_bound_region = True
-        areas.append((int(page_match.group(1)), area))
+        areas.append((int(page_match.group(1) or page_match.group(2)), area))
     return bool(areas or invalid_bound_region), areas, not invalid_bound_region
 
 
@@ -153,6 +178,16 @@ def _sidecar_annotation_is_valid(
     return False
 
 
+def _sidecar_search_is_incomplete(image_path: Path) -> bool:
+    """Return whether a quote capture explicitly failed its completeness check."""
+    sidecar = image_path.with_suffix(image_path.suffix + ".json")
+    try:
+        metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    return metadata.get("search_complete") is False
+
+
 def _evidence_verification_state(
     evidence_type: str | None, normalized_area: tuple[float, float, float, float] | None,
     page_intervals: list[tuple[int, int]], captures: list[dict[str, Any]], status: str,
@@ -177,6 +212,8 @@ def _evidence_verification_state(
     if not quote:
         return False, _evidence_verification_reason("verification_text_not_found")
     if capture.get("capture_mode") != "quote" or not capture.get("annotation_verified"):
+        if _sidecar_search_is_incomplete(Path(capture.get("image", ""))):
+            return False, _evidence_verification_reason("verification_text_incomplete")
         return False, _evidence_verification_reason("verification_unmarked")
     return True, None
 
@@ -187,7 +224,7 @@ def _comparison_verification_state(
     images: list[dict[str, Any]], errors: list[str], issue_page: int | None,
     issue_area: tuple[float, float, float, float] | None,
 ) -> tuple[bool, str | None]:
-    """Require a distinct, visibly annotated comparison region for R32 findings."""
+    """Require a distinct, visibly annotated comparison region for comparative findings."""
     if evidence_type != "图像":
         return False, _evidence_verification_reason("verification_comparison_type")
     if not base_verified:
@@ -418,7 +455,7 @@ def _missing_evidence_finding_ids(markdown: str, report_dir: Path) -> set[str]:
     matches = list(FINDING_RE.finditer(markdown))
     missing: set[str] = set()
     for index, heading in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(markdown)
+        end = _finding_block_end(markdown, heading, matches[index + 1].start() if index + 1 < len(matches) else len(markdown))
         block = markdown[heading.start():end]
         for image in IMAGE_RE.finditer(block):
             reference = Path(image.group(2).strip())
@@ -430,6 +467,12 @@ def _missing_evidence_finding_ids(markdown: str, report_dir: Path) -> set[str]:
             if target.parent != evidence_root or not target.is_file() or target.stat().st_size <= 0:
                 missing.add(heading.group(1))
     return missing
+
+
+def _finding_block_end(markdown: str, heading: re.Match[str], next_finding: int) -> int:
+    """Stop a finding block at the next top-level section as well as finding."""
+    section = SECTION_RE.search(markdown, heading.end(), next_finding)
+    return min(next_finding, section.start() if section else next_finding)
 
 
 def _mark_pdf_object_table(html: str) -> str:
@@ -560,7 +603,17 @@ def _subset_and_validate_pdf(path: Path) -> None:
     optimized.replace(path)
 
 
-def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path) -> dict[str, Any]:
+def _requires_comparison(block: str, finding_id: str, *, selected_rules: bool) -> bool:
+    """Use explicit comparison evidence for dynamic rules, never a historic rule number."""
+    if selected_rules:
+        return bool(re.search(r"\*\*(?:需要对照截图|对照证据区域)\*\*\s*[:：]\s*(?:是|第|\[)", block))
+    rule_match = RULE_FIELD_RE.search(block)
+    return (finding_id.startswith("F-R32-") or bool(rule_match and rule_match.group(1) == "R32")
+            or bool(re.search(r"[（(]R32[）)]", block.splitlines()[0] if block else "")))
+
+
+def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path,
+                   *, selected_rules: bool = False) -> dict[str, Any]:
     """Generate screenshots, publication-safe HTML, and PDF or editable DOCX locally.
 
     Args:
@@ -593,8 +646,12 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
     finding_ids = [match.group(1) for match in matches]
     if len(finding_ids) != len(set(finding_ids)):
         raise ValueError("Duplicate finding identifiers would overwrite evidence screenshots")
-    blocks = {match.group(1): markdown[match.start():matches[i + 1].start() if i + 1 < len(matches) else len(markdown)]
-              for i, match in enumerate(matches)}
+    blocks = {
+        match.group(1): markdown[match.start():_finding_block_end(
+            markdown, match, matches[i + 1].start() if i + 1 < len(matches) else len(markdown),
+        )]
+        for i, match in enumerate(matches)
+    }
 
     def resolve_context(
         finding_id: str, visited: set[str]
@@ -618,7 +675,9 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
 
     for index in range(len(matches) - 1, -1, -1):
         heading = matches[index]
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(markdown)
+        end = _finding_block_end(
+            markdown, heading, matches[index + 1].start() if index + 1 < len(matches) else len(markdown),
+        )
         block = markdown[heading.start():end]
         finding_id = heading.group(1)
         page_intervals, quote = resolve_context(heading.group(1), set())
@@ -626,13 +685,7 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         evidence_type_match = EVIDENCE_TYPE_RE.search(block)
         evidence_type = evidence_type_match.group(1).strip(" `*") if evidence_type_match else None
         evidence_area_present, normalized_area = _evidence_area(block)
-        rule_match = RULE_FIELD_RE.search(block)
-        finding_heading = block.splitlines()[0]
-        is_r32 = (
-            finding_id.startswith("F-R32-")
-            or bool(rule_match and rule_match.group(1) == "R32")
-            or bool(re.search(r"[（(]R32[）)]", finding_heading))
-        )
+        is_r32 = _requires_comparison(block, finding_id, selected_rules=selected_rules)
         comparison_regions_present, comparison_regions, comparison_regions_valid = (
             _comparison_evidence_areas(block) if is_r32 else (False, [], True)
         )
@@ -855,7 +908,7 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                 comparison_errors, page, normalized_area,
             )
         block = re.sub(
-            rf"!\[[^\]]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png\)",
+            rf"(?m)^!\[[^\n]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png\)\s*$",
             "", block,
         )
         if capture_references:

@@ -160,6 +160,7 @@ async def start_document_audit(
             frozen_manifest = json.loads(
                 (previous_library / "audit-library-snapshot.json").read_text(encoding="utf-8"),
             )
+            await asyncio.to_thread(standards_service.validate_frozen_rule_access, context, frozen_manifest)
             frozen_materials = frozen_manifest.get("materials", [])
             selected_standards = list(dict.fromkeys(
                 str(item["standard_id"]) for item in frozen_materials
@@ -220,6 +221,10 @@ async def start_document_audit(
                 "Shared material access changed while inputs were being frozen; confirm the selection again.",
                 status_code=409, code="selection_revoked",
             )
+        frozen_manifest = await asyncio.to_thread(
+            standards_service.read_json, library_dir / "audit-library-snapshot.json",
+        )
+        await asyncio.to_thread(standards_service.validate_frozen_rule_access, context, frozen_manifest)
         if not retry_snapshot_id:
             await asyncio.to_thread(
                 store.set_material_selection, document["id"], str(document.get("user_id") or ""),
@@ -474,7 +479,7 @@ async def _run_document_audit(
                 },
             }
         else:
-            # Direct/internal callers without the queueing API still get base-only defaults.
+            # Direct/internal callers must provide an explicit authorized rule selection.
             snapshot = await asyncio.to_thread(
                 standards_service.snapshot_audit_library, host, library_dir,
                 standard_ids=[], attachment_records=[],

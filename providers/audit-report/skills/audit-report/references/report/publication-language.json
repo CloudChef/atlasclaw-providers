@@ -13,6 +13,7 @@
   },
   "orchestration_patterns": [
     "^关于项目附录",
+    "^本次项目候选均复核为成立，无撤回或待复核候选[。；]",
     "^项目问题\\s*F-R[\\w-]+至F-R[\\w-]+的完整详情.*不再重复创建同一项目 FID 的详情标题。?$"
   ],
   "orchestration_quote_sentences": [
@@ -39,7 +40,8 @@
     "视觉核查记录": "图像核查记录",
     "本地图片候选事实": "图片初步比对记录",
     "内置规则JSON": "审核规则",
-    "本项目请求中提交": "本项目审核资料中提供"
+    "本项目请求中提交": "本项目审核资料中提供",
+    "fail_when": "判定条件"
   },
   "record_heading": "审核记录",
   "appendix_note_prefix": "**关于项目附录**",
@@ -47,8 +49,9 @@
   "audit_object_heading": "审核对象",
   "original_appendix_heading": "附录：分项目审核原文",
   "omitted_section_headings": ["审核范围", "审核方式"],
+  "presentation_only_headings": ["候选处置表"],
   "metadata_order": ["文件名", "报告编号"],
-  "internal_field_labels": ["证据类型", "证据区域", "对照证据区域"],
+  "internal_field_labels": ["证据类型", "证据区域", "对照证据区域", "规则来源"],
   "appendix_internal_prefixes": ["元数据说明："],
   "record_rows_to_remove": ["提取工具", "图像提交/取证", "计算校验"],
   "table_header_replacements": {"序号/FID": "问题编号", "候选 FID": "问题编号", "候选FID": "问题编号"},
@@ -60,6 +63,12 @@
     "等严重缺陷，并存在": "等不符合项；此外，还存在",
     "须整改后重新审核": "应完成整改并提交复核"
   },
+  "summary_generic_review_reason": "模型未说明具体原因，尚不能确定缺少哪项证据。",
+  "summary_unknown_rule": "规则未标明",
+  "summary_basis_confirmed_heading": "**已确认问题依据**",
+  "summary_basis_pending_heading": "**待复核原因**",
+  "summary_pending_section_heading": "## {number}. 待复核检查",
+  "summary_review_basis": "总评为“{verdict}”，依据如下：\n\n{reasons}",
   "footer": "报告生成时间：{timestamp}",
   "metadata_labels": {
     "文件名": "文件名",

@@ -256,6 +256,7 @@ def test_partial_text_search_annotation_remains_pending_and_report_is_published(
     sidecar = json.loads((tmp_path / "evidence" / "F-010-p1.png.json").read_text(encoding="utf-8"))
     assert finding["status"] == "captured"
     assert finding["evidence_verified"] is False
+    assert "原文未在所引问题页完整定位" in finding["verification_reason"]
     assert sidecar["annotated_rects"]
     assert result["pdf"] is not None and Path(result["pdf"]).is_file()
 
@@ -267,6 +268,24 @@ def test_text_search_sidecar_without_completeness_is_not_verified(tmp_path: Path
     }), encoding="utf-8")
 
     assert not audit_delivery._sidecar_annotation_is_valid(image_path, 1, "search", None)
+
+
+def test_incomplete_source_context_sidecar_exposes_specific_text_reason(tmp_path: Path) -> None:
+    image_path = tmp_path / "context.png"
+    image_path.with_suffix(".png.json").write_text(json.dumps({
+        "page": 2, "annotation_mode": "search", "search_complete": False,
+        "annotated_rects": [[1, 2, 3, 4]],
+    }), encoding="utf-8")
+
+    verified, reason = audit_delivery._evidence_verification_state(
+        "文字", None, [(2, 2)], [{
+            "capture_mode": "source-context", "annotation_verified": False,
+            "image": str(image_path),
+        }], "captured", "quoted source context",
+    )
+
+    assert verified is False
+    assert "原文未在所引问题页完整定位" in reason
 
 
 def test_typed_image_region_is_verified_from_its_highlight_sidecar(tmp_path: Path) -> None:
@@ -321,6 +340,24 @@ def test_r32_captures_separate_question_and_comparison_photo_regions(tmp_path: P
     assert repeated_markdown.count("evidence/F-R32-0001-p2.png") == 1
     assert repeated_markdown.count("evidence/F-R32-0001-compare1-p1.png") == 1
     assert untouched_other_finding.read_bytes() == b"other finding"
+
+
+def test_delivery_replaces_old_reference_when_alt_contains_bbox_brackets(tmp_path: Path) -> None:
+    raw = tmp_path / "raw.md"
+    finding = _r32_finding().replace(
+        "![原模型说明](evidence/F-R32-0001.png)",
+        "![F-R32-0001 证据（红框：Page 2 [0.1,0.1,0.3,0.3]）](evidence/F-R32-0001.png)",
+    )
+    raw.write_text("# Report\n\n" + finding, encoding="utf-8")
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
+    )
+
+    published = Path(result["published_markdown"]).read_text(encoding="utf-8")
+    assert "evidence/F-R32-0001.png" not in published
+    assert published.count("evidence/F-R32-0001-p2.png") == 1
+    assert "红框：Page 2 [0.1,0.1,0.3,0.3]" not in published
 
 
 def test_r32_allows_two_distinct_photo_regions_on_the_same_page(tmp_path: Path) -> None:
@@ -412,15 +449,56 @@ def test_r32_requires_comparison_when_rule_field_is_missing_but_id_or_heading_ma
     assert result["findings"][0]["evidence_verified"] is False
 
 
-def test_comparison_area_parser_supports_explicit_legacy_binding_and_rejects_ambiguous_line() -> None:
+def test_comparison_area_parser_binds_each_page_bbox_without_label_heuristics() -> None:
     legacy = "### F-R32-0001 issue\n- **对照依据**：第 52 页右下区域[0.52,0.61,0.91,0.81]；第 53 页左侧区域[0.1,0.2,0.3,0.4]\n"
     ambiguous = "### F-R32-0001 issue\n- **对照证据区域**：第 52 页[0.1,0.2,0.3,0.4]；第 53 页[0.5,0.6,0.7,0.8]\n"
 
     assert audit_delivery._comparison_evidence_areas(legacy) == (
         True, [(52, (0.52, 0.61, 0.91, 0.81)), (53, (0.1, 0.2, 0.3, 0.4))], True,
     )
-    present, regions, valid = audit_delivery._comparison_evidence_areas(ambiguous)
-    assert present and not valid and regions[0][0] == 52
+    assert audit_delivery._comparison_evidence_areas(ambiguous) == (
+        True, [(52, (0.1, 0.2, 0.3, 0.4)), (53, (0.5, 0.6, 0.7, 0.8))], True,
+    )
+
+
+def test_comparison_area_parser_accepts_page_label_with_photo_text() -> None:
+    block = (
+        "### F-R32-0001 issue\n"
+        "- **对照证据区域**：Page 3“来样正面”照片[0.120,0.365,0.500,0.565]\n"
+    )
+
+    assert audit_delivery._comparison_evidence_areas(block) == (
+        True, [(3, (0.12, 0.365, 0.5, 0.565))], True,
+    )
+
+
+def test_comparison_area_parser_binds_multiple_pages_and_drops_issue_duplicate() -> None:
+    block = (
+        "### F-R33-0001 issue\n"
+        "- **页码**：第 9 页\n"
+        "- **证据区域**：`[0.542,0.389,0.862,0.553]`\n"
+        "- **对照证据区域**：第4页方法区域 `[0.08,0.21,0.90,0.27]`；"
+        "第9页问题区域 `[0.542,0.389,0.862,0.553]`\n"
+    )
+    assert audit_delivery._comparison_evidence_areas(block) == (
+        True, [(4, (0.08, 0.21, 0.9, 0.27))], True,
+    )
+
+
+def test_finding_block_does_not_absorb_top_level_coverage() -> None:
+    markdown = (
+        "### F-R32-0001 issue\n"
+        "- **规则号**：R32\n- **页码**：第 1 页\n"
+        "- **证据类型**：图像\n- **证据区域**：`[0.1,0.1,0.3,0.3]`\n"
+        "- **需要对照截图**：是\n"
+        "- **对照证据区域**：第 1 页照片 `[0.5,0.5,0.8,0.8]`\n"
+        "\n## 4. 检查覆盖表\n"
+        "- **对照证据区域**：第 8 页错误区域 `[0.1,0.1,0.2,0.2]`\n"
+    )
+    match = audit_delivery.FINDING_RE.search(markdown)
+    assert match is not None
+    end = audit_delivery._finding_block_end(markdown, match, len(markdown))
+    assert "## 4. 检查覆盖表" not in markdown[match.start():end]
 
 
 def test_r32_legacy_comparison_basis_is_captured(tmp_path: Path) -> None:
@@ -561,7 +639,7 @@ def test_invalid_page_gets_review_note_and_publishes_pending_status(tmp_path: Pa
     assert result["findings"][0]["status"] == "error"
     enriched = Path(result["enriched_markdown"]).read_text(encoding="utf-8")
     assert "证据定位状态：截图未能确认；该问题待复核。" in enriched
-    assert "**总评：需补充材料**" in enriched
+    assert "**总评：待复核**" in enriched
     assert "模型审核结论保持原样" not in enriched
     assert result["pdf"] is not None
 
@@ -983,14 +1061,18 @@ def test_wide_table_last_columns_remain_visible_in_pdf(tmp_path: Path) -> None:
                 assert word[2] <= page.rect.width - 20
 
 
-def test_main_finding_table_and_real_screenshot_are_on_same_pdf_page(tmp_path: Path):
+def test_main_overview_and_finding_detail_preserve_real_evidence(tmp_path: Path):
     source = tmp_path / "raw.md"
     raw = (
         "# 审核报告\n\n## 问题清单\n"
         "| 序号/FID | 规则号 | 复核结果 | 最终等级 | 页码 | 位置 | 问题摘要 | 理由/依据 | 规则来源 |\n"
         "|---|---|---|---|---|---|---|---|---|\n"
         "| F-001-001 | R05 | 成立 | A | 第1页 | 封面 | 最终问题 | 模型最终复核依据 | 内置 |\n\n"
-        "# 附录：分项目审核原文\n\n" + _finding("F-001-001", "1", "封面编号 JC-2026-001")
+        "# 附录：分项目审核原文\n\n" + _finding(
+            "F-001-001", "1", "封面编号 JC-2026-001", evidence_type="`文字`", evidence_area="封面"
+        ).replace(
+            "- **规则号**：`R05`", "- **审核状态**：成立\n- **规则号**：`R05`"
+        )
     )
     source.write_text(raw, encoding="utf-8")
     result = audit_delivery.deliver_report(source, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf")
@@ -998,7 +1080,9 @@ def test_main_finding_table_and_real_screenshot_are_on_same_pdf_page(tmp_path: P
     html = Path(result["html"]).read_text(encoding="utf-8")
     assert 'src="data:image/png;base64,' in html.split("附录：分项目审核原文")[0]
     with pymupdf.open(result["pdf"]) as pdf:
-        assert any("最终问题" in page.get_text() and page.get_images() for page in pdf)
+        pages = list(pdf)
+        assert any("最终问题" in page.get_text() for page in pages)
+        assert any("F-001-001" in page.get_text() and page.get_images() for page in pages)
     assert source.read_text(encoding="utf-8") == raw
 
 
@@ -1073,6 +1157,84 @@ def test_short_quote_capture_keeps_the_complete_matching_line_and_all_source_lin
     short_clip = pymupdf.Rect(json.loads(short_target.with_suffix(".png.json").read_text(encoding="utf-8"))["clip"])
     assert short_clip.x0 <= first_line.x0 + 0.01
     assert short_clip.x1 >= first_line.x1 - 0.01
+
+
+def test_wrapped_quote_requires_and_maps_complete_text(tmp_path: Path):
+    source = tmp_path / "wrapped.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_textbox(
+            pymupdf.Rect(72, 72, 260, 180),
+            "The inspection result contains a complete sentence that wraps across visual lines.",
+            fontsize=11,
+        )
+        document.save(source)
+    with pymupdf.open(source) as document:
+        capture_spec = importlib.util.spec_from_file_location(
+            "capture_evidence_wrapped", SCRIPT.parent / "capture_evidence.py"
+        )
+        capture = importlib.util.module_from_spec(capture_spec)
+        assert capture_spec.loader is not None
+        capture_spec.loader.exec_module(capture)
+        page = document[0]
+        quote = "The inspection result contains a complete sentence that wraps across visual lines."
+        assert capture.search_complete(page, quote) is True
+        assert capture.find_quote(page, quote)
+        assert capture.search_complete(page, quote + "不存在") is False
+
+
+def test_numeric_tokens_cannot_be_joined_across_pdf_words(tmp_path: Path):
+    source = tmp_path / "numeric-boundary.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 72), "12 3", fontsize=12)
+        page.insert_text((72, 100), "123", fontsize=12)
+        document.save(source)
+    with pymupdf.open(source) as document:
+        capture_spec = importlib.util.spec_from_file_location(
+            "capture_evidence_numeric", SCRIPT.parent / "capture_evidence.py"
+        )
+        capture = importlib.util.module_from_spec(capture_spec)
+        assert capture_spec.loader is not None
+        capture_spec.loader.exec_module(capture)
+        assert capture.search_complete(document[0], "1 23") is False
+        assert capture.find_quote(document[0], "1 23") == []
+
+
+def test_wrapped_fallback_does_not_cross_text_blocks(tmp_path: Path):
+    source = tmp_path / "blocks.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 72), "block-left", fontsize=12)
+        page.insert_text((72, 180), "block-right", fontsize=12)
+        document.save(source)
+    with pymupdf.open(source) as document:
+        capture_spec = importlib.util.spec_from_file_location(
+            "capture_evidence_blocks", SCRIPT.parent / "capture_evidence.py"
+        )
+        capture = importlib.util.module_from_spec(capture_spec)
+        assert capture_spec.loader is not None
+        capture_spec.loader.exec_module(capture)
+        assert capture.search_complete(document[0], "block-leftblock-right") is False
+
+
+def test_all_quoted_groups_must_be_located(tmp_path: Path):
+    source = tmp_path / "quoted-groups.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 72), "Alpha Beta Gamma", fontsize=12)
+        document.save(source)
+    with pymupdf.open(source) as document:
+        capture_spec = importlib.util.spec_from_file_location(
+            "capture_evidence_groups", SCRIPT.parent / "capture_evidence.py"
+        )
+        capture = importlib.util.module_from_spec(capture_spec)
+        assert capture_spec.loader is not None
+        capture_spec.loader.exec_module(capture)
+        page = document[0]
+        assert capture.search_complete(page, "「Alpha」「Beta」「Gamma」") is True
+        assert len(capture.find_quote(page, "「Alpha」「Beta」「Gamma」")) == 3
+        assert capture.search_complete(page, "「Alpha」「Missing」「Gamma」") is False
 
 
 @pytest.mark.parametrize("annotation", ["（各项目同构，摘原文）", "（代表性原文）", "(source excerpt)"])
@@ -1164,7 +1326,8 @@ def test_r46_template_documents_report_only_attachment_statuses():
     skill = (skill_root / "SKILL.md").read_text(encoding="utf-8")
     rules = (skill_root / "references" / "uploaded-materials-audit.md").read_text(encoding="utf-8")
     template = (skill_root / "references" / "report-template.md").read_text(encoding="utf-8")
-    for text in (skill, template):
+    assert "授权" in skill and "--rules-dir" in skill
+    for text in (template,):
         assert "未提供可用于交叉比对的附件时，R46 记为不适用" in text
         assert "缺失、无法读取或不足以核实时，R46 记为待复核" in text
         assert "与本报告逐项交叉比对" in text
@@ -1209,3 +1372,21 @@ def test_finding_heading_stays_with_first_field_row_at_page_boundary(
     assert heading_pages[0] == first_row_pages[0]
     assert heading_page_text.count("F-000-001") == 1
     assert first_value in heading_page_text
+
+
+def test_selected_rule_comparison_delivers_both_images_to_word(tmp_path):
+    raw = tmp_path / "raw.md"
+    body = _r32_finding().replace("R32", "R02")
+    raw.write_text("# Report\n\n" + body, encoding="utf-8")
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.docx",
+        selected_rules=True,
+    )
+    finding = result["findings"][0]
+    assert finding["evidence_verified"] is True
+    assert [item["page"] for item in finding["images"]] == [2]
+    assert [item["page"] for item in finding["comparison_images"]] == [1]
+    from docx import Document
+    doc = Document(tmp_path / "report.docx")
+    assert len(doc.inline_shapes) >= 2
+    assert "问题照片：第 2 页" in Path(result["published_markdown"]).read_text(encoding="utf-8")

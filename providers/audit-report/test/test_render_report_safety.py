@@ -3,6 +3,9 @@ from __future__ import annotations
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
+import re
+
+import pytest
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / "skills" / "audit-report" / "scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -58,15 +61,13 @@ def test_main_findings_show_field_table_and_embedded_screenshot_before_appendix(
         "# 附录：分项目审核原文\n历史审核正文。\n"
     )
     rendered = markdown_to_html(source, tmp_path)
-    assert 'class="check-point finding-point"' in rendered
-    assert 'class="field-table"' in rendered
-    assert 'src="data:image/png;base64,' in rendered.split("附录：分项目审核原文")[0]
-    assert "模型的最终理由" in rendered
+    assert 'finding-point' in rendered
+    assert 'class="finding-overview-table"' in rendered
+    assert 'src="data:image/png;base64,' not in rendered.split("附录：分项目审核原文")[0]
+    assert "模型的最终理由" not in rendered
 
 
-def test_r32_issue_and_comparison_images_render_as_paired_columns_in_main_and_appendix(tmp_path: Path):
-    import audit_delivery
-    import pymupdf
+def test_r32_appendix_images_are_not_repeated_in_customer_document(tmp_path: Path):
     from PIL import Image, ImageDraw
 
     evidence_dir = tmp_path / "evidence"
@@ -91,7 +92,7 @@ def test_r32_issue_and_comparison_images_render_as_paired_columns_in_main_and_ap
         "![compare two](evidence/F-R32-0001-compare2-p51.png)\n"
     )
     body = markdown_to_html(markdown, tmp_path)
-    assert body.count('class="evidence-pair"') == 4
+    assert body.count('class="evidence-pair"') == 0
     (evidence_dir / "F-021001-p53.png").write_bytes((evidence_dir / "F-R32-0001-p53.png").read_bytes())
     (evidence_dir / "F-021001-compare1-p52.png").write_bytes(
         (evidence_dir / "F-R32-0001-compare1-p52.png").read_bytes()
@@ -102,29 +103,9 @@ def test_r32_issue_and_comparison_images_render_as_paired_columns_in_main_and_ap
         "| F-021001 | R32 | 成立 | A | 第 53 页 | 照片复用 | 视觉比对确认 |\n",
         tmp_path,
     )
-    assert legacy.count('class="evidence-pair"') == 1
-    assert "F-021001 问题照片：第 53 页" in legacy
+    assert legacy.count('class="evidence-pair"') == 0
+    assert "F-021001" in legacy
 
-    html_path = tmp_path / "paired.html"
-    pdf_path = tmp_path / "paired.pdf"
-    html_path.write_text(render_report.build_html("Pair layout", body, ""), encoding="utf-8")
-    audit_delivery._render_pdf(html_path, pdf_path)
-    audit_delivery._subset_and_validate_pdf(pdf_path)
-
-    with pymupdf.open(pdf_path) as document:
-        page = next(
-            page for page in document
-            if "F-R32-0001 问题照片：第 53 页" in " ".join(page.get_text().split())
-            and "F-R32-0001 对照照片：第 52 页" in " ".join(page.get_text().split())
-        )
-        issue_caption = page.search_for("F-R32-0001 问题照片：第 53 页")[0]
-        comparison_caption = page.search_for("F-R32-0001 对照照片：第 52 页")[0]
-        image_blocks = [block["bbox"] for block in page.get_text("dict")["blocks"] if block.get("type") == 1]
-        assert abs(issue_caption.y0 - comparison_caption.y0) <= 3
-        assert issue_caption.x0 < comparison_caption.x0
-        assert any(left[0] < right[0] and abs(left[1] - right[1]) < 3
-                   for left in image_blocks for right in image_blocks if left != right)
-        assert max(block[2] for block in image_blocks) <= 553.28
 
 
 def test_each_rule_has_its_own_table_while_numeric_readings_stay_in_grid(tmp_path: Path):
@@ -134,8 +115,8 @@ def test_each_rule_has_its_own_table_while_numeric_readings_stay_in_grid(tmp_pat
         "| 页码 | 样品 | 读数 | 平均值 | 单位 | 结论 |\n|---|---|---|---|---|---|\n"
         "| 54 | 02001 | 42.9 | 53.75 | N/50mm | Pass |\n", tmp_path,
     )
-    assert rendered.count('class="check-point rule-point"') == 2
-    assert rendered.count('class="field-table"') == 2
+    assert rendered.count('class="coverage-table"') == 1
+    assert rendered.count('class="field-table"') == 0
     assert "42.9" in rendered and "53.75" in rendered
 
 
@@ -152,11 +133,11 @@ def test_pending_publication_keeps_model_pass_verdict_neutral_but_complete_pass_
     complete_html = markdown_to_html("# 审核报告\n\n**总评：通过**\n", tmp_path)
 
     assert 'class="verdict verdict-pending"' in pending_html
-    assert "模型原始总评：通过" in pending_html
-    assert "不表示审核已完整确认" in pending_html
+    assert "审核结论（待复核）：通过" in pending_html
+    assert "已核实依据与具体未决原因见审核结论和规则覆盖表" in pending_html
     assert 'class="verdict verdict-pass"' not in pending_html
     assert 'class="verdict verdict-pass"' in complete_html
-    assert "模型原始总评" not in complete_html
+    assert "审核结论（待复核）" not in complete_html
     assert "不表示审核已完整确认" not in complete_html
 
 
@@ -223,7 +204,7 @@ def test_appendix_removes_only_the_configured_metadata_note_prefix():
         "项目 2.1 的问题及证据内容保留。\n"
     )
     assert "元数据说明" not in result
-    assert "项目 2.1 的问题及证据内容保留。" in result
+    assert "项目 2.1 的问题及证据内容保留。" not in result
 
 
 def test_evidence_type_and_area_are_hidden_from_display_but_remain_in_source(tmp_path: Path):
@@ -247,8 +228,8 @@ def test_evidence_type_and_area_are_hidden_from_display_but_remain_in_source(tmp
     assert "**对照证据区域**" in source
     assert "证据类型" not in rendered and "证据区域" not in rendered
     assert "对照证据区域" not in rendered and "[0.2,0.3,0.4,0.5]" not in rendered
-    assert "设备读数不一致" in rendered
-    assert "问题照片：第 51 页" in rendered and "对照照片：第 52 页" in rendered
+    assert "设备读数不一致" not in rendered
+    assert "问题照片：第 51 页" not in rendered and "对照照片：第 52 页" not in rendered
 
 
 def test_publication_filters_audit_object_and_execution_rows_without_changing_other_blocks(tmp_path: Path):
@@ -267,13 +248,14 @@ def test_publication_filters_audit_object_and_execution_rows_without_changing_ot
     )
     rendered = markdown_to_html(source, tmp_path)
 
-    for text in ("report.pdf", "R-001", "1. 审核结论", "2. 问题清单", "2.1 问题总表", "66 页可读", "未核验签章"):
+    for text in ("report.pdf", "R-001", "1. 审核结论", "2. 问题清单", "66 页可读", "未核验签章"):
         assert text in rendered
+    assert "2.1 问题总表" not in rendered
     for text in ("审核对象", "SHA-256", "private", "提取工具", "图像提交/取证", "计算校验"):
         assert text not in rendered
     assert "问题编号" in rendered
     assert "报告综合核查问题" in rendered
-    assert "项目 2.1" in rendered
+    assert "项目 2.1" not in rendered
     assert "Markdown source" in rendered
 
 
@@ -308,6 +290,29 @@ def test_source_identity_is_displayed_once_and_only_with_allowed_fields():
     assert "**文件名**：客户报告 (复测).pdf" in displayed_note
 
 
+def test_source_identity_scan_skips_prefixed_flow_status_section():
+    source = (
+        "# 检测报告审核报告\n\n"
+        "## 流程状态\n\n证据截图已重新生成。\n\n"
+        "## 1. 审核对象\n\n| 项目 | 内容 |\n|---|---|\n"
+        "| 文件名 | `trusted-original.docx` |\n| 报告编号 | R-003 |\n\n"
+        "## 1. 审核结论\n\n**总评：通过**\n"
+    )
+    rendered = prepare_publication_markdown(source)
+    assert "**文件名**：trusted-original.docx" in rendered
+    assert "trusted-original.docx" in rendered
+
+
+def test_source_identity_scan_does_not_read_appendix_when_main_has_no_identity():
+    source = (
+        "# 检测报告审核报告\n\n## 流程状态\n\n待复核。\n\n"
+        "## 1. 审核结论\n\n**总评：待复核**\n\n"
+        "# 附录：分项目审核原文\n\n文件名：`other-customer.docx`\n"
+    )
+    rendered = prepare_publication_markdown(source)
+    assert "other-customer.docx" not in rendered
+
+
 def test_filter_preserves_quote_layout_lists_and_long_backtick_or_tilde_fences(tmp_path: Path):
     source = (
         "## 项目 2.1 原始项目标题\n\n"
@@ -323,3 +328,294 @@ def test_filter_preserves_quote_layout_lists_and_long_backtick_or_tilde_fences(t
     assert "<h2>项目 2.1 原始项目标题</h2>" in rendered
     assert "## code heading" in rendered and "``` is content" in rendered
     assert '{&quot;state&quot;: &quot;raw&quot;}' in rendered
+
+
+def test_publication_has_one_authoritative_finding_detail_and_hides_raw_appendix(tmp_path: Path):
+    source = (
+        "# 报告\n\n## 问题清单\n\n"
+        "**候选处置表**\n\n"
+        "| 原候选编号 | 最终问题编号 | 处置 | 最终等级 | 理由 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-R01-0001 | F-R01-0001 | 成立 | A | 历史候选说明 |\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 问题摘要 | 规则来源 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F-R01-0001 | R01 | 成立 | A | 第 1 页 | 规范问题 | rules.xlsx / R01 |\n\n"
+        "### F-R01-0001 [A] 规范问题（R01）\n"
+        "- **规则来源**：rules.xlsx / R01\n"
+        "- **问题说明**：canonical detail\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-R01-0001 [B] 过时项目结论（R01）\n"
+        "- **问题说明**：stale project detail\n"
+        "![stale](evidence/F-R01-0001.png)\n"
+    )
+
+    prepared = prepare_publication_markdown(source)
+    rendered = markdown_to_html(source, tmp_path)
+
+    assert "候选处置表" not in prepared
+    assert "过时项目结论" not in prepared
+    assert "stale project detail" not in prepared
+    assert prepared.count("### F-R01-0001") == 1
+    assert rendered.count("finding-point") == 1
+    assert rendered.count("canonical detail") == 1
+
+
+def test_pending_summary_names_traceable_reasons_and_removes_empty_overviews():
+    source = (
+        "# 报告\n\n**总评：待复核**\n\n"
+        "经核实成立的问题 0 项；待复核问题 1 项。总评沿用原审核结论：待复核。\n\n"
+        "## 2. 问题清单\n### 2.1 候选处置表\n\n"
+        "| 原候选编号 | 最终问题编号 | 处置 |\n| --- | --- | --- |\n"
+        "### 2.2 问题总表\n\n"
+        "| 问题编号 | 规则号 | 复核结果 |\n| --- | --- | --- |\n"
+        "| F-R10-0001 | R10 | 待复核 |\n\n"
+        "### F-R10-0001 [A] 日期链待复核（R10）\n"
+        "- **审核状态**：待复核\n- **规则号**：R10\n- **页码**：第 3 页\n"
+        "- **对照依据**：第3页仅有生产、检测日期，未提供包装和分析日期，无法核对完整日期链。\n"
+        "# 附录：分项目审核原文\n### F-R10-0001 旧副本\n"
+    )
+    prepared = prepare_publication_markdown(source)
+
+    assert re.search(r"## \d+\. 待复核检查", prepared)
+    assert "F-R10-0001（R10，第 3 页）：模型未说明具体原因，尚不能确定缺少哪项证据" in prepared
+    assert "候选处置表" not in prepared
+    assert "问题总表" not in prepared
+    assert "| 问题编号 | 规则号 | 复核结果 |" in prepared
+    assert prepared.count("### F-R10-0001") == 1
+
+
+def test_coverage_display_removes_constant_module_and_repeated_source_suffix():
+    source = (
+        "# 报告\n\n## 检查覆盖表（全部已启用规则）\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | 选中文档规则 | 页码连续完整（来源：rules.xlsx；工作表：Sheet1；原编号：1） | C | 通过 | 页脚 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "| # | 检查项 | 等级 | 结果 | 证据位置/说明 |" in prepared
+    assert "| R01 | 页码连续完整 | C | 通过 | 页脚 |" in prepared
+    assert "规则来源" not in prepared
+    assert "rules.xlsx" not in prepared
+
+
+def test_coverage_projection_preserves_escaped_pipes_and_non_excel_sources():
+    source = (
+        "# 报告\n## 检查覆盖表（全部已启用规则）\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | 选中文档规则 | 条件 A\\|B（来源：manual rules；原编号：M-1） | C | 通过 | 已核对 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "| --- | --- | --- | --- | --- |" in prepared
+    assert "条件 A\\|B" in prepared
+    assert "规则来源" not in prepared
+    assert "manual rules" not in prepared
+
+
+def test_pending_summary_adds_coverage_reason_when_no_finding_exists():
+    source = (
+        "# 报告\n\n## 2. 总评\n**总评：待复核**\n\n"
+        "经核实成立的问题 0 项；待复核问题 0 项、待复核规则 1 条。\n\n"
+        "## 5. 检查覆盖表\n"
+        "| 规则号 | 结果 | 依据/限制 |\n|---|---|---|\n"
+        "| R43 | 待复核 | 模型未提供此规则结论 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert re.search(r"## \d+\. 待复核检查", prepared)
+    assert "R43：模型未说明具体原因，尚不能确定缺少哪项证据" in prepared
+
+
+def test_pending_reason_does_not_use_business_comparison_as_missing_cause():
+    source = (
+        "# 报告\n\n**审核结论：待复核**\n\n"
+        "经核实成立的问题 0 项；待复核问题 1 项。\n\n"
+        "### F-R05-0001 样品照片待复核（R05）\n"
+        "- **审核状态**：待复核\n- **规则号**：R05\n- **页码**：第 8 页\n"
+        "- **对照依据**：第 7 页样品编号与第 8 页照片下标一致。\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "模型未说明具体原因，尚不能确定缺少哪项证据" in prepared
+    basis = re.split(r"## \d+\. 待复核检查", prepared, maxsplit=1)[1].split("###", 1)[0]
+    assert "第 7 页样品编号与第 8 页照片下标一致" not in basis
+
+
+def test_confirmed_overview_precedes_separate_pending_checks():
+    source = (
+        "# 报告\n## 问题清单\n"
+        "| 问题编号 | 问题摘要 | 复核结果 | 页码 |\n|---|---|---|---|\n"
+        "| F-R01-0001 | 已确认问题 | 成立 | 第1页 |\n"
+        "| F-R02-0001 | 待复核问题 | 待复核 | 第2页 |\n\n"
+        "### F-R01-0001 已确认问题（R01）\n- **审核状态**：成立\n"
+        "## 检查覆盖表\n| 规则号 | 结果 | 证据位置/说明 |\n|---|---|---|\n"
+        "| R02 | 待复核 | 缺少具体页码证据 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "| F-R02-0001 |" not in prepared
+    pending_match = re.search(r"## \d+\. 待复核检查", prepared)
+    assert pending_match is not None
+    assert prepared.index("F-R01-0001") < pending_match.start()
+    assert re.search(r"## (?:\d+\. )?检查覆盖表", prepared[pending_match.end():])
+
+
+def test_rule_name_source_suffix_is_hidden_in_customer_tables():
+    source = "| # | 规则号 | 规则名称 | 不适用理由 |\n|---|---|---|---|\n| 1 | R01 | 外观检查（来源：rules.xlsx；工作表：Sheet1；原编号：1） | 不适用 |"
+    prepared = prepare_publication_markdown(source)
+    assert "外观检查（来源：" not in prepared
+    assert "| 外观检查 |" in prepared
+
+
+def test_project_history_blocks_are_hidden_when_finding_is_already_in_main_report():
+    source = (
+        "# 报告\n## 问题清单\n### F-R01-0001 [B] 主问题（R01）\n"
+        "- **规则号**：R01\n- **判定依据**：主报告依据。\n"
+        "**分项问题复核：F-R01-0001 [B] 旧项目结论**\n"
+        "旧项目结论、旧覆盖表和旧截图不应发布。\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "旧项目结论" not in prepared
+    assert "分项问题复核" not in prepared
+
+
+def test_publication_presentation_is_idempotent_for_source_identity():
+    source = "# 报告\n\n**文件名**：report.docx\n\n**报告编号**：R-001\n\n## 审核结论\n结论。\n"
+    once = prepare_publication_markdown(source)
+    twice = prepare_publication_markdown(once)
+    assert twice.count("**文件名**") == 1
+    assert twice.count("**报告编号**") == 1
+
+
+def test_customer_presentation_uses_plain_language_for_rule_condition():
+    prepared = prepare_publication_markdown(
+        "# 报告\n## 审核结论\n判定依据：R17 的 fail_when 为页码不一致。\n"
+    )
+    assert "判定条件" in prepared
+    assert "fail_when" not in prepared
+
+
+def test_generated_conclusion_basis_applies_customer_language_replacements():
+    source = (
+        "# 报告\n## 审核结论\n**总评：不通过**\n\n"
+        "经核实成立的问题 1 项；待复核问题 0 项。总评沿用原审核结论：不通过。\n\n"
+        "### F-R01-0001 [B] 问题（R01）\n"
+        "- **审核状态**：成立\n- **规则号**：R01\n- **页码**：第 1 页\n"
+        "- **判定依据**：R01 的 fail_when 为数值超限。\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "判定条件" in prepared
+    assert "**已确认问题依据**" not in prepared
+    assert "判定条件" in prepared
+
+
+def test_table_values_apply_customer_language_replacements_end_to_end():
+    source = (
+        "# 报告\n## 审核结论\n"
+        "| 规则号 | 判定依据 |\n|---|---|\n"
+        "| R17 | fail_when 为页码不一致 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "判定条件" in prepared
+    assert "fail_when" not in prepared
+
+
+def test_withdrawn_appendix_finding_is_not_published_but_pending_fallback_remains():
+    source = (
+        "# 报告\n## 问题清单\n"
+        "**候选处置表**\n"
+        "| 原候选编号 | 最终问题编号 | 处置 | 最终等级 | 理由 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-R37-0001 | F-R37-0001 | 成立 | A | F-R38-0001 已撤回 |\n"
+        "| F-R38-0001 | F-R38-0001 | 撤回 | — | 重复候选 |\n"
+        "| F-R40-0001 | F-R40-0001 | 不撤回 | B | 保留问题 |\n\n"
+        "# 附录：分项目审核原文\n"
+        "### F-R38-0001 [B] 已撤回详情（R38）\n"
+        "- **判定依据**：旧依据\n"
+        "- **整改建议**：旧建议\n\n"
+        "### F-R39-0001 [B] 项目专属待复核详情（R39）\n"
+        "- **复核状态**：待复核\n"
+        "- **说明**：保留待复核事实\n"
+        "\n### F-R37-0001 [A] 已确认详情（R37）\n"
+        "- **问题说明**：confirmed A\n"
+        "\n### F-R40-0001 [B] 保留详情（R40）\n"
+        "- **问题说明**：not withdrawn\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "### F-R38-0001" not in prepared
+    assert "旧依据" not in prepared and "旧建议" not in prepared
+    assert "F-R39-0001" in prepared
+    assert "F-R37-0001" in prepared and "confirmed A" in prepared
+    assert "F-R40-0001" in prepared
+
+
+def test_final_problem_table_withdrawal_hides_appendix_detail_but_keeps_coverage():
+    source = (
+        "# 报告\n## 问题清单\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 问题摘要 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-R38-0001 | R38 | 撤回 | — | 第 2 页 | 重复问题 |\n\n"
+        "## 检查覆盖表（全部已启用规则）\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R38 | 选中文档规则 | 检查项 | A | 撤回 | 最终处置 |\n\n"
+        "# 附录：分项目审核原文\n"
+        "### F-R38-0001 [B] 历史详情（R38）\n"
+        "- **审核状态**：撤回。R38 指定问题已撤回\n"
+        "- **判定依据**：旧依据\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "### F-R38-0001" not in prepared
+    assert "旧依据" not in prepared
+    assert "| R38 | 检查项 | A | 撤回 | 最终处置 |" in prepared
+
+
+def test_conflicting_withdrawal_and_confirmed_dispositions_keep_detail_visible():
+    source = (
+        "# 报告\n## 问题清单\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 问题摘要 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-R38-0001 | R38 | 撤回 | — | 第 2 页 | 历史候选 |\n"
+        "| F-R38-0001 | R38 | 成立 | B | 第 2 页 | 最终问题 |\n\n"
+        "# 附录：分项目审核原文\n"
+        "### F-R38-0001 [B] 详情（R38）\n"
+        "- **问题说明**：保留的最终事实\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "### F-R38-0001" in prepared
+    assert "保留的最终事实" in prepared
+
+
+def test_confirmed_first_presentation_preserves_table_details_and_is_idempotent():
+    source = (
+        "# 报告\n## 1. 审核结论\n**总评：不通过**\n"
+        "## 2. 问题清单\n### 问题总表\n"
+        "| 问题编号 | 问题摘要 | 复核结果 | 页码 |\n|---|---|---|---|\n"
+        "| F-R01-0001 | 已确认问题 | 成立 | 第1页 |\n"
+        "| F-R02-0001 | 待复核问题 | 待复核 | 第2页 |\n"
+        "| F-R03-0001 | 已排除问题 | 不成立 | 第3页 |\n\n"
+        "### F-R02-0001 待复核问题\n- **审核状态**：待复核\n"
+        "- **规则号**：R02\n- **判定依据**：照片数值无法辨认\n"
+        "![保留截图](evidence/F-R02-0001.png)\n"
+        "### F-R01-0001 已确认问题\n- **审核状态**：成立\n"
+        "- **规则号**：R01\n- **判定依据**：页码与正文不一致\n"
+        "## 3. 检查覆盖表\n"
+        "| 规则号 | 结果 | 证据位置/说明 |\n|---|---|---|\n"
+        "| R04 | 待复核 | 未提供原始记录 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "| F-R01-0001 | 已确认问题 | 成立 | 第1页 |" in prepared
+    assert "| F-R02-0001 |" not in prepared and "| F-R03-0001 |" not in prepared
+    assert "### 问题总表" not in prepared
+    assert prepared.index("### F-R01-0001") < prepared.index("## 3. 待复核检查") < prepared.index("### F-R02-0001")
+    assert "照片数值无法辨认" in prepared and "未提供原始记录" in prepared
+    assert "![保留截图](evidence/F-R02-0001.png)" in prepared
+    assert "页码与正文不一致" in prepared
+    assert "## 4. 检查覆盖表" in prepared
+    assert prepare_publication_markdown(prepared) == prepared
+
+
+def test_finding_overview_does_not_silently_drop_malformed_rows():
+    source = (
+        "# 报告\n| 问题编号 | 问题摘要 | 复核结果 |\n|---|---|---|\n"
+        "| F-R01-0001 | 缺少结论 |\n"
+    )
+    with pytest.raises(ValueError, match="mismatched"):
+        prepare_publication_markdown(source)

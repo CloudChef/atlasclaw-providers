@@ -86,6 +86,24 @@ def _no_table_borders(table) -> None:
     properties.append(borders)
 
 
+def _set_table_borders(table, color: str) -> None:
+    """Apply light borders to customer-facing tables."""
+    properties = table._tbl.tblPr
+    borders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        item = OxmlElement(f"w:{edge}")
+        item.set(qn("w:val"), "single")
+        item.set(qn("w:sz"), "4")
+        item.set(qn("w:space"), "0")
+        item.set(qn("w:color"), color)
+        borders.append(item)
+    properties.append(borders)
+
+
+def _set_row_cant_split(row) -> None:
+    row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+
+
 def _set_run_font(run, style: dict[str, Any], *, bold: bool | None = None,
                   size_pt: float | None = None) -> None:
     run.font.name = style["font"]
@@ -120,12 +138,22 @@ def _add_field_table(document: Document, fields: list[tuple[str, str]], style: d
     table = document.add_table(rows=0, cols=2)
     table.style = "Table Grid"
     table.autofit = False
+    _set_table_borders(table, style["border_color"])
     label_width = min(1.35, available_width * 0.25)
     value_width = available_width - label_width
     table.columns[0].width = Inches(label_width)
     table.columns[1].width = Inches(value_width)
-    for label, value in fields:
+    metadata_labels = {
+        "规则号", "等级", "页码", "位置", "审核状态", "复核结果", "最终等级", "原文上下文",
+    }
+    metadata_group = (
+        len(fields) <= 6
+        and all(label.strip() in metadata_labels for label, _ in fields)
+        and all("\n" not in value and len(value) <= 200 for _, value in fields)
+    )
+    for row_index, (label, value) in enumerate(fields):
         row = table.add_row()
+        _set_row_cant_split(row)
         row.cells[0].width = Inches(label_width)
         row.cells[1].width = Inches(value_width)
         for index, text in enumerate((label, value)):
@@ -135,7 +163,9 @@ def _add_field_table(document: Document, fields: list[tuple[str, str]], style: d
             if index == 0:
                 _set_cell_shading(cell, style["label_fill"])
             paragraph = cell.paragraphs[0]
-            paragraph.paragraph_format.space_after = Pt(2)
+            paragraph.paragraph_format.space_after = Pt(style["table_paragraph_after_pt"])
+            paragraph.paragraph_format.line_spacing = style["table_line_spacing"]
+            paragraph.paragraph_format.keep_with_next = metadata_group and row_index < len(fields) - 1
             _append_inline(paragraph, text, style)
             if index == 0:
                 for run in paragraph.runs:
@@ -153,11 +183,20 @@ def _add_markdown_table(document: Document, lines: list[str], style: dict[str, A
         return
     table = document.add_table(rows=1, cols=columns)
     table.style = "Table Grid"
-    table.autofit = True
+    table.autofit = False
+    _set_table_borders(table, style["border_color"])
     header = rows[0]
     widths = None
     if header == ["等级", "数量", "问题编号"]:
         widths = [0.15, 0.10, 0.75]
+    elif header == ["项目", "内容"]:
+        widths = [0.22, 0.78]
+    elif header == ["问题编号", "问题摘要", "页码", "结论"]:
+        widths = [0.15, 0.55, 0.10, 0.20]
+    elif {"#", "检查项", "等级", "结果", "证据位置/说明"}.issubset(header):
+        widths = [0.08, 0.28, 0.10, 0.14, 0.40]
+    elif len(header) == 4 and any("理由" in cell or "依据" in cell for cell in header):
+        widths = [0.08, 0.10, 0.26, 0.56]
     elif len(header) == 4 and any("证据" in cell for cell in header):
         widths = [0.12, 0.28, 0.12, 0.48]
     elif len(header) == 3 and any("证据" in cell or "说明" in cell for cell in header):
@@ -168,8 +207,11 @@ def _add_markdown_table(document: Document, lines: list[str], style: dict[str, A
     _repeat_table_header(table.rows[0])
     for row_index, cells in enumerate(content_rows):
         row = table.rows[0] if row_index == 0 else table.add_row()
+        row_properties = row._tr.get_or_add_trPr()
+        row_properties.append(OxmlElement("w:cantSplit"))
         for column in range(columns):
             cell = row.cells[column]
+            cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
             _set_cell_margins(cell, style["cell_margin_twips"])
             if widths:
                 cell.width = Inches(available_width * widths[column])
@@ -177,6 +219,10 @@ def _add_markdown_table(document: Document, lines: list[str], style: dict[str, A
             if row_index == 0:
                 _set_cell_shading(cell, style["header_fill"])
             paragraph = cell.paragraphs[0]
+            paragraph.paragraph_format.space_after = Pt(style["table_paragraph_after_pt"])
+            paragraph.paragraph_format.line_spacing = style["table_line_spacing"]
+            if column < len(header) and header[column] in {"#", "问题编号", "规则号", "页码", "等级", "结果", "数量", "结论"}:
+                paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
             _append_inline(paragraph, value, style)
             if row_index == 0:
                 for run in paragraph.runs:
@@ -191,65 +237,34 @@ def _table_cells(line: str) -> list[str]:
 def _add_finding_summary(document: Document, lines: list[str], style: dict[str, Any],
                          report_dir: Path, available_width: float, max_height: float,
                          finding_seen: bool) -> tuple[bool, int, bool]:
-    """Render wide summary rows as editable finding field tables and evidence pairs."""
+    """Render the finding overview as a compact table; details own evidence."""
     rows = [_table_cells(line) for line in lines]
     if len(rows) < 3:
         return finding_seen, 0, False
     header = rows[0]
     if "复核结果" not in header or not any(label in header for label in ("问题摘要", "问题标题")):
         return finding_seen, 0, False
-    captions = json.loads((SCRIPT_DIR.parent / "references" / "report" / "evidence-publication.json").read_text(
-        encoding="utf-8"))
-    embedded = 0
+    index = {name: header.index(name) for name in header}
+    projected = [["问题编号", "问题摘要", "页码", "结论"]]
     for cells in rows[2:]:
-        if not cells or len(cells) != len(header):
+        if len(cells) != len(header):
+            raise ValueError("A report table has mismatched header and cell counts")
+        result = cells[index["复核结果"]] if "复核结果" in index else ""
+        if not re.match(r"^(?:成立|不通过)(?:$|[\s/／（(，,。；;：:])", result.strip("* ")):
             continue
-        values = dict(zip(header, cells))
-        identity = next(
-            (match.group(1) for value in cells if (match := FINDING_ID_RE.fullmatch(value.strip()))),
-            None,
-        )
-        if not identity:
-            continue
-        finding_seen = True
-        title = values.get("问题摘要", values.get("问题标题", identity))
-        heading = document.add_paragraph(style="Heading 3")
-        _append_inline(heading, f"{identity} {title}", style, size_pt=style["h2_size_pt"])
-        _add_field_table(document, [(key, value) for key, value in zip(header, cells)], style, available_width)
-        evidence_root = (report_dir / "evidence").resolve()
-        issue_paths = sorted(evidence_root.glob(f"{identity}-p*.png"), key=lambda item: item.name)
-        if not issue_paths:
-            base = evidence_root / f"{identity}.png"
-            issue_paths = [base] if base.is_file() else []
-        comparison_paths = sorted(evidence_root.glob(f"{identity}-compare*-p*.png"), key=lambda item: item.name)
-        evidence_entries = []
-        for issue in issue_paths:
-            match = re.search(r"-p(\d+)\.png$", issue.name)
-            if identity.startswith("F-R32-") and match and comparison_paths:
-                comparison = next((item for item in comparison_paths
-                                   if re.search(r"-p(\d+)\.png$", item.name)), None)
-                if comparison:
-                    compare_page = re.search(r"-p(\d+)\.png$", comparison.name).group(1)
-                    evidence_entries.extend([
-                        (f"{identity} {captions['comparison_issue_caption'].format(page=match.group(1))}", issue),
-                        (f"{identity} {captions['comparison_reference_caption'].format(page=compare_page)}", comparison),
-                    ])
-                    comparison_paths.remove(comparison)
-                    continue
-            label = (style["generic_evidence_caption"].format(finding_id=identity, page=match.group(1)) if match
-                     else style["finding_page_caption"].format(
-                         finding_id=identity,
-                         page_label=values.get("页码", style["default_page_label"]),
-                     ))
-            evidence_entries.append((label, issue))
-        for comparison in comparison_paths:
-            match = re.search(r"-p(\d+)\.png$", comparison.name)
-            if match:
-                evidence_entries.append((style["comparison_extra_caption"].format(
-                    finding_id=identity, page=match.group(1),
-                ), comparison))
-        embedded += _add_evidence(document, evidence_entries, style, available_width, max_height)
-    return finding_seen, embedded, True
+        grade = cells[index["最终等级"]] if "最终等级" in index else ""
+        projected.append([
+            cells[index.get("问题编号", 0)],
+            cells[index.get("问题摘要", index.get("问题标题", 0))],
+            cells[index["页码"]] if "页码" in index else "",
+            " / ".join(item for item in (result, grade) if item and item != "—"),
+        ])
+    if len(projected) == 1:
+        return finding_seen, 0, False
+    projected_lines = ["| " + " | ".join(row) + " |" for row in projected]
+    projected_lines.insert(1, "| --- | --- | --- | --- |")
+    _add_markdown_table(document, projected_lines, style, available_width)
+    return True, 0, True
 
 
 def _add_evidence(document: Document, entries: list[tuple[str, Path]], style: dict[str, Any],
@@ -354,6 +369,7 @@ def render_docx(markdown_path: str | Path, output_path: str | Path) -> Path:
     normal._element.rPr.rFonts.set(qn("w:eastAsia"), style["font"])
     normal.font.size = Pt(style["body_size_pt"])
     normal.paragraph_format.space_after = Pt(style["paragraph_after_pt"])
+    normal.paragraph_format.line_spacing = style["line_spacing"]
     for name, key in (("Title", "title_size_pt"), ("Heading 1", "h1_size_pt"),
                       ("Heading 2", "h2_size_pt"), ("Heading 3", "h3_size_pt")):
         heading_style = document.styles[name]
@@ -385,7 +401,10 @@ def render_docx(markdown_path: str | Path, output_path: str | Path) -> Path:
     def flush_evidence() -> None:
         nonlocal evidence, embedded_images
         if evidence:
-            embedded_images += _add_evidence(document, evidence, style, available_width, available_height * 0.62)
+            embedded_images += _add_evidence(
+                document, evidence, style, available_width,
+                available_height * style["evidence_max_height_fraction"],
+            )
             evidence = []
 
     while index < len(lines):
@@ -416,6 +435,7 @@ def render_docx(markdown_path: str | Path, output_path: str | Path) -> Path:
             flush_fields()
             level = len(heading.group(1))
             paragraph = document.add_paragraph(style="Title" if level == 1 else f"Heading {min(level, 3)}")
+            paragraph.paragraph_format.keep_with_next = True
             heading_size = style[{1: "title_size_pt", 2: "h1_size_pt", 3: "h2_size_pt"}.get(level, "h3_size_pt")]
             _append_inline(paragraph, heading.group(2), style, size_pt=heading_size)
             index += 1

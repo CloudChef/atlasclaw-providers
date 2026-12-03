@@ -49,6 +49,22 @@ READ_READING = "reading"
 READ_READY = "ready"
 READ_FAILED = "failed"
 _LIBRARY_LOCK = RLock()
+MATERIAL_TYPES = {"audit_rules": "audit_rules", "test_standard": "standard",
+                  "equipment_ledger": "ledger", "reference": "supplement"}
+
+
+def validate_material_type(value: Any) -> str:
+    """Validate an explicit administrator classification without filename inference."""
+    if not isinstance(value, str) or value not in MATERIAL_TYPES:
+        from errors import ProviderError
+        raise ProviderError("Unknown material category.", status_code=422, code="invalid_material_type")
+    return value
+
+
+def material_type(record: dict[str, Any]) -> str:
+    """Read explicit category; unclassified legacy documents remain references."""
+    value = record.get("material_type", "reference")
+    return value if isinstance(value, str) and value in MATERIAL_TYPES else "reference"
 
 
 def _db_path(host: Any) -> Path:
@@ -285,19 +301,31 @@ def mutate_tags(context: Any, action: str, *, tag_id: str = "", name: str = "") 
 def batch_update(context: Any, ids: list[str], *, action: str,
                  tag_ids: Any = None, role_ids: list[dict[str, str]] | None = None,
                  replace_role_ids: list[dict[str, str]] | None = None,
-                 replace_tag_names: list[str] | None = None) -> dict[str, Any]:
+                 replace_tag_names: list[str] | None = None,
+                 category: str | None = None,
+                 rule_sheets: list[str] | None = None) -> dict[str, Any]:
     """Apply tag changes or incremental/replacement role updates with item-level results."""
     from errors import ProviderError
-    _require_operation(context, "library.manage" if action == "tags" else "library.access.manage")
+    _require_operation(context, "library.manage" if action in {"tags", "metadata"} else "library.access.manage")
+    if category is not None:
+        validate_material_type(category)
+    if rule_sheets is not None:
+        if (not isinstance(rule_sheets, list)
+                or any(not isinstance(item, str) or not item.strip() for item in rule_sheets)):
+            from errors import ProviderError
+            raise ProviderError("rule_sheets must be a list of worksheet names.", status_code=422,
+                                code="invalid_rule_sheets")
+        rule_sheets = list(dict.fromkeys(item.strip() for item in rule_sheets))
+    update_tags = action == "tags" or (action == "metadata" and replace_tag_names is not None)
     host = getattr(context, "host", context)
     _ensure_library(host)
     scope = _scope(host)
     actor = str(getattr(context, "user_id", "") or getattr(getattr(host, "user", None), "user_id", ""))
     results = []
-    with _connect(host) as db:
-        if action == "tags" and replace_tag_names is not None:
+    with _LIBRARY_LOCK, _connect(host) as db:
+        if update_tags and replace_tag_names is not None:
             db.execute("BEGIN IMMEDIATE")
-        if action == "tags":
+        if update_tags:
             if replace_tag_names is not None:
                 normalized_names = [name.casefold() for name in replace_tag_names]
                 if normalized_names:
@@ -328,8 +356,10 @@ def batch_update(context: Any, ids: list[str], *, action: str,
                 results.append({"id": ident, "success": False, "error_code": "not_found", "message": "Document not found."})
                 continue
             replace_savepoint = False
+            if action == "metadata":
+                db.execute("SAVEPOINT document_metadata")
             try:
-                if action == "tags":
+                if update_tags:
                     if replace_tag_names is not None:
                         db.execute("SAVEPOINT replace_document_tags")
                         replace_savepoint = True
@@ -375,12 +405,30 @@ def batch_update(context: Any, ids: list[str], *, action: str,
                             else:
                                 db.execute("DELETE FROM library_document_roles WHERE scope=? AND document_id=? AND role_scope=? AND role_id=?",
                                            (scope, ident, role_scope, role_id))
+                if action == "metadata" and category is not None:
+                    row = db.execute("SELECT payload FROM library_documents WHERE scope=? AND id=?", (scope, ident)).fetchone()
+                    record = json.loads(row[0])
+                    record.update(material_type=category, kind=MATERIAL_TYPES[category], updated_at=_now())
+                    db.execute("UPDATE library_documents SET payload=?,updated_at=? WHERE scope=? AND id=?",
+                               (json.dumps(record, ensure_ascii=False), record["updated_at"], scope, ident))
+                if action == "metadata" and rule_sheets is not None:
+                    row = db.execute("SELECT payload FROM library_documents WHERE scope=? AND id=?", (scope, ident)).fetchone()
+                    record = json.loads(row[0])
+                    record["rule_sheets"] = rule_sheets
+                    record["updated_at"] = _now()
+                    db.execute("UPDATE library_documents SET payload=?,updated_at=? WHERE scope=? AND id=?",
+                               (json.dumps(record, ensure_ascii=False), record["updated_at"], scope, ident))
+                if action == "metadata":
+                    db.execute("RELEASE SAVEPOINT document_metadata")
                 results.append({"id": ident, "success": True, "error_code": "", "message": ""})
             except sqlite3.Error:
                 if replace_savepoint:
-                    savepoint = "replace_document_tags" if action == "tags" else "replace_document_roles"
+                    savepoint = "replace_document_tags" if update_tags else "replace_document_roles"
                     db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                     db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                if action == "metadata":
+                    db.execute("ROLLBACK TO SAVEPOINT document_metadata")
+                    db.execute("RELEASE SAVEPOINT document_metadata")
                 results.append({"id": ident, "success": False, "error_code": "storage_error", "message": "Update failed."})
         if results:
             db.execute("INSERT INTO library_changes(actor_id,action,affected_ids,created_at) VALUES(?,?,?,?)",
@@ -539,7 +587,12 @@ def get_standard(host: Any, standard_id: str) -> dict[str, Any] | None:
     with _connect(host) as db:
         row = db.execute("SELECT payload FROM library_documents WHERE scope=? AND id=? AND deleted_at IS NULL",
                          (_scope(host), str(standard_id))).fetchone()
-    return json.loads(row[0]) if row else None
+    if not row:
+        return None
+    record = json.loads(row[0])
+    record["material_type"] = material_type(record)
+    record["kind"] = MATERIAL_TYPES[record["material_type"]]
+    return record
 
 
 def _tag_snapshot(host: Any, standard_id: str) -> dict[str, Any]:
@@ -596,6 +649,8 @@ def list_standards(host: Any, *, context: Any = None, page: int = 1, page_size: 
         items = []
         for row in rows:
             item = json.loads(row["payload"])
+            item["material_type"] = material_type(item)
+            item["kind"] = MATERIAL_TYPES[item["material_type"]]
             tags = db.execute("SELECT t.id,t.name FROM library_document_tags x JOIN library_tags t "
                               "ON t.scope=x.scope AND t.id=x.tag_id WHERE x.scope=? AND x.document_id=? ORDER BY lower(t.name),t.id",
                               (scope, row["id"])).fetchall()
@@ -701,6 +756,8 @@ def create_standard(
     sha256: str,
     pages: int | None,
     uploader: str,
+    material_type: str = "reference",
+    rule_sheets: list[str] | None = None,
 ) -> dict[str, Any]:
     """Persist a shared source record before local reading starts."""
     record = {
@@ -713,7 +770,9 @@ def create_standard(
         "pages": pages,
         "status": STATUS_UPLOADED,
         "error_message": "",
-        "kind": classify_material(file_name),
+        "material_type": validate_material_type(material_type),
+        "kind": MATERIAL_TYPES[material_type],
+        "rule_sheets": list(dict.fromkeys(rule_sheets)) if rule_sheets else None,
         "read_status": READ_READING,
         "read_error": "",
         "pack": "",
@@ -734,6 +793,18 @@ def create_standard(
     return record
 
 
+def _update_read_state(host: Any, standard_id: str, expected_category: str,
+                       expected_rule_sheets: list[str] | None = None,
+                       **fields: Any) -> dict[str, Any] | None:
+    """Do not let a previous-category reader overwrite the current reading state."""
+    with _LIBRARY_LOCK:
+        record = get_standard(host, standard_id)
+        if (record is None or material_type(record) != expected_category
+                or (record.get("rule_sheets") or None) != (expected_rule_sheets or None)):
+            return record
+        return update_standard(host, standard_id, **fields)
+
+
 async def prepare_standard(host: Any, standard_id: str) -> dict[str, Any] | None:
     """Read one shared source file locally and track its independent read state.
 
@@ -742,11 +813,13 @@ async def prepare_standard(host: Any, standard_id: str) -> dict[str, Any] | None
     record = get_standard(host, standard_id)
     if record is None:
         return None
+    category = material_type(record)
     try:
-        await asyncio.to_thread(update_standard, host, standard_id, read_status=READ_READING, read_error="",
-                                kind=classify_material(str(record.get("file_name") or "")))
+        await asyncio.to_thread(_update_read_state, host, standard_id, category,
+                                record.get("rule_sheets"), read_status=READ_READING, read_error="")
     except asyncio.CancelledError:
-        await asyncio.shield(asyncio.to_thread(update_standard, host, standard_id,
+        await asyncio.shield(asyncio.to_thread(_update_read_state, host, standard_id, category,
+                                               record.get("rule_sheets"),
                                                read_status=READ_FAILED, read_error="读取任务已取消"))
         raise
     source = Path(str(record.get("file_path") or ""))
@@ -760,25 +833,34 @@ async def prepare_standard(host: Any, standard_id: str) -> dict[str, Any] | None
         scripts = skill_root() / "scripts"
         if str(scripts) not in sys.path:
             sys.path.insert(0, str(scripts))
-        from audit_materials import read_material
-        material = await asyncio.to_thread(read_material, source)
+        if material_type(record) == "audit_rules":
+            from selected_rules import read_rule_document
+            rules = await asyncio.to_thread(read_rule_document, source,
+                                            document_id=standard_id, file_name=record["file_name"],
+                                            rule_sheets=record.get("rule_sheets"))
+            material = {"sha256": await asyncio.to_thread(_sha256, source), "content": json.dumps(rules, ensure_ascii=False),
+                        "source_position": [item["source_position"] for item in rules]}
+        else:
+            from audit_materials import read_material
+            material = await asyncio.to_thread(read_material, source)
         expected = str(record.get("sha256") or "").strip().lower()
         if expected and material["sha256"] != expected:
             raise ValueError("source SHA-256 differs from the uploaded record")
         return await asyncio.to_thread(
-            update_standard, host, standard_id,
-            kind=classify_material(str(record.get("file_name") or source.name)), read_status=READ_READY,
+            _update_read_state, host, standard_id, category, record.get("rule_sheets"),
+            read_status=READ_READY,
             read_error="", read_characters=len(material["content"]),
             source_position_count=len(material["source_position"]),
             sha256=material["sha256"],
         )
     except asyncio.CancelledError:
-        await asyncio.shield(asyncio.to_thread(update_standard, host, standard_id,
+        await asyncio.shield(asyncio.to_thread(_update_read_state, host, standard_id, category,
+                                               record.get("rule_sheets"),
                                                read_status=READ_FAILED, read_error="读取任务已取消"))
         raise
     except Exception as exc:
         # Keep the detail bounded and local; never interpret extraction failure as a business result.
-        return await asyncio.to_thread(update_standard, host, standard_id, read_status=READ_FAILED,
+        return await asyncio.to_thread(_update_read_state, host, standard_id, category, record.get("rule_sheets"), read_status=READ_FAILED,
                                        read_error=f"{type(exc).__name__}: {exc}"[:500])
 
 
@@ -788,6 +870,8 @@ def update_standard(host: Any, standard_id: str, **fields: Any) -> dict[str, Any
         record = get_standard(host, standard_id)
         if record is None:
             return None
+        if "material_type" in fields:
+            fields["kind"] = MATERIAL_TYPES[validate_material_type(fields["material_type"])]
         record.update(fields)
         record["updated_at"] = _now()
         _ensure_library(host)
@@ -1061,6 +1145,45 @@ def _snapshot_rules(
     }
 
 
+def validate_frozen_rule_access(context: Any, manifest: dict[str, Any]) -> None:
+    """Reject old implicit rules or sources whose role grant/category was revoked."""
+    from errors import ProviderError
+    rules = manifest.get("rules") or {}
+    sources = rules.get("sources") or []
+    if rules.get("selection_mode") != "authorized_documents" or not sources:
+        raise ProviderError("请重新选择已授权的审核规范后发起审核。", status_code=409, code="audit_rules_reselection_required")
+    for source in sources:
+        ident = str(source.get("document_id") or "")
+        record = get_standard(context.host, ident)
+        if (not record or material_type(record) != "audit_rules"
+                or not standard_accessible(context, ident)):
+            raise ProviderError("审核规范授权或资料类别已变更，请重新选择。", status_code=409, code="audit_rules_revoked")
+        if (source.get("rule_sheets") or None) != (record.get("rule_sheets") or None):
+            raise ProviderError("审核规范工作表选择已变更，请重新选择。", status_code=409,
+                                code="audit_rules_selection_changed")
+
+
+def _snapshot_selected_rules(destination: Path, documents: list[dict[str, Any]]) -> dict[str, Any]:
+    """Parse frozen, selected rule sources without adding bundled rules."""
+    if not documents:
+        raise ValueError("Select at least one authorized audit rule document.")
+    scripts = skill_root() / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    from selected_rules import build_selected_rule_pack
+    pack = build_selected_rule_pack(documents)
+    pack_path = destination / "selected" / "pack.json"
+    write_json(pack_path, pack)
+    write_json(destination / "config.json", {"version": 1, "selection_mode": "authorized_documents",
+               "builtin": None, "packs": ["selected/pack.json"], "allow_overrides": False})
+    return {"rules_dir": str(destination), "selection_mode": "authorized_documents",
+            "rule_ids": [item["id"] for item in pack["rules"]],
+            "sources": [{"document_id": item["document_id"], "file_name": item["file_name"],
+                         "sha256": _sha256(Path(item["path"])),
+                         "rule_sheets": item.get("rule_sheets")} for item in documents],
+            "labels": [pack["pack"]], "packs": [{"pack": pack["pack"], "sha256": _sha256(pack_path)}]}
+
+
 def snapshot_audit_library(
     host: Any, destination: Path, *, standard_ids: list[str] | None = None,
     attachment_records: list[dict[str, Any]] | None = None,
@@ -1071,7 +1194,7 @@ def snapshot_audit_library(
     The shared-library lock is held throughout enumeration, validation, and copy,
     so later uploads/deletions cannot change the returned input set. When
     ``prepare_materials`` is false, source files are frozen first and extracted
-    later by :func:`prepare_audit_library_snapshot` in the background.
+    later by the audit workflow. Rule sources are always parsed before queueing.
     """
     destination = Path(destination).resolve()
     materials_root = destination / "materials"
@@ -1081,6 +1204,7 @@ def snapshot_audit_library(
     material_paths: list[Path] = []
     materials: list[dict[str, Any]] = []
     manifest_items: list[dict[str, Any]] = []
+    rule_documents: list[dict[str, Any]] = []
     with _LIBRARY_LOCK:
         selected_set = None if standard_ids is None else {str(item) for item in standard_ids}
         effective_context = access_context if access_context is not None else host
@@ -1100,6 +1224,8 @@ def snapshot_audit_library(
             raise ValueError(f"selected shared standards are unavailable: {', '.join(missing_ids)}")
         if selected_set is not None:
             records = [record for record in records if str(record.get("id") or "") in selected_set]
+        if not any(material_type(record) == "audit_rules" for record in records):
+            raise ValueError("Select at least one authorized audit rule document.")
         ids: set[str] = set()
         target_dirs: set[str] = set()
         for index, record in enumerate(records, start=1):
@@ -1131,27 +1257,45 @@ def snapshot_audit_library(
             if prepare_materials and copied_hash != source_hash:
                 raise ValueError(f"shared material {standard_id} changed during snapshot copy")
             reference_id = f"M{index:02d}"
+            category = material_type(record)
+            if category == "audit_rules":
+                if recorded_hash and _sha256(target) != recorded_hash:
+                    raise ValueError(f"selected audit rule document changed: {standard_id}")
+                rule_documents.append({"document_id": standard_id, "file_name": original_name, "path": target,
+                                       "rule_sheets": record.get("rule_sheets")})
             if not prepare_materials:
                 material_paths.append(target)
                 manifest_items.append({
                     "reference_id": reference_id, "standard_id": standard_id,
                     "source": "shared_standard", "filename": original_name,
-                    "kind": str(record.get("kind") or classify_material(original_name)),
+                    "kind": MATERIAL_TYPES[category], "material_type": category,
                     "sha256": copied_hash, **_tag_snapshot(host, standard_id),
                 })
                 continue
             scripts = skill_root() / "scripts"
             if str(scripts) not in sys.path:
                 sys.path.insert(0, str(scripts))
-            from audit_materials import read_material
-            extracted = read_material(target, destination / "extract" / id_dir_name)
+            if category == "audit_rules":
+                from selected_rules import read_rule_document
+                parsed_rules = read_rule_document(
+                    target, document_id=standard_id, file_name=original_name,
+                    rule_sheets=record.get("rule_sheets"),
+                )
+                extracted = {
+                    "sha256": copied_hash,
+                    "content": json.dumps(parsed_rules, ensure_ascii=False),
+                    "source_position": [item["source_position"] for item in parsed_rules],
+                }
+            else:
+                from audit_materials import read_material
+                extracted = read_material(target, destination / "extract" / id_dir_name)
             if extracted["sha256"] != copied_hash:
                 raise ValueError(f"snapshot material {standard_id} hash changed during reading")
             material = {
                 "reference_id": reference_id,
                 "standard_id": standard_id,
                 "filename": original_name,
-                "kind": extracted["kind"],
+                "kind": MATERIAL_TYPES[category], "material_type": category, "source": "shared_standard",
                 "sha256": copied_hash,
                 "content": extracted["content"],
                 "source_position": extracted["source_position"],
@@ -1161,7 +1305,7 @@ def snapshot_audit_library(
             manifest_items.append({
                 "reference_id": reference_id, "standard_id": standard_id,
                 "source": "shared_standard",
-                "filename": original_name, "kind": extracted["kind"],
+                "filename": original_name, "kind": MATERIAL_TYPES[category], "material_type": category,
                 "sha256": copied_hash, "characters": len(extracted["content"]),
                 "source_position_count": len(extracted["source_position"]),
                 **_tag_snapshot(host, standard_id),
@@ -1223,7 +1367,7 @@ def snapshot_audit_library(
                 "characters": len(extracted["content"]),
                 "source_position_count": len(extracted["source_position"]),
             })
-        rule_snapshot = _snapshot_rules(host, private_rules_root, selected_set)
+        rule_snapshot = _snapshot_selected_rules(private_rules_root, rule_documents)
     snapshot = {
         "material_paths": material_paths,
         "materials": materials,
