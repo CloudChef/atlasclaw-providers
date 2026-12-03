@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from audit_project_prompts import render_prompt_template, render_report_template
-from finding_ids import FINDING_ID_PATTERN
+from finding_ids import FINDING_ID_PATTERN, _explicit_candidate_mappings, normalize_published_finding_ids
+from review_reason import ensure_specific_review_reason, normalize_review_detail_reasons
+_ensure_specific_review_reason = ensure_specific_review_reason
+normalize_review_reasons = normalize_review_detail_reasons
 
 Submit = Callable[[str], Awaitable[str]]
 Progress = Callable[[dict[str, Any]], Awaitable[None]]
@@ -23,6 +26,7 @@ FINDING_METADATA_LABEL = re.compile(
     r"\*\*(页码|规则号|等级|位置|原文上下文|影响|整改建议|关联问题)\*\*[：:]"
 )
 SECTIONS = ("核查依据", "数值核查", "设备台账", "项目问题")
+DYNAMIC_SECTIONS = ("核查依据", "规则核查", "项目问题")
 
 
 def _parse_json_object(raw: str, label: str) -> dict[str, Any]:
@@ -207,6 +211,7 @@ async def _run_chunked_index(
     manifest: dict[str, Any],
     manifest_path: Path,
     on_progress: Progress | None,
+    ruleset: Any = None,
 ) -> dict[str, Any]:
     """Scan long reports sequentially in bounded chunks, then ask the LLM to merge."""
     chunk_size = 32
@@ -238,9 +243,12 @@ async def _run_chunked_index(
         index_record["chunks"].append(chunk_record)
         _save_json(manifest_path, manifest)
         page_text = {page: page_map[page] for page in context_pages + formal_pages}
+        chunk_kwargs = {"previous_scan_raw": previous_scan_raw}
+        if getattr(ruleset, "selection_mode", "") == "authorized_documents":
+            chunk_kwargs["ruleset"] = ruleset
         base_prompt = build_chunk_prompt(
             page_text, formal_pages, context_pages, page_count, chunk_index, len(ranges),
-            previous_scan_raw=previous_scan_raw,
+            **chunk_kwargs,
         )
         scan: dict[str, Any] | None = None
         raw: str | None = None
@@ -332,7 +340,11 @@ async def _run_chunked_index(
                 f"Directory scan segments for project {project_id} have a gap; refusing to merge across unclassified pages"
             )
 
-    merge_base = build_merge_prompt(scans, page_count)
+    merge_base = (
+        build_merge_prompt(scans, page_count, ruleset=ruleset)
+        if getattr(ruleset, "selection_mode", "") == "authorized_documents"
+        else build_merge_prompt(scans, page_count)
+    )
     last_error: ValueError | None = None
     raw: str | None = None
     for attempt in range(2):
@@ -503,19 +515,21 @@ def _check_finding_heading_levels(markdown: str) -> None:
 
 
 def _check_project(markdown: str, project_index: int, materials: list[dict[str, Any]],
-                   rule_severities: dict[str, str] | None = None) -> list[str]:
+                   rule_severities: dict[str, str] | None = None, *,
+                   selected_rules: bool = False) -> list[str]:
     """Check required section content, source mentions, and ID namespace only."""
     _check_finding_heading_levels(markdown)
     if not re.search(r"(?m)^##[ \t]*项目(?:[ \t]*.*)$", markdown):
         raise ValueError("Project response is missing its project heading")
     section_matches: dict[str, re.Match[str]] = {}
-    for section in SECTIONS:
+    required_sections = DYNAMIC_SECTIONS if selected_rules else SECTIONS
+    for section in required_sections:
         match = re.search(rf"(?m)^###[ \t]+{re.escape(section)}[ \t]*$", markdown)
         if not match:
             raise ValueError(f"Project response is missing section {section}")
         section_matches[section] = match
     section_positions = [match.start() for match in section_matches.values()]
-    for section in SECTIONS:
+    for section in required_sections:
         match = section_matches[section]
         next_positions = [position for position in section_positions if position > match.start()]
         end = min(next_positions, default=len(markdown))
@@ -596,7 +610,13 @@ def normalize_project_rule_table(markdown: str, ruleset: Any,
                    if materials is not None else [])
         input_blocked = valid and result_match.group(1) == "通过" and bool(missing)
         if valid and not input_blocked:
-            rendered[rule_id] = supplied[0][0]
+            if result_match.group(1) == "待复核":
+                cells = supplied[0][1]
+                cells = list(cells)
+                cells[2] = _ensure_specific_review_reason(cells[2])
+                rendered[rule_id] = "| " + " | ".join(cells) + " |"
+            else:
+                rendered[rule_id] = supplied[0][0]
             continue
         if not supplied:
             warnings.append(f"project_rule_missing:{rule_id}")
@@ -663,6 +683,8 @@ def _project_rule_reason(kind: str, **values: str) -> str:
     )
 
 
+
+
 def _check_global(markdown: str, rule_ids: list[str] | None,
                   rule_severities: dict[str, str] | None = None,
                   project_finding_ids: set[str] | None = None,
@@ -677,6 +699,7 @@ def _check_global(markdown: str, rule_ids: list[str] | None,
     header: list[str] | None = None
     identity_column = 0
     disposition_column: int | None = None
+    reason_column: int | None = None
     table_end: int | None = None
     in_disposition_table = False
 
@@ -696,6 +719,9 @@ def _check_global(markdown: str, rule_ids: list[str] | None,
                 disposition_column = next(
                     (i for i, cell in enumerate(cells) if re.fullmatch(r"复核结果(?:[（(][^）)]*[）)])?", cell)), None,
                 )
+                reason_column = next(
+                    (i for i, cell in enumerate(cells) if cell in {"理由/依据", "复核依据", "理由"}), None,
+                )
             table_end = index
             continue
         if in_disposition_table:
@@ -707,11 +733,22 @@ def _check_global(markdown: str, rule_ids: list[str] | None,
                     if finding_id in rows:
                         raise ValueError(f"Duplicate final disposition: {finding_id}")
                     disposition = cells[disposition_column] if disposition_column is not None and disposition_column < len(cells) else ""
+                    if (reason_column is not None and reason_column < len(cells)
+                            and disposition.startswith("待复核")):
+                        normalized_reason = _ensure_specific_review_reason(cells[reason_column])
+                        if normalized_reason != cells[reason_column]:
+                            cells[reason_column] = normalized_reason
+                            lines[index] = "| " + " | ".join(cells) + " |"
                     rows[finding_id] = (index, line, disposition)
                     if re.match(r"^(?:成立|待复核|撤回)(?:$|[（(:：,，\s])", disposition):
                         valid_dispositions.add(finding_id)
 
-    unresolved = sorted(expected_details - valid_dispositions)
+    explicit_mappings, mapping_conflicts = _explicit_candidate_mappings(markdown)
+    mapped_project_ids = {
+        source for source, target in explicit_mappings.items()
+        if source not in mapping_conflicts and target in valid_dispositions
+    }
+    unresolved = sorted(expected_details - valid_dispositions - mapped_project_ids)
     if unresolved:
         resource = Path(__file__).resolve().parent.parent / "references" / "prompts" / "missing-dispositions.md"
         resource_lines = resource.read_text(encoding="utf-8").splitlines()
@@ -766,30 +803,183 @@ def _check_global(markdown: str, rule_ids: list[str] | None,
     if unknown:
         raise ValueError("Global report has final dispositions without detailed evidence: " + ", ".join(unknown))
     if project_finding_ids:
-        # Keep repeated review prose without creating a second finding heading
-        # for the same source candidate in the project appendix.
-        markdown = FINDING.sub(
-            lambda match: "**分项问题复核：" + match.group(0).removeprefix("### ") + "**"
-            if match.group(1) in project_finding_ids else match.group(0), markdown,
+        # A same-ID detail with a valid final disposition is authoritative. Keep its
+        # exact page/context/coordinates; only project-only details are archival.
+        detailed_ids = {match.group(1) for match in FINDING.finditer(markdown)}
+        legacy_marker = re.compile(
+            rf"(?m)^\*\*分项问题复核：(?P<heading>({FINDING_ID_PATTERN})\s+[^*\n]+)\*\*$"
         )
+        legacy_ids = {match.group(2) for match in legacy_marker.finditer(markdown)}
+        authoritative_ids = (detailed_ids | legacy_ids) & valid_dispositions & project_finding_ids
+
+        # Older regenerated reports may already contain the archival marker. Promote
+        # it back when this exact ID now has a valid final disposition; this is an
+        # explicit-ID operation, never a title or semantic match.
+        markdown = legacy_marker.sub(
+            lambda match: "### " + match.group("heading")
+            if match.group(2) in authoritative_ids else match.group(0),
+            markdown,
+        )
+
+        # Keep repeated review prose without creating a second finding heading for
+        # the same source candidate in the project appendix.
+        markdown = FINDING.sub(
+            lambda match: match.group(0)
+            if match.group(1) in authoritative_ids else
+            "**分项问题复核：" + match.group(0).removeprefix("### ") + "**"
+            if match.group(1) in project_finding_ids else match.group(0),
+            markdown,
+        )
+    markdown = normalize_review_reasons(markdown)
     from run_document_audit import normalize_publishable_report
     normalized = normalize_publishable_report(
         markdown, required_rule_ids=rule_ids, ruleset=ruleset,
     )
     identifiers = [match.group(1) for match in FINDING.finditer(normalized)]
-    numbers: list[int] = []
+    numbers: list[int | str] = []
     for value in identifiers:
         separated = re.fullmatch(r"F-(\d+)-(\d+)", value)
         legacy = re.fullmatch(r"F-000(\d{3})", value)
+        canonical = re.fullmatch(r"F-(R\d{2,})-(\d{4,})", value)
         if separated and int(separated.group(1)) == 0:
             numbers.append(int(separated.group(2)))
         elif legacy:
             numbers.append(int(legacy.group(1)))
+        elif canonical and (rule_ids is None or canonical.group(1) in set(rule_ids)):
+            # Regeneration may receive a previously normalized final report.
+            # Preserve its rule-scoped stable ID; do not force it back to the
+            # temporary F-000 namespace.
+            numbers.append(value)
+        elif value in (project_finding_ids or set()):
+            # The summary may repeat a project candidate's detailed block so
+            # the explicit disposition mapping can be preserved.  It is
+            # validated against the project namespace and canonicalized later;
+            # it is not a new global finding.
+            numbers.append(value)
         else:
-            raise ValueError("Global finding IDs must use namespace F-000-<sequence>")
+            raise ValueError(
+                "Global finding IDs must use F-000-<sequence>, F-Rxx-<sequence>, "
+                "or an explicitly supplied project finding ID"
+            )
     if len(numbers) != len(set(numbers)):
         raise ValueError("Global finding IDs must be unique")
     return normalized
+
+
+def canonicalize_combined_report(markdown: str) -> str:
+    """Keep authoritative main details and demote only duplicate appendix headings."""
+    marker = re.search(r"(?m)^#\s+附录：分项目审核原文\s*$", markdown)
+    main, appendix = (markdown[:marker.start()], markdown[marker.start():]) if marker else (markdown, "")
+    main = _remove_stale_pending_disposition_rows(main)
+    valid_ids: set[str] = set()
+    in_table = False
+    id_col = decision_col = None
+    for line in main.splitlines():
+        if not line.lstrip().startswith("|"):
+            in_table = False
+            continue
+        cells = [cell.strip().strip("`* ") for cell in line.strip().strip("|").split("|")]
+        if "复核结果" in cells:
+            in_table = True
+            id_col = next((cells.index(label) for label in ("序号/FID", "FID", "问题编号", "问题ID", "候选编号") if label in cells), None)
+            decision_col = next((cells.index(cell) for cell in cells if re.fullmatch(r"复核结果(?:[（(][^）)]*[）)])?", cell)), None)
+            continue
+        if in_table and id_col is not None and decision_col is not None and max(id_col, decision_col) < len(cells):
+            finding = re.search(rf"\b({FINDING_ID_PATTERN})\b", cells[id_col])
+            if finding and re.match(r"^(?:成立|待复核|撤回)(?:$|[（(：:\s])", cells[decision_col]):
+                valid_ids.add(finding.group(1))
+    legacy_marker = re.compile(
+        rf"(?m)^\*\*分项问题复核：(?P<heading>({FINDING_ID_PATTERN})\s+[^*\n]+)\*\*$"
+    )
+    main = legacy_marker.sub(
+        lambda match: "### " + match.group("heading")
+        if match.group(2) in valid_ids else match.group(0), main,
+    )
+    appendix = FINDING.sub(
+        lambda match: "**分项问题复核：" + match.group(0).removeprefix("### ") + "**"
+        if match.group(1) in valid_ids and re.search(rf"(?m)^###\s+{re.escape(match.group(1))}\b", main)
+        else match.group(0),
+        appendix,
+    )
+    return main + appendix
+
+
+def _remove_stale_pending_disposition_rows(markdown: str) -> str:
+    """Drop generated pending rows superseded by an exact-ID final disposition.
+
+    ``_check_global`` preserves project candidates by adding pending rows before
+    the explicit candidate-to-final mapping is available.  After mapping, those
+    rows can share an ID with the authoritative final row.  Only the generated
+    blank/placeholder form is removable; substantive pending or conflicting
+    rows must remain visible for review.
+    """
+    lines = markdown.splitlines()
+    trailing_newline = markdown.endswith("\n")
+    removals: set[int] = set()
+    for start, stop in _markdown_table_regions(lines):
+        header = [cell.strip().strip("`* ") for cell in lines[start].strip().strip("|").split("|")]
+        id_col = next((i for i, cell in enumerate(header) if cell in {"FID", "问题编号", "问题ID", "序号/FID"}), None)
+        decision_col = next((i for i, cell in enumerate(header) if cell == "复核结果"), None)
+        reason_col = next((i for i, cell in enumerate(header) if cell in {"理由/依据", "复核依据", "理由"}), None)
+        if id_col is None or decision_col is None or reason_col is None:
+            continue
+        rows: list[tuple[int, list[str], str]] = []
+        for index in range(start + 2, stop):
+            cells = [cell.strip().strip("`* ") for cell in lines[index].strip().strip("|").split("|")]
+            if max(id_col, decision_col) >= len(cells):
+                continue
+            finding = re.search(rf"\b({FINDING_ID_PATTERN})\b", cells[id_col])
+            if finding:
+                rows.append((index, cells, finding.group(1)))
+        final_ids = {
+            finding_id for _index, cells, finding_id in rows
+            if re.match(r"^(?:成立|撤回)(?:$|[（(：:,，\s])", cells[decision_col])
+        }
+        for index, cells, finding_id in rows:
+            if finding_id not in final_ids or not re.match(r"^待复核(?:$|[（(：:,，\s])", cells[decision_col]):
+                continue
+            reason = cells[reason_col].strip()
+            placeholder_columns = {
+                "", "—", "-", "未提供", "无", "N/A", "待补充",
+            }
+            other_cells_are_placeholders = all(
+                index in {id_col, decision_col, reason_col}
+                or index >= len(cells)
+                or cells[index].strip() in placeholder_columns
+                for index in range(len(header))
+            )
+            generated_reason = reason == "模型未给出明确处置；保留待复核，不推断成立或撤回。"
+            if generated_reason and other_cells_are_placeholders:
+                removals.add(index)
+    cleaned = "\n".join(line for index, line in enumerate(lines) if index not in removals)
+    return cleaned + ("\n" if trailing_newline else "")
+
+
+def _markdown_table_regions(lines: list[str]) -> list[tuple[int, int]]:
+    """Return contiguous Markdown table ranges, including header and separator."""
+    regions: list[tuple[int, int]] = []
+    index = 0
+    while index < len(lines):
+        if not lines[index].lstrip().startswith("|"):
+            index += 1
+            continue
+        start = index
+        while index < len(lines) and lines[index].lstrip().startswith("|"):
+            index += 1
+        if index - start >= 2:
+            regions.append((start, index))
+    return regions
+
+
+def canonicalize_combined_report_after_id_mapping(markdown: str) -> str:
+    """Canonicalize explicit candidate mappings without rewriting ordinary IDs."""
+    has_mapping_table = bool(re.search(
+        r"(?m)^\|[^\n]*(?:原候选|原候选编号)[^\n]*\|[^\n]*"
+        r"(?:最终问题编号|最终问题ID|最终编号)[^\n]*\|", markdown,
+    ))
+    if has_mapping_table:
+        markdown, _ = normalize_published_finding_ids(markdown)
+    return canonicalize_combined_report(markdown)
 
 
 def _materials_state(materials: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -984,6 +1174,7 @@ async def execute_audit(
             index = await _run_chunked_index(
                 page_map, page_count, chunk_builder, merge_builder,
                 send, output_dir, manifest, manifest_path, on_progress,
+                ruleset=active_rules,
             )
         if index is None:
             raise ValueError("Directory response could not be validated")
@@ -1047,7 +1238,11 @@ async def execute_audit(
                         normalized, rule_warnings = normalize_project_rule_table(
                             normalized, active_rules, project_materials,
                         )
-                        identifiers = _check_project(normalized, project_index, project_materials, rule_severities)
+                        normalized = normalize_review_reasons(normalized)
+                        identifiers = _check_project(
+                            normalized, project_index, project_materials, rule_severities,
+                            selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
+                        )
                         entry["status"] = "complete"
                         record.update(
                             status="complete",
@@ -1232,6 +1427,10 @@ async def execute_audit(
             main_markdown = main_markdown.rstrip() + "\n\n" + "\n".join(warning_lines)
         appendix.extend(_markdown(item["markdown"], "Project") for item in reviews)
         combined = main_markdown.rstrip() + "\n\n" + "\n\n---\n\n".join(appendix) + "\n"
+        # Canonicalize after stable-ID normalization as well as before it.  A
+        # global candidate may explicitly map a project candidate to the same
+        # final FID; only then can the appendix copy be demoted safely.
+        combined = canonicalize_combined_report_after_id_mapping(combined)
         issue_ids = [match.group(1) for match in FINDING.finditer(combined)]
         if len(issue_ids) != len(set(issue_ids)):
             raise ValueError("Combined report contains duplicate finding identifiers")

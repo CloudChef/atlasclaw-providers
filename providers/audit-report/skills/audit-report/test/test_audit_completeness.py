@@ -18,6 +18,35 @@ import run_document_audit  # noqa: E402
 from _rules import load_rules  # noqa: E402
 
 
+def test_frozen_material_type_overrides_filename_based_classification():
+    materials = [{
+        "filename": "shared-library.docx", "kind": "supplement", "sha256": "digest",
+        "content": "selected rules",
+    }]
+    manifest = {"materials": [{
+        "filename": "shared-library.docx", "sha256": "digest", "material_type": "audit_rules",
+        "reference_id": "M01",
+    }]}
+
+    resolved = run_document_audit._apply_material_manifest(materials, manifest)
+
+    assert resolved[0]["kind"] == "audit_rules"
+    assert resolved[0]["material_type"] == "audit_rules"
+
+
+def test_frozen_material_type_preserves_runtime_standard_category():
+    materials = [{"filename": "library.xlsx", "kind": "supplement", "sha256": "digest"}]
+    manifest = {"materials": [{
+        "filename": "library.xlsx", "sha256": "digest",
+        "material_type": "test_standard", "kind": "standard",
+    }]}
+
+    resolved = run_document_audit._apply_material_manifest(materials, manifest)
+
+    assert resolved[0]["material_type"] == "test_standard"
+    assert resolved[0]["kind"] == "standard"
+
+
 def test_material_availability_excludes_standard_and_ledger_from_r46_inputs():
     materials = [
         {"filename": "设备台账.xlsx", "kind": "ledger"},

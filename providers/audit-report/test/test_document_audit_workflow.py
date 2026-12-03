@@ -41,7 +41,7 @@ def _write_test_docx(path: Path, image_paths: list[Path] | None = None) -> None:
     document.save(path)
 
 
-def _successful_delivery(_markdown: Path, _source_pdf: Path, output_docx: Path) -> dict:
+def _successful_delivery(_markdown: Path, _source_pdf: Path, output_docx: Path, **_kwargs) -> dict:
     _write_test_docx(output_docx)
     return {
         "report_file": str(output_docx), "report_docx": str(output_docx), "report_format": "docx",
@@ -403,6 +403,70 @@ async def test_audit_prepared_uses_text_only_workflow_and_keeps_full_materials(
 
 
 @pytest.mark.asyncio
+async def test_selected_excel_sheet_image_reaches_vision_then_text_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as ExcelImage
+    from _rules import load_rules
+
+    workbook_path = tmp_path / "rules.xlsx"
+    red_path = tmp_path / "red.png"
+    blue_path = tmp_path / "blue.png"
+    Image.new("RGB", (4, 4), (255, 0, 0)).save(red_path)
+    Image.new("RGB", (4, 4), (0, 0, 255)).save(blue_path)
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Sheet1"
+    sheet["A1"] = "selected"
+    red = ExcelImage(str(red_path)); red.anchor = "D45"; sheet.add_image(red)
+    other = workbook.create_sheet("Other")
+    other["A1"] = "excluded"
+    blue = ExcelImage(str(blue_path)); blue.anchor = "D23"; other.add_image(blue)
+    workbook.save(workbook_path)
+    digest = __import__("hashlib").sha256(workbook_path.read_bytes()).hexdigest()
+
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("## Page 1\nreport", 1))
+    monkeypatch.setattr(run_document_audit, "_input_dependency_warnings", lambda *args: [])
+    monkeypatch.setattr(audit_visual := __import__("audit_visual"), "inspect_report", lambda *args, **kwargs: _empty_visual())
+    observed: dict[str, object] = {}
+
+    async def _empty_visual():
+        return []
+
+    async def execute(_report, materials, _count, _submit, _output, **_kwargs):
+        observed["materials"] = materials
+        rows = "\n".join(f"| {rule} | module | title | B | 通过 | evidence |" for rule in load_rules().ids)
+        return f"# report\n\n## 5. 覆盖\n{rows}\n"
+
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute)
+    monkeypatch.setattr(audit_delivery, "deliver_report", _successful_delivery)
+    vision_identifiers: list[str] = []
+
+    async def submit_visual(prompt: str, images: list[dict]) -> str:
+        vision_identifiers.extend(image["identifier"] for image in images)
+        return "\n".join(f"{image['identifier']}: exact visual transcription" for image in images)
+
+    async def submit_text(_prompt: str) -> str:
+        return "unused"
+
+    async def submit(prompt: str, images: list[dict] | None = None):
+        return await submit_visual(prompt, images) if images is not None else await submit_text(prompt)
+
+    await run_document_audit.audit_prepared(
+        Path("prepared.pdf"), [workbook_path], tmp_path / "out", submit,
+        visual_pdf=tmp_path / "unused.pdf", submit_visual=submit_visual,
+        material_manifest={"materials": [{"reference_id": "M01", "standard_id": "std-1",
+                                            "filename": workbook_path.name, "sha256": digest}],
+                           "rules": {"sources": [{"document_id": "std-1", "file_name": workbook_path.name,
+                                                    "sha256": digest, "rule_sheets": ["Sheet1"]}]}},
+    )
+
+    assert len(vision_identifiers) == 1
+    assert any(identifier.startswith("M01:rules.xlsx:Sheet1!D45:image1.png:") for identifier in vision_identifiers)
+    materials = observed["materials"]
+    assert any("M01:rules.xlsx:Sheet1!D45:image1.png:" in item["content"] for item in materials)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("findings", "errors", "evidence_errors", "should_complete"),
     [
@@ -435,7 +499,7 @@ async def test_audit_prepared_publishes_docx_for_incomplete_evidence_delivery(
         )
         return f"# 报告\n\n**总评：通过**\n\n## 5. 检查覆盖表\n{rows}\n"
 
-    def fake_delivery(markdown_path: Path, _source_pdf: Path, output_docx: Path) -> dict:
+    def fake_delivery(markdown_path: Path, _source_pdf: Path, output_docx: Path, **_kwargs) -> dict:
         image_paths = []
         for finding in findings:
             if isinstance(finding, dict) and finding.get("evidence_verified") is False:
@@ -512,8 +576,8 @@ async def test_missing_final_recaptured_png_downgrades_finding_and_publishes_wor
     monkeypatch.setattr(audit_workflow, "execute_audit", execute)
     real_delivery = audit_delivery.deliver_report
 
-    def delete_fresh_evidence(markdown: Path, source: Path, output: Path) -> dict:
-        result = real_delivery(markdown, source, output)
+    def delete_fresh_evidence(markdown: Path, source: Path, output: Path, **kwargs) -> dict:
+        result = real_delivery(markdown, source, output, **kwargs)
         for finding in result["findings"]:
             for image in [finding.get("image"), *[
                 entry.get("image") for entry in finding.get("images", []) if isinstance(entry, dict)
@@ -597,7 +661,7 @@ async def test_failed_html_fallback_does_not_expose_stale_preview_but_keeps_word
         )
         return f"# 审核报告\n\n## 5. 检查覆盖表\n{rows}\n"
 
-    def failed_delivery(_markdown: Path, _source_pdf: Path, output_docx: Path) -> dict:
+    def failed_delivery(_markdown: Path, _source_pdf: Path, output_docx: Path, **_kwargs) -> dict:
         output_docx.with_suffix(".html").write_text("stale preview", encoding="utf-8")
         return {"report_file": None, "report_docx": None, "report_format": "docx",
                 "report_generated_at": None, "errors": ["render failed"],

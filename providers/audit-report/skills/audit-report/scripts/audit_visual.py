@@ -23,6 +23,48 @@ RENDER_DPI = 144
 VISUAL_HEADING = re.compile(r"(?m)^### Page (\d+)\s*$")
 
 
+async def transcribe_material_images(
+    images: list[dict[str, Any]],
+    submit_visual: VisualSubmit,
+    output_dir: Path,
+    *,
+    rules_dir: Path | None = None,
+) -> str:
+    """Send original embedded material images to the existing vision bridge.
+
+    The response is retained as grounded source transcription for the text audit;
+    this stage does not validate or decide business rules.
+    """
+    if not images:
+        return ""
+    from audit_project_prompts import build_material_image_prompt
+
+    payload: list[dict[str, Any]] = []
+    for item in images:
+        source = Path(str(item.get("path") or ""))
+        if not source.is_file():
+            raise ValueError(f"Embedded material image is unavailable: {source}")
+        payload.append({
+            "data": await asyncio.to_thread(source.read_bytes),
+            "media_type": str(item.get("media_type") or "image/png"),
+            "identifier": str(item.get("identifier") or f"{item.get('sheet', '')}!{item.get('cell', '')}".strip("!")),
+            "source": {key: item.get(key) for key in ("sheet", "cell", "row", "column", "sha256")
+                       if item.get(key) is not None},
+        })
+    prompt = build_material_image_prompt(images)
+    transcription = await submit_visual(prompt, payload)
+    if not isinstance(transcription, str) or not transcription.strip():
+        raise ValueError("Embedded material image transcription is empty")
+    expected_identifiers = [str(item.get("identifier") or "") for item in payload]
+    missing_identifiers = [identifier for identifier in expected_identifiers if identifier and identifier not in transcription]
+    if missing_identifiers:
+        raise ValueError("Embedded material image transcription omitted source identifiers: "
+                         + ", ".join(missing_identifiers))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "material-images.md").write_text(transcription, encoding="utf-8")
+    return transcription
+
+
 def _save_json(path: Path, value: Any) -> None:
     temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

@@ -83,6 +83,12 @@ blockquote p { margin: 4px 0; }
 .verdict-pending { background: #fffaeb; border-left: 7px solid #b54708; color: #475467; }
 .verdict-note { margin: -14px 0 22px; color: #475467; font-size: 12px; }
 .table-wrap { width: 100%; margin: 14px 0 22px; overflow-x: auto; }
+.coverage-table { table-layout: fixed; }
+.coverage-table th:nth-child(1), .coverage-table td:nth-child(1) { width: 9%; }
+.coverage-table th:nth-child(2), .coverage-table td:nth-child(2) { width: 29%; }
+.coverage-table th:nth-child(3), .coverage-table td:nth-child(3) { width: 8%; }
+.coverage-table th:nth-child(4), .coverage-table td:nth-child(4) { width: 12%; }
+.coverage-table th:nth-child(5), .coverage-table td:nth-child(5) { width: 42%; }
 table {
   width: 100%;
   border-collapse: collapse;
@@ -185,6 +191,11 @@ footer {
 .field-table { margin: 0; }
 .field-table th { width: 22%; white-space: normal; background: #f3f6fa; color: #344054; }
 .field-table td { width: 78%; overflow-wrap: anywhere; }
+.finding-overview-table { margin: 0; table-layout: fixed; }
+.finding-overview-table th:nth-child(1), .finding-overview-table td:nth-child(1) { width: 15%; }
+.finding-overview-table th:nth-child(2), .finding-overview-table td:nth-child(2) { width: 55%; }
+.finding-overview-table th:nth-child(3), .finding-overview-table td:nth-child(3) { width: 10%; text-align: center; }
+.finding-overview-table th:nth-child(4), .finding-overview-table td:nth-child(4) { width: 20%; text-align: center; }
 .check-point .evidence { margin-top: 10px; }
 .finding-point { page-break-before: always; }
 thead { display: table-header-group; }

@@ -219,6 +219,164 @@ test('permissions determine whether library mutations are rendered', () => {
   assert.doesNotMatch(manager, /data-library-action="tags"/);
 });
 
+test('material categories are visible and uploads default to reference without filename inference', async () => {
+  assert.match(html, /id="thStandardType"/);
+  assert.match(html, /id="materialTypeHeading"/);
+  assert.match(source, /material_type/);
+  assert.doesNotMatch(source, /file_name.*(?:includes|match).*audit_rules/i);
+  const upload = asyncHelper('uploadStandardFiles', {
+    state: { standardUploadTagIds: [], standardUploadRoleIds: [], standardUploadMaterialType: 'reference' },
+    partitionUploadFiles: files => ({ accepted: files, rejected: [] }), t: key => key,
+    FormData: class { constructor() { this.fields = {}; } append(key, value) { this.fields[key] = value; } },
+    showToast() {}, renderUploadResults() {}, loadStandards: async () => {},
+    api: async (url, options) => { assert.equal(url, '/standards'); assert.equal(options.body.fields.material_type, 'reference'); },
+  });
+  await upload([{ name: 'audit_rules.pdf' }]);
+});
+
+test('category and tag updates use their permission-specific endpoints', async () => {
+  assert.match(source, /data-library-action="update-tags"/);
+  assert.match(source, /library\.tags\.manage/);
+  assert.match(source, /\/standards\/batch-update/);
+  assert.match(source, /\/standards\/batch-tags/);
+  assert.match(source, /standardUploadMaterialType\s*\|\|\s*'reference'/);
+});
+
+test('category update submits the chosen type and replaces the selected tags in one request', async () => {
+  const calls = [];
+  let action;
+  const state = {
+    operations: { 'library.manage': true, 'library.tags.manage': false }, libraryBusy: false,
+    selectedStandards: new Set(['doc-a', 'doc-b']), standardTagNameAssignments: { 'doc-a': ['old'], 'doc-b': ['old'] },
+    managementDialogVersion: 4,
+  };
+  const update = helper('openTagUpdateDialog', {
+    state, els: { managementSave: { disabled: false }, managementBody: { querySelector: selector => selector === '#libraryMaterialType' ? { value: 'audit_rules' } : { value: 'inspection, safety' } } },
+    escapeHtml: value => String(value), t: key => key,
+    selectedTagPrefill: helper('selectedTagPrefill'), parseTagNames: helper('parseTagNames'),
+    failedBatchIds: helper('failedBatchIds'),
+    openManagementDialog: (_title, _body, callback) => { action = callback; },
+    showToast() {}, renderStandards() {}, showBatchResult() {}, loadStandards: async () => {},
+    closeManagementDialog() {},
+    api: async (url, options) => { calls.push({ url, body: JSON.parse(options.body) }); return { items: [] }; },
+  });
+  update();
+  assert.equal(typeof action, 'function');
+  await action();
+  assert.deepEqual(calls, [{ url: '/standards/batch-update', body: { ids: ['doc-a', 'doc-b'], material_type: 'audit_rules', tag_names: ['inspection', 'safety'] } }]);
+});
+
+test('category-only bulk update omits tag_names and preserves different existing tags', async () => {
+  const calls = [];
+  let action;
+  const state = {
+    operations: { 'library.manage': true }, libraryBusy: false,
+    selectedStandards: new Set(['doc-a', 'doc-b']), standardTagNameAssignments: { 'doc-a': ['alpha'], 'doc-b': ['beta'] },
+    managementDialogVersion: 2,
+  };
+  const update = helper('openTagUpdateDialog', {
+    state, els: { managementSave: { disabled: false }, managementBody: { querySelector: selector => selector === '#libraryMaterialType' ? { value: 'equipment_ledger' } : { value: 'alpha，beta' } } },
+    escapeHtml: value => String(value), t: key => key,
+    selectedTagPrefill: helper('selectedTagPrefill'), parseTagNames: helper('parseTagNames'),
+    failedBatchIds: helper('failedBatchIds'),
+    openManagementDialog: (_title, _body, callback) => { action = callback; },
+    showToast() {}, renderStandards() {}, showBatchResult() {}, loadStandards: async () => {},
+    closeManagementDialog() {},
+    api: async (url, options) => { calls.push({ url, body: JSON.parse(options.body) }); return { items: [] }; },
+  });
+  update();
+  await action();
+  assert.deepEqual(calls, [{ url: '/standards/batch-update', body: { ids: ['doc-a', 'doc-b'], material_type: 'equipment_ledger' } }]);
+  assert.deepEqual(state.standardTagNameAssignments, { 'doc-a': ['alpha'], 'doc-b': ['beta'] });
+});
+
+test('bulk and non-Excel tag dialogs do not expose worksheet controls', () => {
+  for (const { ids, standard } of [
+    { ids: ['a', 'b'], standard: { id: 'a', extension: '.xlsx', material_type: 'audit_rules' } },
+    { ids: ['a'], standard: { id: 'a', extension: '.pdf', material_type: 'audit_rules' } },
+    { ids: ['a'], standard: { id: 'a', extension: '.xlsx', material_type: 'reference' } },
+  ]) {
+    let dialogBody = '';
+    const update = helper('openTagUpdateDialog', {
+      state: { operations: { 'library.manage': true }, libraryBusy: false, selectedStandards: new Set(ids), standards: [standard], standardTagNameAssignments: { a: ['tag'] }, managementDialogVersion: 0 },
+      els: {}, escapeHtml: String, t: key => key, selectedTagPrefill: helper('selectedTagPrefill'),
+      openManagementDialog: (_title, body) => { dialogBody = body; }, showToast() {},
+    });
+    update();
+    assert.doesNotMatch(dialogBody, /id="libraryRuleSheets"/);
+  }
+});
+
+test('worksheet selection is shown only for a single Excel audit-rules item and submits explicit selection', async () => {
+  let action;
+  let dialogBody = '';
+  const calls = [];
+  const standard = { id: 'book-1', extension: '.xlsx', material_type: 'audit_rules', rule_sheets: ['Rules'] };
+  const state = { operations: { 'library.manage': true }, libraryBusy: false, selectedStandards: new Set(['book-1']), standards: [standard], standardTagNameAssignments: { 'book-1': ['tag'] }, managementDialogVersion: 0 };
+  const sheetContainer = { hidden: false, innerHTML: '' };
+  const els = { managementSave: { disabled: false }, managementBody: { querySelector: selector => selector === '#libraryRuleSheetsContainer' ? sheetContainer : ({ value: selector === '#libraryMaterialType' ? '' : 'tag' }) } };
+  const toastMessages = [];
+  const loadSheets = asyncHelper('loadTagUpdateRuleSheets', { state, els, escapeHtml: String, t: key => key,
+    api: async url => { calls.push({ url }); return { items: [{ name: 'Rules', recognizable: true }, { name: 'Appendix', recognizable: false }], selected: ['Rules'] }; },
+    renderTagUpdateRuleSheetChoices: helper('renderTagUpdateRuleSheetChoices', { state, els, escapeHtml: String, t: key => key }),
+  });
+  const update = helper('openTagUpdateDialog', {
+    state, els, escapeHtml: String, t: key => key, selectedTagPrefill: helper('selectedTagPrefill'), parseTagNames: helper('parseTagNames'),
+    failedBatchIds: helper('failedBatchIds'), openManagementDialog: (_title, body, callback) => { state.managementDialogVersion += 1; dialogBody = body; action = callback; },
+    loadTagUpdateRuleSheets: loadSheets, showToast: message => toastMessages.push(message), renderStandards() {}, showBatchResult() {}, loadStandards: async () => {}, closeManagementDialog() {},
+    api: async (url, options) => { calls.push({ url, body: options?.body && JSON.parse(options.body) }); return url.endsWith('rule-sheets') ? { items: [{ name: 'Rules', recognizable: true }, { name: 'Appendix', recognizable: false }], selected: ['Rules'] } : { items: [] }; },
+  });
+  update();
+  assert.match(dialogBody, /libraryRuleSheetsContainer/);
+  await new Promise(resolve => setImmediate(resolve));
+  const worksheet = state.tagUpdateWorksheet;
+  const select = { id: 'libraryRuleSheets', selectedOptions: [{ value: 'Appendix' }] };
+  helper('handleTagUpdateWorksheetChange', { state, els })({ target: select });
+  await action();
+  const submitted = calls.find(call => call.url === '/standards/batch-update');
+  assert.deepEqual(submitted.body, { ids: ['book-1'], rule_sheets: ['Appendix'] });
+  assert.equal(worksheet.dirty, true);
+  worksheet.selected = [];
+  await action();
+  assert.equal(calls.filter(call => call.url === '/standards/batch-update').length, 1);
+  assert.ok(toastMessages.length);
+});
+
+test('worksheet fetch failure keeps current choice and late responses cannot update a new dialog', async () => {
+  const container = { hidden: false, innerHTML: '' };
+  const els = { managementBody: { querySelector: selector => selector === '#libraryRuleSheetsContainer' ? container : null } };
+  const state = { managementDialogVersion: 8 };
+  const worksheet = { id: 'book-1', dialogVersion: 8, status: 'idle', selected: ['Keep me'], items: [] };
+  state.tagUpdateWorksheet = worksheet;
+  const load = asyncHelper('loadTagUpdateRuleSheets', { state, els, escapeHtml: String, t: key => key, api: async () => { throw new Error('offline'); } });
+  await load(worksheet);
+  assert.equal(worksheet.status, 'error');
+  assert.deepEqual(worksheet.selected, ['Keep me']);
+  assert.match(container.innerHTML, /data-rule-sheets-retry/);
+
+  let resolveFetch;
+  const pending = asyncHelper('loadTagUpdateRuleSheets', { state, els, escapeHtml: String, t: key => key, api: () => new Promise(resolve => { resolveFetch = resolve; }) });
+  state.tagUpdateWorksheet = worksheet;
+  const request = pending(worksheet);
+  state.managementDialogVersion += 1;
+  state.tagUpdateWorksheet = { id: 'other', dialogVersion: 9 };
+  resolveFetch({ items: [{ name: 'Wrong dialog' }], selected: ['Wrong dialog'] });
+  await request;
+  assert.equal(worksheet.status, 'loading');
+  assert.doesNotMatch(container.innerHTML, /Wrong dialog/);
+});
+
+test('audit materials request an explicitly selected audit specification', () => {
+  assert.match(source, /audit_rules/);
+  assert.match(source, /noReferenceMaterials/);
+  assert.doesNotMatch(source, /46 条|46 rules|base rules will still run|平台审核规则检查/);
+});
+
+test('application cache version advances after the category update change', () => {
+  const version = html.match(/app\.js\?v=(\d+)/);
+  assert.ok(version && Number(version[1]) >= 24);
+});
+
 test('shared library rows show linked names and at most three non-editable tag chips', () => {
   const render = helper('renderStandardRow', {
     state: { operations: { 'library.manage': true, 'library.tags.manage': true, 'library.access.manage': true }, accessRoles: [{ id: 'r1', name: '审核员' }], selectedStandards: new Set(), editingStandardTags: '', tags: [] },
@@ -227,13 +385,15 @@ test('shared library rows show linked names and at most three non-editable tag c
     formatTime: () => '2026-01-01', standardStatusLabel: () => '可用', standardBadge: () => 'completed',
     apiBase: () => '/api',
     roleLabels: () => '审核员',
+    materialTypeLabel: () => '检测标准',
   });
-  const row = render({ id: 'doc1', file_name: '标准.pdf', tags: [{ id: 't1', name: '防火' }, { id: 't2', name: '低温' }, { id: 't3', name: '拉伸' }, { id: 't4', name: '冲击' }], role_ids: ['r1'], uploaded_by: '甲', status: 'active' });
+  const row = render({ id: 'doc1', file_name: '标准.pdf', material_type: 'test_standard', tags: [{ id: 't1', name: '防火' }, { id: 't2', name: '低温' }, { id: 't3', name: '拉伸' }, { id: 't4', name: '冲击' }], role_ids: ['r1'], uploaded_by: '甲', status: 'active' });
   assert.match(row, /data-standard-action="download"/);
   assert.match(row, /href=/);
   assert.equal((row.match(/class="tag-chip"/g) || []).length, 3);
   assert.match(row, /冲击/);
   assert.match(row, /审核员/);
+  assert.match(row, /检测标准/);
   assert.doesNotMatch(row, /data-tag-remove|data-tag-edit|data-tag-save|file-badge|actions-cell|data-standard-action="recompile"/);
 });
 
@@ -243,11 +403,13 @@ test('readonly shared library hides row selection and tag controls', () => {
     escapeHtml: value => String(value), t: key => ({ untagged: '未设置标签' }[key] || key),
     formatTime: () => '2026-01-01', standardStatusLabel: () => '可用', standardBadge: () => 'completed',
     apiBase: () => '/api',
+    materialTypeLabel: () => '其他参考资料',
   });
-  const row = render({ id: 'doc1', file_name: '标准.pdf', tags: [], uploaded_by: '甲', status: 'active' });
+  const row = render({ id: 'doc1', file_name: '标准.pdf', material_type: 'unexpected', tags: [], uploaded_by: '甲', status: 'active' });
   assert.doesNotMatch(row, /type="checkbox"|data-tag-edit|data-tag-remove|data-standard-action="delete"/);
   assert.match(row, /标准\.pdf/);
   assert.match(row, /未设置标签/);
+  assert.match(row, /其他参考资料/);
 });
 
 test('role access save replaces all selected documents with explicit role IDs', async () => {
@@ -367,7 +529,7 @@ test('standard upload carries selected tags and roles on each file and a failed-
     showToast() {},
     api: async (_url, options) => {
       const file = options.body.fields.file;
-      requests.push({ file: file.name, tags: options.body.fields.tag_ids, roles: options.body.fields.role_ids });
+      requests.push({ file: file.name, type: options.body.fields.material_type, tags: options.body.fields.tag_ids, roles: options.body.fields.role_ids });
       attempts.set(file.name, (attempts.get(file.name) || 0) + 1);
       if (file === failedFile && attempts.get(file.name) === 1) throw new Error('temporary');
       return {};
@@ -382,9 +544,9 @@ test('standard upload carries selected tags and roles on each file and a failed-
   await upload(state.lastStandardUploadFailures);
 
   assert.deepEqual(requests, [
-    { file: 'first.pdf', tags: '["tag-a","tag-b"]', roles: '["role-a"]' },
-    { file: 'retry.pdf', tags: '["tag-a","tag-b"]', roles: '["role-a"]' },
-    { file: 'retry.pdf', tags: '["tag-a","tag-b"]', roles: '["role-a"]' },
+    { file: 'first.pdf', type: 'reference', tags: '["tag-a","tag-b"]', roles: '["role-a"]' },
+    { file: 'retry.pdf', type: 'reference', tags: '["tag-a","tag-b"]', roles: '["role-a"]' },
+    { file: 'retry.pdf', type: 'reference', tags: '["tag-a","tag-b"]', roles: '["role-a"]' },
   ]);
   assert.deepEqual(state.standardUploadTagIds, ['tag-a', 'tag-b']);
   assert.deepEqual(state.standardUploadRoleIds, ['role-a']);
@@ -449,4 +611,22 @@ test('management confirmations use the in-app dialog rather than browser prompts
   assert.match(html, /id="confirmDialog"/);
   assert.match(html, /id="attachmentUploadErrors"/);
   assert.doesNotMatch(source, /window\.(?:confirm|alert|prompt)\(/);
+});
+
+
+test('library upload calls the actual registered multipart route', async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'runtime-api.json'), 'utf8'));
+  const registered = manifest.routes.find(route => route.handler === 'upload_standard');
+  const requests = [];
+  let shown;
+  const upload = asyncHelper('uploadStandardFiles', {
+    state: { standardUploadTagIds: [], standardUploadRoleIds: [], standardUploadMaterialType: 'audit_rules' },
+    partitionUploadFiles: files => ({ accepted: files, rejected: [] }), t: key => key,
+    FormData: class { constructor() { this.fields = {}; } append(key, value) { this.fields[key] = value; } },
+    showToast() {}, renderUploadResults: results => { shown = results; }, loadStandards: async () => {},
+    api: async (url, options) => { requests.push({ url, method: options.method, category: options.body.fields.material_type }); },
+  });
+  await upload([{ name: 'rules.md' }]);
+  assert.deepEqual(requests, [{ url: `/${registered.path}`, method: registered.method, category: 'audit_rules' }]);
+  assert.equal(shown[0].success, true);
 });

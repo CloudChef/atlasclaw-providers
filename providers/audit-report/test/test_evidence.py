@@ -249,6 +249,34 @@ def test_layout_table_quote_searches_and_requires_every_exact_cell(
     )
 
 
+def test_repeated_numeric_table_cells_are_bound_to_one_source_row(tmp_path: Path) -> None:
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((72, 100), "2          6", fontname="helv", fontsize=12)
+    page.insert_text((72, 130), "2          6", fontname="helv", fontsize=12)
+    source = tmp_path / "repeated-numeric-table.pdf"
+    pdf.save(source)
+    pdf.close()
+
+    with pymupdf.open(source) as document:
+        hits = capture_evidence.find_quote(document[0], "2          6")
+        assert hits == []
+        assert capture_evidence.search_complete(document[0], "2          6") is False
+
+
+def test_numeric_cells_do_not_match_substrings_inside_other_numbers(tmp_path: Path) -> None:
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((72, 100), "23.89          24.00          -1.02", fontname="helv", fontsize=12)
+    source = tmp_path / "numeric-substrings.pdf"
+    pdf.save(source)
+    pdf.close()
+
+    with pymupdf.open(source) as document:
+        assert capture_evidence.find_quote(document[0], "2          6") == []
+        assert capture_evidence.search_complete(document[0], "2          6") is False
+
+
 def test_border_alone_is_not_an_issue_annotation(tmp_path: Path, monkeypatch) -> None:
     pdf = _pdf(tmp_path / "border.pdf", "Ordinary page")
     output = tmp_path / "border.png"

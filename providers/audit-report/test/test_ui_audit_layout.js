@@ -26,6 +26,8 @@ function extractFunction(name, dependencies = {}) {
 
 test('the global upload is scoped to audit while shared materials keeps its own upload', () => {
   assert.match(html, /<button[^>]*id="uploadButton"[\s\S]*?<\/button>/);
+  assert.match(html, /<section class="selection-toolbar">[\s\S]*?id="uploadButton"/);
+  assert.doesNotMatch(html, /id="documentSelectPage"|id="documentSelectPageLabel"/);
   assert.match(html, /<section id="standardsView"[\s\S]*?id="standardInput"/);
   assert.doesNotMatch(html, /id="standardUploadButton"/);
   const state = {};
@@ -86,6 +88,18 @@ test('document row puts previews in Result and workflow actions under Status', (
   assert.doesNotMatch(resultCell, /0 finding|No findings|Download Word/);
   const statusCell = row.match(/<td><span class="status[\s\S]*?<\/td>/)?.[0] || '';
   assert.match(statusCell, /data-action="reaudit"/);
+
+  const runningRow = renderDocumentRow({
+    id: 'doc-running', file_name: 'running.pdf', status: 'running', progress: 42,
+    progress_text: '正在读取资料', actions: ['view_progress'],
+  });
+  assert.match(runningRow, /document-progress-value">42%/);
+  assert.match(runningRow, /document-progress-spinner/);
+  assert.match(runningRow, /document-progress-spinner-button[\s\S]*data-action="result"[\s\S]*aria-label/);
+  assert.doesNotMatch(runningRow, /data-action="result"[^>]*>[^<]*查看进度/);
+  assert.doesNotMatch(runningRow, /class="document-progress"|role="progressbar"|aria-valuenow/);
+  assert.match(runningRow, /正在读取资料/);
+  assert.doesNotMatch(row, /document-progress/);
   assert.match(html, /<th id="thResult">/);
   assert.doesNotMatch(html, /<th[^>]*>Actions<\/th>|id="thActions"/);
 
@@ -101,7 +115,7 @@ test('document row puts previews in Result and workflow actions under Status', (
   assert.match(statusHtml, /data-action="retry"/);
   assert.match(statusActions({ status: 'failed', actions: ['retry'] }), /data-action="retry"/);
   assert.match(statusActions({ status: 'completed', actions: ['reaudit'] }), /data-action="reaudit"/);
-  assert.match(statusActions({ status: 'running', actions: ['view_progress'] }), /data-action="result"/);
+  assert.doesNotMatch(statusActions({ status: 'running', actions: ['view_progress'] }), /data-action="result"/);
 });
 
 test('small screens retain the Result column and table links remain delegated', () => {

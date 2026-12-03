@@ -82,6 +82,19 @@ test('shared standards setup uses table columns and compact filter with filtered
   assert.doesNotMatch(setup, /data-material-kind="attachment"/);
 });
 
+test('selected shared materials show their explicit category and unknown types fall back to reference', () => {
+  const render = loadHelper('renderMaterialStandardRow', {
+    materialIsAvailable: () => true,
+    materialTypeLabel: type => ({ audit_rules: '审核规范', reference: '其他参考资料' }[type] || '其他参考资料'),
+    escapeHtml: value => String(value), t: key => key === 'selectDocument' ? 'select' : key,
+    apiBase: () => '/api', standardStatusLabel: () => '可用', standardBadge: () => 'active', formatTime: () => '',
+  });
+  const explicit = render({ id: 'rule-1', file_name: 'arbitrary.pdf', material_type: 'audit_rules', tags: [] });
+  const legacy = render({ id: 'legacy-1', file_name: 'audit_rules.pdf', tags: [] });
+  assert.match(explicit, /<td>审核规范<\/td>/);
+  assert.match(legacy, /<td>其他参考资料<\/td>/);
+});
+
 test('every literal DOM lookup in app.js resolves in the shipped HTML', () => {
   const ids = [...appSource.matchAll(/document\.getElementById\(['"]([^'"]+)['"]\)/g)].map(match => match[1]);
   for (const id of new Set(ids)) {
@@ -154,7 +167,7 @@ test('setup DOM is minimal, puts shared standards before report-only attachments
   assert.ok(setupBlock.start > auditBlock.end, 'setupView must be a sibling of auditView');
   assert.ok(setup.indexOf('sharedStandards') < setup.indexOf('reportAttachments'));
   assert.match(setup, /共享检测标准库/);
-  assert.match(setup, /您可以按需使用本次审核报告所需要的共享检测标准库，用于交叉验证。/);
+  assert.match(appSource, /setupDescription: '请在共享资料中至少选择一份“审核规范”类别的资料后开始审核。'/);
   assert.match(setup, /您可以上传额外试验大纲、测试计划、原始记录、委托单等文件用于交叉验证\./);
   assert.match(appSource, /data-attachment-select/);
   assert.doesNotMatch(setup, /data-material-kind="attachment"/);
@@ -190,7 +203,7 @@ test('new setup copy has English translations', () => {
     'attachmentRemoveFailed', 'startConfiguredAudit', 'setupCancelled', 'setupSavedFailed',
     'resultMaterialsTitle', 'resultMaterialsLoading', 'resultMaterialsEmpty',
     'resultMaterialsUnavailable', 'newAudit',
-    'baseRulesSource', 'rulePackSource',
+    'rulePackSource',
     'previewDesensitizedPdf', 'auditFindingsReport', 'resultIssue', 'resultPass', 'resultReview',
     'selectedCount', 'pageOf',
     'selectPage', 'clearSelection', 'batchDelete', 'pageSize', 'nameSearch', 'tagFilter',
@@ -201,7 +214,9 @@ test('new setup copy has English translations', () => {
     'uploadResults', 'retryFailed', 'uploadSuccessOne', 'progressUpload', 'partialFailure',
     'conflictReloaded', 'currentRoleNoDocs', 'invalidMaterials', 'previewUnavailable',
     'reportGeneratedAt', 'librarySelection', 'noPermission',
-    'selectDocument', 'attachmentFileError',
+    'selectDocument', 'attachmentFileError', 'colStandardType', 'materialTypeAuditRules',
+    'materialTypeTestStandard', 'materialTypeEquipmentLedger', 'materialTypeReference',
+    'materialType', 'unchanged', 'materialsUpdated', 'newTagsRequirePermission',
   ]) {
     assert.match(appSource, new RegExp(`'en-US':[\\s\\S]*?${key}:`), `${key} needs English copy`);
   }
@@ -288,7 +303,7 @@ test('result manifest displays frozen attachment and shared standard filenames',
   let rendered = '';
   const render = loadHelper('renderActualMaterials', {
     state: { standards: [] },
-    t: key => ({ resultMaterialsTitle: 'Materials used', attachmentSource: 'Report attachment', standardsSource: 'Shared test standards library', baseRulesSource: 'Platform base audit rules', rulePackSource: 'Shared standard rule pack', frozenSnapshotNote: 'Frozen at audit start', resultMaterialsEmpty: 'No manifest' }[key] || key),
+    t: key => ({ resultMaterialsTitle: 'Materials used', attachmentSource: 'Report attachment', standardsSource: 'Shared test standards library', rulePackSource: 'Shared standard rule pack', frozenSnapshotNote: 'Frozen at audit start', resultMaterialsEmpty: 'No manifest' }[key] || key),
     els: { resultMaterials: { set innerHTML(value) { rendered = value; } } },
     escapeHtml: value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
   });
@@ -300,7 +315,7 @@ test('result manifest displays frozen attachment and shared standard filenames',
 
   assert.match(rendered, /test-outline\.pdf · Report attachment/);
   assert.match(rendered, /IEC-999\.pdf · Shared test standards library/);
-  assert.match(rendered, /Platform base audit rules/);
+  assert.doesNotMatch(rendered, /base audit rules/);
   assert.match(rendered, /ISO 17025 · Shared standard rule pack/);
   assert.match(rendered, /Frozen at audit start/);
 });

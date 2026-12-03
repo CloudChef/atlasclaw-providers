@@ -14,7 +14,8 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "audit-report" / "scr
 sys.path.insert(0, str(SCRIPTS))
 
 import audit_workflow  # noqa: E402
-from run_document_audit import validate_markdown  # noqa: E402
+from review_reason import normalize_review_coverage_reasons  # noqa: E402
+from run_document_audit import normalize_publishable_report, validate_markdown  # noqa: E402
 
 
 def _project(project_id: str, issue_id: str, filenames: tuple[str, ...]) -> str:
@@ -93,6 +94,62 @@ def _request_fixture() -> tuple[str, str, str]:
     }, ensure_ascii=False)
     project = _project("6.1", "F-001001", files)
     return index, project, _summary()
+
+
+@pytest.mark.asyncio
+async def test_authorized_rules_workflow_accepts_dynamic_project_sections_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_builders(monkeypatch)
+    rule = {
+        "id": "R01", "title": "Selected condition", "severity": "B", "module": "Selected",
+        "stage": "project", "scope": "single", "requires": ["text"],
+        "check": {"type": "manual"}, "fail_when": "condition is unmet",
+    }
+    ruleset = type("SelectedRules", (), {
+        "selection_mode": "authorized_documents", "rules": {"R01": rule},
+        "ids": ["R01"], "severity": {"R01": "B"}, "packs": [],
+    })()
+    index = json.dumps({
+        "projects": [{"id": "6.1", "title": "Project", "page_start": 1, "page_end": 1}],
+        "no_projects_reason": "",
+    })
+    project = (
+        "## 项目 6.1 Project\n"
+        "### 核查依据\n| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n"
+        "| R01 | 通过 | Page 1 evidence |\n"
+        "### 规则核查\nR01 checked against selected condition.\n"
+        "### 项目问题\n无成立问题。\n"
+    )
+    summary = (
+        "# 审核报告\n\n**总评：通过**\n\n## 检查覆盖表\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | Selected | Selected condition | B | 通过 | Page 1 evidence |\n"
+        "\n## 问题清单\n| 问题编号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- |\n"
+    )
+    prompts = []
+
+    async def submit(prompt: str) -> str:
+        prompts.append(prompt)
+        if prompt.startswith("INDEX"):
+            return index
+        if prompt.startswith("PROJECT"):
+            return project
+        assert prompt.startswith("SUMMARY")
+        return summary
+
+    result = await audit_workflow.execute_audit(
+        "## Page 1\nproject body", [], 1, submit, tmp_path, ruleset=ruleset,
+    )
+
+    assert len(prompts) == 3
+    assert "R01" in result
+    assert "### 数值核查" not in project and "### 设备台账" not in project
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["projects"][0]["status"] == "complete"
+    assert manifest["summary"]["status"] == "complete"
 
 
 @pytest.mark.asyncio
@@ -798,6 +855,69 @@ def test_finding_id_sequences_need_uniqueness_not_consecutive_numbers(monkeypatc
     monkeypatch.setattr("run_document_audit.validate_markdown", original_validate)
 
 
+def test_global_accepts_rule_scoped_final_finding_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from run_document_audit import validate_markdown as original_validate
+
+    monkeypatch.setattr("run_document_audit.validate_markdown", lambda text, **kwargs: text)
+    report = (
+        "# Report\n## Global\n"
+        "### F-R19-0001 [B] Final finding（R19）\n"
+        "- **规则号**：`R19`\n- **页码**：6\n- **原文上下文**：设备记录。\n\n"
+        "| FID | 复核结果 | 最终等级 | 理由/依据 |\n|---|---|---|---|\n"
+        "| F-R19-0001 | 成立 | B | 设备记录已确认 |\n"
+    )
+    assert "F-R19-0001" in audit_workflow._check_global(report, ["R19"])
+    monkeypatch.setattr("run_document_audit.validate_markdown", original_validate)
+
+
+def test_global_rejects_final_finding_from_unauthorized_rule():
+    report = (
+        "# 审核报告\n**总评：不通过**\n\n"
+        "### F-R71-0001 [B] 未授权问题（R71）\n详情。\n"
+    )
+    with pytest.raises(ValueError, match="Global finding IDs"):
+        audit_workflow._check_global(report, ["R19"])
+
+
+def test_global_accepts_supplied_project_detail_ids_until_combined_canonicalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from run_document_audit import validate_markdown as original_validate
+
+    monkeypatch.setattr("run_document_audit.validate_markdown", lambda text, **kwargs: text)
+    report = (
+        "# Report\n## Global\n"
+        "### F-001-001 [B] Project detail（R19）\n"
+        "- **规则号**：`R19`\n- **页码**：6\n- **原文上下文**：设备记录。\n\n"
+        "### F-000-001 [B] Global detail（R19）\n"
+        "- **规则号**：`R19`\n- **页码**：6\n- **原文上下文**：设备记录。\n\n"
+        "| FID | 复核结果 | 最终等级 | 理由/依据 |\n|---|---|---|---|\n"
+        "| F-000-001 | 成立 | B | 全局确认 |\n"
+    )
+    normalized = audit_workflow._check_global(report, [], project_finding_ids={"F-001-001"})
+    assert "**分项问题复核：F-001-001 [B] Project detail（R19）**" in normalized
+    monkeypatch.setattr("run_document_audit.validate_markdown", original_validate)
+
+
+def test_global_mapping_satisfies_project_disposition_without_pending_duplicate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("run_document_audit.validate_markdown", lambda text, **_kwargs: text)
+    report = (
+        "# Report\n## Global\n"
+        "### F-001-001 [B] Project detail（R19）\n详情。\n"
+        "### F-000-001 [B] Global detail（R19）\n详情。\n\n"
+        "| 原候选编号 | 规则号 | 全局复核结果 | 最终问题编号 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | R19 | 成立 | F-000-001 | B | 已确认 |\n\n"
+        "| FID | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-000-001 | R19 | 成立 | B | 已确认 |\n"
+    )
+
+    normalized = audit_workflow._check_global(
+        report, ["R19"], project_finding_ids={"F-001-001"},
+    )
+
+    assert "F-001-001 |  | 待复核" not in normalized
+
+
 def test_global_coverage_ignores_local_appendix_tables_but_requires_main_rows() -> None:
     from _rules import load_rules
 
@@ -1304,6 +1424,166 @@ def test_global_final_table_marks_missing_project_candidate_pending_without_bloc
     assert "F-001-002" in normalized
 
 
+def test_global_final_detail_wins_over_same_id_project_archival_detail(monkeypatch):
+    monkeypatch.setattr(
+        "run_document_audit.normalize_publishable_report",
+        lambda markdown, **_kwargs: markdown,
+        raising=False,
+    )
+    markdown = (
+        "# 审核报告\n**总评：不通过**\n\n"
+        "### F-000-004 [B] 全局最终问题（R17）\n"
+        "- **页码**：2\n- **原文上下文**：全局修订后的证据，含新坐标。\n\n"
+        "| FID | 复核结果 | 最终等级 | 理由/依据 |\n|---|---|---|---|\n"
+        "| F-000-004 | 成立 | B | 全局最终复核确认 |\n"
+    )
+
+    normalized = audit_workflow._check_global(markdown, [], project_finding_ids={"F-000-004"})
+
+    assert "### F-000-004 [B] 全局最终问题（R17）" in normalized
+    assert "**分项问题复核：F-000-004" not in normalized
+    assert "- **页码**：2" in normalized
+    assert "全局修订后的证据，含新坐标" in normalized
+
+
+def test_project_only_detail_remains_archival_fallback():
+    markdown = (
+        "# 审核报告\n**总评：不通过**\n\n"
+        "| FID | 复核结果 | 最终等级 | 理由/依据 |\n|---|---|---|---|\n"
+        "| F-000-001 | 成立 | B | 只确认全局新问题 |\n"
+        "### F-000-001 [B] 全局新问题（R01）\n- **页码**：1\n\n"
+        "### F-000-004 [B] 项目候选问题（R17）\n"
+        "- **页码**：9\n- **原文上下文**：项目级兜底证据。\n"
+    )
+
+    normalized = audit_workflow._check_global(markdown, [], project_finding_ids={"F-000-004"})
+
+    assert "**分项问题复核：F-000-004 [B] 项目候选问题（R17）**" in normalized
+    assert "项目级兜底证据" in normalized
+
+
+def test_legacy_archival_marker_is_promoted_when_final_detail_is_valid(monkeypatch):
+    monkeypatch.setattr(
+        "run_document_audit.normalize_publishable_report",
+        lambda markdown, **_kwargs: markdown,
+        raising=False,
+    )
+    markdown = (
+        "# 审核报告\n**总评：不通过**\n\n"
+        "**分项问题复核：F-000-004 [B] 全局最终问题（R17）**\n"
+        "- **页码**：2\n- **原文上下文**：保留的最终证据。\n\n"
+        "| FID | 复核结果 | 最终等级 | 理由/依据 |\n|---|---|---|---|\n"
+        "| F-000-004 | 成立 | B | 全局最终复核确认 |\n"
+    )
+
+    normalized = audit_workflow._check_global(markdown, [], project_finding_ids={"F-000-004"})
+
+    assert "### F-000-004 [B] 全局最终问题（R17）" in normalized
+    assert "**分项问题复核：F-000-004" not in normalized
+
+
+def test_combined_report_canonicalizes_same_id_main_and_appendix_details():
+    combined = (
+        "# 审核报告\n\n"
+        "| FID | 复核结果 | 最终等级 | 理由/依据 |\n|---|---|---|---|\n"
+        "| F-000-004 | 成立 | B | 全局确认 |\n\n"
+        "### F-000-004 [B] 全局最终问题（R17）\n- **页码**：2\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-000-004 [B] 项目原始问题（R17）\n- **页码**：9\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report(combined)
+
+    assert result.count("### F-000-004") == 1
+    assert "### F-000-004 [B] 全局最终问题（R17）" in result
+    assert "**分项问题复核：F-000-004 [B] 项目原始问题（R17）**" in result
+
+
+def test_combined_report_keeps_appendix_fallback_without_main_detail():
+    combined = (
+        "# 审核报告\n\n"
+        "| FID | 复核结果 | 最终等级 | 理由/依据 |\n|---|---|---|---|\n"
+        "| F-000-004 | 成立 | B | 全局确认 |\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-000-004 [B] 项目原始问题（R17）\n- **页码**：9\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report(combined)
+
+    assert "### F-000-004 [B] 项目原始问题（R17）" in result
+
+
+def test_combined_report_keeps_substantive_pending_duplicate_row():
+    combined = (
+        "# 审核报告\n\n"
+        "| FID | 规则号 | 复核结果 | 最终等级 | 页码 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-R19-0001 | R19 | 成立 | B | 第6页 | 已确认 |\n"
+        "| F-R19-0001 | R19 | 待复核 | — | 第6页 | 模型未给出明确处置；但页码和证据仍需人工复核。 |\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report(combined)
+
+    assert "模型未给出明确处置；但页码和证据仍需人工复核。" in result
+
+
+def test_combined_report_keeps_appendix_heading_on_its_own_line_after_cleanup():
+    combined = (
+        "# 审核报告\n\n"
+        "| FID | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-R19-0001 | R19 | 成立 | B | 已确认 |\n"
+        "| F-R19-0001 |  | 待复核 | — | 模型未给出明确处置；保留待复核，不推断成立或撤回。 |\n"
+        "\n主报告结束。\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-R19-0001 [B] 项目原始问题（R19）\n- **页码**：9\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report(combined)
+
+    assert "主报告结束。\n# 附录：分项目审核原文\n" in result
+    assert "主报告结束。# 附录" not in result
+
+
+def test_combined_report_promotes_legacy_main_marker_before_demoting_appendix():
+    combined = (
+        "# 审核报告\n\n"
+        "| FID | 复核结果 | 最终等级 | 理由/依据 |\n|---|---|---|---|\n"
+        "| F-000-004 | 成立 | B | 全局确认 |\n\n"
+        "**分项问题复核：F-000-004 [B] 全局最终问题（R17）**\n- **页码**：2\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-000-004 [B] 项目原始问题（R17）\n- **页码**：9\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report(combined)
+
+    assert "### F-000-004 [B] 全局最终问题（R17）" in result
+    assert result.count("### F-000-004") == 1
+
+
+def test_canonicalize_after_explicit_candidate_mapping_keeps_one_final_finding():
+    from finding_ids import normalize_published_finding_ids
+
+    combined = (
+        "# 审核报告\n\n"
+        "| 原候选编号 | 最终问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | F-000-002 | R19 | 成立 | B | 同一设备校准有效期不一致 |\n\n"
+        "| 序号/FID | 复核结果 | 等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- |\n"
+        "| F-000-002 | 成立 | B | 全局最终确认 |\n\n"
+        "### F-000-002 [B] 全局最终问题（R19）\n- **页码**：6\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-001-001 [B] 项目原始问题（R19）\n- **页码**：9\n"
+    )
+    normalized, warnings = normalize_published_finding_ids(combined)
+    assert not warnings
+    result = audit_workflow.canonicalize_combined_report(normalized)
+    assert result.count("### F-R19-0001") == 1
+    assert "### F-R19-0001 [B] 全局最终问题（R19）" in result
+    assert "**分项问题复核：F-R19-0001 [B] 项目原始问题（R19）**" in result
+
+
 def test_global_new_table_finding_requires_its_detail_for_evidence_capture():
     markdown = (
         "# 审核报告\n**总评：不通过**\n\n"
@@ -1321,3 +1601,98 @@ def test_format_retry_uses_external_template_and_preserves_opaque_source(tmp_pat
     assert audit_workflow._format_retry_prompt("BASE", "{{RAW}}", "source${x}{y}", "summary") == (
         "BASE\n\nsummary|{{RAW}}|source${x}{y}|SUMMARY"
     )
+
+
+@pytest.mark.parametrize("reason", ["证据不足", "待人工复核", "无法判断", "资料不足"])
+def test_generic_review_reason_exposes_missing_specificity_without_guessing(reason: str):
+    normalized = audit_workflow._ensure_specific_review_reason(reason)
+    assert "模型未说明具体原因，尚不能确定缺少哪项证据" in normalized
+
+
+@pytest.mark.parametrize("reason", [
+    "M02 设备台账未提供，无法核对设备字段。",
+    "第9页照片设备面板区域文字不可读。",
+    "第4页未给出该项目的适用温度条件。",
+    "M03 已选择但读取失败：解析正文为空。",
+])
+def test_specific_review_reason_is_preserved(reason: str):
+    assert audit_workflow._ensure_specific_review_reason(reason) == reason
+
+
+def test_review_reason_normalization_targets_pending_details_only():
+    source = (
+        "### F-001-001 [A] confirmed\n"
+        "- **判定依据**：证据不足\n"
+        "### F-001-002 [B] 待复核\n"
+        "- **复核状态**：待复核\n"
+        "- **判定依据**：证据不足\n"
+        "```text\n- **判定依据**：证据不足\n```\n"
+    )
+    normalized = audit_workflow.normalize_review_reasons(source)
+    assert normalized.count("模型未说明具体原因，尚不能确定缺少哪项证据") == 1
+    assert "### F-001-001 [A] confirmed\n- **判定依据**：证据不足" in normalized
+
+
+def test_review_reason_normalization_stops_at_next_top_level_section():
+    source = (
+        "### F-R01-0001 待复核\n"
+        "- **审核状态**：待复核\n"
+        "- **判定依据**：证据不足\n"
+        "## 其他资料原文\n"
+        "- **说明**：证据不足\n"
+    )
+    normalized = audit_workflow.normalize_review_reasons(source)
+    assert normalized.count("模型未说明具体原因，尚不能确定缺少哪项证据") == 1
+    assert "## 其他资料原文\n- **说明**：证据不足" in normalized
+
+
+def test_review_reason_status_inside_code_fence_does_not_mark_finding_pending():
+    source = (
+        "### F-R01-0001 已成立\n"
+        "```markdown\n"
+        "- **审核状态**：待复核\n"
+        "- **判定依据**：证据不足\n"
+        "```\n"
+    )
+    normalized = audit_workflow.normalize_review_reasons(source)
+    assert "模型未说明具体原因，尚不能确定缺少哪项证据" not in normalized
+    assert "- **判定依据**：证据不足" in normalized
+
+
+def test_review_coverage_normalization_preserves_specific_and_pass_rows():
+    source = (
+        "| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n"
+        "| R01 | 待复核 | 证据不足 |\n"
+        "| R02 | 待复核 | 第2页字段不可读 |\n"
+        "| R03 | 通过 | 证据不足 |\n"
+    )
+    normalized = normalize_review_coverage_reasons(source)
+    assert normalized.count("模型未说明具体原因，尚不能确定缺少哪项证据") == 1
+    assert "| R02 | 待复核 | 第2页字段不可读 |" in normalized
+    assert "| R03 | 通过 | 证据不足 |" in normalized
+
+
+def test_publishable_report_normalizes_coverage_after_heading_and_blank_lines():
+    """The real publish path must rewrite the extracted coverage, not only a table slice."""
+    from types import SimpleNamespace
+
+    ruleset = SimpleNamespace(rules={"R01": {"module": "模块", "name": "检查项", "severity": "A", "requires": []}})
+    source = (
+        "# 审核报告\n\n"
+        "**总评：通过**\n\n"
+        "## 检查覆盖表\n\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | 模块 | 检查项 | A | 待复核 | 证据不足 |\n\n"
+        "## 复核结果\n\n"
+        "### F-001 [A] 待复核\n"
+        "- **复核状态**：待复核\n"
+        "- **判定依据**：证据不足\n"
+    )
+    normalized = normalize_publishable_report(source, ["R01"], ruleset=ruleset)
+
+    fallback = "模型未说明具体原因，尚不能确定缺少哪项证据"
+    assert normalized.count(fallback) == 2
+    assert "| R01 | 模块 | 检查项 | A | 待复核 | 证据不足；" in normalized
+    assert "- **判定依据**：证据不足；" in normalized
+    assert normalize_publishable_report(normalized, ["R01"], ruleset=ruleset) == normalized

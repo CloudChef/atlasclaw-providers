@@ -6,7 +6,7 @@ Provider-owned document workspace for third-party inspection reports.
 - UI: `ui/` (iframe page served by AtlasClaw)
 - Backend API: `runtime-api.json` → `api/handlers.py`
 - Skill: `skills/audit-report/` (rule references + rule packs + extract/render scripts)
-- Rules: `skills/audit-report/rules/` (builtin 46 AI rules + active packs from `config.json`)
+- Rules: explicitly selected, role-authorized shared documents classified as `audit_rules`; each run freezes its parsed rule set.
 - Pipeline: `api/audit_service.py` → skill `scripts/run_document_audit.py`
 - Legacy `api/batch_audit.py` utilities remain for existing rule-pack and
   historical-result compatibility; new audits use the skill workflow above.
@@ -47,6 +47,7 @@ Prefix: `/api/providers/audit-report/default`
 | GET | `/access/roles` | Core role directory for library access management |
 | GET | `/access/roles/{role_id}/standards` | Paginated role assignment catalog with optional tag filters |
 | POST | `/standards/batch-tags` | Add or remove tags on selected shared documents |
+| POST | `/standards/batch-update` | Update explicit `material_type` and optional replacement `tag_names` on selected documents |
 | POST | `/standards/batch-access` | Grant or revoke stable Core role IDs on selected documents |
 | POST | `/standards/batch-delete` | Tombstone selected shared documents |
 | GET/POST | `/tags` | List tags or create a tag |
@@ -64,11 +65,31 @@ Prefix: `/api/providers/audit-report/default`
 - Shared library: `context.host.shared_data_dir` by default, or the configured `standards_dir`
   - `standards/library.db` is the canonical shared metadata and ACL index; legacy `standard.json` records are migrated once.
   - `standards/<id>/original.*` keeps source bytes for shared records, including tombstoned records; each audit attempt has its own frozen snapshot.
-  - `rules/config.json` (active packs) and `rules/packs/<pack>/` (compiled rules)
-  - With a configured shared root, `rules/builtin/rules.json` stores the builtin 46 AI rules; an existing file is kept.
+  - Legacy compilation tools retain `rules/config.json`, `rules/packs/<pack>/` and bundled rule files; these do not activate rules for new Provider audits.
+  - Each attempt stores its selected rule pack under `library/rules/selected/pack.json` with the frozen source files.
 - Shared-library content is visible only to users whose stable Core role IDs are
   granted access to each document. Role management and library maintenance use
   separate Core-granted operations. Tags support organization and filtering only.
+
+## Role-authorized audit requirements
+
+Library managers assign `material_type` on upload or through the toolbar Update action:
+`audit_rules` (audit requirements), `test_standard`, `equipment_ledger`, or `reference`.
+Existing unclassified documents remain `reference`; their filename never activates rules.
+All categories use the same Core-role document ACLs, including previews, selection and audit inputs.
+
+New audits require at least one explicitly selected, authorized `audit_rules` file.
+The provider locally parses actual numbered requirements, freezes their sources and builds a
+private rule configuration with `selection_mode: authorized_documents` and `builtin: null`.
+It does not append the historic 46 rules or other configured packs. The original rule identity
+is the source document ID, worksheet (for Excel), and original rule number; internal run IDs provide unambiguous
+coverage and finding references while retaining the source name, number and location.
+
+Before rollout, administrators must classify the existing intended requirement documents and
+grant them to the appropriate roles. Empty/unreadable rule sources cannot start an audit.
+Retries recheck current grants and rule categories. Old implicit-builtin snapshots require a
+new material selection; already published reports remain readable. Legacy rule compilation
+utilities and their stored files are retained for explicit standalone use only.
 
 To store provider documents and standards outside the workspace, set these optional
 absolute paths on the `default` instance in `/opt/atlasclaw/atlasclaw.json`:

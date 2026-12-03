@@ -34,6 +34,47 @@ def _pack_markdown() -> str:
     )
 
 
+def test_authorized_documents_mode_loads_only_selected_pack(tmp_path):
+    rules_dir = tmp_path / "rules"
+    selected = rules_dir / "selected"
+    selected.mkdir(parents=True)
+    (rules_dir / "config.json").write_text(json.dumps({
+        "version": 1, "selection_mode": "authorized_documents", "builtin": None,
+        "packs": ["selected/pack.json"],
+    }), encoding="utf-8")
+    rule = {"id": "R01", "title": "Selected rule", "severity": "B", "fail_when": "condition",
+            "check": {"type": "manual"}, "stage": "project", "requires": ["text"]}
+    (selected / "pack.json").write_text(json.dumps({
+        "pack": "selected", "version": "1.0.0", "rules": [rule],
+    }), encoding="utf-8")
+
+    loaded = _rules.load_rules(rules_dir)
+
+    assert loaded.selection_mode == "authorized_documents"
+    assert loaded.builtin_ids == []
+    assert loaded.ids == ["R01"]
+
+
+def test_authorized_documents_mode_rejects_empty_rules(tmp_path):
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "config.json").write_text(json.dumps({
+        "version": 1, "selection_mode": "authorized_documents", "builtin": None, "packs": [],
+    }), encoding="utf-8")
+    with pytest.raises(_rules.RulesError, match="规则集为空"):
+        _rules.load_rules(rules_dir)
+
+
+def test_explicit_rules_root_does_not_fallback_to_default_builtin(tmp_path):
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "config.json").write_text(json.dumps({
+        "version": 1, "builtin": "builtin/rules.json", "packs": [],
+    }), encoding="utf-8")
+    with pytest.raises(_rules.RulesError, match="内置规则 JSON 不存在"):
+        _rules.load_rules(rules_dir)
+
+
 def test_builtin_pack_has_official_46_rules():
     path = SKILL_ROOT / "rules" / "builtin" / "rules.json"
     pack = json.loads(path.read_text(encoding="utf-8"))

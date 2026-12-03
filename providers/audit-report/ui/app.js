@@ -5,7 +5,7 @@
 
 const MESSAGES = {
   'zh-CN': {
-    pageDescription: '您可以上传检测或试验报告，平台将依据标准库中的审核规范、检测标准和设备台账审核文档，并生成包含审核结论、问题说明及定位依据的审核报告，供您在线核查。',
+    pageDescription: '您可以上传检测或试验报告，选择共享审核规范、检测标准、设备台账或其他参考资料进行核查，并生成包含结论、问题说明及依据的审核报告。',
     upload: '上传文档',
     search: '搜索文档名称',
     allStatus: '全部状态',
@@ -20,7 +20,7 @@ const MESSAGES = {
     colResult: '审核结果',
     colAuditTime: '审核时间',
     emptyTitle: '还没有文档',
-    emptyBody: '点击右上角“上传文档”开始审核。',
+    emptyBody: '点击上方工具栏中的“上传文档”开始审核。',
     count: '共 {count} 份文档',
     startAudit: '开始审核',
     viewProgress: '查看进度',
@@ -63,6 +63,7 @@ const MESSAGES = {
     uploadStandard: '上传检测标准',
     standardHint: '支持 PDF、Word、Markdown、文本、Excel、JSON、XML 和图片格式。共享资料根据角色授权显示。',
     colStandardName: '资料文件',
+    colStandardType: '资料类别',
     colStandardTags: '标签',
     colStandardRoles: '适用角色',
     colStandardUploadedBy: '上传用户',
@@ -82,6 +83,14 @@ const MESSAGES = {
     kindLedger: '总台账',
     kindStandard: '检测标准',
     kindSupplement: '补充资料',
+    materialTypeAuditRules: '审核规范',
+    materialTypeTestStandard: '检测标准',
+    materialTypeEquipmentLedger: '设备台账',
+    materialTypeReference: '其他参考资料',
+    ruleWorksheets: '审核工作表',
+    ruleSheetsLoading: '正在加载工作表…',
+    ruleSheetsLoadFailed: '工作表加载失败，请重试后再保存。',
+    ruleSheetsRequired: '请选择至少一个审核工作表。',
     recompile: '重新编译',
     recompileStarted: '已重新开始编译',
     unsupportedStandard: '仅支持 .pdf、.doc、.docx、.md、.markdown、.txt、.xls、.xlsx、.xlsm、.json、.xml、.png、.jpg、.jpeg、.webp、.bmp、.tif、.tiff、.gif 文件',
@@ -100,7 +109,7 @@ const MESSAGES = {
     reportNotReady: '报告尚未生成，请先完成审核',
     timeFilter: '上传时间',
     setupTitle: '审核资料',
-    setupDescription: '确认参考文档后，即可开始审核。',
+    setupDescription: '请在共享资料中至少选择一份“审核规范”类别的资料后开始审核。',
     setupBack: '← 返回文档审核',
     sharedStandardsTitle: '共享检测标准库',
     sharedStandardsDescription: '您可以按需使用本次审核报告所需要的共享检测标准库，用于交叉验证。',
@@ -115,7 +124,7 @@ const MESSAGES = {
     remove: '移除',
     selectedStandardCount: '已选 {count} 份',
     selectionSummary: '已选 {standards} 份共享标准 · {attachments} 份本次附件',
-    noReferenceMaterials: '未选择参考资料，将按平台审核规则检查。',
+    noReferenceMaterials: '请至少选择一份“审核规范”类别的共享资料后再开始审核。',
     unavailableMaterials: '部分已选资料不可用。请取消选中或移除不可用资料后再开始审核。',
     unavailable: '不可用',
     materialsLoadFailed: '审核资料加载失败：{message}',
@@ -135,7 +144,6 @@ const MESSAGES = {
     resultMaterialsUnavailable: '本次审核未记录实际资料清单。',
     attachmentSource: '本次报告附件',
     standardsSource: '共享检测标准库',
-    baseRulesSource: '平台基础审核规则',
     rulePackSource: '共享标准规则包',
     frozenSnapshotNote: '本清单对应审核启动时固定的文件版本。',
     newAudit: '更换资料重新审核',
@@ -149,7 +157,7 @@ const MESSAGES = {
     nameSearch: '搜索文件名',
     tagFilter: '按 Tag 筛选（匹配任一）',
     untagged: '未设置标签',
-    noAccessStandards: '当前角色暂无可用共享资料。您仍可上传报告并按基础规则审核。',
+    noAccessStandards: '当前角色暂无审核规范的访问权限，请联系管理员授权。',
     manageTags: '管理 Tag',
     assignRoles: '分配角色',
     addTags: '添加 Tag',
@@ -210,11 +218,15 @@ const MESSAGES = {
     roleDefaultsUnavailable: '部分所选文档的当前授权信息不可用，请明确选择本次统一设置的角色。',
     rolesSaved: '角色授权已更新。',
     updateTags: '更新',
-    updateTagsTitle: '更新标签',
+    updateTagsTitle: '更新资料',
+    materialType: '资料类别',
+    unchanged: '不修改',
+    newTagsRequirePermission: '添加新标签需要标签管理权限。',
     tagNamesPlaceholder: '请输入标签名称，以逗号或换行分隔',
     tagNamesHelp: '将统一更新所选文档的标签，留空可清除标签。',
     tagNamesUnavailable: '所选文档的标签信息暂不可用，请重新加载后再试。',
     tagsUpdated: '标签已更新。',
+    materialsUpdated: '资料已更新。',
     moreTags: '全部标签：{names}',
     selectAllFiltered: '全选当前筛选结果',
     selectAll: '全选',
@@ -237,7 +249,7 @@ const MESSAGES = {
     colResult: 'Result',
     colAuditTime: 'Audit time',
     emptyTitle: 'No documents yet',
-    emptyBody: 'Use “Upload” to start an audit.',
+    emptyBody: 'Use “Upload” in the toolbar above to start an audit.',
     count: '{count} document(s)',
     startAudit: 'Start audit',
     viewProgress: 'View progress',
@@ -280,6 +292,7 @@ const MESSAGES = {
     uploadStandard: 'Upload standards',
     standardHint: 'Supported files include PDF, Word, Markdown, text, Excel, JSON, XML, and images. Materials are shown according to role access.',
     colStandardName: 'Material',
+    colStandardType: 'Material type',
     colStandardTags: 'Tags',
     colStandardRoles: 'Applicable roles',
     colStandardUploadedBy: 'Uploaded by',
@@ -299,6 +312,14 @@ const MESSAGES = {
     kindLedger: 'Equipment ledger',
     kindStandard: 'Test standard',
     kindSupplement: 'Supplementary material',
+    materialTypeAuditRules: 'Audit requirements',
+    materialTypeTestStandard: 'Test standard',
+    materialTypeEquipmentLedger: 'Equipment ledger',
+    materialTypeReference: 'Other reference',
+    ruleWorksheets: 'Rule worksheets',
+    ruleSheetsLoading: 'Loading worksheets…',
+    ruleSheetsLoadFailed: 'Could not load worksheets. Retry before saving.',
+    ruleSheetsRequired: 'Select at least one rule worksheet.',
     recompile: 'Recompile',
     recompileStarted: 'Recompiling',
     unsupportedStandard: 'Only .pdf, .doc, .docx, .md, .markdown, .txt, .xls, .xlsx, .xlsm, .json, .xml, .png, .jpg, .jpeg, .webp, .bmp, .tif, .tiff, and .gif files are supported',
@@ -317,7 +338,7 @@ const MESSAGES = {
     reportNotReady: 'The report is not ready yet. Finish the audit first.',
     timeFilter: 'Upload time',
     setupTitle: 'Audit materials',
-    setupDescription: 'Confirm the reference files before starting the audit.',
+    setupDescription: 'Select at least one shared material classified as an audit requirement before starting.',
     setupBack: '← Back to document audit',
     sharedStandardsTitle: 'Shared test standards library',
     sharedStandardsDescription: 'Select the shared test standards needed for this report to cross-check its contents.',
@@ -332,7 +353,7 @@ const MESSAGES = {
     remove: 'Remove',
     selectedStandardCount: '{count} selected',
     selectionSummary: '{standards} shared standards · {attachments} report attachments selected',
-    noReferenceMaterials: 'No reference materials selected. The platform audit rules will still run.',
+    noReferenceMaterials: 'Select at least one shared material classified as an audit requirement before starting.',
     unavailableMaterials: 'Some selected materials are unavailable. Deselect or remove them before starting the audit.',
     unavailable: 'Unavailable',
     materialsLoadFailed: 'Could not load audit materials: {message}',
@@ -352,7 +373,6 @@ const MESSAGES = {
     resultMaterialsUnavailable: 'The materials actually used for this audit were not recorded.',
     attachmentSource: 'Report attachment',
     standardsSource: 'Shared test standards library',
-    baseRulesSource: 'Platform base audit rules',
     rulePackSource: 'Shared standard rule pack',
     frozenSnapshotNote: 'This list reflects the file versions frozen when the audit started.',
     newAudit: 'Change materials and re-audit',
@@ -366,7 +386,7 @@ const MESSAGES = {
     nameSearch: 'Search filenames',
     tagFilter: 'Filter by tags (match any)',
     untagged: 'Untagged',
-    noAccessStandards: 'No shared materials are assigned to your roles. You can still upload reports and audit with base rules.',
+    noAccessStandards: 'Your roles do not have access to an audit specification. Ask an administrator to grant access.',
     manageTags: 'Manage tags',
     assignRoles: 'Assign roles',
     addTags: 'Add tags',
@@ -427,11 +447,15 @@ const MESSAGES = {
     roleDefaultsUnavailable: 'Some selected documents’ current grants are unavailable. Choose the roles to apply to all selected documents.',
     rolesSaved: 'Role access updated.',
     updateTags: 'Update',
-    updateTagsTitle: 'Update tags',
+    updateTagsTitle: 'Update materials',
+    materialType: 'Material type',
+    unchanged: 'No change',
+    newTagsRequirePermission: 'Adding new tags requires tag management permission.',
     tagNamesPlaceholder: 'Enter tag names separated by commas or new lines',
     tagNamesHelp: 'The selected documents will share these tags. Leave blank to clear their tags.',
     tagNamesUnavailable: 'Tag details for the selected documents are unavailable. Reload and try again.',
     tagsUpdated: 'Tags updated.',
+    materialsUpdated: 'Materials updated.',
     moreTags: 'All tags: {names}',
     selectAllFiltered: 'Select all filtered results',
     selectAll: 'Select all',
@@ -489,6 +513,7 @@ const state = {
   tags: [],
   standardUploadTagIds: [],
   standardUploadRoleIds: [],
+  standardUploadMaterialType: 'reference',
   operations: { 'library.manage': false, 'library.tags.manage': false, 'library.access.manage': false },
   accessRoles: [],
   libraryBusy: false,
@@ -699,7 +724,6 @@ function statusActions(document) {
   if (['pending', 'failed'].includes(document.status) && actions.includes('start_audit')) add('audit', t('startAudit'));
   if (document.status === 'failed' && actions.includes('retry')) add('retry', t('retry'));
   if (document.status === 'completed' && actions.includes('reaudit')) add('reaudit', t('reaudit'));
-  if (document.status === 'running' && actions.includes('view_progress')) add('result', t('viewProgress'));
   return buttons.join('');
 }
 
@@ -725,6 +749,12 @@ function auditAttachmentNames(document) {
 function renderDocumentRow(document) {
   const reportTime = document.status === 'completed' && document.report_generated_at ? formatTime(document.report_generated_at) : '';
   const statusActionButtons = statusActions(document);
+  const progress = Math.min(100, Math.max(0, Number(document.progress) || 0));
+  const canViewProgress = document.status === 'running' && (document.actions || []).includes('view_progress');
+  const progressText = document.status === 'running' && String(document.progress_text || '').trim()
+    ? String(document.progress_text).trim() : '';
+  const runningProgress = progressText
+    ? `<small class="document-progress-text" title="${escapeHtml(progressText)}">${escapeHtml(progressText)}</small>` : '';
   return `
     <tr>
       <td class="name-cell">
@@ -733,7 +763,7 @@ function renderDocumentRow(document) {
       </td>
       <td>${escapeHtml(formatTime(document.created_at))}</td>
       <td class="audit-attachments-cell">${auditAttachmentNames(document)}</td>
-      <td><span class="status status-${escapeHtml(document.status)}">${escapeHtml(statusLabel(document.status))}</span>${statusActionButtons ? `<div class="status-actions">${statusActionButtons}</div>` : ''}</td>
+      <td><span class="status status-${escapeHtml(document.status)}">${escapeHtml(statusLabel(document.status))}${document.status === 'running' ? `<b class="document-progress-value">${progress}%</b>${canViewProgress ? `<button type="button" class="document-progress-spinner-button" data-action="result" data-id="${escapeHtml(document.id)}" title="${escapeHtml(t('viewProgress'))}" aria-label="${escapeHtml(t('viewProgress'))}"><i class="document-progress-spinner" aria-hidden="true"></i></button>` : '<i class="document-progress-spinner" aria-hidden="true"></i>'}` : ''}</span>${runningProgress}${statusActionButtons ? `<div class="status-actions">${statusActionButtons}</div>` : ''}</td>
       <td class="result-cell"><div class="result-content">${document.status === 'completed' ? resultIndicator(document) : ''}<div class="result-actions">${resultActions(document)}</div></div></td>
       <td class="audit-time-cell">${escapeHtml(reportTime)}</td>
     </tr>
@@ -754,7 +784,6 @@ function renderTable() {
   els.documentPrevious.disabled = state.documentPage <= 1;
   els.documentNext.disabled = state.documentPage * state.documentPageSize >= state.documentTotal;
   els.selectedDocumentCount.textContent = t('selectedCount', { count: state.selectedDocuments.size });
-  els.documentSelectPage.checked = items.length > 0 && items.every(item => state.selectedDocuments.has(String(item.id)));
   els.documentClearSelection.disabled = state.selectedDocuments.size === 0;
   els.documentBatchDelete.disabled = state.selectedDocuments.size === 0;
 }
@@ -952,6 +981,7 @@ function renderMaterialStandardRow(standard) {
   return `<tr class="${available ? '' : 'unavailable'}">
     <td><label class="checkbox-hit-area"><input type="checkbox" data-material-kind="standard" data-id="${escapeHtml(id)}" ${standard.selected ? 'checked' : ''} aria-label="${escapeHtml(t('selectDocument', { name: standard.file_name }))}"></label></td>
     <td class="name-cell"><a class="standard-download" href="${apiBase()}/standards/${encodeURIComponent(id)}/file" data-material-download="${escapeHtml(id)}">${escapeHtml(standard.file_name)}</a></td>
+    <td>${escapeHtml(materialTypeLabel(standard.material_type))}</td>
     <td class="standard-tags-cell"><div class="tag-list">${chips}${more || (!tags.length ? `<span class="muted">${escapeHtml(t('untagged'))}</span>` : '')}</div></td>
     <td>${escapeHtml(standard.uploaded_by || '')}</td>
     <td><span class="status status-${available ? standardBadge(standard) : 'failed'}">${escapeHtml(status)}</span></td>
@@ -994,6 +1024,16 @@ function parseTagNames(value) {
   return [...new Set(String(value || '').split(/[，,\r\n]+/).map(name => name.trim()).filter(Boolean))];
 }
 
+function materialTypeLabel(materialType) {
+  const key = ({
+    audit_rules: 'materialTypeAuditRules',
+    test_standard: 'materialTypeTestStandard',
+    equipment_ledger: 'materialTypeEquipmentLedger',
+    reference: 'materialTypeReference',
+  })[String(materialType || '')] || 'materialTypeReference';
+  return t(key);
+}
+
 function renderStandardRow(standard) {
   const canSelect = Boolean(state.operations['library.manage'] || state.operations['library.access.manage']);
   const selected = state.selectedStandards.has(String(standard.id));
@@ -1005,6 +1045,7 @@ function renderStandardRow(standard) {
   const error = standard.read_error || standard.error_message ? ` title="${escapeHtml(standard.read_error || standard.error_message)}"` : '';
   return `<tr>${canSelect ? `<td><label class="checkbox-hit-area"><input type="checkbox" data-library-select="${escapeHtml(standard.id)}" ${selected ? 'checked' : ''} ${state.libraryBusy ? 'disabled' : ''} aria-label="${escapeHtml(t('selectDocument', { name: standard.file_name }))}"></label></td>` : ''}
     <td class="name-cell"><a class="standard-download" href="${apiBase()}/standards/${encodeURIComponent(standard.id)}/file" data-standard-action="download" data-id="${escapeHtml(standard.id)}">${escapeHtml(standard.file_name)}</a></td>
+    <td>${escapeHtml(materialTypeLabel(standard.material_type))}</td>
     <td class="standard-tags-cell"><div class="tag-list">${tagContent}</div></td>
     ${state.operations['library.access.manage'] ? `<td><div class="role-chip-list">${roleLabels(standard)}</div></td>` : ''}<td>${escapeHtml(standard.uploaded_by || '')}</td>
     <td><span class="status status-${standardBadge(standard)}"${error}>${escapeHtml(standardStatusLabel(standard))}</span></td><td>${escapeHtml(formatTime(standard.created_at))}</td></tr>`;
@@ -1089,6 +1130,7 @@ async function uploadStandardFiles(fileList) {
     const body = new FormData();
     body.append('file', file);
     try {
+      body.append('material_type', state.standardUploadMaterialType || 'reference');
       body.append('tag_ids', JSON.stringify(state.standardUploadTagIds || []));
       body.append('role_ids', JSON.stringify(state.standardUploadRoleIds || []));
       await api('/standards', { method: 'POST', body });
@@ -1172,6 +1214,7 @@ function showConfirm(message, action) {
 function closeManagementDialog() {
   state.managementDialogVersion += 1;
   state.roleAssignmentRequestVersion += 1;
+  state.tagUpdateWorksheet = null;
   if (state.roleDialogLoading) {
     state.roleDialogLoading = false;
     state.libraryBusy = false;
@@ -1269,7 +1312,10 @@ async function openStandardUploadDialog() {
     }
     state.standardUploadTagIds = [];
     state.standardUploadRoleIds = [];
-    openManagementDialog(t('uploadStandard'), `<label>${escapeHtml(t('tagName'))}<select id="uploadTagIds" multiple>${renderTagOptions()}</select></label>${state.operations['library.access.manage'] ? `<label>${escapeHtml(t('selectRoles'))}<select id="uploadRoleIds" multiple>${roleOptions()}</select></label>` : ''}`, () => {
+    state.standardUploadMaterialType = 'reference';
+    const typeOptions = `<option value="audit_rules">${escapeHtml(t('materialTypeAuditRules'))}</option><option value="test_standard">${escapeHtml(t('materialTypeTestStandard'))}</option><option value="equipment_ledger">${escapeHtml(t('materialTypeEquipmentLedger'))}</option><option value="reference" selected>${escapeHtml(t('materialTypeReference'))}</option>`;
+    openManagementDialog(t('uploadStandard'), `<label>${escapeHtml(t('materialType'))}<select id="uploadMaterialType">${typeOptions}</select></label><label>${escapeHtml(t('tagName'))}<select id="uploadTagIds" multiple>${renderTagOptions()}</select></label>${state.operations['library.access.manage'] ? `<label>${escapeHtml(t('selectRoles'))}<select id="uploadRoleIds" multiple>${roleOptions()}</select></label>` : ''}`, () => {
+      state.standardUploadMaterialType = els.managementBody.querySelector('#uploadMaterialType').value || 'reference';
       state.standardUploadTagIds = [...(els.managementBody.querySelector('#uploadTagIds')?.selectedOptions || [])].map(option => option.value);
       state.standardUploadRoleIds = [...(els.managementBody.querySelector('#uploadRoleIds')?.selectedOptions || [])].map(option => option.value);
       closeManagementDialog();
@@ -1325,11 +1371,111 @@ function openTagUpdateDialog() {
   if (!ids.length) return;
   const prefill = selectedTagPrefill(ids, state.standardTagNameAssignments);
   if (prefill.missing) { showToast(t('tagNamesUnavailable'), 'error'); return; }
-  const body = `<label>${escapeHtml(t('updateTagsTitle'))}<textarea id="libraryTagNames" rows="4" placeholder="${escapeHtml(t('tagNamesPlaceholder'))}">${escapeHtml(prefill.tagNames.join('，'))}</textarea></label><p class="muted tag-update-help">${escapeHtml(t('tagNamesHelp'))}</p>`;
+  let selectedStandard = null;
+  if (ids.length === 1) {
+    selectedStandard = state.standards.find(item => String(item.id) === String(ids[0]));
+  }
+  const isExcel = selectedStandard && ['.xlsx', '.xlsm'].includes(String(selectedStandard.extension || '').toLowerCase());
+  const originalSheets = (selectedStandard?.rule_sheets || []).map(String);
+  const initialType = selectedStandard?.material_type || '';
+  const showSheets = Boolean(isExcel && initialType === 'audit_rules');
+  const worksheet = { id: String(ids[0]), dialogVersion: state.managementDialogVersion + 1, status: 'idle', items: [], selected: [...originalSheets], dirty: false, initialType };
+  const typeOptions = `<option value="">${escapeHtml(t('unchanged'))}</option><option value="audit_rules">${escapeHtml(t('materialTypeAuditRules'))}</option><option value="test_standard">${escapeHtml(t('materialTypeTestStandard'))}</option><option value="equipment_ledger">${escapeHtml(t('materialTypeEquipmentLedger'))}</option><option value="reference">${escapeHtml(t('materialTypeReference'))}</option>`;
+  const sheetControl = showSheets ? `<div id="libraryRuleSheetsContainer" aria-live="polite"><label>${escapeHtml(t('ruleWorksheets'))}<select id="libraryRuleSheets" multiple disabled></select></label><p class="muted" data-rule-sheets-status>${escapeHtml(t('ruleSheetsLoading'))}</p></div>` : `<div id="libraryRuleSheetsContainer" hidden></div>`;
+  const body = `<label>${escapeHtml(t('materialType'))}<select id="libraryMaterialType"${initialType === 'audit_rules' ? ' data-current-audit-rules="true"' : ''}>${typeOptions}</select></label>${sheetControl}<label>${escapeHtml(t('tagName'))}<textarea id="libraryTagNames" rows="4" placeholder="${escapeHtml(t('tagNamesPlaceholder'))}">${escapeHtml(prefill.tagNames.join('，'))}</textarea></label><p class="muted tag-update-help">${escapeHtml(t('tagNamesHelp'))}</p>${state.operations['library.tags.manage'] ? '' : `<p class="muted">${escapeHtml(t('newTagsRequirePermission'))}</p>`}`;
+  state.tagUpdateWorksheet = isExcel ? worksheet : null;
   openManagementDialog(t('updateTagsTitle'), body, async () => {
     const tagNames = parseTagNames(els.managementBody.querySelector('#libraryTagNames').value);
-    await replaceStandardTags(ids, tagNames, state.managementDialogVersion);
+    const materialType = els.managementBody.querySelector('#libraryMaterialType').value;
+    if (!materialType && !selectedStandard) {
+      await replaceStandardTags(ids, tagNames, state.managementDialogVersion);
+      return;
+    }
+    const dialogVersion = state.managementDialogVersion;
+    if (state.libraryBusy) return;
+    state.libraryBusy = true;
+    els.managementSave.disabled = true;
+    renderStandards();
+    try {
+      const tagsChanged = tagNames.length !== prefill.tagNames.length
+        || tagNames.some((name, index) => name !== prefill.tagNames[index]);
+      const payload = { ids };
+      if (materialType) payload.material_type = materialType;
+      if (selectedStandard && isExcel && (materialType === 'audit_rules' || (!materialType && initialType === 'audit_rules'))) {
+        const changedCategory = Boolean(materialType && materialType !== initialType);
+        const worksheetState = state.tagUpdateWorksheet;
+        if (!worksheetState || (changedCategory && worksheetState.status !== 'ready')) { showToast(t('ruleSheetsLoadFailed'), 'error'); return; }
+        if ((changedCategory || worksheetState.dirty) && !worksheetState.selected.length) { showToast(t('ruleSheetsRequired'), 'error'); return; }
+        if (worksheetState.dirty || changedCategory) payload.rule_sheets = [...worksheetState.selected];
+      }
+      if (tagsChanged) payload.tag_names = tagNames;
+      if (Object.keys(payload).length === 1) { closeManagementDialog(); return; }
+      const result = await api('/standards/batch-update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      if (tagsChanged) {
+        const failed = new Set(failedBatchIds(result));
+        for (const id of ids) {
+          if (!failed.has(String(id))) state.standardTagNameAssignments[String(id)] = [...tagNames];
+        }
+      }
+      showBatchResult(result, t('materialsUpdated'));
+      await loadStandards();
+      if (dialogVersion === state.managementDialogVersion) closeManagementDialog();
+    } catch (error) { showToast(t('operationFailed', { message: error.message }), 'error'); }
+    finally {
+      state.libraryBusy = false;
+      if (dialogVersion === state.managementDialogVersion && els.managementSave) els.managementSave.disabled = false;
+      renderStandards();
+    }
   }, t('updateTags'));
+  if (showSheets) loadTagUpdateRuleSheets(worksheet);
+}
+
+async function loadTagUpdateRuleSheets(worksheet) {
+  worksheet.status = 'loading';
+  const container = els.managementBody.querySelector('#libraryRuleSheetsContainer');
+  if (!container || worksheet.dialogVersion !== state.managementDialogVersion) return;
+  container.hidden = false;
+  container.innerHTML = `<label>${escapeHtml(t('ruleWorksheets'))}<select id="libraryRuleSheets" multiple disabled></select></label><p class="muted" data-rule-sheets-status>${escapeHtml(t('ruleSheetsLoading'))}</p>`;
+  try {
+    const result = await api(`/standards/${encodeURIComponent(worksheet.id)}/rule-sheets`);
+    if (worksheet.dialogVersion !== state.managementDialogVersion || state.tagUpdateWorksheet !== worksheet) return;
+    worksheet.items = result.items || [];
+    const valid = new Set(worksheet.items.map(item => String(item.name)));
+    worksheet.selected = (result.selected || worksheet.selected).map(String).filter(name => valid.has(name));
+    worksheet.status = 'ready';
+    renderTagUpdateRuleSheetChoices(worksheet);
+  } catch (error) {
+    if (worksheet.dialogVersion !== state.managementDialogVersion || state.tagUpdateWorksheet !== worksheet) return;
+    worksheet.status = 'error';
+    const current = els.managementBody.querySelector('#libraryRuleSheetsContainer');
+    if (current) current.innerHTML = `<p class="muted" role="alert">${escapeHtml(t('ruleSheetsLoadFailed'))}</p><button type="button" class="action" data-rule-sheets-retry>${escapeHtml(t('retry'))}</button>`;
+  }
+}
+
+function renderTagUpdateRuleSheetChoices(worksheet) {
+  const container = els.managementBody.querySelector('#libraryRuleSheetsContainer');
+  if (!container || worksheet.dialogVersion !== state.managementDialogVersion) return;
+  const options = worksheet.items.map(item => `<option value="${escapeHtml(item.name)}"${worksheet.selected.includes(String(item.name)) ? ' selected' : ''}>${escapeHtml(item.name)}${item.recognizable ? '' : ' ⚠'}</option>`).join('');
+  container.innerHTML = `<label>${escapeHtml(t('ruleWorksheets'))}<select id="libraryRuleSheets" multiple${worksheet.items.length ? '' : ' disabled'}>${options}</select></label>${worksheet.items.length ? '' : `<p class="muted" role="alert">${escapeHtml(t('ruleSheetsRequired'))}</p>`}`;
+}
+
+function handleTagUpdateWorksheetChange(event) {
+  const worksheet = state.tagUpdateWorksheet;
+  if (!worksheet) return;
+  if (event.target.id === 'libraryMaterialType') {
+    const container = els.managementBody.querySelector('#libraryRuleSheetsContainer');
+    if (!container) return;
+    if (event.target.value !== 'audit_rules' && !(event.target.value === '' && worksheet.initialType === 'audit_rules')) { container.hidden = true; return; }
+    container.hidden = false;
+    if (worksheet.status === 'idle' || worksheet.status === 'error') loadTagUpdateRuleSheets(worksheet);
+  } else if (event.target.id === 'libraryRuleSheets') {
+    worksheet.selected = [...(event.target.selectedOptions || [])].map(option => String(option.value));
+    worksheet.dirty = true;
+  }
+}
+
+function retryTagUpdateRuleSheets(event) {
+  if (event.target.closest('[data-rule-sheets-retry]') && state.tagUpdateWorksheet) loadTagUpdateRuleSheets(state.tagUpdateWorksheet);
 }
 
 async function deleteSelectedDocuments() {
@@ -1903,7 +2049,6 @@ function renderActualMaterials(payload) {
   }
   const entries = [];
   if (snapshot.rules && typeof snapshot.rules === 'object') {
-    entries.push({ name: t('baseRulesSource'), source: '' });
     for (const pack of Array.isArray(snapshot.rules.packs) ? snapshot.rules.packs : []) {
       if (pack?.pack) entries.push({ name: pack.pack, source: t('rulePackSource') });
     }
@@ -2224,7 +2369,9 @@ function bindEvents() {
   });
   els.librarySearch.addEventListener('input', () => { state.standardQuery = els.librarySearch.value; state.standardPage = 1; loadStandards(); });
   els.managementBody.addEventListener('change', event => {
-    if (event.target.id === 'assignmentAllRoles') {
+    if (event.target.id === 'libraryMaterialType' || event.target.id === 'libraryRuleSheets') {
+      handleTagUpdateWorksheetChange(event);
+    } else if (event.target.id === 'assignmentAllRoles') {
       els.managementBody.querySelectorAll('[data-assignment-role]').forEach(input => { input.checked = event.target.checked; });
     } else if (event.target.matches('[data-assignment-role]')) {
       const all = els.managementBody.querySelector('#assignmentAllRoles');
@@ -2233,11 +2380,11 @@ function bindEvents() {
   });
   els.managementBody.addEventListener('click', event => {
     if (event.target.closest('[data-role-retry]')) openRoleAssignment();
+    retryTagUpdateRuleSheets(event);
   });
   els.libraryPrevious.addEventListener('click', () => { if (state.standardPage > 1) { state.standardPage -= 1; loadStandards(); } });
   els.libraryNext.addEventListener('click', () => { if (state.standardPage * state.standardPageSize < state.standardTotal) { state.standardPage += 1; loadStandards(); } });
   els.libraryPageSize.addEventListener('change', () => { state.standardPageSize = Number(els.libraryPageSize.value); state.standardPage = 1; loadStandards(); });
-  els.documentSelectPage.addEventListener('change', () => { state.selectedDocuments = new Set(updateExplicitSelection([...state.selectedDocuments], state.items.map(row => row.id), els.documentSelectPage.checked)); renderTable(); });
   els.documentClearSelection.addEventListener('click', () => { state.selectedDocuments.clear(); renderTable(); });
   els.documentBatchDelete.addEventListener('click', () => showConfirm(t('confirmDeleteMany', { count: state.selectedDocuments.size }), deleteSelectedDocuments));
   els.documentPrevious.addEventListener('click', () => { if (state.documentPage > 1) { state.documentPage -= 1; loadDocuments(); } });
@@ -2367,6 +2514,7 @@ function applyLocale() {
   els.dropzone.querySelector('span').textContent = t('dropzoneHint');
   document.getElementById('libraryTitle').textContent = t('viewStandards');
   document.getElementById('thStandardName').textContent = t('colStandardName');
+  document.getElementById('thStandardType').textContent = t('colStandardType');
   document.getElementById('thStandardTags').textContent = t('colStandardTags');
   document.getElementById('thStandardRoles').textContent = t('colStandardRoles');
   document.getElementById('thStandardUploadedBy').textContent = t('colStandardUploadedBy');
@@ -2374,7 +2522,6 @@ function applyLocale() {
   document.getElementById('thStandardUploadedAt').textContent = t('colStandardUploadedAt');
   els.standardEmpty.querySelector('h2').textContent = t('standardEmptyTitle');
   els.standardEmpty.querySelector('p').textContent = t('standardEmptyBody');
-  els.documentSelectPage.nextElementSibling.textContent = t('selectPage');
   els.selectedDocumentCount.textContent = t('selectedCount', { count: state.selectedDocuments.size });
   els.documentClearSelection.textContent = t('clearSelection');
   els.documentBatchDelete.textContent = t('batchDelete');
@@ -2386,6 +2533,7 @@ function applyLocale() {
   els.materialSelectAllLabel.textContent = t('selectAll');
   els.materialSelectPage.setAttribute('aria-label', t('selectAllFiltered'));
   els.materialFilenameHeading.textContent = t('colStandardName');
+  els.materialTypeHeading.textContent = t('colStandardType');
   els.materialTagsHeading.textContent = t('colStandardTags');
   els.materialUploaderHeading.textContent = t('colStandardUploadedBy');
   els.materialStatusHeading.textContent = t('colStandardStatus');
@@ -2468,7 +2616,6 @@ function start() {
     libraryNext: document.getElementById('libraryNext'),
     libraryPageLabel: document.getElementById('libraryPageLabel'),
     libraryPageSize: document.getElementById('libraryPageSize'),
-    documentSelectPage: document.getElementById('documentSelectPage'),
     documentClearSelection: document.getElementById('documentClearSelection'),
     selectedDocumentCount: document.getElementById('selectedDocumentCount'),
     documentBatchDelete: document.getElementById('documentBatchDelete'),
@@ -2485,6 +2632,7 @@ function start() {
     materialSelectPage: document.getElementById('materialSelectPage'),
     materialSelectAllLabel: document.getElementById('materialSelectAllLabel'),
     materialFilenameHeading: document.getElementById('materialFilenameHeading'),
+    materialTypeHeading: document.getElementById('materialTypeHeading'),
     materialTagsHeading: document.getElementById('materialTagsHeading'),
     materialUploaderHeading: document.getElementById('materialUploaderHeading'),
     materialStatusHeading: document.getElementById('materialStatusHeading'),

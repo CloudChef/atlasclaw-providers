@@ -55,8 +55,14 @@ def find_quote(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
     """Locate complete quoted lines and sentences explicitly present in them."""
     normalized = re.sub(r"\s+", " ", quote).strip()
     candidates = [normalized]
+    matches: dict[tuple[float, float, float, float], pymupdf.Rect] = {}
     for raw_line in quote.splitlines():
         cells = _query_cells(raw_line)
+        if len(cells) > 1:
+            for cell_hit in _same_text_line_hits(page, cells):
+                rect = pymupdf.Rect(cell_hit)
+                matches[(rect.x0, rect.y0, rect.x1, rect.y1)] = rect
+            continue
         for cell in cells:
             if cell and cell not in candidates:
                 candidates.append(cell)
@@ -67,13 +73,129 @@ def find_quote(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
             sentence = sentence.strip(" \t，,：:。；;“”‘’\"'")
             if len(sentence) >= 12 and sentence not in candidates:
                 candidates.append(sentence)
-    matches: dict[tuple[float, float, float, float], pymupdf.Rect] = {}
+    if any(len(_query_cells(line)) > 1 for line in quote.splitlines()):
+        if len(page.search_for(normalized)) != 1:
+            candidates = [candidate for candidate in candidates if candidate != normalized]
     for candidate in sorted(dict.fromkeys(candidates), key=len, reverse=True):
         hits = page.search_for(candidate)
         for hit in hits:
             rect = pymupdf.Rect(hit)
             matches[(rect.x0, rect.y0, rect.x1, rect.y1)] = rect
+    # PyMuPDF's literal search does not cross a visual line break.  Validate
+    # and locate the complete character sequence from ordered PDF words after
+    # removing layout whitespace; this keeps wrapped Chinese/table text exact
+    # without accepting an arbitrary partial sentence.
+    has_grouped_cells = any(len(_query_cells(line)) > 1 for line in quote.splitlines())
+    if not matches and not has_grouped_cells:
+        fragments = _quote_fragments(quote)
+        fragment_hits = [_normalized_word_hits(page, fragment) for fragment in fragments]
+        # When the model supplied multiple quoted groups, every group must be
+        # located before any of their rectangles are accepted.
+        if all(fragment_hits[1:] or fragment_hits):
+            for hits in fragment_hits:
+                for rect in hits:
+                    matches[(rect.x0, rect.y0, rect.x1, rect.y1)] = rect
     return list(matches.values())
+
+
+def _quote_fragments(quote: str) -> list[str]:
+    """Return the full quote plus separately quoted groups when present."""
+    fragments = [quote]
+    groups = []
+    if "」「" in quote:
+        groups = [part.strip("「」") for part in quote.split("」「")]
+    if not groups:
+        groups = re.findall(r"「([^」]+)」", quote)
+    if len(groups) > 1:
+        fragments.extend(groups)
+    return list(dict.fromkeys(fragment for fragment in fragments if fragment.strip()))
+
+
+def _normalized_word_hits(page: pymupdf.Page, query: str) -> list[pymupdf.Rect]:
+    """Map an exact whitespace-insensitive word stream back to its word boxes."""
+    def compact(value: str) -> str:
+        # Dot leaders are layout punctuation, not substantive quoted content;
+        # their extracted count can differ while the two headings and page
+        # value remain exact.
+        return re.sub(r"[.。·…]{2,}", "", re.sub(r"\s+", "", value))
+
+    needle = compact(query)
+    if not needle:
+        return []
+    query_numbers = re.findall(
+        r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", re.sub(r"[.。·…]{2,}", "", query)
+    )
+    words_by_block: dict[int, list[tuple[str, pymupdf.Rect]]] = {}
+    for word in page.get_text("words"):
+        text = compact(str(word[4]))
+        if text:
+            words_by_block.setdefault(int(word[5]), []).append((text, pymupdf.Rect(word[:4])))
+    for block_words in words_by_block.values():
+        stream: list[str] = []
+        spans: list[tuple[int, int, str, pymupdf.Rect]] = []
+        offset = 0
+        for text, rect in block_words:
+            start = offset
+            offset += len(text)
+            stream.append(text)
+            spans.append((start, offset, text, rect))
+        start = "".join(stream).find(needle)
+        if start < 0:
+            continue
+        end = start + len(needle)
+        matched = [item for item in spans if item[1] > start and item[0] < end]
+        matched_numbers = [number for item in matched for number in re.findall(
+            r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", item[2]
+        )]
+        if matched_numbers != query_numbers:
+            continue
+        return [item[3] for item in matched]
+    return []
+
+
+def _same_text_line_hits(page: pymupdf.Page, cells: list[str]) -> list[pymupdf.Rect]:
+    """Return ordered cell hits only when all cells occur on one visual row."""
+    text_flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    rows: list[list[pymupdf.Rect]] = []
+    for block in page.get_text("dict", flags=text_flags)["blocks"]:
+        for line in block.get("lines", []):
+            line_rect = pymupdf.Rect(line["bbox"])
+            row = next((item for item in rows if any(
+                item_rect.y0 < line_rect.y1 and line_rect.y0 < item_rect.y1
+                for item_rect in item
+            )), None)
+            if row is None:
+                rows.append([line_rect])
+            else:
+                row.append(line_rect)
+    words = page.get_text("words")
+    row_hits: list[list[pymupdf.Rect]] = []
+    for line_rects in rows:
+        hits: list[pymupdf.Rect] = []
+        previous_x = float("-inf")
+        for cell in cells:
+            word_matches = [pymupdf.Rect(word[:4]) for word in words
+                            if word[4] == cell and any(
+                                line_rect.intersects(pymupdf.Rect(word[:4]))
+                                for line_rect in line_rects
+                            ) and word[0] >= previous_x]
+            numeric_cell = bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", cell))
+            matches = word_matches or ([] if numeric_cell else [
+                pymupdf.Rect(hit) for hit in page.search_for(cell)
+                if any(line_rect.intersects(hit) for line_rect in line_rects)
+                and hit.x0 >= previous_x
+            ])
+            if not matches:
+                hits = []
+                break
+            hit = min(matches, key=lambda item: item.x0)
+            hits.append(hit)
+            previous_x = hit.x1
+        if hits:
+            row_hits.append(hits)
+    if len(row_hits) != 1:
+        return []
+    return row_hits[0]
 
 
 def _query_cells(line: str) -> list[str]:
@@ -90,17 +212,36 @@ def search_complete(page: pymupdf.Page, query: str | None) -> bool | None:
     if not query:
         return None
     normalized = re.sub(r"\s+", " ", query).strip()
-    if normalized and page.search_for(normalized):
+    has_grouped_cells = any(len(_query_cells(line)) > 1 for line in query.splitlines())
+    normalized_hits = page.search_for(normalized) if normalized else []
+    has_numbers = bool(re.findall(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", query))
+    if (normalized and not has_numbers
+            and (not has_grouped_cells and normalized_hits
+                 or has_grouped_cells and len(normalized_hits) == 1)):
+        return True
+    if normalized and has_numbers and not has_grouped_cells and _normalized_word_hits(page, normalized):
+        return True
+    if normalized and not has_grouped_cells and _normalized_word_hits(page, normalized):
         return True
     lines = [
         re.sub(r"\s+", " ", line).strip(" \t，,：:。；;“”‘’\"'")
         for line in query.splitlines()
     ]
     lines = [line for line in lines if line]
-    if lines and all(page.search_for(line) for line in lines):
+    if lines and not has_grouped_cells and all(page.search_for(line) for line in lines):
         return True
-    cells = [cell for line in query.splitlines() for cell in _query_cells(line)]
-    return bool(cells) and all(page.search_for(cell) for cell in cells)
+    grouped_cells = [_query_cells(line) for line in query.splitlines() if line.strip()]
+    if not grouped_cells:
+        return False
+    if all(
+        bool(_same_text_line_hits(page, cells)) if len(cells) > 1
+        else bool(page.search_for(cells[0]))
+        for cells in grouped_cells
+    ):
+        return True
+    fragments = _quote_fragments(query)
+    groups = fragments[1:] if len(fragments) > 1 else []
+    return bool(groups and all(_normalized_word_hits(page, group) for group in groups))
 
 
 def _matching_line_bounds(page: pymupdf.Page, hits: list[pymupdf.Rect]) -> list[pymupdf.Rect]:

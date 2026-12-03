@@ -24,6 +24,64 @@ from audit_project_prompts import (  # noqa: E402
     render_prompt_template,
 )
 import audit_project_prompts as prompts_module  # noqa: E402
+import _rules as rules_module  # noqa: E402
+
+
+def _authorized_rule_dir(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    rule = {
+        "id": "R02", "title": "Selected comparison rule", "severity": "B",
+        "fail_when": "A selected condition is false", "stage": "project", "scope": "single",
+        "requires": ["text", "image"], "check": {"type": "manual"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps({
+        "version": 1, "selection_mode": "authorized_documents", "builtin": None,
+        "packs": ["selected/pack.json"],
+    }), encoding="utf-8")
+    (selected / "pack.json").write_text(json.dumps({
+        "pack": "selected", "version": "1.0.0", "rules": [rule],
+    }), encoding="utf-8")
+    return tmp_path
+
+
+def test_authorized_document_prompts_use_only_selected_rules_and_visual_includes_all(tmp_path):
+    rules_dir = _authorized_rule_dir(tmp_path / "rules")
+    ruleset = rules_module.load_rules(rules_dir)
+    project = build_project_prompt(
+        {"id": "P1", "title": "Project", "page_start": 1, "page_end": 1},
+        "source text", "", [], 1, rules_dir=rules_dir, ruleset=ruleset,
+    )
+    summary = build_summary_prompt(
+        "source text", [], 1, [], rules_dir=rules_dir, ruleset=ruleset,
+    )
+    visual = build_visual_prompt("page text", [1], [], page_count=1, rules_dir=rules_dir)
+
+    for prompt in (project, summary, visual):
+        assert "Selected comparison rule" in prompt
+        assert "R19 设备" not in prompt
+        assert "R21 设备" not in prompt
+        assert "R32 照片" not in prompt
+        assert "R46 多份" not in prompt
+        assert "R33 要求把方法条件" not in prompt
+    assert "需要对照截图" in visual
+    assert "R02" in summary and "R01" not in summary
+    assert "### F-NNN-MMM [当前规则 severity 原值]" in project
+    assert "项目阶段 FID" in project
+    assert "**原文上下文**" in project and "**证据类型**" in project
+    assert "### 规则核查" in project and "### 项目问题" in project
+    assert "**需要对照截图**" in summary and "## 4. 检查覆盖表" in summary
+    assert "| R02 |" in summary and "{{DYNAMIC_RULE_TABLE}}" not in summary
+    for prompt in (project, summary, visual):
+        assert "已核对事实" in prompt
+        assert "模型未说明具体原因，尚不能确定缺少哪项证据" in prompt
+    assert "同时提交报告专用附件" in project
+    assert "不要求用户为可选步骤补件" in summary
+    assert "逐段核对实际中文、英文、表格、脚注/注释原文" in project
+    assert "汇总阶段不得直接沿用项目“通过”结论" in summary
+    assert "先依据已知精度评估所有可能修约范围" in project
+    assert "差异超出全部可能范围" in summary
 
 
 def test_template_loader_substitutes_once_and_reports_placeholder_mismatches(tmp_path, monkeypatch):

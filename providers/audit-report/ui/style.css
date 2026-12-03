@@ -237,6 +237,19 @@ select {
 .status-completed { background: #dcfce7; color: #15803d; }
 .status-failed { background: #fee2e2; color: #b91c1c; }
 
+.document-progress-value { margin-left: 5px; font-size: 11px; font-weight: 600; }
+.document-progress-spinner-button { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; margin-left: 2px; padding: 0; border: 0; color: inherit; background: transparent; cursor: pointer; vertical-align: middle; }
+.document-progress-spinner-button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 4px; }
+.document-progress-spinner { display: inline-block; width: 10px; height: 10px; margin-left: 5px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -1px; animation: document-progress-spin .9s linear infinite; }
+.document-progress-spinner-button .document-progress-spinner { margin-left: 0; }
+.document-progress-text { display: block; max-width: 220px; margin-top: 4px; color: var(--audit-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+@keyframes document-progress-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .document-progress-spinner { animation: none; }
+}
+
 .result-cell { color: #334155; min-width: 220px; }
 .result-summary { display: block; margin-bottom: 4px; }
 .result-actions { display: flex; align-items: center; gap: 2px 8px; flex-wrap: wrap; }
@@ -531,6 +544,8 @@ select {
   color: var(--audit-muted);
 }
 
+.selection-toolbar .toolbar-upload { margin-left: auto; }
+
 .selection-toolbar label,
 .check-label {
   display: inline-flex;
@@ -683,4 +698,5 @@ select {
   .tag-filter-menu { min-width: min(240px, calc(100vw - 40px)); }
   .modal { padding: 16px; }
   .modal-card { padding: 20px; }
+  .selection-toolbar .toolbar-upload { margin-left: 0; }
 }

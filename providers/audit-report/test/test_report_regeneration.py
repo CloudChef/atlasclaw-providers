@@ -97,7 +97,7 @@ async def test_regenerate_report_uses_saved_outputs_and_preserves_old_attempt(
 
     generated_at = "2026-12-01T08:30:00+00:00"
 
-    def local_delivery(markdown_path: Path, _source: Path, output_docx: Path) -> dict:
+    def local_delivery(markdown_path: Path, _source: Path, output_docx: Path, **_kwargs) -> dict:
         assert "known-source-name.pdf" in markdown_path.read_text(encoding="utf-8")
         from docx import Document
 
@@ -264,7 +264,7 @@ async def test_saved_report_fallback_gates_canonical_markdown_and_renders_it(
 
     monkeypatch.setattr(run_document_audit, "_render_report_docx_fallback", render_fallback)
 
-    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path):
+    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path, **_kwargs):
         if delivery_mode == "raises":
             raise RuntimeError("delivery failed")
         if delivery_mode == "invalid":
@@ -295,7 +295,7 @@ async def test_saved_report_fallback_gates_canonical_markdown_and_renders_it(
     assert raw_path.read_text(encoding="utf-8") == raw
     assert "| F-R01-0001 | R01 | 待复核 | — |" in published
     assert "| R01 | 文件 | 页码唯一性 | A | 待复核 |" in published
-    assert "**总评：需补充材料**" in published
+    assert "**总评：待复核**" in published
     assert "F-R01-9999" not in published
     assert fallback_sources == [output_dir / "audit.md"]
     assert result["report_format"] == "docx"
@@ -327,7 +327,7 @@ async def test_audit_prepared_syncs_existing_published_markdown_without_gating_r
     monkeypatch.setattr(audit_workflow, "execute_audit", execute_audit)
     published_path = output_dir / "published.md"
 
-    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path):
+    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path, **_kwargs):
         _write_minimal_docx(output_docx, "Published editable report")
         output_docx.with_suffix(".html").write_text("<html />", encoding="utf-8")
         published_path.write_text(published, encoding="utf-8")
@@ -367,7 +367,7 @@ async def test_saved_report_syncs_existing_published_markdown_without_regating_r
     monkeypatch.setattr(run_document_audit, "_gate_after_delivery_failure", lambda *_args: pytest.fail("published Markdown should be reused"))
     monkeypatch.setattr(run_document_audit, "_render_report_docx_fallback", lambda *_args: pytest.fail("valid delivery should not fall back"))
 
-    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path):
+    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path, **_kwargs):
         _write_minimal_docx(output_docx, "Published editable report")
         output_docx.with_suffix(".html").write_text("<html />", encoding="utf-8")
         docx_path = str(output_docx.resolve())
@@ -387,6 +387,48 @@ async def test_saved_report_syncs_existing_published_markdown_without_regating_r
     assert "保存报告的最终处置" in (output_dir / "audit.md").read_text(encoding="utf-8")
     assert raw_path.read_text(encoding="utf-8") == raw
     assert result["published_markdown_path"] == str((output_dir / "audit.md").resolve())
+
+
+@pytest.mark.asyncio
+async def test_saved_regeneration_recomputes_delivery_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = (
+        "# 审核报告\n\n## 1. 审核对象\n\n"
+        "| 项目 | 内容 |\n| --- | --- |\n"
+        "| 文件名 | `original-report.docx` |\n"
+        "\n文件名：未提供（源报告全文；M06记为 `visual-source.pdf`）\n\n"
+        "**总评：通过**\n\n## 检查覆盖表\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | 文件 | 页码唯一性 | A | 通过 | 已核对 |\n"
+    )
+    output_dir = tmp_path / "saved-warning-refresh"
+    output_dir.mkdir()
+    (output_dir / "completion.json").write_text(json.dumps({
+        "completion_status": "needs_review",
+        "warnings": ["delivery_evidence_incomplete", "required_visual_stage_failed"],
+    }), encoding="utf-8")
+    monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
+
+    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path, **_kwargs):
+        _write_minimal_docx(output_docx, "Regenerated report")
+        return {
+            "report_file": str(output_docx), "report_docx": str(output_docx),
+            "report_format": "docx", "report_generated_at": "2026-12-01T08:30:00+00:00",
+            "report_pdf": None, "errors": [], "evidence_errors": [], "findings": [],
+            "published_markdown": str(output_dir / "audit.md"),
+        }
+
+    monkeypatch.setattr(audit_delivery, "deliver_report", local_delivery)
+    result = await run_document_audit.render_saved_report(
+        raw, output_dir, tmp_path / "source.pdf", ["R01"], ruleset=_one_rule_set(),
+    )
+
+    published = (output_dir / "audit.md").read_text(encoding="utf-8")
+    assert result["completion_status"] == "needs_review"
+    assert "required_visual_stage_failed" in result["warnings"]
+    assert "delivery_evidence_incomplete" not in result["warnings"]
 
 
 @pytest.mark.asyncio
@@ -415,7 +457,7 @@ async def test_fallback_gate_uses_delivery_findings_when_published_markdown_is_m
 
     monkeypatch.setattr(run_document_audit, "_render_report_docx_fallback", render_fallback)
 
-    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path):
+    def local_delivery(_markdown_path: Path, _source: Path, output_docx: Path, **_kwargs):
         _write_minimal_docx(output_docx, "Legacy delivery cannot satisfy the Word contract")
         docx_path = str(output_docx.resolve())
         return {

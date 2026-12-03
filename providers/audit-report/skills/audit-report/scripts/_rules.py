@@ -6,16 +6,16 @@ Directory contract (under the skill root)::
 
     rules/
     |-- config.json              enabled packs + override policy
-    |-- builtin/rules.json       built-in rules (single source of truth)
-    |-- builtin/source/          source workbook/document for the builtin rules
+    |-- builtin/rules.json       legacy built-in rules (data, never code)
     |-- packs/<pack>/pack.json   compiled rule pack (data, never code)
     |-- packs/<pack>/source/     original rule document(s)
+    |-- selected/pack.json       selected-document rules for one authorized run
     `-- _inbox/                  rule documents waiting to be compiled
 
 `check_coverage.py`, `verify_findings.py` and the prompt builders read rule ids
 and severities from here, so adding or replacing rules never requires editing
-Python. The built-in JSON is mandatory: a missing file is an error, never a
-silent fallback to an older rule set.
+Python. Legacy builtin mode requires its builtin JSON. Authorized-document
+mode requires selected packs and never adds builtin rules as a fallback.
 """
 
 from __future__ import annotations
@@ -65,6 +65,7 @@ class RuleSet:
     packs: list[dict[str, Any]] = field(default_factory=list)
     skipped_drafts: list[str] = field(default_factory=list)
     builtin_ids: list[str] = field(default_factory=list)
+    selection_mode: str = "builtin"
 
     @property
     def ids(self) -> list[str]:
@@ -131,26 +132,32 @@ def load_rules(
     *,
     include_drafts: bool = False,
 ) -> RuleSet:
-    """Load builtin plus configured/extra packs.
+    """Load the configured rules and explicit extra packs.
 
-    The builtin JSON is required. Pack order is builtin, then config.json order,
-    then extra paths. Later packs may override an id only when the pack lists it
-    in ``overrides`` and config has ``allow_overrides: true``.
+    Legacy builtin mode loads its configured builtin before configured packs.
+    Authorized-document mode loads only configured selected packs. Later packs
+    may override an id only when the pack lists it in ``overrides`` and config
+    has ``allow_overrides: true``.
     """
     root = Path(root) if root else default_rules_dir()
     config = load_config(root)
     allow_overrides = bool(config.get("allow_overrides", False))
-
-    builtin_path = resolve_pack_path(root, config.get("builtin", "builtin/rules.json"))
-    if not builtin_path.is_file() and str(config.get("builtin", "builtin/rules.json")) == "builtin/rules.json":
-        # Packs may be snapshotted into a temporary library root without copying
-        # the builtin JSON; use the skill's authoritative builtin in that case.
-        fallback = default_rules_dir() / "builtin" / "rules.json"
-        if fallback.is_file():
-            builtin_path = fallback
-    if not builtin_path.is_file():
-        raise RulesError(f"内置规则 JSON 不存在: {builtin_path}")
-    pack_paths: list[tuple[Path, bool]] = [(builtin_path, False)]
+    selection_mode = str(config.get("selection_mode", "builtin"))
+    if selection_mode not in {"builtin", "authorized_documents"}:
+        raise RulesError(f"未知规则选择模式: {selection_mode}")
+    builtin_raw = config.get("builtin", "builtin/rules.json")
+    builtin_path: Path | None = None
+    pack_paths: list[tuple[Path, bool]] = []
+    if selection_mode == "authorized_documents":
+        if builtin_raw is not None:
+            raise RulesError("authorized_documents 模式必须设置 builtin: null")
+    else:
+        if not builtin_raw:
+            raise RulesError("builtin 模式必须配置内置规则路径")
+        builtin_path = resolve_pack_path(root, str(builtin_raw))
+        if not builtin_path.is_file():
+            raise RulesError(f"内置规则 JSON 不存在: {builtin_path}")
+        pack_paths.append((builtin_path, False))
     for entry in config.get("packs", []):
         path = resolve_pack_path(root, str(entry))
         if not path.is_file():
@@ -167,7 +174,7 @@ def load_rules(
     for path, explicit in pack_paths:
         pack = load_pack(path)
         status = pack.get("status", "active")
-        is_builtin = path.resolve() == builtin_path.resolve()
+        is_builtin = builtin_path is not None and path.resolve() == builtin_path.resolve()
         # Explicit --rules means the caller deliberately chose this pack, so a
         # draft is allowed there; config packs still require activation.
         if not explicit and not is_builtin and status != "active" and not include_drafts:
@@ -203,8 +210,9 @@ def load_rules(
             }
         )
 
-    if not ruleset.rules or not ruleset.builtin_ids:
-        raise RulesError("内置规则集为空")
+    ruleset.selection_mode = selection_mode
+    if not ruleset.rules:
+        raise RulesError("规则集为空")
     return ruleset
 
 

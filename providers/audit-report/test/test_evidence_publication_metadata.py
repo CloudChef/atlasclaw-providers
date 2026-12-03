@@ -111,12 +111,12 @@ def test_no_verified_red_annotations_changes_all_failures_to_review_not_failure(
     ])
 
     assert raw == original_raw
-    assert "**总评：需补充材料**" in published
+    assert "**总评：待复核**" in published
     assert "| R01 | 文件 | 第一规则 | A | 待复核 |" in published
     assert "| R02 | 内容 | 第二规则 | B | 待复核 |" in published
     verification, summary = audit_service._llm_report_metadata(published, ["R01", "R02"])
 
-    assert verification["verdict"] == "需补充材料"
+    assert verification["verdict"] == "待复核"
     assert verification["counts"]["FAIL"] == 0
     assert verification["counts"]["REVIEW"] == 2
     assert verification["finding_ids"] == []
@@ -135,11 +135,11 @@ def test_overall_failure_without_findings_or_coverage_becomes_review_in_incomple
     raw = "# 审核报告\n\n**总评：不通过**\n"
     published = evidence_publication.apply_evidence_publication_gate(raw, [])
 
-    assert "**总评：需补充材料**" in published
+    assert "**总评：待复核**" in published
     verification, summary = audit_service._llm_report_metadata(
         published, ["R01"], allow_incomplete=True,
     )
-    assert verification["verdict"] == "需补充材料"
+    assert verification["verdict"] == "待复核"
     assert verification["counts"] == {"PASS": 0, "FAIL": 0, "NA": 0, "REVIEW": 1}
     assert verification["results"][0]["verdict"] == "REVIEW"
     assert summary == {"findings_total": 0, "findings_review": 1,

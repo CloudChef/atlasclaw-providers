@@ -68,13 +68,57 @@ def cell_html(cell: str) -> str:
     return f'<span class="{css}">{inner}</span>' if css else inner
 
 
+def _table_cells(line: str) -> list[str]:
+    """Split Markdown table cells while preserving escaped pipes."""
+    return [cell.replace(r"\|", "|").strip()
+            for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+
+
 def render_table(lines: list[str], base_dir: Path | None = None) -> str:
-    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in lines]
+    rows = [_table_cells(line) for line in lines]
     if len(rows) < 2:
         return ""
     header, body = rows[0], rows[2:]
     finding_table = "复核结果" in header and any(label in header for label in ("问题摘要", "问题标题"))
     rule_table = all(label in header for label in ("检查项", "结果", "证据位置/说明"))
+    if finding_table:
+        # Keep the overview scannable; canonical ### FID sections own detail and evidence.
+        index = {name: header.index(name) for name in header}
+        overview_header = ["问题编号", "问题摘要", "页码", "结论"]
+        field_rows = []
+        for row in body:
+            if len(row) != len(header):
+                raise ValueError("A report table has mismatched header and cell counts")
+            result = row[index["复核结果"]] if "复核结果" in index else ""
+            if not re.match(r"^(?:成立|不通过)(?:$|[\s/／（(，,。；;：:])", result.strip("* ")):
+                continue
+            identity = row[index.get("问题编号", 0)]
+            title = row[index.get("问题摘要", index.get("问题标题", 0))]
+            page = row[index["页码"]] if "页码" in index else ""
+            result = row[index["复核结果"]] if "复核结果" in index else ""
+            grade = row[index["最终等级"]] if "最终等级" in index else ""
+            conclusion = " / ".join(item for item in (result, grade) if item and item != "—")
+            values = [identity, title, page, conclusion]
+            field_rows.append("<tr>" + "".join(f"<td>{cell_html(cell)}</td>" for cell in values) + "</tr>")
+        if not field_rows:
+            return ""
+        return (
+            '<section class="check-point finding-point finding-overview">'
+            '<h3>问题总览</h3><div class="table-wrap"><table class="finding-overview-table">'
+            "<thead><tr>" + "".join(f"<th>{inline(cell)}</th>" for cell in overview_header)
+            + "</tr></thead><tbody>" + "".join(field_rows)
+            + "</tbody></table></div></section>"
+        )
+    if rule_table:
+        out = ['<div class="table-wrap"><table class="coverage-table">', "<thead><tr>"]
+        out.extend(f"<th>{inline(cell)}</th>" for cell in header)
+        out.append("</tr></thead><tbody>")
+        for row in body:
+            if len(row) != len(header):
+                raise ValueError("A report table has mismatched header and cell counts")
+            out.append("<tr>" + "".join(f"<td>{cell_html(cell)}</td>" for cell in row) + "</tr>")
+        out.append("</tbody></table></div>")
+        return "\n".join(out)
     if finding_table or rule_table or len(header) > 6:
         out = []
         field_row_template = Template(load_template("field-row.html"))
@@ -97,7 +141,7 @@ def render_table(lines: list[str], base_dir: Path | None = None) -> str:
             if finding_table and fid and base_dir is not None:
                 evidence_dir = base_dir / "evidence"
                 rule_id = values.get("规则号", values.get("最终规则号", "")).strip("` ")
-                is_r32 = rule_id == "R32" or fid.startswith("F-R32-")
+                is_r32 = any(evidence_dir.glob(f"{fid}-compare*-p*.png"))
                 paged_images = sorted(evidence_dir.glob(f"{fid}-p*.png"))
                 base_image = evidence_dir / f"{fid}.png"
                 candidates = [*paged_images, base_image] if is_r32 else [base_image, *paged_images]
@@ -142,7 +186,8 @@ def render_table(lines: list[str], base_dir: Path | None = None) -> str:
                 evidence=evidence_markup,
             ))
         return "\n".join(out)
-    out = ['<div class="table-wrap"><table>', "<thead><tr>"]
+    table_tag = '<table class="coverage-table">' if rule_table else '<table>'
+    out = [f'<div class="table-wrap">{table_tag}', "<thead><tr>"]
     out.extend(f"<th>{inline(cell)}</th>" for cell in header)
     out.append("</tr></thead><tbody>")
     for row in body:
@@ -351,7 +396,7 @@ def markdown_to_html(markdown: str, base_dir: Path) -> str:
                 if not next_image:
                     break
                 pair = _r32_pair_id(image.group(2), next_image.group(2))
-                if not pair or not pair[0].startswith("F-R32-"):
+                if not pair:
                     break
                 body.append(_render_r32_evidence(
                     pair[0], base_dir / image.group(2), base_dir / next_image.group(2), base_dir,

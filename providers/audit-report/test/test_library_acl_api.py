@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,6 +51,19 @@ def _create(context: SimpleNamespace, ident: str, file_name: str = "standard.md"
     source.write_text("reference", encoding="utf-8")
     return standards_service.create_standard(context.host, standard_id=ident, file_name=file_name,
         file_path=source, extension=".md", size=9, sha256="hash", pages=None, uploader="alice")
+
+
+def _create_audit_rule(context: SimpleNamespace, ident: str, file_name: str = "audit-rules.md") -> dict:
+    directory = standards_service.standard_dir(context.host, ident)
+    directory.mkdir(parents=True, exist_ok=True)
+    source = directory / "rules.md"
+    content = "1. 检查记录。".encode("utf-8")
+    source.write_bytes(content)
+    return standards_service.create_standard(
+        context.host, standard_id=ident, file_name=file_name, file_path=source,
+        extension=".md", size=len(content), sha256=hashlib.sha256(content).hexdigest(),
+        pages=None, uploader="alice", material_type="audit_rules",
+    )
 
 
 @pytest.mark.asyncio
@@ -280,8 +294,12 @@ async def test_revoked_role_blocks_retry_of_frozen_shared_material(tmp_path: Pat
     from store import DocumentStore
 
     admin = _context(tmp_path, admin=True)
-    record = _create(admin, "doc-a")
+    _create(admin, "doc-a")
+    rule = _create_audit_rule(admin, "rule-doc")
     standards_service.batch_update(admin, ["doc-a"], action="access", role_ids=[
+        {"id": "role-a", "scope": "tenant-a", "add": True},
+    ])
+    standards_service.batch_update(admin, [rule["id"]], action="access", role_ids=[
         {"id": "role-a", "scope": "tenant-a", "add": True},
     ])
     doc_dir = tmp_path / "reports" / "tenant-a" / "alice" / "documents" / "report-1"
@@ -291,12 +309,15 @@ async def test_revoked_role_blocks_retry_of_frozen_shared_material(tmp_path: Pat
     store = DocumentStore(doc_dir.parents[1])
     document = store.create({"id": "report-1", "user_id": "alice", "file_name": "report.pdf",
         "file_path": str(report), "extension": ".pdf", "sha256": "hash", "status": "failed",
-        "snapshot_attempt_id": "attempt-1", "standard_ids": ["doc-a"]})
+        "snapshot_attempt_id": "attempt-1", "standard_ids": ["doc-a", rule["id"]]})
     library = doc_dir / "runs" / "attempt-1" / "library"
     library.mkdir(parents=True)
     (library / "audit-library-snapshot.json").write_text(json.dumps({"materials": [
         {"standard_id": "doc-a", "source": "shared_standard"},
-    ]}), encoding="utf-8")
+        {"standard_id": rule["id"], "source": "shared_standard"},
+    ], "rules": {"selection_mode": "authorized_documents", "sources": [
+        {"document_id": rule["id"]},
+    ]}}), encoding="utf-8")
     reader = _context(tmp_path, roles=("role-a",))
     reader.path_params = {"document_id": "report-1"}
     standards_service.batch_update(admin, ["doc-a"], action="access", role_ids=[
@@ -393,18 +414,17 @@ async def test_revoked_material_count_updates_after_draft_clear(tmp_path: Path) 
     assert cleared["selected_count"] == 0 and cleared["invalid_selection_count"] == 0
 
 
-def test_snapshot_requires_trusted_acl_and_enumerates_all_authorized_records(tmp_path: Path, monkeypatch) -> None:
+def test_snapshot_requires_trusted_acl_and_enumerates_all_authorized_records(tmp_path: Path) -> None:
     manager = _context(tmp_path, admin=True)
     for index in range(22):
-        _create(manager, f"doc-{index:02d}")
+        if index == 0:
+            _create_audit_rule(manager, f"doc-{index:02d}")
+        else:
+            _create(manager, f"doc-{index:02d}")
         standards_service.batch_update(manager, [f"doc-{index:02d}"], action="access", role_ids=[
             {"id": "reader-role", "scope": "tenant-a", "add": True},
         ])
     no_roles_host = _context(tmp_path).host
-    monkeypatch.setattr(standards_service, "_snapshot_rules", lambda _host, destination, _selected=None: {
-        "rules_dir": str(destination), "builtin_sha256": "base", "packs": [],
-        "rule_ids": [], "labels": [],
-    })
     with pytest.raises(ValueError, match="unavailable"):
         standards_service.snapshot_audit_library(no_roles_host, tmp_path / "denied", standard_ids=["doc-00"])
 
