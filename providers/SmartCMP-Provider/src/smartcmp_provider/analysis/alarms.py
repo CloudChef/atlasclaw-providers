@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+from smartcmp_provider.analysis.resource_health import project_operational_properties
 from smartcmp_provider.domain.time import normalize_timestamp
 
 
@@ -116,13 +118,93 @@ def build_assessment(fact: Mapping[str, Any]) -> dict[str, Any]:
     pattern = classify_alert_pattern(fact)
     risk = label_risk(fact, pattern)
     reasoning = build_reasoning(fact, pattern, risk)
+    _append_incident_reasoning(reasoning, fact)
     return {
         "pattern": pattern,
         "risk": risk,
         "reasoning": reasoning,
         "resourceContextAvailable": bool((fact.get("resource") or {}).get("resource_context_available")),
-        "impactedResourceCount": int((fact.get("resource") or {}).get("resolved_resource_count") or 0),
+        "riskBasis": "alert lifecycle and severity",
+        "impactedResourceCount": None,
+        "resolvedResourceCount": int((fact.get("resource") or {}).get("resolved_resource_count") or 0),
     }
+
+
+def _append_incident_reasoning(reasoning: list[str], fact: Mapping[str, Any]) -> None:
+    """Append verified monitoring, task/ES-log, and one-hop dependency evidence notes."""
+    incident = fact.get("incident") or {}
+    snapshot = incident.get("currentState") or {}
+    monitoring = incident.get("monitoring") or {}
+    windows = monitoring.get("windows") or {}
+
+    for name, window in windows.items():
+        verified = [p for p in (window.get("atTrigger") or ()) if p.get("conditionMet") is True]
+        if verified:
+            point = verified[0]
+            reasoning.append(
+                f"{name}: sampled chart value {point['value']:.4g} satisfies "
+                f"{point['operator']} {point['threshold']:g}."
+            )
+
+    forecast = monitoring.get("forecast")
+    if forecast:
+        seconds = forecast["horizonSeconds"]
+        reasoning.append(f"The chart forecasts {seconds} seconds ahead from a {forecast['lookback']} lookback.")
+        metrics = (fact.get("rule") or {}).get("metric")
+        if isinstance(metrics, str):
+            try:
+                metrics = json.loads(metrics)
+            except ValueError:
+                metrics = None
+        if isinstance(metrics, list) and len(metrics) == 1 and isinstance(metrics[0], dict):
+            minutes = metrics[0].get("forecastMin")
+            if metrics[0].get("forecastUnit") == "M" and isinstance(minutes, (int, float)) and minutes * 60 != seconds:
+                reasoning.append(
+                    f"The policy specifies {minutes} minutes ahead; verify the difference from the chart expression."
+                )
+
+    for task in (incident.get("operations") or {}).get("tasks", ()):
+        wf_suffix = f", request {task['workflowId']}" if task.get("workflowId") else ""
+        rel = task.get("windowRelation")
+        rel_note = (
+            f" ({task.get('minutesBeforeTrigger')}m before trigger)"
+            if rel == "prior_24h_latest"
+            else " (current window)"
+            if rel == "current_window"
+            else ""
+        )
+        ev_cov = (task.get("events") or {}).get("coverage", "not_loaded")
+        reasoning.append(
+            f"{task['createdAt']}: {task['operation']} ({task['scope']}{wf_suffix}){rel_note}, "
+            f"recorded state {task['state']}; window events: {ev_cov}."
+        )
+
+    alert_ops = (incident.get("alertOperations") or {}).get("items") or ()
+    if alert_ops:
+        reasoning.append(f"Alert remediation history records {len(alert_ops)} operation entry(ies).")
+
+    for peer in (incident.get("relatedObjects") or {}).get("objects", ()):
+        state = peer.get("currentState")
+        if state:
+            peer_alerts = len((peer.get("alerts") or {}).get("items") or ())
+            peer_ops = len((peer.get("recentOperations") or {}).get("tasks") or ())
+            reasoning.append(
+                f"Related resource {state.get('name')} has CMP state {state.get('status')} "
+                f"(active/window alerts: {peer_alerts}, recent tasks: {peer_ops}); "
+                f"last record update: {state.get('recordUpdatedAt')}."
+            )
+
+    current_window = windows.get("current") or {}
+    if current_window.get("coverage") == "no_samples":
+        reasoning.append("The current observation window returned no samples; recovery is unverified.")
+    elif isinstance((current_window.get("summary") or {}).get("latest"), (int, float)):
+        cur = current_window["summary"]
+        reasoning.append(
+            f"current: latest sampled value is {cur['latest']:.4g} (trend: {cur.get('trend') or 'stable'})."
+        )
+
+    if snapshot.get("deleted") or str(snapshot.get("status") or "").lower() == "deleted":
+        reasoning.append("CMP marks the target deleted. Its saved power state cannot establish current runtime health.")
 
 
 def build_recommendations(
@@ -140,19 +222,11 @@ def build_recommendations(
             make_recommendation(
                 action="investigate",
                 confidence="high" if risk == "high" else "medium",
-                reason="Repeated firing over a sustained window suggests the condition is ongoing.",
+                reason="Verify the repeated trigger against measured values, current state and the operation timeline.",
                 evidence=evidence,
             )
         )
     elif pattern == "noisy":
-        recommendations.append(
-            make_recommendation(
-                action="mute",
-                confidence="medium",
-                reason="Frequent triggers in a short window suggest flapping or threshold noise.",
-                evidence=evidence,
-            )
-        )
         recommendations.append(
             make_recommendation(
                 action="investigate",
@@ -198,14 +272,6 @@ def suggest_status_operation(
 ) -> dict[str, Any]:
     """Suggest whether a SmartCMP status operation is appropriate."""
     status = fact.get("status", "")
-    pattern = assessment.get("pattern", "")
-
-    if status == "ALERT_FIRING" and pattern == "noisy":
-        return {
-            "should_operate": True,
-            "operation": "mute",
-            "reason": "Short-window repeated triggers look noisy and may justify a temporary mute.",
-        }
     if status == "ALERT_FIRING":
         return {
             "should_operate": False,
@@ -306,9 +372,9 @@ def build_reasoning(fact: Mapping[str, Any], pattern: str, risk: str) -> list[st
     resource = fact.get("resource") or {}
 
     if pattern == "persistent":
-        reasoning.append("Repeated triggers over a sustained window indicate the condition is ongoing.")
+        reasoning.append("Repeated triggers were recorded. Check current samples to establish whether the condition persists.")
     elif pattern == "noisy":
-        reasoning.append("Many triggers in a short window suggest flapping or threshold noise.")
+        reasoning.append("Many triggers occurred in a short window. This alone does not establish flapping or noise.")
     elif pattern == "muted":
         reasoning.append("The alert is muted, which suppresses notifications but does not remove the condition.")
     elif pattern == "recovered":
@@ -345,7 +411,7 @@ def build_reasoning(fact: Mapping[str, Any], pattern: str, risk: str) -> list[st
             "Alarm policy description and PromQL threshold direction appear inconsistent; "
             "review the policy expression before treating the alert as a true threshold breach."
         )
-    reasoning.append(f"Overall operational risk is {risk}.")
+    reasoning.append(f"Alert risk from severity and lifecycle is {risk}.")
     return reasoning
 
 
@@ -463,7 +529,7 @@ def _project_resource_records(resource_records: Sequence[Mapping[str, Any]]) -> 
                 "errors": list(record.get("errors") or []),
                 "normalized": {
                     "type": normalized.get("type", ""),
-                    "properties": dict(normalized.get("properties") or {}),
+                    "properties": project_operational_properties(normalized.get("properties") or {}),
                 },
             }
         )

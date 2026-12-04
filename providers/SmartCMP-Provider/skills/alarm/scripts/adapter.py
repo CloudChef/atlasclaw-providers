@@ -213,19 +213,20 @@ async def analyze_alert(
             analyze_alarm,
             AlarmAnalysisFactsQuery(alert_id=alert_id, days=days),
         )
-        suggested_operation = str(
-            result.suggested_status_operation.get("operation") or ""
-        ).strip()
         facts = result.facts[0] if result.facts else {"id": alert_id}
         projected = attach_alert_object_metadata(
             result.model_dump(mode="json"),
             alert={**facts, "id": alert_id},
-            operations=(suggested_operation,) if suggested_operation else (),
             include_analysis_action=False,
         )
         return tool_result(
             projected,
-            summary=f"Analyzed SmartCMP alert {alert_id}.",
+            summary=" ".join(result.assessment.get("reasoning", ())),
+            internal={
+                key: projected[key]
+                for key in ("alert_ids", "object_type", "object_id", "object_name", "object_actions")
+                if key in projected
+            },
             request=request,
         )
     except (ValueError, RuntimeError) as error:
