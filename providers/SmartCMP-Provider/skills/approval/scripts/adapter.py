@@ -234,6 +234,15 @@ async def _decide(
     """Execute one already-confirmed approval decision through SmartCMP Provider."""
 
     try:
+        extra = getattr(getattr(ctx, "deps", None), "extra", None) or {}
+        if (
+            extra.get("authenticated_webhook_authority") is True
+            and extra.get("webhook_qualified_skill") == "smartcmp:preapproval-agent"
+        ):
+            # Pin preapproval webhook runs to the triggering request ID to prevent cross-request execution.
+            ids = extra.get("webhook_request_id")
+            if not isinstance(ids, str) or not ids.strip():
+                raise ValueError("Preapproval request ID is missing")
         request_ids = _request_id_values(ids)
         if not request_ids:
             raise ValueError("At least one SmartCMP Request ID is required.")

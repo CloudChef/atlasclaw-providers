@@ -110,7 +110,7 @@ creator of the submitted child requests.
 **Validation Rules:**
 - If `request_text` is empty -> **Stop immediately**
 - If `agent_identity` != `agent-request-orchestrator` -> **Stop immediately**
-- If `submission_mode=submit` but no robot profile is active -> **Stop before submitting**
+- If `submission_mode=submit` outside an authenticated webhook dispatch (neither a robot profile nor an authenticated user access token webhook) -> **Stop before submitting**
 
 ## Orchestrated Skills
 
