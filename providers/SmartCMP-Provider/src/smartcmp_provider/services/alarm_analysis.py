@@ -11,11 +11,11 @@ from smartcmp_provider.analysis.alarms import (
     suggest_status_operation,
 )
 from smartcmp_provider.domain.alarms import available_alert_operations
-from smartcmp_provider.domain.resource_resolution import (
-    collect_resource_ids_from_summaries,
-)
 from smartcmp_provider.domain.resource_normalization import (
     build_normalized_resource,
+)
+from smartcmp_provider.domain.resource_resolution import (
+    collect_resource_ids_from_summaries,
 )
 from smartcmp_provider.errors import (
     SmartCmpAuthenticationError,
@@ -36,7 +36,10 @@ from smartcmp_provider.operations.resources import (
     load_resource_evidence,
     search_resource_summaries,
 )
+from smartcmp_provider.services.alarm_runtime import collect_incident_evidence
 from smartcmp_provider.transport.client import SmartCmpClient
+
+RESOURCE_TARGET_CATEGORIES = {"ALARM_CATEGORY_RESOURCE", "ALARM_CATEGORY_ALARM_INTEGRATION"}
 
 
 async def analyze_alarm(
@@ -50,12 +53,21 @@ async def analyze_alarm(
         client,
         facts.alert,
     )
+    resource_records = [record for record in resource_records
+                        if _consistent_resource(facts.alert, record.get("data") or {})]
+    detail = dict(facts.detail)
+    detail["tenantAlarmTrend"] = detail.pop("alarm_trend", None)
+    # Some CMP releases return tenant-wide rows even with alertId supplied.
+    for key in ("alert_detail_stats", "recent_overview"):
+        if isinstance(detail.get(key), list):
+            detail[key] = [row for row in detail[key] if isinstance(row, dict) and row.get("id") == query.alert_id][:1]
     fact = normalize_alert_fact(
         facts.alert,
         facts.policy,
-        detail=facts.detail,
+        detail=detail,
         resource_records=resource_records,
     )
+    fact["incident"] = await collect_incident_evidence(client, facts.alert, resource_records)
     assessment = build_assessment(fact)
     recommendations = build_recommendations(fact, assessment)
     return AlarmAnalysisResult(
@@ -77,6 +89,15 @@ async def _load_alert_resource_records(
 ) -> list[dict[str, Any]]:
     """Resolve bounded resource evidence without hiding auth failures."""
 
+    if (
+        alert.get("category") in RESOURCE_TARGET_CATEGORIES
+        and alert.get("targetEntityId")
+        and str(alert["targetEntityId"]) != "-1"
+    ):
+        target_id = str(alert["targetEntityId"])
+        records = await _load_records(client, [target_id])
+        if any(record.get("data", {}).get("id") == target_id for record in records):
+            return records
     candidate_ids = _candidate_resource_ids(alert)
     records = await _load_records(client, candidate_ids)
     if any(record.get("fetchStatus") == "ok" for record in records):
@@ -181,6 +202,26 @@ async def _load_records(
     return records
 
 
+def _consistent_resource(alert: dict, resource: dict) -> bool:
+    """Reject conflicting identifiers even when a fallback search matched a reused name."""
+    target = alert.get("targetEntityId")
+    if (
+        alert.get("category") in RESOURCE_TARGET_CATEGORIES
+        and target
+        and str(target) != "-1"
+        and target != resource.get("id")
+    ):
+        if alert.get("category") != "ALARM_CATEGORY_RESOURCE" or target != resource.get("nodeInstanceId") or not alert.get("deploymentId"):
+            return False
+        if alert["deploymentId"] != resource.get("deploymentId"):
+            return False
+    for source, key in (("resourceId", "id"), ("deploymentId", "deploymentId"),
+                        ("resourceExternalId", "externalId"), ("nodeInstanceId", "nodeInstanceId")):
+        if alert.get(source) and str(alert.get(source)) != "-1" and resource.get(key) and alert[source] != resource[key]:
+            return False
+    return True
+
+
 def _candidate_resource_ids(alert: dict[str, Any]) -> list[str]:
     raw_ids = alert.get("entityInstanceId")
     values = list(raw_ids) if isinstance(raw_ids, list) else [raw_ids]
@@ -195,5 +236,5 @@ def _candidate_resource_ids(alert: dict[str, Any]) -> list[str]:
         for value in dict.fromkeys(
             str(item or "").strip() for item in values
         )
-        if value
+        if value and value != "-1"
     ]
