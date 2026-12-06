@@ -1,0 +1,73 @@
+[
+  {
+    "item": {
+      "kind": "software",
+      "product": "MySQL Server",
+      "version": "5.6",
+      "vendor": "Oracle"
+    },
+    "from": "2021-02-05",
+    "until": null,
+    "support": {
+      "support": "ended",
+      "support_end_date": "2021-02-05",
+      "support_basis": "Oracle 公布 5.6 于 2021-02-05 结束维护；5.6.51 是最后一个维护版本。Sustaining Support 可访问既有材料。",
+      "support_sources": [
+        "https://dev.mysql.com/blog-archive/5-6-goes-deep-six/"
+      ]
+    }
+  },
+  {
+    "item": {
+      "kind": "os",
+      "product": "Ubuntu",
+      "version": "22.04",
+      "edition": "LTS"
+    },
+    "from": "2022-05-01",
+    "until": "2027-05-01",
+    "support": {
+      "support": "supported",
+      "support_end_date": "2027-05",
+      "support_basis": "Ubuntu 22.04 LTS 标准安全维护至 2027 年 5 月，Pro 延长期限另计。",
+      "support_sources": [
+        "https://ubuntu.com/about/release-cycle"
+      ]
+    }
+  },
+  {
+    "item": {
+      "kind": "os",
+      "product": "CentOS Linux",
+      "version": "7.9"
+    },
+    "from": "2024-07-01",
+    "until": null,
+    "support": {
+      "support": "ended",
+      "support_end_date": "2024-06-30",
+      "support_basis": "CentOS Linux 7 官方维护最后一天为 2024-06-30。",
+      "support_sources": [
+        "https://centos.org/centos-linux/"
+      ]
+    }
+  },
+  {
+    "item": {
+      "kind": "os",
+      "product": "Red Hat Enterprise Linux",
+      "version": "9.8"
+    },
+    "from": "2026-12-01",
+    "until": "2028-05-01",
+    "support": {
+      "support": "conditional",
+      "support_end_date": null,
+      "support_basis": "9.8 于 2026-05-19 GA。Standard 的 6 个月窗口已结束；Premium 两年和 ELCP 六年的期限不同，输入未指定订阅，无法给出唯一截止时间。",
+      "support_sources": [
+        "https://access.redhat.com/articles/3078",
+        "https://access.redhat.com/support/policy/updates/errata"
+      ]
+    }
+  }
+]

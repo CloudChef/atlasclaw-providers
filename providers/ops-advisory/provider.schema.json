@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "provider_type": "ops-advisory",
+  "catalog": {
+    "display_name": "运维技术情报",
+    "description": "Review OS and software release support lifecycles and High/Critical advisories with a cluster-shared cache.",
+    "badge": "OPS",
+    "icon": "OA",
+    "accent": "#0f766e",
+    "extension_only": true
+  },
+  "runtime_capabilities": [
+    "version-review"
+  ],
+  "extensions": {
+    "version": 1,
+    "requires": {
+      "host": ">=1.1 <2.0"
+    },
+    "api": {
+      "manifest": "runtime-api.json",
+      "timeout_seconds": 30,
+      "max_body_bytes": 1048576
+    },
+    "cache": {
+      "namespaces": {
+        "version-review:support": {
+          "default_ttl": null
+        },
+        "version-review:cve": {
+          "default_ttl": 86400
+        }
+      }
+    }
+  },
+  "config_schema": {
+    "fields": []
+  },
+  "runtime": {
+    "operation_permissions": [
+      {
+        "id": "version-review.run",
+        "label": {
+          "zh-CN": "核查版本支持周期与漏洞",
+          "en-US": "Review version lifecycle and advisories"
+        },
+        "description": {
+          "zh-CN": "提交 OS 与软件版本清单，查询支持周期和高危漏洞；未命中缓存时调用模型联网核查。",
+          "en-US": "Submit OS and software versions for lifecycle and High/Critical advisory review; cache misses use the model with live web search."
+        }
+      }
+    ]
+  }
+}
