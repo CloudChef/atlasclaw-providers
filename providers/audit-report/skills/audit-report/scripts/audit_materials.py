@@ -71,6 +71,68 @@ def _cell_text(value: Any, number_format: str | None = None) -> str:
     return str(value)
 
 
+def _excel_context_ranges(sheet: Any, range_boundaries: Any) -> list[dict[str, Any]]:
+    """Describe explicit worksheet table, filter, and print-title contexts."""
+    contexts: list[dict[str, Any]] = []
+
+    def merged_header_rows(start_row: int, end_row: int, min_col: int, max_col: int) -> tuple[int, int]:
+        changed = True
+        while changed:
+            changed = False
+            for merged in sheet.merged_cells.ranges:
+                merged_min_col, merged_min_row, merged_max_col, merged_max_row = range_boundaries(str(merged))
+                if (merged_min_col <= max_col and merged_max_col >= min_col
+                        and merged_min_row <= end_row and merged_max_row >= start_row):
+                    next_start = min(start_row, merged_min_row)
+                    next_end = max(end_row, merged_max_row)
+                    if (next_start, next_end) != (start_row, end_row):
+                        start_row, end_row = next_start, next_end
+                        changed = True
+        return start_row, end_row
+
+    for table in sheet.tables.values():
+        if not table.ref:
+            continue
+        min_col, first_row, max_col, last_row = range_boundaries(table.ref)
+        header_rows = int(table.headerRowCount if table.headerRowCount is not None else 1)
+        if header_rows < 1:
+            continue
+        header_end = min(last_row, first_row + header_rows - 1)
+        context_start, context_end = merged_header_rows(first_row, header_end, min_col, max_col)
+        contexts.append({
+            "source": "table_header", "row_start": context_start, "row_end": context_end,
+            "region_row_start": first_row, "region_row_end": last_row,
+            "region_column_start": min_col, "region_column_end": max_col,
+        })
+
+    auto_filter = getattr(sheet.auto_filter, "ref", None)
+    if auto_filter:
+        min_col, first_row, max_col, last_row = range_boundaries(auto_filter)
+        context_start, context_end = merged_header_rows(first_row, first_row, min_col, max_col)
+        contexts.append({
+            "source": "auto_filter", "row_start": context_start, "row_end": context_end,
+            "region_row_start": first_row, "region_row_end": last_row,
+            "region_column_start": min_col, "region_column_end": max_col,
+        })
+
+    print_title_rows = getattr(sheet, "print_title_rows", None)
+    match = re.fullmatch(r"\$?(\d+):\$?(\d+)", str(print_title_rows or ""))
+    if match:
+        first_row, last_row = map(int, match.groups())
+        if first_row <= last_row:
+            contexts.append({
+                "source": "print_title_rows", "row_start": first_row, "row_end": last_row,
+                "region_row_start": 1, "region_row_end": sheet.max_row,
+                "region_column_start": 1, "region_column_end": sheet.max_column,
+            })
+    return contexts
+
+
+def _line_slots(value: str) -> int:
+    """Count text line slots, including an explicit trailing line break."""
+    return len(value.splitlines()) + int(value.endswith(("\n", "\r")))
+
+
 def _read_excel(
     path: Path,
     output_dir: Path | None = None,
@@ -91,11 +153,16 @@ def _read_excel(
     embedded_images: list[dict[str, Any]] = []
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
+    line_cursor = 0
     try:
+        from openpyxl.utils.cell import range_boundaries
         for sheet, cached_sheet in zip(workbook.worksheets, cached_workbook.worksheets):
             if rule_sheets is not None and sheet.title not in rule_sheets:
                 continue
-            blocks.append(f"## Sheet: {sheet.title}")
+            heading = f"## Sheet: {sheet.title}"
+            blocks.append(heading)
+            line_cursor += _line_slots(heading)
+            sheet_rows: dict[int, dict[str, Any]] = {}
             cached_rows = cached_sheet.iter_rows()
             for row_no, (row, cached_row) in enumerate(zip(sheet.iter_rows(), cached_rows), start=1):
                 values = []
@@ -120,8 +187,33 @@ def _read_excel(
                     f"{get_column_letter(index + 1)}{row_no}={values[index]}"
                     for index in range(len(values)) if values[index]
                 )
-                blocks.append(f"[{sheet.title}!A{row_no}:{get_column_letter(len(row))}{row_no}] {line}")
-                positions.append({"sheet": sheet.title, "row": row_no, "columns": [get_column_letter(index) for index in columns]})
+                rendered = f"[{sheet.title}!A{row_no}:{get_column_letter(len(row))}{row_no}] {line}"
+                line_start = line_cursor + 1
+                line_end = line_start + _line_slots(rendered) - 1
+                blocks.append(rendered)
+                line_cursor = line_end
+                row_position = {
+                    "sheet": sheet.title, "row": row_no,
+                    "columns": [get_column_letter(index) for index in columns],
+                    "line_start": line_start, "line_end": line_end,
+                }
+                positions.append(row_position)
+                sheet_rows[row_no] = row_position
+
+            for context in _excel_context_ranges(sheet, range_boundaries):
+                context_rows = [row for row in sheet_rows
+                                if context["row_start"] <= row <= context["row_end"]]
+                if not context_rows:
+                    continue
+                line_start = min(sheet_rows[row]["line_start"] for row in context_rows)
+                line_end = max(sheet_rows[row]["line_end"] for row in context_rows)
+                positions.append({
+                    "sheet": sheet.title,
+                    "excel_context": {
+                        **context, "line_start": line_start, "line_end": line_end,
+                    },
+                })
+            positions.append({"sheet": sheet.title, "excel_structure_present": True})
             for image_index, image in enumerate(getattr(sheet, "_images", []), start=1):
                 anchor = image.anchor
                 marker = getattr(anchor, "_from", None)
@@ -147,7 +239,15 @@ def _read_excel(
     if not has_values:
         raise ValueError("workbook contains no usable cell values")
     kind = "ledger" if "ledger" in header_kinds else "standard" if "standard" in header_kinds else "supplement"
-    return "\n".join(blocks), positions, kind, embedded_images
+    content = "\n".join(blocks)
+    line_count = len(content.splitlines())
+    for position in positions:
+        if type(position.get("line_start")) is int and type(position.get("line_end")) is int:
+            position["line_end"] = min(position["line_end"], line_count)
+        context = position.get("excel_context")
+        if isinstance(context, dict) and type(context.get("line_end")) is int:
+            context["line_end"] = min(context["line_end"], line_count)
+    return content, positions, kind, embedded_images
 
 
 def _extractor() -> Any:

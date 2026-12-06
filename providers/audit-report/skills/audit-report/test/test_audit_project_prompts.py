@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import sys
@@ -18,10 +19,15 @@ from audit_project_prompts import (  # noqa: E402
     build_index_prompt,
     build_index_chunk_prompt,
     build_index_merge_prompt,
+    build_cross_review_prompt,
+    build_cross_group_planner_prompt,
+    build_cross_group_prompt,
+    build_evidence_continuation_prompt,
     build_project_prompt,
     build_summary_prompt,
     build_visual_prompt,
     render_prompt_template,
+    rule_definition_manifest,
 )
 import audit_project_prompts as prompts_module  # noqa: E402
 import _rules as rules_module  # noqa: E402
@@ -73,15 +79,188 @@ def test_authorized_document_prompts_use_only_selected_rules_and_visual_includes
     assert "### 规则核查" in project and "### 项目问题" in project
     assert "**需要对照截图**" in summary and "## 4. 检查覆盖表" in summary
     assert "| R02 |" in summary and "{{DYNAMIC_RULE_TABLE}}" not in summary
+    assert "结构性缺失说明" not in summary
+    assert "## 7. 审核记录" not in summary
+    assert "## 3. 待复核检查" in summary and "## 4. 检查覆盖表" in summary
+    assert "明确绑定规则的真实缺失及其他额外原因可补充到对应规则行" in summary
+    assert "无待复核项" in summary
+    assert "正常执行记录不面向客户输出" in summary
     for prompt in (project, summary, visual):
         assert "已核对事实" in prompt
         assert "模型未说明具体原因，尚不能确定缺少哪项证据" in prompt
     assert "同时提交报告专用附件" in project
     assert "不要求用户为可选步骤补件" in summary
     assert "逐段核对实际中文、英文、表格、脚注/注释原文" in project
-    assert "汇总阶段不得直接沿用项目“通过”结论" in summary
+    assert "结果冲突或覆盖未完成时，主动请求相关原文" in summary
     assert "先依据已知精度评估所有可能修约范围" in project
-    assert "差异超出全部可能范围" in summary
+    assert "差异超出全部可能范围" not in summary
+
+
+def test_project_and_cross_prompts_require_stage_evidence_contracts():
+    ruleset = rules_module.load_rules()
+    project = build_project_prompt(
+        {"id": "P1", "title": "Project", "page_start": 1, "page_end": 1},
+        "## Page 1\nsource", "", [], 1, ruleset=ruleset,
+    )
+    cross = build_cross_review_prompt([], "## Page 1\nsource", [], 1, 1, ruleset=ruleset)
+
+    for prompt in (project, cross):
+        assert "```audit_contract" in prompt
+        contract_json = prompt.split("```audit_contract", 1)[1].split("```", 1)[0].strip()
+        contract = json.loads(contract_json)
+        assert contract["schema_version"] == 1
+        example_citation = contract["rules"][0]["evidence"][0]
+        assert {"line_start", "line_end"} <= example_citation.keys()
+        assert "Include every enabled rule ID exactly once" in prompt
+        assert "facts_reason" in prompt
+
+
+def test_contract_material_id_list_separates_report_and_linked_rule_source(tmp_path):
+    ruleset = rules_module.load_rules(_authorized_rule_dir(tmp_path / "rules"))
+    rule = ruleset.rules["R02"]
+    rule.update({
+        "source_document_id": "authorized-source-1",
+        "source_document_name": "criteria.xlsx",
+        "source_position": "Sheet1:3",
+        "source_aliases": [{
+            "source_document_id": "authorized-source-1",
+            "source_document_name": "criteria.xlsx",
+            "source_position": "Sheet1:3",
+        }],
+    })
+    catalog = [
+        {"reference_id": "REPORT", "kind": "report"},
+        {"reference_id": "M77", "kind": "audit_rules", "standard_id": "authorized-source-1"},
+        {"reference_id": "M02", "kind": "ledger", "standard_id": "ledger-source"},
+    ]
+
+    prompt = build_project_prompt(
+        {"id": "P1", "title": "Project", "page_start": 1, "page_end": 1},
+        "## Page 1\ntext", "", [], 1, ruleset=ruleset, material_catalog=catalog,
+    )
+
+    assert 'Expected material IDs in `materials`: `["M77","M02"]`' in prompt
+    assert 'Authorized rule-source material IDs matched to the active rule pack by source identity: `["M77"]`' in prompt
+    assert '"source_role": "authorized_rule_definition"' in prompt
+    assert "`REPORT` is an evidence source, never a material disposition" in prompt
+    assert "规则定义，不是报告事实证据" in prompt
+    assert "规则语义已由任务规则JSON直接提供" in prompt
+
+
+def test_real_evidence_store_catalog_links_active_rule_source_for_project_and_group_prompts(tmp_path):
+    from audit_evidence import EvidenceStore
+
+    ruleset = rules_module.load_rules(_authorized_rule_dir(tmp_path / "rules"))
+    ruleset.rules["R02"].update({
+        "source_document_id": "active-rule-source",
+        "source_document_name": "authorized.xlsx",
+        "source_position": "Sheet1:3",
+    })
+    store = EvidenceStore([{
+        "reference_id": "M12", "filename": "derived-rules.json", "kind": "audit_rules",
+        "standard_id": "active-rule-source", "content": "RULE_BODY_MUST_NOT_BE_EXPOSED",
+    }], "### Page 1\nreport", 1)
+    catalog = store.catalog()
+    project_prompt = build_project_prompt(
+        {"id": "P1", "title": "Project", "page_start": 1, "page_end": 1},
+        "### Page 1\nreport", "", [], 1, ruleset=ruleset, material_catalog=catalog,
+    )
+    group_prompt = build_cross_group_prompt(
+        {"id": "G1", "rule_ids": ["R02"], "fact_ids": [],
+         "project_ids": ["P1"], "unassigned_pages": []},
+        ruleset, [{"id": "P1", "title": "Project"}], [], [], [], catalog, [],
+        page_count=1, finding_prefix="F-002-",
+    )
+
+    for prompt in (project_prompt, group_prompt):
+        assert ('"source_role":"authorized_rule_definition"' in prompt
+                or '"source_role": "authorized_rule_definition"' in prompt)
+        assert ('"standard_id":"active-rule-source"' in prompt
+                or '"standard_id": "active-rule-source"' in prompt)
+        assert 'Expected material IDs in `materials`: `["M12"]`' in prompt
+        assert 'Authorized rule-source material IDs matched to the active rule pack by source identity: `["M12"]`' in prompt
+        assert "RULE_BODY_MUST_NOT_BE_EXPOSED" not in prompt
+        assert "Their authorized rule JSON is already supplied in the enabled rule definitions" in prompt
+
+
+def test_rule_definition_ledger_hashes_exact_rule_subset_and_source_references(tmp_path):
+    ruleset = rules_module.load_rules(_authorized_rule_dir(tmp_path / "rules"))
+    ruleset.rules["R02"].update({
+        "source_document_id": "doc-9", "source_document_name": "selected-source.xlsx",
+        "source_position": "Sheet1:12",
+    })
+    ledger = rule_definition_manifest(ruleset, ["R02"])
+    payload = {
+        "packs": [{key: pack[key] for key in ("pack", "version", "status")}
+                  for pack in ruleset.packs],
+        "rules": [ruleset.rules["R02"]],
+    }
+    expected = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+    assert ledger["rule_ids"] == ["R02"]
+    assert ledger["definitions_sha256"] == hashlib.sha256(expected).hexdigest()
+    assert ledger["source_refs"] == [{
+        "rule_id": "R02", "source_document_id": "doc-9",
+        "source_document_name": "selected-source.xlsx", "source_position": "Sheet1:12",
+    }]
+    compact_ledger = rule_definition_manifest(
+        ruleset, ["R02"], payload_format="compact_rule_list",
+    )
+    compact_json = json.dumps([ruleset.rules["R02"]], ensure_ascii=False, separators=(",", ":"))
+    assert compact_ledger["rule_ids"] == ["R02"]
+    assert compact_ledger["payload_format"] == "compact_rule_list"
+    assert compact_ledger["definitions_sha256"] == hashlib.sha256(compact_json.encode("utf-8")).hexdigest()
+
+
+def test_group_planner_prompt_declares_relationship_scopes_and_separates_page_coverage():
+    ruleset = rules_module.load_rules()
+    compact_results = [{"project_id": "P7", "rule_results": [
+        {"rule_id": "R02", "status": "responded", "result": "通过"},
+    ]}]
+    prompt = build_cross_group_planner_prompt(ruleset, [], [], [], [], compact_results)
+
+    assert "`schema_version` must be integer `2`" in prompt
+    assert "comparison_scope" in prompt
+    assert "every enabled rule must cover every supplied unassigned page" in prompt
+    assert "These page-only groups may have empty `scope_ids` and `fact_ids`" in prompt
+    assert '"schema_version":2' in prompt
+    assert "Do not repeat a completed within-project single-item check" in prompt
+    assert (
+        'Completed per-project rule results (compact status/result only, not full review prose): '
+        '[{"project_id":"P7","rule_results":[{"rule_id":"R02","status":"responded","result":"通过"}]}]'
+        in prompt
+    )
+
+
+def test_cross_group_prompt_marks_upstream_resolution_as_trace_only_and_has_exact_material_ids(tmp_path):
+    ruleset = rules_module.load_rules(_authorized_rule_dir(tmp_path / "rules"))
+    group = {"id": "G7", "rule_ids": ["R02"], "fact_ids": [],
+             "project_ids": ["P7"], "unassigned_pages": []}
+    trace = {
+        "source_stage": "project-review:P7", "reference_id": "M09", "operation": "search",
+        "status": "no_match", "request": {"reference_id": "M09", "operation": "search",
+                                               "terms": ["term"]},
+        "content_sha256": "abc", "error": "no_matches",
+    }
+    prompt = build_cross_group_prompt(
+        group, ruleset, [{"id": "P7", "title": "Project"}], [], [], [],
+        [{"reference_id": "REPORT", "kind": "report"},
+         {"reference_id": "M09", "kind": "standard"}], [],
+        page_count=1, finding_prefix="F-003-", upstream_resolution_traces=[trace],
+        project_rule_results=[{"project_id": "P7", "rule_results": [
+            {"rule_id": "R02", "status": "responded", "result": "通过"},
+        ]}],
+    )
+
+    assert 'Expected material IDs in `materials`: `["M09"]`' in prompt
+    assert '"source_stage":"project-review:P7"' in prompt
+    assert '"status":"no_match"' in prompt
+    assert "They do not prove a report fact" in prompt
+    assert "or authorize citations" in prompt
+    assert '"content":' not in prompt
+    assert '"project_id":"P7","rule_results":[{"rule_id":"R02","status":"responded","result":"通过"}]' in prompt
+    assert "avoid repeating completed within-project checks" in prompt
+    assert "review of its assigned unassigned pages" in prompt
 
 
 def test_template_loader_substitutes_once_and_reports_placeholder_mismatches(tmp_path, monkeypatch):
@@ -123,12 +302,9 @@ def test_summary_prompt_marks_unreadable_report_attachment_as_pending_input():
 
     prompt = build_summary_prompt("## Page 1\nreport text", [material], 1, [])
 
-    assert "来源：report_attachment" in prompt
-    assert "报告附件 ID：A9" in prompt
-    assert "读取状态：读取失败" in prompt
-    assert "缺失、无法读取或不足以核实时，R46 记为待复核" in prompt
-    assert "读取错误类型：ValueError" in prompt
-    assert "已被明确选择但正文不可用" in prompt
+    assert "M03" in prompt and "report_attachment" in prompt and "ValueError" in prompt
+    assert "目录标有读取失败的材料是已选择但不可用的来源" in prompt
+    assert "计划.pdf" in prompt and "[读取失败：ValueError" not in prompt
 
 
 def _rules():
@@ -207,7 +383,9 @@ def test_project_prompt_contains_complete_rules_native_text_all_materials_and_ta
     project_text = "## Page 21\nPROJECT_FIRST_SENTINEL\n## Page 22\nPROJECT_LAST_SENTINEL"
     frontmatter = "## Page 1\nFRONTMATTER_SENTINEL"
     materials = _materials()
-    prompt = build_project_prompt(project, project_text, frontmatter, materials, 3)
+    prompt = build_project_prompt(project, project_text, frontmatter, [], 3,
+                                  material_catalog=[*materials, {"reference_id": "REPORT", "filename": "report",
+                                                                  "kind": "report", "page_count": 22}])
     rules_text, pack = _rules()
     materials_contract = (REFERENCES / "uploaded-materials-audit.md").read_text(encoding="utf-8")
     text_contract = (REFERENCES / "audit-text-evidence.md").read_text(encoding="utf-8")
@@ -216,10 +394,12 @@ def test_project_prompt_contains_complete_rules_native_text_all_materials_and_ta
     assert rules_text in prompt and materials_contract in prompt and text_contract in prompt
     assert "PROJECT_FIRST_SENTINEL" in prompt and "PROJECT_LAST_SENTINEL" in prompt
     for material in materials:
-        assert material["filename"] in prompt and material["content"] in prompt
+        assert material["filename"] in prompt and material["reference_id"] in prompt
         assert material["sha256"] in prompt and material["reference_id"] in prompt
-    assert "[仪器表!A2] DEV-01" in prompt and "[目录!B1] edition-index-only" in prompt
-    assert prompt.rindex("</MATERIAL_BODY>") < prompt.index("<FRONTMATTER>")
+        assert material["content"] not in prompt
+    assert "REPORT" in prompt
+    assert prompt.index("<FRONTMATTER>") < prompt.index("<PROJECT_SOURCE>")
+    assert prompt.index("<PROJECT_SOURCE>") < prompt.index("<CURRENT_MATERIAL_MANIFEST>")
     assert prompt.index("<FRONTMATTER>") < prompt.index("<PROJECT_SOURCE>")
     assert prompt.index("<PROJECT_SOURCE>") < prompt.index("# 文本证据边界")
     assert prompt.index("# 文本证据边界") < prompt.index("# 本次任务：一个项目的完整审核")
@@ -257,24 +437,31 @@ def test_project_prompt_contains_complete_rules_native_text_all_materials_and_ta
     assert all(f'"id": "{rule["id"]}"' in prompt for rule in pack["rules"])
 
 
-def test_summary_prompt_keeps_all_source_materials_reviews_and_reference_index():
+def test_summary_prompt_uses_project_results_catalog_and_cross_review_without_full_sources():
     report = "## Page 1\nREPORT_FULL_TEXT_SENTINEL"
     materials = _materials()
     reviews = [
         {"project_id": "P1", "project_index": 1, "markdown": "## 项目 P1\n### F-001001 [A] one"},
         {"project_id": "P2", "project_index": 1000, "markdown": "## 项目 P2\n#### F-1000-1001 [B] two"},
     ]
-    prompt = build_summary_prompt(report, materials, 1, reviews)
+    cross = "## 独立跨项目核查\n### 跨项目覆盖\n| R01 | 待复核 | source evidence pending |"
+    catalog = [{key: value for key, value in item.items() if key != "content"} for item in materials]
+    prompt = build_summary_prompt(report, materials, 1, reviews, cross_review=cross,
+                                  coverage={"pages": [{"page": 1, "owner": "global"}]},
+                                  material_catalog=catalog)
     rules_text, pack = _rules()
-    materials_contract = (REFERENCES / "uploaded-materials-audit.md").read_text(encoding="utf-8")
+    materials_contract = (REFERENCES / "summary-material-evidence.md").read_text(encoding="utf-8")
     text_contract = (REFERENCES / "audit-text-evidence.md").read_text(encoding="utf-8")
 
-    assert report in prompt and rules_text in prompt and materials_contract in prompt and text_contract in prompt
+    assert report not in prompt and rules_text in prompt and materials_contract in prompt
+    assert "不重复提交报告全文" in prompt and "REPORT" in prompt
     for item in materials:
-        assert item["content"] in prompt and item["filename"] in prompt
+        assert item["filename"] in prompt and item["content"] not in prompt
     for item in reviews:
         assert item["markdown"] in prompt and item["project_id"] in prompt
     assert "F-001001" in prompt and "F-1000-1001" in prompt
+    assert cross in prompt and '"owner": "global"' in prompt
+    assert text_contract not in prompt
     assert '<ACCEPTED_PROJECT_FINDING_INDEX>' in prompt
     assert "不得因标题层级或位置遗漏" in prompt
     assert "复核结果" in prompt and "最终等级" in prompt
@@ -293,14 +480,20 @@ def test_summary_prompt_keeps_all_source_materials_reviews_and_reference_index()
     assert "同页多张照片逐张列出" in prompt
     assert "截图图注分别标明“问题照片”或“对照照片”、物理页码和可辨位置" in prompt
     report_template = (REFERENCES / "report-template.md").read_text(encoding="utf-8")
+    assert "结构性缺失说明" not in report_template
+    assert "审核记录" not in report_template
+    assert "## 3. 待复核检查" in report_template
+    assert "## 4. 检查覆盖表" in report_template
+    assert "## 4. 检查覆盖表" in report_template
+    assert "结构性缺失说明" not in prompt
+    assert "资料完整性或审核记录章节" in prompt
+    assert "具体未决原因及需补充/处理内容" in prompt
     assert "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 |" in report_template
     assert "**对照依据**" in report_template and "**页码**" in report_template
     assert "**证据类型**" in report_template and "**证据区域**" in report_template
     assert "**对照证据区域**" in report_template
     assert "evidence/F-000-001.png" in report_template
     assert "**证据截图**" in report_template and "evidence/F-000-001.png" in report_template
-    assert prompt.index(report) < prompt.index(materials[0]["content"])
-    assert prompt.index(materials[-1]["content"]) < prompt.index(reviews[0]["markdown"])
     assert prompt.index(reviews[-1]["markdown"]) < prompt.index("# 文本证据边界")
     assert prompt.index("# 文本证据边界") < prompt.index("# 本次任务：全局审核与汇总")
     assert prompt.index("# 上传资料逐项目核查补充合同") < prompt.index("<CURRENT_MATERIAL_MANIFEST>")
@@ -336,7 +529,7 @@ def test_summary_runtime_timestamp_uses_local_timezone_and_preserves_source_date
 
     assert "运行环境当前本地时间（含时区）：2026-11-26T09:08:07+08:00" in prompt
     assert "不得替代、推断或改写源报告的检测/签发日期及上传资料版本日期" in prompt
-    assert report in prompt and "版本日期：2026-10-14" in prompt
+    assert report not in prompt and "版本日期：2026-10-14" not in prompt
 
 
 def test_prompts_use_explicit_rules_snapshot_directory(tmp_path):
@@ -385,3 +578,82 @@ def test_visual_prompt_includes_visual_rules_and_page_contract():
     assert "audit-visual-review" in prompt or "页面组视觉核查合同" in prompt
     assert "### Page N" in prompt
     assert "R01" not in prompt  # non-visual page-number rule is not sent
+
+
+def test_evidence_routing_prompts_render_actual_dynamic_builders_and_request_schema(tmp_path):
+    rules_dir = _authorized_rule_dir(tmp_path / "rules")
+    ruleset = rules_module.load_rules(rules_dir)
+    catalog = [
+        {"reference_id": "REPORT", "filename": "report", "kind": "report", "page_count": 3,
+         "source_position": {"pages": {"page_start": 1, "page_end": 3}}},
+        {"reference_id": "M02", "filename": "ledger.xlsx", "kind": "ledger", "line_count": 100,
+         "source_position": {"sheets": [{"name": "Sheet1", "first_nonempty_row": 1,
+                                           "last_nonempty_row": 100}]}, "read_error": None},
+    ]
+    project = build_project_prompt(
+        {"id": "P1", "title": "Project", "page_start": 2, "page_end": 2},
+        "## Page 2\nPROJECT", "## Page 1\nFRONT", [], 1,
+        material_catalog=catalog, rules_dir=rules_dir, ruleset=ruleset,
+    )
+    cross = build_cross_review_prompt(
+        [{"project_id": "P1", "project_index": 1, "markdown": "## Project\nproject facts"}],
+        "## Page 3\nUNASSIGNED", catalog, 3, 2, rules_dir=rules_dir, ruleset=ruleset,
+    )
+    summary = build_summary_prompt(
+        "FULL_REPORT_MUST_NOT_APPEAR", [{"filename": "ledger.xlsx", "kind": "ledger",
+                                         "content": "FULL_MATERIAL_MUST_NOT_APPEAR"}],
+        3, [{"project_id": "P1", "project_index": 1, "markdown": "PROJECT_RESULT"}],
+        cross_review="CROSS_RESULT", coverage={"pages": [{"page": 3, "owner": "global"}]},
+        material_catalog=catalog, rules_dir=rules_dir, ruleset=ruleset,
+    )
+    continuation = build_evidence_continuation_prompt(
+        project, [{"reference_id": "M02", "operation": "search", "content": "[Sheet1!A9] DEV-9",
+                   "locations": [{"sheet": "Sheet1", "row": 9}]}],
+    )
+
+    for prompt in (project, cross, summary, continuation):
+        assert '"evidence_requests"' in prompt
+        assert '"operation":"search"' in prompt or '"operation": "search"' in prompt
+        assert '"operation":"read"' in prompt or '"operation": "read"' in prompt
+        assert '"reference_id":"REPORT"' in prompt or '"reference_id": "REPORT"' in prompt
+    assert "UNASSIGNED" in cross and "F-002-NNN" in cross
+    assert "R02" in cross and '"id": "R01"' not in cross
+    assert "本轮没有提前提交视觉/派生资料正文" in project
+    assert "（本次没有上传资料）" not in project
+    assert "FULL_REPORT_MUST_NOT_APPEAR" not in summary
+    assert "FULL_MATERIAL_MUST_NOT_APPEAR" not in summary
+    assert "CROSS_RESULT" in summary and '"owner": "global"' in summary
+    assert "PROJECT_RESULT" in summary
+    assert "[Sheet1!A9] DEV-9" in continuation and project in continuation
+    # Verify the real dynamic builders retain authorized rule semantics and
+    # required machine sections.
+    assert '"id": "R02"' in project and "A selected condition is false" in project
+    assert "### 核查依据" in project and "### 规则核查" in project and "### 项目问题" in project
+    for finding_field in (
+        "**原文上下文**", "**证据类型**", "**证据区域**", "**对照证据区域**",
+        "**判定依据**", "**关联问题**", "evidence/F-NNN-MMM.png",
+    ):
+        assert finding_field in project
+    assert '"id": "R02"' in summary and "A selected condition is false" in summary
+    assert "## 1. 审核结论" in summary and "**问题总表**" in summary
+    assert "**问题详情**" in summary and "## 4. 检查覆盖表（全部已启用规则）" in summary
+    assert "每一条“待复核”的规则、候选处置或 Finding" in summary
+    assert "具体无法判定原因" in summary and "需要补充或处理的内容" in summary
+    assert "覆盖表“结果”仅使用“通过”“不通过”“不适用（NA）”或“待复核”" in summary
+    assert "“成立”只用于问题/Finding处置" in summary
+    assert "比较项目或分组结论时，先核对其范围、对象和事实是否相同" in summary
+    assert "不同页或不同事实上的结果不自动构成矛盾" in summary
+    assert "某一范围的通过或不适用不撤销另一范围已有证据支持的不通过" in summary
+    for prompt in (project, cross, summary):
+        assert "逐页具体观察与笼统概述不一致" in prompt
+        assert "不得臆造可读性问题、替代读数、阶段或设定/实测区分" in prompt
+        assert "精确标识符" in prompt
+        assert "不得因结果较多自行截断命中或设置数量上限" in prompt
+        assert "先通过 evidence_requests 搜索或读取相关条款/记录，再作结论" in prompt
+        assert "不得仅因尚未读取、需要检索或目录未显示正文" in prompt
+        assert "不按固定材料类别强行读取无关内容" in prompt
+        assert "报告中的完整设备编号一" in prompt and "报告中的完整设备编号二" in prompt
+        assert '"terms":["报告中的完整设备编号一","报告中的完整设备编号二"]' in prompt
+        assert '"terms":["报告中的完整设备编号","设备名称"]' not in prompt
+    assert "R33" not in project + cross + summary
+    assert "70.0" not in project + cross + summary

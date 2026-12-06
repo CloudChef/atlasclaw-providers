@@ -43,6 +43,57 @@ def _context(reports: Path, user_id: str = "alice") -> SimpleNamespace:
     )
 
 
+def test_saved_summary_source_uses_manifest_selection_and_keeps_legacy_fallback(tmp_path: Path) -> None:
+    output_dir = tmp_path / "run"
+    output_dir.mkdir()
+    first = output_dir / "audit-main-raw.md"
+    retry = output_dir / "audit-main-retry-02-raw.md"
+    first.write_text("first invalid summary", encoding="utf-8")
+    retry.write_text("completed retry summary", encoding="utf-8")
+    (output_dir / "workflow.json").write_text(json.dumps({
+        "summary": {"completed_response_file": retry.name},
+    }), encoding="utf-8")
+
+    assert run_document_audit._saved_summary_source_markdown(output_dir) == "completed retry summary"
+
+    (output_dir / "workflow.json").unlink()
+    assert run_document_audit._saved_summary_source_markdown(output_dir) == "first invalid summary"
+
+
+def test_saved_summary_source_does_not_fallback_from_missing_or_unsafe_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_dir = tmp_path / "run"
+    output_dir.mkdir()
+    (output_dir / "audit-main-raw.md").write_text("stale first response", encoding="utf-8")
+    workflow = output_dir / "workflow.json"
+    workflow.write_text(json.dumps({
+        "summary": {"completed_response_file": "audit-main-retry-02-raw.md"},
+    }), encoding="utf-8")
+    assert run_document_audit._saved_summary_source_markdown(output_dir) is None
+
+    workflow.write_text(json.dumps({
+        "summary": {"completed_response_file": "../outside.md"},
+    }), encoding="utf-8")
+    assert run_document_audit._saved_summary_source_markdown(output_dir) is None
+
+    workflow.write_text("{invalid json", encoding="utf-8")
+    assert run_document_audit._saved_summary_source_markdown(output_dir) is None
+    workflow.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+    assert run_document_audit._saved_summary_source_markdown(output_dir) is None
+
+    symlink_target = output_dir / "linked-summary.md"
+    symlink_target.write_text("linked response", encoding="utf-8")
+    original_is_symlink = Path.is_symlink
+
+    def is_symlink(path: Path) -> bool:
+        return path.name == "linked-summary.md" or original_is_symlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", is_symlink)
+    workflow.write_text(json.dumps({
+        "summary": {"completed_response_file": symlink_target.name},
+    }), encoding="utf-8")
+    assert run_document_audit._saved_summary_source_markdown(output_dir) is None
 @pytest.mark.asyncio
 async def test_regenerate_report_uses_saved_outputs_and_preserves_old_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -244,7 +295,9 @@ def _one_rule_set() -> SimpleNamespace:
 async def test_saved_report_fallback_gates_canonical_markdown_and_renders_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery_mode: str,
 ) -> None:
-    raw = _publication_report()
+    raw = _publication_report() + (
+        '\n\n```summary_provenance\n{"schema_version":1,"rules":[],"findings":[]}\n```\n'
+    )
     output_dir = tmp_path / delivery_mode
     output_dir.mkdir()
     raw_path = output_dir / "audit-raw.md"
@@ -293,6 +346,7 @@ async def test_saved_report_fallback_gates_canonical_markdown_and_renders_it(
 
     published = (output_dir / "audit.md").read_text(encoding="utf-8")
     assert raw_path.read_text(encoding="utf-8") == raw
+    assert "summary_provenance" not in published
     assert "| F-R01-0001 | R01 | 待复核 | — |" in published
     assert "| R01 | 文件 | 页码唯一性 | A | 待复核 |" in published
     assert "**总评：待复核**" in published
@@ -306,6 +360,25 @@ async def test_saved_report_fallback_gates_canonical_markdown_and_renders_it(
     assert result["completion_status"] == "needs_review"
 
 
+def test_incomplete_shell_strips_summary_contract_from_saved_partial_without_rewriting_raw(
+    tmp_path: Path,
+) -> None:
+    partial = tmp_path / "projects" / "001-raw.md"
+    partial.parent.mkdir(parents=True)
+    raw = (
+        "## Project review\nKnown partial result.\n\n"
+        "```summary_provenance\n{\"schema_version\":1,\"rules\":[],\"findings\":[]}\n```\n"
+    )
+    raw_bytes = raw.encode("utf-8")
+    partial.write_bytes(raw_bytes)
+
+    shell = run_document_audit._incomplete_report_shell(tmp_path, "RuntimeError", ["R01"])
+
+    assert "summary_provenance" not in shell
+    assert "Known partial result." in shell
+    assert partial.read_bytes() == raw_bytes
+
+
 @pytest.mark.asyncio
 async def test_audit_prepared_syncs_existing_published_markdown_without_gating_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -317,11 +390,24 @@ async def test_audit_prepared_syncs_existing_published_markdown_without_gating_r
     source_pdf = tmp_path / "source.pdf"
     source_pdf.write_bytes(b"%PDF-source")
     monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("## Page 1\nsource", 1))
-    monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
+    selected_summary = raw.replace("页码字段不一致", "completed retry summary source")
+    preserved_sources = []
+
+    def normalize(markdown, *_args, **kwargs):
+        preserved_sources.append(kwargs.get("preserved_source_markdown"))
+        return markdown
+
+    monkeypatch.setattr(run_document_audit, "normalize_publishable_report", normalize)
     monkeypatch.setattr(run_document_audit, "_gate_after_delivery_failure", lambda *_args: pytest.fail("gated markdown should be reused"))
     monkeypatch.setitem(sys.modules, "_rules", SimpleNamespace(load_rules=lambda *_args: ruleset))
 
     async def execute_audit(*_args, **_kwargs):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "audit-main-raw.md").write_text("invalid first summary", encoding="utf-8")
+        (output_dir / "audit-main-retry-02-raw.md").write_text(selected_summary, encoding="utf-8")
+        (output_dir / "workflow.json").write_text(json.dumps({
+            "summary": {"completed_response_file": "audit-main-retry-02-raw.md"},
+        }), encoding="utf-8")
         return raw
 
     monkeypatch.setattr(audit_workflow, "execute_audit", execute_audit)
@@ -348,6 +434,7 @@ async def test_audit_prepared_syncs_existing_published_markdown_without_gating_r
     assert (output_dir / "audit.md").read_text(encoding="utf-8") == published
     assert "交付门槛已同步的问题说明" in (output_dir / "audit.md").read_text(encoding="utf-8")
     assert (output_dir / "audit-raw.md").read_text(encoding="utf-8") == raw
+    assert preserved_sources == [selected_summary]
     assert result["published_markdown_path"] == str((output_dir / "audit.md").resolve())
 
 
@@ -357,13 +444,25 @@ async def test_saved_report_syncs_existing_published_markdown_without_regating_r
 ) -> None:
     raw = _publication_report()
     published = raw.replace("页码字段不一致", "保存报告的最终处置")
+    selected_summary = raw.replace("页码字段不一致", "completed retry summary source")
     output_dir = tmp_path / "saved-success"
     output_dir.mkdir()
     raw_path = output_dir / "audit-raw.md"
     raw_path.write_text(raw, encoding="utf-8")
+    (output_dir / "audit-main-raw.md").write_text("invalid first summary", encoding="utf-8")
+    (output_dir / "audit-main-retry-02-raw.md").write_text(selected_summary, encoding="utf-8")
+    (output_dir / "workflow.json").write_text(json.dumps({
+        "summary": {"completed_response_file": "audit-main-retry-02-raw.md"},
+    }), encoding="utf-8")
     published_path = output_dir / "published.md"
     published_path.write_text(published, encoding="utf-8")
-    monkeypatch.setattr(run_document_audit, "normalize_publishable_report", lambda markdown, *_args, **_kwargs: markdown)
+    preserved_sources = []
+
+    def normalize(markdown, *_args, **kwargs):
+        preserved_sources.append(kwargs.get("preserved_source_markdown"))
+        return markdown
+
+    monkeypatch.setattr(run_document_audit, "normalize_publishable_report", normalize)
     monkeypatch.setattr(run_document_audit, "_gate_after_delivery_failure", lambda *_args: pytest.fail("published Markdown should be reused"))
     monkeypatch.setattr(run_document_audit, "_render_report_docx_fallback", lambda *_args: pytest.fail("valid delivery should not fall back"))
 
@@ -386,6 +485,7 @@ async def test_saved_report_syncs_existing_published_markdown_without_regating_r
     assert (output_dir / "audit.md").read_text(encoding="utf-8") == published
     assert "保存报告的最终处置" in (output_dir / "audit.md").read_text(encoding="utf-8")
     assert raw_path.read_text(encoding="utf-8") == raw
+    assert preserved_sources == [selected_summary]
     assert result["published_markdown_path"] == str((output_dir / "audit.md").resolve())
 
 
@@ -429,6 +529,72 @@ async def test_saved_regeneration_recomputes_delivery_warnings(
     assert result["completion_status"] == "needs_review"
     assert "required_visual_stage_failed" in result["warnings"]
     assert "delivery_evidence_incomplete" not in result["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_saved_regeneration_rechecks_prior_coverage_warnings_and_preserves_other_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rule_ids = ["R19", "R27", "R33", "R43"]
+    finding_rules = list(zip(rule_ids, [f"F-000-{index:03d}" for index in range(1, 5)]))
+    coverage_rows = "\n".join(
+        f"| {rule_id} | 模块 | 检查项 | B | 成立（{finding_id}） | 已确认 |"
+        for rule_id, finding_id in finding_rules
+    )
+    candidate_rows = "\n".join(
+        f"| {finding_id} | {finding_id} | 成立 | {rule_id} | 已确认 |"
+        for rule_id, finding_id in finding_rules
+    )
+    issue_rows = "\n".join(
+        f"| {finding_id} | {rule_id} | 成立 | B | 已核实 |"
+        for rule_id, finding_id in finding_rules
+    )
+    finding_details = "\n\n".join(
+        f"### {finding_id} [B] 已确认问题（{rule_id}）\n"
+        f"- **规则号**：`{rule_id}`\n- **原文上下文**：已核实。"
+        for rule_id, finding_id in finding_rules
+    )
+    raw = (
+        "# 审核报告\n**总评：不通过**\n\n## 检查覆盖表\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n| --- | --- | --- | --- | --- | --- |\n"
+        f"{coverage_rows}\n\n## 2. 问题清单\n**候选处置表**\n\n"
+        "| 原候选编号 | 最终问题编号 | 处置 | 规则号 | 说明 |\n| --- | --- | --- | --- | --- |\n"
+        f"{candidate_rows}\n\n**问题总表**\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n| --- | --- | --- | --- | --- |\n"
+        f"{issue_rows}\n\n{finding_details}\n"
+    )
+    output_dir = tmp_path / "repeat-regeneration"
+    output_dir.mkdir()
+    (output_dir / "completion.json").write_text(json.dumps({
+        "completion_status": "needs_review",
+        "warnings": [*(f"coverage_row_missing:{rule_id}" for rule_id in rule_ids),
+                     "required_visual_stage_failed", "reference_material_unavailable:ledger.xlsx"],
+    }), encoding="utf-8")
+    rule_set = SimpleNamespace(
+        ids=rule_ids,
+        rules={rule_id: {"module": "模块", "name": "检查项", "severity": "B"}
+               for rule_id in rule_ids},
+        severity={rule_id: "B" for rule_id in rule_ids},
+        selection_mode="builtin",
+    )
+
+    def local_delivery(markdown_path: Path, _source: Path, output_docx: Path, **_kwargs):
+        _write_minimal_docx(output_docx, "Rebuilt report")
+        return {
+            "report_file": str(output_docx), "report_docx": str(output_docx),
+            "report_format": "docx", "report_generated_at": "2026-12-01T08:30:00+00:00",
+            "report_pdf": None, "errors": [], "evidence_errors": [], "findings": [],
+            "published_markdown": str(markdown_path),
+        }
+
+    monkeypatch.setattr(audit_delivery, "deliver_report", local_delivery)
+    result = await run_document_audit.render_saved_report(
+        raw, output_dir, tmp_path / "source.pdf", rule_ids, ruleset=rule_set,
+    )
+
+    assert not any(item.startswith("coverage_row_missing:") for item in result["warnings"])
+    assert "required_visual_stage_failed" in result["warnings"]
+    assert "reference_material_unavailable:ledger.xlsx" in result["warnings"]
 
 
 @pytest.mark.asyncio

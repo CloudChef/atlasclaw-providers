@@ -100,7 +100,7 @@ def test_complete_candidate_disposition_table_clears_stale_notice() -> None:
     assert "模型未提供部分候选处置结论" not in normalized
 
 
-def test成立_is_a_complete_coverage_status() -> None:
+def test_unconfirmed_成立_coverage_status_is_pending_with_format_reason() -> None:
     report = (
         "# 审核报告\n**总评：不通过**\n\n## 检查覆盖表\n"
         "| 规则号 | 模块 | 检查项 | 等级 | 结论 | 证据位置/说明 |\n"
@@ -108,8 +108,18 @@ def test成立_is_a_complete_coverage_status() -> None:
         "| R17 | 目录 | 页码 | B | 成立（并入 R02） | 第 2 页 |\n"
     )
 
-    assert run_document_audit.validate_markdown(report, ["R17"])
-    assert run_document_audit._report_completeness_warnings(report, ["R17"]) == []
+    with pytest.raises(ValueError, match="R17"):
+        run_document_audit.validate_markdown(report, ["R17"])
+
+    normalized = run_document_audit.normalize_publishable_report(report, ["R17"])
+
+    assert "| R17 | 目录 | 页码 | B | 待复核 |" in normalized
+    assert "格式无法识别" in normalized
+    assert "成立（并入 R02）" in normalized
+    assert "模型未提供此规则结论" not in normalized
+    assert "coverage_row_missing:R17" in run_document_audit._report_completeness_warnings(
+        report, ["R17"],
+    )
 
 
 def test_placeholder_overall_is_replaced_with_pending_status() -> None:
@@ -138,6 +148,162 @@ def test_malformed_duplicate_rule_rows_keep_their_original_evidence() -> None:
     assert "通过/待复核" in normalized
     assert "S41 是否外来无法确认" in normalized
     assert "未提供外来属性" in normalized
+
+
+def test_verified_canonical_finding_is_not_overwritten_by_same_rule_self_alias_withdrawal() -> None:
+    from evidence_publication import apply_evidence_publication_gate
+
+    report = (
+        "# 审核报告\n\n**总评：不通过**\n\n## 问题清单\n\n### 问题总表\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-R07-0001 | R07 | 成立 | B | 标准版本错误。 |\n"
+        "| F-R07-0001 → F-R07-0001 | R07 | 撤回（重复合并） | — | 已并入同一标准版本事实。 |\n\n"
+        "## 问题详情\n\n### F-R07-0001 [B] 标准版本错误（R07）\n\n"
+        "- **规则号**：R07\n- **等级**：B\n- **页码**：第6页\n"
+        "- **证据类型**：文字\n- **原文上下文**：Q/JLY J7110274D-2020\n\n"
+        "## 检查覆盖表\n\n"
+        "| 规则号 | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R07 | 标准 | 最新版本 | B | 不通过 | 第6页引用旧版。 |\n"
+    )
+
+    published = apply_evidence_publication_gate(
+        report, [{"id": "F-R07-0001", "evidence_verified": True}],
+    )
+
+    assert "### F-R07-0001 [B] 标准版本错误（R07）" in published
+    assert "**审核状态**：撤回" not in published
+    assert "| R07 | 标准 | 最新版本 | B | 不通过 | 第6页引用旧版。 |" in published
+
+
+@pytest.mark.parametrize(
+    ("second_rule", "second_decision", "second_grade"),
+    [("R08", "撤回", "B"), ("R07", "待复核", "B"), ("R07", "成立", "A")],
+)
+def test_conflicting_disposition_rows_make_canonical_finding_pending(
+    second_rule: str, second_decision: str, second_grade: str,
+) -> None:
+    from evidence_publication import apply_evidence_publication_gate
+
+    report = (
+        "# 审核报告\n\n**总评：不通过**\n\n## 问题清单\n\n### 问题总表\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-R07-0001 | R07 | 成立 | B | 标准版本错误。 |\n"
+        f"| F-R07-0001 | {second_rule} | {second_decision} | {second_grade} | 第二处记录不同。 |\n\n"
+        "## 问题详情\n\n### F-R07-0001 [B] 标准版本错误（R07）\n\n"
+        "- **规则号**：R07\n- **等级**：B\n- **页码**：第6页\n"
+        "- **证据类型**：文字\n- **原文上下文**：Q/JLY J7110274D-2020\n\n"
+        "## 检查覆盖表\n\n"
+        "| 规则号 | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R07 | 标准 | 最新版本 | B | 不通过 | 第6页引用旧版。 |\n"
+    )
+
+    published = apply_evidence_publication_gate(
+        report, [{"id": "F-R07-0001", "evidence_verified": True}],
+    )
+
+    assert "**审核状态**：待复核" in published
+    assert "处置记录存在冲突" in published
+    assert "| R07 | 标准 | 最新版本 | B | 待复核 |" in published
+
+
+def test_canonical_disposition_after_alias_self_map_remains_confirmed() -> None:
+    from evidence_publication import apply_evidence_publication_gate
+
+    report = (
+        "# 审核报告\n\n**总评：不通过**\n\n## 问题清单\n\n### 问题总表\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-R07-0001 → F-R07-0001 | R07 | 撤回（重复合并） | — | 同一事实重复合并。 |\n"
+        "| F-R07-0001 | R07 | 成立 | B | 标准版本错误。 |\n\n"
+        "## 问题详情\n\n### F-R07-0001 [B] 标准版本错误（R07）\n\n"
+        "- **规则号**：R07\n- **等级**：B\n- **页码**：第6页\n"
+        "- **证据类型**：文字\n- **原文上下文**：Q/JLY J7110274D-2020\n\n"
+        "## 检查覆盖表\n\n"
+        "| 规则号 | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R07 | 标准 | 最新版本 | B | 不通过 | 第6页引用旧版。 |\n"
+    )
+
+    published = apply_evidence_publication_gate(
+        report, [{"id": "F-R07-0001", "evidence_verified": True}],
+    )
+
+    assert "**审核状态**：撤回" not in published
+    assert "| R07 | 标准 | 最新版本 | B | 不通过 | 第6页引用旧版。 |" in published
+
+
+@pytest.mark.parametrize(
+    ("canonical_decision", "expected_status"),
+    [("待复核", "待复核"), ("撤回", "撤回")],
+)
+def test_alias_self_map_does_not_promote_nonconfirmed_canonical_status(
+    canonical_decision: str, expected_status: str,
+) -> None:
+    from evidence_publication import apply_evidence_publication_gate
+
+    report = (
+        "# 审核报告\n\n**总评：待复核**\n\n## 问题清单\n\n### 问题总表\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        f"| F-R07-0001 | R07 | {canonical_decision} | B | 原canonical处置。 |\n"
+        "| F-R07-0001 → F-R07-0001 | R07 | 撤回（重复合并） | — | 同一事实重复合并。 |\n\n"
+        "## 问题详情\n\n### F-R07-0001 [B] 标准版本错误（R07）\n\n"
+        "- **规则号**：R07\n- **等级**：B\n- **页码**：第6页\n"
+        "- **证据类型**：文字\n- **原文上下文**：Q/JLY J7110274D-2020\n"
+    )
+
+    published = apply_evidence_publication_gate(
+        report, [{"id": "F-R07-0001", "evidence_verified": True}],
+    )
+
+    assert f"**审核状态**：{expected_status}" in published
+
+
+def test_alias_self_map_without_canonical_disposition_stays_pending() -> None:
+    from evidence_publication import apply_evidence_publication_gate
+
+    report = (
+        "# 审核报告\n\n**总评：不通过**\n\n## 问题清单\n\n### 问题总表\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-R07-0001 → F-R07-0001 | R07 | 撤回（重复合并） | — | 已并入F-R07-0001同一事实。 |\n\n"
+        "## 问题详情\n\n### F-R07-0001 [B] 标准版本错误（R07）\n\n"
+        "- **规则号**：R07\n- **等级**：B\n- **页码**：第6页\n"
+        "- **证据类型**：文字\n- **原文上下文**：Q/JLY J7110274D-2020\n"
+    )
+
+    published = apply_evidence_publication_gate(
+        report, [{"id": "F-R07-0001", "evidence_verified": True}],
+    )
+
+    assert "**审核状态**：待复核" in published
+    assert "未找到对应的规范处置行" in published
+    assert "撤回（重复合并）" not in published
+
+
+def test_chained_finding_mapping_is_not_treated_as_self_alias() -> None:
+    from evidence_publication import apply_evidence_publication_gate
+
+    report = (
+        "# 审核报告\n\n**总评：不通过**\n\n## 问题清单\n\n### 问题总表\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-R07-0001 → F-R07-0001 → F-R07-0001 | R07 | 撤回（重复合并） | — | 同一事实重复合并。 |\n\n"
+        "## 问题详情\n\n### F-R07-0001 [B] 标准版本错误（R07）\n\n"
+        "- **规则号**：R07\n- **等级**：B\n- **页码**：第6页\n"
+        "- **证据类型**：文字\n- **原文上下文**：Q/JLY J7110274D-2020\n"
+    )
+
+    published = apply_evidence_publication_gate(
+        report, [{"id": "F-R07-0001", "evidence_verified": True}],
+    )
+
+    assert "**审核状态**：待复核" in published
+    assert "未给出该问题最终处置结论" in published
 
 
 def test_source_identity_adds_a_well_formed_object_section_when_missing() -> None:

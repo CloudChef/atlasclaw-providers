@@ -59,7 +59,10 @@ def test_excel_content_preserves_sheets_positions_and_values(tmp_path: Path) -> 
     assert "A2=00123" in result["content"]
     assert "B2=2025-03-04T00:00:00" in result["content"]
     assert "Sheet: 附表" in result["content"]
-    assert result["source_position"][1] == {"sheet": "标准", "row": 2, "columns": ["A", "B"]}
+    row_two = next(position for position in result["source_position"] if position.get("row") == 2)
+    assert row_two == {"sheet": "标准", "row": 2, "columns": ["A", "B"],
+                       "line_start": 3, "line_end": 3}
+    assert any(position.get("excel_structure_present") for position in result["source_position"])
     assert len(result["sha256"]) == 64
 
 
@@ -75,7 +78,10 @@ def test_sparse_excel_row_with_trailing_empty_cells(tmp_path: Path) -> None:
     result = read_material(source)
 
     assert "[Sheet!A1:Y1] A1=名称 | Y1=仪器" in result["content"]
-    assert result["source_position"] == [{"sheet": "Sheet", "row": 1, "columns": ["A", "Y"]}]
+    row_one = next(position for position in result["source_position"] if position.get("row") == 1)
+    assert row_one == {"sheet": "Sheet", "row": 1, "columns": ["A", "Y"],
+                       "line_start": 2, "line_end": 2}
+    assert any(position.get("excel_structure_present") for position in result["source_position"])
 
 
 def test_excel_formula_without_cached_value_is_preserved_with_coordinate(tmp_path: Path) -> None:
@@ -90,7 +96,10 @@ def test_excel_formula_without_cached_value_is_preserved_with_coordinate(tmp_pat
     result = read_material(source)
 
     assert "A2==1+2 (cached result unavailable)" in result["content"]
-    assert result["source_position"][1] == {"sheet": "Sheet", "row": 2, "columns": ["A"]}
+    row_two = next(position for position in result["source_position"] if position.get("row") == 2)
+    assert row_two == {"sheet": "Sheet", "row": 2, "columns": ["A"],
+                       "line_start": 3, "line_end": 3}
+    assert any(position.get("excel_structure_present") for position in result["source_position"])
 
 
 def test_excel_embedded_images_keep_sheet_cell_provenance_and_are_extracted(tmp_path: Path) -> None:
@@ -141,10 +150,15 @@ def test_excel_cell_coordinates_use_physical_rows_not_sequence_values(tmp_path: 
     result = read_material(source)
 
     assert "[Sheet!A262:F262] A262=7 | C262=环境试验箱 | F262=2025-03-13" in result["content"]
-    assert result["source_position"] == [
-        {"sheet": "Sheet", "row": 1, "columns": ["A", "C", "F"]},
-        {"sheet": "Sheet", "row": 262, "columns": ["A", "C", "F"]},
-    ]
+    rows = {position["row"]: position for position in result["source_position"]
+            if "row" in position}
+    assert rows == {
+        1: {"sheet": "Sheet", "row": 1, "columns": ["A", "C", "F"],
+            "line_start": 2, "line_end": 2},
+        262: {"sheet": "Sheet", "row": 262, "columns": ["A", "C", "F"],
+              "line_start": 3, "line_end": 3},
+    }
+    assert any(position.get("excel_structure_present") for position in result["source_position"])
     assert "C7=" not in result["content"] and "F7=" not in result["content"]
 
 

@@ -130,7 +130,9 @@ def test_technical_header_dut_does_not_redact_measurement_values_but_explicit_la
 
 
 def test_preparation_version_invalidates_old_desensitization_cache() -> None:
-    assert audit_preparation.PREPARATION_VERSION == 8
+    # Version 8 invalidated the old redaction cache; later provenance upgrades
+    # must continue to reject versions 7 and earlier.
+    assert audit_preparation.PREPARATION_VERSION >= 8
 
 
 def test_only_confirmed_five_categories_are_sensitive() -> None:

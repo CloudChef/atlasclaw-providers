@@ -53,6 +53,9 @@ def _validate_highlight_rect(rect: pymupdf.Rect, page: pymupdf.Page) -> None:
 
 def find_quote(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
     """Locate complete quoted lines and sentences explicitly present in them."""
+    composite_table_quote, table_hits = _composite_numeric_table_rows(page, quote)
+    if composite_table_quote:
+        return table_hits
     normalized = re.sub(r"\s+", " ", quote).strip()
     candidates = [normalized]
     matches: dict[tuple[float, float, float, float], pymupdf.Rect] = {}
@@ -191,6 +194,15 @@ def _same_text_line_hits(page: pymupdf.Page, cells: list[str]) -> list[pymupdf.R
             hit = min(matches, key=lambda item: item.x0)
             hits.append(hit)
             previous_x = hit.x1
+        if hits and all(_numeric_cell(cell) for cell in cells):
+            row_words = [word for word in words if any(
+                line_rect.intersects(pymupdf.Rect(word[:4])) for line_rect in line_rects
+            )]
+            observed = [str(word[4]) for word in sorted(
+                row_words, key=lambda word: (word[0], word[1]),
+            ) if _numeric_cell(str(word[4]))]
+            if observed != cells:
+                continue
         if hits:
             row_hits.append(hits)
     if len(row_hits) != 1:
@@ -200,17 +212,194 @@ def _same_text_line_hits(page: pymupdf.Page, cells: list[str]) -> list[pymupdf.R
 
 def _query_cells(line: str) -> list[str]:
     """Split a raw layout line on source column separators, preserving exact cell text."""
+    wide_spaces = re.sub(r"[\u2000-\u200b\u202f\u205f\u3000]", "\x1f", line)
+    normalized = wide_spaces
     return [
         re.sub(r"\s+", " ", cell).strip(" \t，,：:。；;“”‘’\"'")
-        for cell in re.split(r"(?: {2,}|\t+)", line.strip())
+        for cell in re.split(r"(?:\x1f+| {2,}|\t+)", normalized.strip())
         if cell.strip()
     ]
+
+
+def _numeric_cell(value: str) -> bool:
+    """Return whether a normalized table cell is one complete numeric token."""
+    return bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", value))
+
+
+def _header_phrase_hits(page: pymupdf.Page, phrase: str) -> list[pymupdf.Rect]:
+    """Match a short table header across adjacent words split by line wrapping."""
+    needle = re.sub(r"\s+", "", phrase)
+    words = page.get_text("words")
+    hits: list[pymupdf.Rect] = []
+    for start, word in enumerate(words):
+        first = re.sub(r"\s+", "", str(word[4]))
+        if not first or not needle.startswith(first):
+            continue
+        if first == needle:
+            hits.append(pymupdf.Rect(word[:4]))
+            continue
+        matched = [pymupdf.Rect(word[:4])]
+        combined = first
+        previous = matched[0]
+        for following in words[start + 1:]:
+            token = re.sub(r"\s+", "", str(following[4]))
+            if not token:
+                continue
+            rect = pymupdf.Rect(following[:4])
+            horizontal_overlap = max(0.0, min(previous.x1, rect.x1) - max(previous.x0, rect.x0))
+            vertical_overlap = max(0.0, min(previous.y1, rect.y1) - max(previous.y0, rect.y0))
+            font_height = max(previous.height, rect.height, 1.0)
+            same_cell_flow = (
+                horizontal_overlap >= min(previous.width, rect.width) * 0.15
+                and abs(rect.y0 - previous.y1) <= font_height * 1.5
+            ) or (
+                vertical_overlap >= min(previous.height, rect.height) * 0.2
+                and max(0.0, rect.x0 - previous.x1) <= font_height * 1.5
+            )
+            if not same_cell_flow:
+                break
+            combined += token
+            if not needle.startswith(combined):
+                break
+            matched.append(rect)
+            if combined == needle:
+                union = pymupdf.Rect(matched[0])
+                for part in matched[1:]:
+                    union |= part
+                hits.append(union)
+                break
+            previous = rect
+    return hits
+
+
+def _same_table_column(page: pymupdf.Page, header: pymupdf.Rect,
+                       row_first_cell: pymupdf.Rect) -> bool:
+    """Require the quoted table header and row index to share a ruled column."""
+    header_center_x = (header.x0 + header.x1) / 2
+    row_center_x = (row_first_cell.x0 + row_first_cell.x1) / 2
+    verticals: list[tuple[float, float, float]] = []
+    for drawing in page.get_drawings():
+        for item in drawing.get("items", []):
+            if item[0] != "l":
+                continue
+            first, second = item[1], item[2]
+            if abs(first.x - second.x) <= 1.0 and abs(first.y - second.y) >= 16:
+                verticals.append((first.x, min(first.y, second.y), max(first.y, second.y)))
+    header_y = (header.y0 + header.y1) / 2
+    row_y = (row_first_cell.y0 + row_first_cell.y1) / 2
+    boundaries = sorted({x for x, top, bottom in verticals
+                         if top <= header_y <= bottom and top <= row_y <= bottom})
+    for left, right in zip(boundaries, boundaries[1:]):
+        if left < header_center_x < right and left < row_center_x < right:
+            return True
+    return False
+
+
+def _composite_numeric_table_rows(
+    page: pymupdf.Page, quote: str,
+) -> tuple[bool, list[pymupdf.Rect]]:
+    """Locate every full numeric row in quotes that repeat a table header label.
+
+    The non-row header label must itself be present in a ruled cell above the
+    first numeric cell, and each quoted numeric sequence must match one complete
+    visual row. A partial numeric fragment never qualifies as a table row.
+    """
+    numeric_group, numeric_hits = _composite_plain_numeric_rows(page, quote)
+    if numeric_group:
+        return True, numeric_hits
+
+    segments = re.split(r"(?<=[」』])\s*(?=[「『])", quote.strip())
+    parsed: list[tuple[str, list[str]]] = []
+    unparsed_segments = False
+    for segment in segments:
+        segment = segment.strip().strip("「『」』\"'")
+        if not segment:
+            continue
+        cells = _query_cells(segment)
+        if not cells:
+            unparsed_segments = True
+            continue
+        first = re.fullmatch(r"(.+?)\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))", cells[0])
+        if not first:
+            unparsed_segments = True
+            continue
+        header = first.group(1).strip()
+        row_cells = [first.group(2), *cells[1:]]
+        if len(row_cells) < 2:
+            unparsed_segments = True
+            continue
+        if not all(_numeric_cell(cell) for cell in row_cells):
+            unparsed_segments = True
+            continue
+        parsed.append((header, row_cells))
+    if not parsed:
+        return False, []
+    if unparsed_segments:
+        return True, []
+
+    row_rects: list[pymupdf.Rect] = []
+    for header_text, row_cells in parsed:
+        header_hits = _header_phrase_hits(page, header_text)
+        cell_hits = _same_text_line_hits(page, row_cells)
+        if not header_hits or not cell_hits:
+            return True, []
+        row = pymupdf.Rect(cell_hits[0])
+        for hit in cell_hits[1:]:
+            row |= hit
+        row_index_rect = cell_hits[0]
+        if not any(_same_table_column(page, header, row_index_rect)
+                   for header in header_hits if header.y1 < row_index_rect.y0):
+            return True, []
+        row_rects.append(row)
+    return True, row_rects
+
+
+def _composite_plain_numeric_rows(
+    page: pymupdf.Page, quote: str,
+) -> tuple[bool, list[pymupdf.Rect]]:
+    """Require every delimited numeric-only segment to match one complete source row."""
+    raw_segments = re.split(r"[;；\r\n]+", quote.strip())
+    segments = [segment.strip(" \t「『」』\"'") for segment in raw_segments if segment.strip()]
+    if not segments:
+        return False, []
+
+    tokens_by_segment = [segment.split() for segment in segments]
+    numeric_segments = [
+        bool(tokens) and all(_numeric_cell(token) for token in tokens)
+        for tokens in tokens_by_segment
+    ]
+    delimited = len(raw_segments) > 1
+    recognized = (
+        all(numeric_segments) and (delimited or len(tokens_by_segment[0]) >= 2)
+        or delimited and any(is_numeric and len(tokens) >= 2
+                             for is_numeric, tokens in zip(numeric_segments, tokens_by_segment))
+    )
+    if not recognized:
+        return False, []
+
+    if any(not is_numeric or len(tokens) < 2
+           for is_numeric, tokens in zip(numeric_segments, tokens_by_segment)):
+        return True, []
+
+    row_rects: list[pymupdf.Rect] = []
+    for tokens in tokens_by_segment:
+        cell_hits = _same_text_line_hits(page, tokens)
+        if not cell_hits:
+            return True, []
+        row = pymupdf.Rect(cell_hits[0])
+        for hit in cell_hits[1:]:
+            row |= hit
+        row_rects.append(row)
+    return True, row_rects
 
 
 def search_complete(page: pymupdf.Page, query: str | None) -> bool | None:
     """Report whether the full quote, all source lines, or all exact table cells exist."""
     if not query:
         return None
+    composite_table_quote, _table_hits = _composite_numeric_table_rows(page, query)
+    if composite_table_quote:
+        return bool(_table_hits)
     normalized = re.sub(r"\s+", " ", query).strip()
     has_grouped_cells = any(len(_query_cells(line)) > 1 for line in query.splitlines())
     normalized_hits = page.search_for(normalized) if normalized else []

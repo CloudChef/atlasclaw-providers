@@ -281,10 +281,12 @@ async def test_original_visual_pdf_must_align_with_prepared_text_page_count(tmp_
     async def should_not_submit(_prompt: str, _images: list[dict]) -> str:
         raise AssertionError("a mismatched page map must not reach the model")
 
-    with pytest.raises(ValueError, match="Visual review is missing page markers: 2"):
+    with pytest.raises(audit_visual._VisualPreparationError) as raised:
         await audit_visual.inspect_report(
             pdf_path, "## Page 1\nPrepared text", should_not_submit, tmp_path / "output",
         )
+    assert raised.value.diagnostics["code"] == "visual_page_markers_invalid"
+    assert raised.value.diagnostics["validation"]["missing_pages"] == [2]
 
 
 @pytest.mark.asyncio

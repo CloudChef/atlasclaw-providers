@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -46,6 +47,133 @@ def render_report_template(name: str, **values: str) -> str:
     return _render_template(REPORT_TEMPLATE_DIR, name, values)
 
 
+def _exposure_map_text(exposure_map: dict[str, Any] | None) -> str:
+    """Render compact canonical source locators exposed to one audit stage."""
+    if not exposure_map:
+        return "[]"
+    ranges = []
+    for item in exposure_map.get("exposed_ranges", []):
+        locator = {
+            key: item[key] for key in ("reference_id", "line_start", "line_end", "mode")
+            if key in item
+        }
+        positions = item.get("source_position") or []
+        if positions:
+            unique_positions = []
+            seen_positions: set[str] = set()
+            for position in positions:
+                compact = {key: position[key] for key in ("page", "sheet", "row", "cell_range")
+                           if key in position}
+                key = json.dumps(compact, ensure_ascii=False, sort_keys=True)
+                if compact and key not in seen_positions:
+                    seen_positions.add(key)
+                    unique_positions.append(compact)
+            if unique_positions:
+                locator["source_position"] = unique_positions
+        ranges.append(locator)
+    return json.dumps(ranges, ensure_ascii=False, indent=2)
+
+
+def _rule_source_document_ids(ruleset: Any) -> set[str]:
+    source_ids: set[str] = set()
+    for rule in getattr(ruleset, "rules", {}).values():
+        if not isinstance(rule, dict):
+            continue
+        direct = rule.get("source_document_id")
+        if isinstance(direct, str) and direct:
+            source_ids.add(direct)
+        aliases = rule.get("source_aliases")
+        if isinstance(aliases, list):
+            source_ids.update(
+                alias["source_document_id"] for alias in aliases
+                if isinstance(alias, dict) and isinstance(alias.get("source_document_id"), str)
+            )
+    return source_ids
+
+
+def _material_catalog_with_rule_roles(catalog: list[dict[str, Any]], ruleset: Any) -> list[dict[str, Any]]:
+    """Mark only audit-rule assets that match an active rule source identity."""
+    source_ids = _rule_source_document_ids(ruleset)
+    result = []
+    for item in catalog:
+        row = dict(item)
+        linked_ids = {value for value in (
+            row.get("standard_id"), row.get("source_document_id"), row.get("document_id"),
+        ) if isinstance(value, str) and value}
+        aliases = row.get("source_aliases")
+        if isinstance(aliases, list):
+            linked_ids.update(
+                alias["source_document_id"] for alias in aliases
+                if isinstance(alias, dict) and isinstance(alias.get("source_document_id"), str)
+            )
+        if row.get("kind") == "audit_rules" and linked_ids.intersection(source_ids):
+            row["source_role"] = "authorized_rule_definition"
+        result.append(row)
+    return result
+
+
+def _resolved_rule_json(ruleset: Any, rule_ids: list[str] | None = None) -> str:
+    rules = getattr(ruleset, "rules", {})
+    selected = rules if rule_ids is None else {rule_id: rules[rule_id] for rule_id in rule_ids}
+    packs = [{key: pack[key] for key in ("pack", "version", "status")}
+             for pack in getattr(ruleset, "packs", [])]
+    return json.dumps({"packs": packs, "rules": list(selected.values())}, ensure_ascii=False, indent=2)
+
+
+def rule_definition_manifest(
+    ruleset: Any,
+    rule_ids: list[str] | None = None,
+    *,
+    payload_format: str = "resolved_json",
+) -> dict[str, Any]:
+    """Describe the exact serialized rule payload supplied to one model stage."""
+    rules = getattr(ruleset, "rules", {})
+    selected_ids = list(rules) if rule_ids is None else list(rule_ids)
+    selected = {rule_id: rules[rule_id] for rule_id in selected_ids}
+    if payload_format == "resolved_json":
+        rule_payload = _resolved_rule_json(ruleset, selected_ids)
+    elif payload_format == "compact_rule_list":
+        rule_payload = json.dumps(list(selected.values()), ensure_ascii=False, separators=(",", ":"))
+    else:
+        raise ValueError(f"Unsupported rule definition payload format: {payload_format}")
+    source_refs = []
+    for rule_id, rule in selected.items():
+        source_refs.append({
+            "rule_id": rule_id,
+            **{key: rule[key] for key in (
+                "source_document_id", "source_document_name", "source_position", "source_aliases",
+            ) if rule.get(key) is not None},
+        })
+    return {
+        "rule_ids": selected_ids,
+        "payload_format": payload_format,
+        "definitions_sha256": hashlib.sha256(rule_payload.encode("utf-8")).hexdigest(),
+        "source_refs": source_refs,
+    }
+
+
+def _audit_contract(
+    exposure_map: dict[str, Any] | None = None,
+    material_catalog: list[dict[str, Any]] | None = None,
+) -> str:
+    """Load the required contract instructions with only stage-local locators."""
+    material_ids = [
+        item["reference_id"] for item in (material_catalog or [])
+        if isinstance(item, dict) and isinstance(item.get("reference_id"), str)
+        and item.get("reference_id") != "REPORT"
+    ]
+    rule_source_ids = [
+        item["reference_id"] for item in (material_catalog or [])
+        if isinstance(item, dict) and isinstance(item.get("reference_id"), str)
+        and item.get("source_role") == "authorized_rule_definition"
+    ]
+    return render_prompt_template(
+        "audit-contract.md", EXPOSED_EVIDENCE=_exposure_map_text(exposure_map),
+        MATERIAL_IDS=json.dumps(material_ids, ensure_ascii=False, separators=(",", ":")),
+        RULE_SOURCE_IDS=json.dumps(rule_source_ids, ensure_ascii=False, separators=(",", ":")),
+    )
+
+
 def _rule_context(rules_dir: Path | None = None, ruleset: Any = None) -> tuple[str, str]:
     """Load the complete built-in and enabled rules without making audit decisions."""
     scripts = str(SCRIPT_DIR)
@@ -56,14 +184,7 @@ def _rule_context(rules_dir: Path | None = None, ruleset: Any = None) -> tuple[s
     ruleset = ruleset or load_rules(root=rules_dir)
     if not ruleset.rules:
         raise ValueError("The built-in rule JSON is empty")
-    resolved_json = json.dumps(
-        {
-            "packs": [{key: pack[key] for key in ("pack", "version", "status")} for pack in ruleset.packs],
-            "rules": list(ruleset.rules.values()),
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
+    resolved_json = _resolved_rule_json(ruleset)
     builtin_json = Path(str(ruleset.packs[0].get("path", ""))) if ruleset.packs else None
     rules_markdown = builtin_json.with_name("rules.md") if builtin_json else None
     default_rule_json = RULES_DIR / "builtin" / "rules.json"
@@ -206,6 +327,8 @@ def build_project_prompt(
     *,
     rules_dir: Path | None = None,
     ruleset: Any = None,
+    material_catalog: list[dict] | None = None,
+    exposure_map: dict[str, Any] | None = None,
 ) -> str:
     """Build a complete text-only per-project review prompt with all source materials."""
     active_rules = ruleset or _load_rules(rules_dir)
@@ -219,12 +342,144 @@ def build_project_prompt(
     page_start = int(project["page_start"])
     page_end = int(project["page_end"])
     material_manifest = _current_material_manifest(materials)
+    prompt_catalog = _material_catalog_with_rule_roles(material_catalog or material_manifest, active_rules)
     return render_prompt_template("project.md", SYSTEM=_system_text(active_rules), PROJECT_ID=project_id,
         TITLE=title, PAGE_START=str(page_start), PAGE_END=str(page_end), PROJECT_INDEX=f"{project_index:03d}",
-        RULES=rules, RULE_CHECKLIST=_rule_checklist(active_rules), MATERIALS=_materials_text(materials), FRONTMATTER=frontmatter,
+        RULES=rules, RULE_CHECKLIST=_rule_checklist(active_rules), MATERIALS=_materials_text(materials),
+        FRONTMATTER=frontmatter,
         PROJECT_TEXT=project_text, TEXT_EVIDENCE=text_evidence_contract,
         PROJECT_CONTRACT=project_contract, MATERIALS_CONTRACT=materials_contract,
-        MATERIAL_MANIFEST=json.dumps(material_manifest, ensure_ascii=False, indent=2))
+        MATERIAL_CATALOG=json.dumps(prompt_catalog, ensure_ascii=False, indent=2),
+        AUDIT_CONTRACT=_audit_contract(exposure_map, prompt_catalog))
+
+
+def build_evidence_continuation_prompt(
+    base_prompt: str, responses: list[dict[str, Any]],
+    exposure_map: dict[str, Any] | None = None,
+) -> str:
+    """Continue an audit with only the evidence returned for its explicit requests."""
+    return render_prompt_template(
+        "evidence-continuation.md",
+        BASE_PROMPT=base_prompt,
+        EVIDENCE=json.dumps(responses, ensure_ascii=False, indent=2),
+        EXPOSURE_MAP=_exposure_map_text(exposure_map),
+    )
+
+
+def build_cross_review_prompt(
+    reviews: list[dict],
+    unassigned_pages: str,
+    catalog: list[dict],
+    page_count: int,
+    cross_project_index: int,
+    *,
+    rules_dir: Path | None = None,
+    ruleset: Any = None,
+    exposure_map: dict[str, Any] | None = None,
+) -> str:
+    """Build an independent cross-project review prompt without source material bodies."""
+    active_rules = ruleset or _load_rules(rules_dir)
+    rules, _ = _rule_context(rules_dir, active_rules)
+    contract = (REFERENCE_DIR / "audit-cross-review.md").read_text(encoding="utf-8")
+    prompt_catalog = _material_catalog_with_rule_roles(catalog, active_rules)
+    return render_prompt_template(
+        "cross-review.md",
+        SYSTEM=_system_text(active_rules),
+        PAGE_COUNT=str(page_count),
+        CROSS_PROJECT_INDEX=f"{cross_project_index:03d}",
+        RULES=rules,
+        RULE_CHECKLIST=_rule_checklist(active_rules),
+        REVIEWS=json.dumps(reviews, ensure_ascii=False, indent=2),
+        UNASSIGNED_PAGES=unassigned_pages or "（无未归属报告页）",
+        MATERIAL_CATALOG=json.dumps(prompt_catalog, ensure_ascii=False, indent=2),
+        CROSS_REVIEW_CONTRACT=contract,
+        TEXT_EVIDENCE=_text_evidence_contract(active_rules),
+        AUDIT_CONTRACT=_audit_contract(exposure_map, prompt_catalog),
+    )
+
+
+def build_cross_group_planner_prompt(
+    ruleset: Any,
+    projects: list[dict[str, Any]],
+    facts: list[dict[str, Any]],
+    unresolved_facts: list[dict[str, Any]],
+    unassigned_pages: list[dict[str, Any]],
+    project_rule_results: list[dict[str, Any]] | None = None,
+    unavailable_project_scopes: list[dict[str, Any]] | None = None,
+) -> str:
+    """Ask the model to allocate validated facts, rules, and unassigned pages."""
+    rules = [ruleset.rules[rule_id] for rule_id in ruleset.ids]
+    return render_prompt_template(
+        "cross-group-planner.md",
+        PROJECTS=json.dumps(projects, ensure_ascii=False, separators=(",", ":")),
+        FACTS=json.dumps(facts, ensure_ascii=False, separators=(",", ":")),
+        UNRESOLVED_FACTS=json.dumps(unresolved_facts, ensure_ascii=False, separators=(",", ":")),
+        PROJECT_RULE_RESULTS=json.dumps(project_rule_results or [], ensure_ascii=False, separators=(",", ":")),
+        UNAVAILABLE_PROJECT_SCOPES=json.dumps(
+            unavailable_project_scopes or [], ensure_ascii=False, separators=(",", ":"),
+        ),
+        RULES=json.dumps(rules, ensure_ascii=False, separators=(",", ":")),
+        UNASSIGNED_PAGES=json.dumps(unassigned_pages, ensure_ascii=False, separators=(",", ":")),
+    )
+
+
+def build_cross_group_prompt(
+    group: dict[str, Any],
+    ruleset: Any,
+    projects: list[dict[str, Any]],
+    facts: list[dict[str, Any]],
+    unassigned_pages: list[dict[str, Any]],
+    fact_evidence: list[dict[str, Any]],
+    material_catalog: list[dict[str, Any]],
+    visual_materials: list[dict[str, Any]],
+    *,
+    page_count: int,
+    finding_prefix: str,
+    exposure_map: dict[str, Any] | None = None,
+    upstream_resolution_traces: list[dict[str, Any]] | None = None,
+    project_rule_results: list[dict[str, Any]] | None = None,
+    comparison_scopes: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build one independent review prompt with only this group’s sources."""
+    from _rules import RuleSet
+
+    subset = RuleSet(
+        rules={rule_id: ruleset.rules[rule_id] for rule_id in group["rule_ids"]},
+        packs=getattr(ruleset, "packs", []),
+        skipped_drafts=getattr(ruleset, "skipped_drafts", []),
+        builtin_ids=[rule_id for rule_id in group["rule_ids"]
+                     if rule_id in getattr(ruleset, "builtin_ids", [])],
+        selection_mode=getattr(ruleset, "selection_mode", "builtin"),
+    )
+    rules_payload = [subset.rules[rule_id] for rule_id in subset.ids]
+    prompt_catalog = _material_catalog_with_rule_roles(material_catalog, subset)
+    cross_review_contract = (REFERENCE_DIR / "audit-cross-review.md").read_text(encoding="utf-8")
+    return render_prompt_template(
+        "cross-group-review.md",
+        SYSTEM=_system_text(subset),
+        GROUP=json.dumps(group, ensure_ascii=False, separators=(",", ":")),
+        COMPARISON_SCOPES=json.dumps(
+            comparison_scopes or [], ensure_ascii=False, separators=(",", ":"),
+        ),
+        PROJECTS=json.dumps(projects, ensure_ascii=False, separators=(",", ":")),
+        FACTS=json.dumps(facts, ensure_ascii=False, separators=(",", ":")),
+        FACT_EVIDENCE=json.dumps(fact_evidence, ensure_ascii=False, separators=(",", ":")),
+        RULES=json.dumps(rules_payload, ensure_ascii=False, separators=(",", ":")),
+        RULE_CHECKLIST=_rule_checklist(subset),
+        UNASSIGNED_PAGES=json.dumps(unassigned_pages, ensure_ascii=False, separators=(",", ":")),
+        CROSS_REVIEW_CONTRACT=cross_review_contract,
+        MATERIAL_CATALOG=json.dumps(prompt_catalog, ensure_ascii=False, separators=(",", ":")),
+        VISUAL_MATERIALS=json.dumps(visual_materials, ensure_ascii=False, separators=(",", ":")),
+        PAGE_COUNT=str(page_count), FINDING_PREFIX=finding_prefix,
+        TEXT_EVIDENCE=_text_evidence_contract(subset),
+        AUDIT_CONTRACT=_audit_contract(exposure_map, prompt_catalog),
+        UPSTREAM_RESOLUTION_TRACES=json.dumps(
+            upstream_resolution_traces or [], ensure_ascii=False, separators=(",", ":"),
+        ),
+        PROJECT_RULE_RESULTS=json.dumps(
+            project_rule_results or [], ensure_ascii=False, separators=(",", ":"),
+        ),
+    )
 
 
 def build_visual_prompt(
@@ -295,17 +550,22 @@ def build_summary_prompt(
     *,
     rules_dir: Path | None = None,
     ruleset: Any = None,
+    cross_review: str = "",
+    coverage: dict[str, Any] | None = None,
+    material_catalog: list[dict] | None = None,
+    summary_provenance_catalog: list[dict] | None = None,
+    summary_scope_catalog: dict[str, Any] | None = None,
 ) -> str:
     """Build a text-only global review prompt with complete source and project responses."""
     active_rules = ruleset or _load_rules(rules_dir)
     rules, _ = _rule_context(rules_dir, active_rules)
     dynamic = active_rules.selection_mode == "authorized_documents"
     summary_contract = (REFERENCE_DIR / ("dynamic-project-summary.md" if dynamic else "audit-project-summary.md")).read_text(encoding="utf-8")
-    materials_contract = (REFERENCE_DIR / ("dynamic-uploaded-materials-audit.md" if dynamic else "uploaded-materials-audit.md")).read_text(encoding="utf-8")
+    materials_contract = (REFERENCE_DIR / "summary-material-evidence.md").read_text(encoding="utf-8")
     template = (REFERENCE_DIR / ("dynamic-report-template.md" if dynamic else "report-template.md")).read_text(encoding="utf-8")
     if dynamic:
         template = template.replace("{{DYNAMIC_RULE_TABLE}}", _dynamic_rule_table(active_rules))
-    text_evidence_contract = _text_evidence_contract(active_rules)
+    text_evidence_contract = (REFERENCE_DIR / "prompts" / "summary-text-evidence.md").read_text(encoding="utf-8")
     runtime_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
     review_sections = [
         render_prompt_template("review.md", INDEX=str(index), PROJECT_ID=str(review["project_id"]),
@@ -322,14 +582,30 @@ def build_summary_prompt(
         }
         for review in reviews
     ]
+    if cross_review:
+        accepted_finding_index.append({
+            "project_id": "跨项目独立核查",
+            "project_index": len(reviews) + 1,
+            "finding_ids_from_headings": re.findall(
+                rf"(?m)^#{{3,6}}\s+.*?\b({FINDING_ID_PATTERN})\b", cross_review
+            ),
+        })
     return render_prompt_template("summary.md", SYSTEM=_system_text(active_rules), PAGE_COUNT=str(page_count),
         RUNTIME_TIMESTAMP=render_prompt_template("runtime_timestamp.md", TIMESTAMP=runtime_timestamp),
-        RULES=rules, RULE_CHECKLIST=_rule_checklist(active_rules), REPORT_TEMPLATE=template, REPORT_TEXT=report_text, MATERIALS=_materials_text(materials),
+        RULES=rules, RULE_CHECKLIST=_rule_checklist(active_rules), REPORT_TEMPLATE=template,
         REVIEWS="\n\n---\n\n".join(review_sections) if review_sections else render_prompt_template("no-reviews.md"),
+        CROSS_REVIEW=cross_review or "（未提供独立跨项目核查结果。）",
+        COVERAGE=json.dumps(coverage or {}, ensure_ascii=False, indent=2),
         TEXT_EVIDENCE=text_evidence_contract, SUMMARY_CONTRACT=summary_contract,
         MATERIALS_CONTRACT=materials_contract,
-        MATERIAL_MANIFEST=json.dumps(_current_material_manifest(materials), ensure_ascii=False, indent=2),
-        FINDING_INDEX=json.dumps(accepted_finding_index, ensure_ascii=False, indent=2))
+        MATERIAL_MANIFEST=json.dumps(material_catalog or _current_material_manifest(materials), ensure_ascii=False, indent=2),
+        FINDING_INDEX=json.dumps(accepted_finding_index, ensure_ascii=False, indent=2),
+        SUMMARY_PROVENANCE_CATALOG=json.dumps(
+            summary_provenance_catalog or [], ensure_ascii=False, separators=(",", ":"),
+        ),
+        SUMMARY_SCOPE_CATALOG=json.dumps(
+            summary_scope_catalog or {}, ensure_ascii=False, separators=(",", ":"),
+        ))
 
 
 def _load_rules(rules_dir: Path | None) -> Any:

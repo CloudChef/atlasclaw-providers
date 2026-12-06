@@ -5,16 +5,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tempfile
 import uuid
+import zipfile
 from collections import Counter
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import pymupdf
 
-PREPARATION_VERSION = 8
+PREPARATION_VERSION = 10
+WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
 def _convert_docx_with_word(source: Path, target: Path) -> Path:
@@ -76,6 +80,70 @@ def file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _docx_pagination_features(source: Path) -> dict[str, bool | None]:
+    """Detect structural numbering and page fields without extracting source text."""
+    unknown = {"has_automatic_numbering": None, "has_page_number_fields": None}
+    try:
+        with zipfile.ZipFile(source) as archive:
+            names = set(archive.namelist())
+            if "word/document.xml" not in names:
+                return unknown
+            document = ET.fromstring(archive.read("word/document.xml"))
+            styles: dict[str, tuple[str | None, bool]] = {}
+            if "word/styles.xml" in names:
+                style_root = ET.fromstring(archive.read("word/styles.xml"))
+                for style in style_root.findall(f"{WORD_NS}style"):
+                    style_id = style.get(f"{WORD_NS}styleId")
+                    if not style_id:
+                        continue
+                    based_on = style.find(f"{WORD_NS}basedOn")
+                    properties = style.find(f"{WORD_NS}pPr")
+                    styles[style_id] = (
+                        based_on.get(f"{WORD_NS}val") if based_on is not None else None,
+                        properties is not None and properties.find(f"{WORD_NS}numPr") is not None,
+                    )
+
+            has_numbering = False
+            for paragraph in document.findall(f".//{WORD_NS}body//{WORD_NS}p"):
+                properties = paragraph.find(f"{WORD_NS}pPr")
+                if properties is None:
+                    continue
+                if properties.find(f"{WORD_NS}numPr") is not None:
+                    has_numbering = True
+                    break
+                style = properties.find(f"{WORD_NS}pStyle")
+                style_id = style.get(f"{WORD_NS}val") if style is not None else None
+                seen: set[str] = set()
+                while style_id and style_id not in seen:
+                    seen.add(style_id)
+                    based_on, numbered = styles.get(style_id, (None, False))
+                    if numbered:
+                        has_numbering = True
+                        break
+                    style_id = based_on
+                if has_numbering:
+                    break
+
+            has_page_fields = False
+            for name in names:
+                if name != "word/document.xml" and not re.fullmatch(
+                    r"word/(?:header|footer)\d+\.xml", name
+                ):
+                    continue
+                root = ET.fromstring(archive.read(name))
+                instructions = [node.text or "" for node in root.findall(f".//{WORD_NS}instrText")]
+                instructions.extend(
+                    node.get(f"{WORD_NS}instr", "") for node in root.findall(f".//{WORD_NS}fldSimple")
+                )
+                if any(re.search(r"\b(?:PAGE|NUMPAGES|SECTIONPAGES)\b", item, re.IGNORECASE)
+                       for item in instructions):
+                    has_page_fields = True
+                    break
+    except (OSError, zipfile.BadZipFile, ET.ParseError):
+        return unknown
+    return {"has_automatic_numbering": has_numbering, "has_page_number_fields": has_page_fields}
+
+
 def prepare_report(source: str | Path, output_dir: str | Path) -> dict:
     """Desensitize a PDF/DOCX and return its checked PDF and local provenance.
 
@@ -107,11 +175,15 @@ def prepare_report(source: str | Path, output_dir: str | Path) -> dict:
     result = subprocess.run(command, capture_output=True)
     if result.returncode or not sanitized.is_file():
         raise RuntimeError("Local desensitization failed; no model request was made")
+    conversion_renderer = "none (source PDF)"
     if sanitized.suffix == ".docx":
         from extract_report import convert_office
-        pdf, note = convert_office(sanitized, stage, "pdf")
+        pdf, _note = convert_office(sanitized, stage, "pdf")
         if pdf is None:
             pdf = _convert_docx_with_word(sanitized, stage / (sanitized.stem + ".pdf"))
+            conversion_renderer = "Microsoft Word"
+        else:
+            conversion_renderer = "LibreOffice"
     else:
         pdf = sanitized
     with pymupdf.open(pdf) as document:
@@ -125,9 +197,25 @@ def prepare_report(source: str | Path, output_dir: str | Path) -> dict:
         document.save(clean_pdf, garbage=4, deflate=True)
     final = output_dir / "desensitized.pdf"
     clean_pdf.replace(final)
+    source_page_count = None
+    pagination_features = {"has_automatic_numbering": None, "has_page_number_fields": None}
+    if source.suffix.lower() == ".pdf":
+        with pymupdf.open(source) as source_document:
+            source_page_count = source_document.page_count
+    else:
+        pagination_features = _docx_pagination_features(source)
+    pagination_matches_source = source_page_count == pages if source_page_count is not None else False
     record = {"preparation_version": PREPARATION_VERSION,
               "pdf": str(final), "source_sha256": original_sha,
               "pdf_sha256": file_digest(final), "page_count": pages,
+              "prepared_page_count": pages,
+              "source_format": source.suffix.lower().lstrip("."),
+              "conversion_renderer": conversion_renderer,
+              "source_page_count": source_page_count,
+              "pagination_matches_source": pagination_matches_source,
+              "pagination_basis": "source_pdf_page_count_only" if source_page_count is not None
+                  else "converted_docx_pdf_physical_page_index",
+              **pagination_features,
               "split_label_regions": split_regions,
               "desensitization": json.loads((stage / "desensitize.json").read_text(encoding="utf-8"))}
     temp = record_path.with_suffix(".tmp")

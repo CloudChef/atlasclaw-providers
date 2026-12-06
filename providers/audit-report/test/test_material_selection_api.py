@@ -389,10 +389,14 @@ async def test_retry_reuses_frozen_attachment_after_current_attachment_is_remove
     monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", freeze)
     run_count = 0
     run_done = asyncio.Event()
+    run_attempts: list[Path] = []
+    visual_cache_dirs: list[Path | None] = []
 
-    async def finish_run(_context, run_store, audit_document, _attempt_dir):
+    async def finish_run(_context, run_store, audit_document, attempt_dir, *, visual_cache_dir=None):
         nonlocal run_count
         run_count += 1
+        run_attempts.append(Path(attempt_dir))
+        visual_cache_dirs.append(visual_cache_dir)
         await asyncio.to_thread(run_store.update, audit_document["id"], status="completed")
         run_done.set()
 
@@ -418,6 +422,9 @@ async def test_retry_reuses_frozen_attachment_after_current_attachment_is_remove
     assert copied_material.is_relative_to(copied_library)
     assert copied_material.read_bytes() == b"frozen retry plan"
     assert manifest["materials"][0]["attachment_id"] == attachment["id"]
+    assert run_count == 2
+    assert visual_cache_dirs == [None, run_attempts[0] / "visual"]
+    assert run_attempts[0].parent == run_attempts[1].parent
 
 
 def test_document_store_additively_migrates_legacy_schema(tmp_path: Path) -> None:

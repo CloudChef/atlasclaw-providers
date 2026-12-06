@@ -141,6 +141,50 @@ async def test_configured_report_storage_places_audit_attempts_under_user_root(t
 
 
 @pytest.mark.asyncio
+async def test_explicit_retry_passes_only_same_document_visual_cache_after_frozen_validation(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import audit_service
+
+    reports = tmp_path / "reports"
+    host = SimpleNamespace(
+        data_dir=tmp_path / "index" / "tenant-a" / "alice",
+        config={"reports_dir": str(reports)},
+        user=SimpleNamespace(user_id="alice", tenant_id="tenant-a"),
+    )
+    user_root = reports / "tenant-a" / "alice"
+    store = DocumentStore(user_root)
+    source = tmp_path / "source.pdf"
+    source.write_bytes(b"%PDF-source")
+    document = store.create({
+        "id": "doc-retry", "user_id": "alice", "status": "failed", "file_name": source.name,
+        "file_path": str(source), "extension": ".pdf", "sha256": "", "snapshot_attempt_id": "old",
+    })
+    rule_id = _create_audit_rule(host)
+    old_attempt = user_root / "documents" / "doc-retry" / "runs" / "old"
+    standards_service.snapshot_audit_library(
+        host, old_attempt / "library", standard_ids=[rule_id], prepare_materials=False,
+    )
+    (old_attempt / "visual").mkdir()
+    other_document_visual = user_root / "documents" / "other-doc" / "runs" / "old" / "visual"
+    other_document_visual.mkdir(parents=True)
+    context = SimpleNamespace(host=host)
+    captured: list[Path] = []
+    started = asyncio.Event()
+
+    async def record_run(_context, _store, _document, _attempt_dir, *, visual_cache_dir=None):
+        captured.append(visual_cache_dir)
+        started.set()
+
+    monkeypatch.setattr(audit_service, "_run_document_audit", record_run)
+    await audit_service.start_document_audit(context, store, document, retry_snapshot_id="old")
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    assert captured == [old_attempt / "visual"]
+    assert captured[0] != other_document_visual
+
+
+@pytest.mark.asyncio
 async def test_configured_report_storage_runs_pipeline_and_publishes_external_paths(tmp_path: Path, monkeypatch) -> None:
     import types
     import audit_service
@@ -178,8 +222,17 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
         prepare_visual_pdf=lambda source, _output: {"pdf": str(source)},
     )
     metadata_inputs: list[str] = []
+    prepared_kwargs: dict = {}
+    visual_identity_calls: list[str] = []
+    visual_answer = type("TaggedVisualAnswer", (str,), {"cache_identity": "actual-call-digest"})(
+        "### Page 1\nVisual"
+    )
+
     async def audit_prepared(prepared_pdf, _materials, attempt_dir, _submit, **_kwargs):
+        prepared_kwargs.update(_kwargs)
         assert Path(prepared_pdf).is_relative_to(user_root)
+        assert await _kwargs["visual_cache_identity"]() == "opaque-identity"
+        assert await _kwargs["submit_visual"]("prompt", []) is visual_answer
         from docx import Document
 
         report_path = Path(attempt_dir, "audit-report.docx")
@@ -201,7 +254,17 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
         )
 
     monkeypatch.setattr(audit_service, "_llm_report_metadata", capture_metadata)
-    context = SimpleNamespace(host=host, run_text=lambda **_kwargs: "ok", run_visual=_unused_visual)
+    async def run_visual(**_kwargs):
+        return visual_answer
+
+    async def visual_cache_identity(*, skill_id: str):
+        visual_identity_calls.append(skill_id)
+        return "opaque-identity"
+
+    context = SimpleNamespace(
+        host=host, run_text=lambda **_kwargs: "ok", run_visual=run_visual,
+        visual_cache_identity=visual_cache_identity,
+    )
     attempt = user_root / "documents" / "doc-2" / "runs" / "attempt"
     standards_service.snapshot_audit_library(
         host, attempt / "library", standard_ids=[rule_id], prepare_materials=False,
@@ -215,6 +278,9 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
     assert updated["report_format"] == "docx"
     assert Path(updated["desensitized_path"]).is_relative_to(user_root)
     assert metadata_inputs == ["published normalized report"]
+    assert prepared_kwargs["visual_cache_dir"] is None
+    assert prepared_kwargs["visual_cache_context"] == hashlib.sha256(b"system").hexdigest()
+    assert visual_identity_calls == [audit_service.AUDIT_SKILL_ID]
 
 
 @pytest.mark.asyncio
@@ -316,7 +382,12 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
 
     def prepare(*_args):
         prepare_calls.append(True)
-        return {"pdf": str(prepared)}
+        return {
+            "pdf": str(prepared), "source_format": "docx", "conversion_renderer": "LibreOffice",
+            "pagination_matches_source": False,
+            "pagination_basis": "converted_docx_pdf_physical_page_index", "prepared_page_count": 9,
+                "has_automatic_numbering": True, "has_page_number_fields": True,
+        }
 
     monkeypatch.setattr(audit_preparation, "prepare_report", prepare)
     visual_source = doc_dir / "runs" / "visual-source.pdf"
@@ -336,14 +407,28 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
 
     async def call_submit(_pdf, _materials, _out, submit, **kwargs):
         assert set(kwargs) == {
-                "on_progress", "rules_dir", "material_manifest", "visual_pdf", "submit_visual", "require_visual",
-            "visual_prepare_error", "source_metadata",
+            "on_progress", "rules_dir", "material_manifest", "visual_pdf", "submit_visual", "require_visual",
+            "visual_prepare_error", "source_metadata", "visual_cache_dir",
+            "visual_cache_identity", "visual_cache_context",
         }
+        assert kwargs["visual_cache_dir"] is None
+        assert kwargs["visual_cache_identity"] is None
+        expected_system_context = hashlib.sha256(
+            (ROOT / "skills" / "audit-report" / "references" / "audit-system.md").read_bytes(),
+        ).hexdigest()
+        assert kwargs["visual_cache_context"] == expected_system_context
         assert kwargs["source_metadata"]["file_name"] == "source.pdf"
+        assert kwargs["source_metadata"]["source_format"] == "docx"
+        assert kwargs["source_metadata"]["conversion_renderer"] == "LibreOffice"
+        assert kwargs["source_metadata"]["pagination_matches_source"] is False
+        assert kwargs["source_metadata"]["prepared_page_count"] == 9
+        assert kwargs["source_metadata"]["has_automatic_numbering"] is True
+        assert kwargs["source_metadata"]["has_page_number_fields"] is True
         assert Path(kwargs["visual_pdf"]) == visual_source
         assert callable(kwargs["submit_visual"]) and kwargs["require_visual"] is True
         await kwargs["on_progress"]({"stage": "projects", "completed": 1, "total": 2})
         await kwargs["on_progress"]({"stage": "project-review", "completed": 1, "total": 1})
+        await kwargs["on_progress"]({"stage": "cross-review", "completed": 1, "total": 2})
         for stage in ("index", "project-review", "summary"):
             assert await submit(f"request for {stage}") == "synthetic response"
         raise RuntimeError("test stopped after text bridge calls")
@@ -361,7 +446,9 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
     assert all(set(call) == {"prompt", "system_prompt", "skill_id"} for call in text_calls)
     assert all(call["skill_id"] == "audit-report:audit-report" for call in text_calls)
     stage_progress = [(value, text) for value, text in progress_updates if "准备逐项目审核" in text or "审核检测项目" in text]
-    assert stage_progress[0][0] == 61
+    assert stage_progress[0][0] == 59
+    cross_progress = [(value, text) for value, text in progress_updates if "跨项目核查" in text]
+    assert cross_progress == [(82, "跨项目核查（1/2）")]
     assert stage_progress[1][0] is None
     assert not (doc_dir / "runs" / "attempt-2" / "runtime-model.json").exists()
     result = store.get(document["id"], "alice")
@@ -686,6 +773,214 @@ def test_llm_report_metadata_preserves_explicit_verdict_and_final_overview_grade
     assert verification["findings"][0]["severity"] == "C"
     assert summary["grade_summary"] == {"A": 0, "B": 0, "C": 1}
     assert markdown == original
+
+
+@pytest.mark.parametrize("alias_first", [False, True])
+def test_llm_report_metadata_keeps_canonical_disposition_with_explicit_same_fid_alias(alias_first: bool) -> None:
+    import audit_service
+
+    canonical = "| F-R33-0001 | 成立 | A | 设备面板温度与方法不符 | 第9页 | 核查完成 |"
+    alias = ("| F-R33-0001 | 成立（并入F-R33-0001） | A | 同一事实 | 第9页 | "
+             "与F-R33-0001同一事实，映射并入F-R33-0001 |")
+    dispositions = "\n".join((alias, canonical) if alias_first else (canonical, alias))
+    markdown = (
+        "**总评：不通过**\n\n## 检查覆盖表\n"
+        "| 规则号 | 规则 | 检查项 | 等级 | 结论 | 理由 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R33 | 照片条件 | 照片符合方法 | A | 不通过 | 温度不符 |\n\n"
+        "## 问题总表\n"
+        "| 问题编号 | 复核结果 | 最终等级 | 问题摘要 | 页码 | 复核依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        f"{dispositions}\n\n"
+        "### F-R33-0001 [A] 设备照片温度不符（R33）\n"
+        "- **规则号**：R33\n- **页码**：第9页\n- **不规范说明**：设备温度低于要求。\n"
+    )
+
+    verification, summary = audit_service._llm_report_metadata(markdown, ["R33"], allow_incomplete=True)
+
+    assert summary["findings_total"] == 1
+    assert summary["grade_summary"] == {"A": 1, "B": 0, "C": 0}
+    assert verification["findings"][0]["id"] == "F-R33-0001"
+    assert not any(item.startswith("final_disposition_duplicated:F-R33-0001")
+                   for item in verification["warnings"])
+
+
+def test_llm_report_metadata_keeps_conflicting_duplicate_fid_pending() -> None:
+    import audit_service
+
+    markdown = (
+        "**总评：不通过**\n\n## 检查覆盖表\n"
+        "| 规则号 | 规则 | 检查项 | 等级 | 结论 | 理由 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R33 | 照片条件 | 照片符合方法 | A | 不通过 | 温度不符 |\n\n"
+        "## 问题总表\n"
+        "| 问题编号 | 复核结果 | 最终等级 | 问题摘要 | 页码 | 复核依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-R33-0001 | 成立 | A | 温度不符 | 第9页 | 核查完成 |\n"
+        "| F-R33-0001 | 待复核（并入F-R33-0001） | A | 同一事实 | 第9页 | "
+        "与F-R33-0001同一事实，映射并入F-R33-0001 |\n\n"
+        "### F-R33-0001 [A] 设备照片温度不符（R33）\n"
+        "- **规则号**：R33\n- **页码**：第9页\n- **不规范说明**：设备温度低于要求。\n"
+    )
+
+    verification, summary = audit_service._llm_report_metadata(markdown, ["R33"], allow_incomplete=True)
+
+    assert summary["findings_total"] == 0
+    assert verification["findings"] == []
+    assert verification["review_findings"][0]["id"] == "F-R33-0001"
+    assert "final_disposition_duplicated:F-R33-0001" in verification["warnings"]
+
+
+def test_llm_report_metadata_realistic_alias_rows_count_only_canonical_finding() -> None:
+    import audit_service
+
+    markdown = (
+        "**总评：不通过**\n\n## 检查覆盖表\n"
+        "| 规则号 | 规则 | 检查项 | 等级 | 结论 | 理由 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R19 | 台账 | 校准期 | A | 待复核 | 待核对 |\n"
+        "| R33 | 照片条件 | 符合方法 | A | 不通过 | 温度不符 |\n"
+        "| R43 | 色差 | ΔE计算 | A | 待复核 | 定位不足 |\n\n"
+        "## 问题总表\n"
+        "| 问题编号 | 复核结果 | 最终等级 | 问题摘要 | 页码 | 复核依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-R19-0001 | 待复核 | — | 校准日期不一致 | 第6页 | 需核对证书 |\n"
+        "| F-R33-0001 | 成立 | A | 设备温度不符 | 第9页 | 核查完成 |\n"
+        "| F-R43-0001 | 待复核 | — | ΔE证据定位不足 | 第5页 | 需补充定位 |\n"
+        "| F-R19-0001 | 待复核 | — | 同F-R19-0001 | 第6页 | 与F-R19-0001同一事实，映射并入F-R19-0001，保留待复核 |\n"
+        "| F-R33-0001 | 成立（并入F-R33-0001） | A | 同F-R33-0001 | 第9页 | 与F-R33-0001同一事实，映射并入F-R33-0001 |\n"
+        "| F-R43-0001 | 待复核 | — | 同F-R43-0001（第2行） | 第5页 | 需补充第2行定位 |\n"
+        "| F-R43-0001 | 待复核 | — | 同F-R43-0001（第6行） | 第5页 | 需补充第6行定位 |\n\n"
+        "### F-R19-0001 [A] 校准记录待复核（R19）\n- **规则号**：R19\n- **页码**：第6页\n\n"
+        "### F-R33-0001 [A] 设备照片温度不符（R33）\n- **规则号**：R33\n- **页码**：第9页\n\n"
+        "### F-R43-0001 [A] 色差计算证据待复核（R43）\n- **规则号**：R43\n- **页码**：第5页\n"
+    )
+
+    verification, summary = audit_service._llm_report_metadata(
+        markdown, ["R19", "R33", "R43"], allow_incomplete=True,
+    )
+
+    assert summary["findings_total"] == 1
+    assert [finding["id"] for finding in verification["findings"]] == ["F-R33-0001"]
+    assert {finding["id"] for finding in verification["review_findings"]} == {
+        "F-R19-0001", "F-R43-0001",
+    }
+
+
+@pytest.mark.parametrize("alias_first", [False, True])
+def test_llm_report_metadata_ignores_explicit_duplicate_merge_mapping_row(alias_first: bool) -> None:
+    import audit_service
+
+    canonical = "| F-R07-0001 | R07 | 成立 | B | 第6页 | §3.1.1 | 引用旧版标准 | M03标准查新表 | 标准库已更新 | 规则表 |"
+    alias = (
+        "| F-R07-0001 → F-R07-0001 | R07 | 撤回（重复合并） | — | 第6页 | §3.1.1 | "
+        "与F-R07-0001为同一标准版本事实 | M03标准查新表 | 重复候选，不重复计数；已并入F-R07-0001。 | 规则表 |"
+    )
+    disposition_rows = "\n".join((alias, canonical) if alias_first else (canonical, alias))
+    markdown = (
+        "**总评：不通过**\n\n## 检查覆盖表\n"
+        "| 规则号 | 规则 | 检查项 | 等级 | 结果 | 依据/限制 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R07 | 标准 | 标准版本 | B | 不通过 | 最新版本不符 |\n\n"
+        "## 2. 问题清单\n\n### 2.2 问题总表\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 位置 | 问题摘要 | 对照依据 | 理由/依据 | 规则来源 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        f"{disposition_rows}\n\n"
+        "### F-R07-0001 [B] 检测标准引用已被取代版本（R07）\n"
+        "- **规则号**：R07\n- **页码**：第6页\n"
+    )
+
+    verification, summary = audit_service._llm_report_metadata(
+        markdown, ["R07"], allow_incomplete=True,
+    )
+
+    assert summary["findings_total"] == 1
+    assert [finding["id"] for finding in verification["findings"]] == ["F-R07-0001"]
+    assert verification["counts"]["FAIL"] == 1
+    assert not any(item.startswith("final_disposition_duplicated:F-R07-0001")
+                   for item in verification["warnings"])
+
+
+@pytest.mark.parametrize("alias_first", [False, True])
+def test_duplicate_merge_alias_does_not_promote_canonical_review(alias_first: bool) -> None:
+    import audit_service
+
+    canonical = "| F-R07-0001 | R07 | 待复核 | — | 第6页 | §3.1.1 | 标准版本待核实 | 原文 | 需补充材料 | 规则表 |"
+    alias = (
+        "| F-R07-0001 → F-R07-0001 | R07 | 撤回（重复合并） | — | 第6页 | §3.1.1 | "
+        "与F-R07-0001为同一标准版本事实 | M03标准查新表 | 重复候选，不重复计数；已并入F-R07-0001。 | 规则表 |"
+    )
+    dispositions = "\n".join((alias, canonical) if alias_first else (canonical, alias))
+    markdown = (
+        "**总评：待复核**\n\n## 检查覆盖表\n"
+        "| 规则号 | 规则 | 检查项 | 等级 | 结果 | 依据/限制 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R07 | 标准 | 标准版本 | B | 待复核 | 需核对资料 |\n\n"
+        "## 问题清单\n### 问题总表\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 位置 | 问题摘要 | 对照依据 | 理由/依据 | 规则来源 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        f"{dispositions}\n\n"
+        "### F-R07-0001 [B] 检测标准版本待复核（R07）\n- **规则号**：R07\n"
+    )
+
+    verification, summary = audit_service._llm_report_metadata(
+        markdown, ["R07"], allow_incomplete=True,
+    )
+
+    assert summary["findings_total"] == 0
+    assert [finding["id"] for finding in verification["review_findings"]] == ["F-R07-0001"]
+    assert not any(item.startswith("final_disposition_duplicated:F-R07-0001")
+                   for item in verification["warnings"])
+
+
+def test_duplicate_merge_alias_without_canonical_disposition_remains_pending() -> None:
+    import audit_service
+
+    markdown = (
+        "**总评：不通过**\n\n## 检查覆盖表\n"
+        "| 规则号 | 规则 | 检查项 | 等级 | 结果 | 依据/限制 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R07 | 标准 | 标准版本 | B | 不通过 | 旧版标准 |\n\n"
+        "## 问题清单\n### 问题总表\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 问题摘要 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F-OLD-0001 → F-R07-0001 | R07 | 撤回（重复合并） | — | 第6页 | 同一标准版本事实 | 重复候选，不重复计数；已并入F-R07-0001。 |\n\n"
+        "### F-R07-0001 [B] 检测标准版本不符（R07）\n- **规则号**：R07\n"
+    )
+
+    verification, summary = audit_service._llm_report_metadata(
+        markdown, ["R07"], allow_incomplete=True,
+    )
+
+    assert summary["findings_total"] == 0
+    assert [finding["id"] for finding in verification["review_findings"]] == ["F-R07-0001"]
+    assert "missing_final_dispositions:F-R07-0001" in verification["warnings"]
+
+
+def test_same_fid_alias_with_different_rule_remains_pending() -> None:
+    import audit_service
+
+    markdown = (
+        "**总评：不通过**\n\n## 检查覆盖表\n"
+        "| 规则号 | 规则 | 检查项 | 等级 | 结果 | 依据/限制 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R07 | 标准 | 标准版本 | B | 不通过 | 旧版标准 |\n"
+        "| R08 | 标准 | 标准编号 | B | 不通过 | 编号不符 |\n\n"
+        "## 问题清单\n### 问题总表\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 问题摘要 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F-R07-0001 | R07 | 成立 | B | 第6页 | 旧版标准 | 已核实 |\n"
+        "| F-R07-0001 | R08 | 成立（并入F-R07-0001） | B | 第6页 | 同一事实 | 与F-R07-0001同一事实，映射并入F-R07-0001 |\n\n"
+        "### F-R07-0001 [B] 检测标准版本不符（R07）\n- **规则号**：R07\n"
+    )
+
+    verification, summary = audit_service._llm_report_metadata(
+        markdown, ["R07", "R08"], allow_incomplete=True,
+    )
+
+    assert summary["findings_total"] == 0
+    assert [finding["id"] for finding in verification["review_findings"]] == ["F-R07-0001"]
+    assert "final_disposition_duplicated:F-R07-0001" in verification["warnings"]
 
 
 def test_llm_report_metadata_fails_when_custom_rule_row_is_missing() -> None:

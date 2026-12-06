@@ -1,0 +1,12 @@
+{
+  "default": "审核结论与其引用记录未能完整对应，尚不能确认该项结论。",
+  "rules": [
+    {"pattern": "Markdown source reference (?P<reference>REPORT|M[0-9]+)", "message": "结论引用了资料 {reference}，但未能对应到该项实际核对的来源记录。"},
+    {"pattern": "missing resolution for scope|resolved_scopes|REPORT evidence does not cover|no verifiable REPORT", "message": "该项目的部分报告页面尚未完成核查，现有取证范围不足以支持整项通过。"},
+    {"pattern": "material .*unreturned|missing disposition for material|material .*requires|material .*status", "message": "本项所需资料尚无可核对的读取记录或适用性说明，无法确认资料已核查完整。"},
+    {"pattern": "newly retrieved|upstream gap", "message": "前序核查未完成的来源范围尚未获得补充证据，不能据此确认结论。"},
+    {"pattern": "unknown evidence_id|not validated for|evidence_ids", "message": "结论引用的位置未能对应到本次已读取且属于该审核项的原文证据。"},
+    {"pattern": "outcome does not match|disposition does not match|duplicate entry", "message": "同一审核项的结论记录不一致，需要核对后确认。"},
+    {"pattern": "missing provenance coverage|reason must be non-empty|summary_provenance", "message": "审核响应未提供完整的结论依据记录，无法确认该项核查已完成。"}
+  ]
+}

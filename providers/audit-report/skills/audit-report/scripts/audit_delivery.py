@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import html
+import math
 import os
 import re
 import shutil
@@ -45,6 +46,9 @@ OUTER_CONTEXT_METADATA_RE = re.compile(
     r"^\s*-\s+\*\*(?:页码|规则号|等级|位置|判定依据|对照依据|对照证据区域|证据类型|证据区域|不规范说明|违反要求|影响|整改建议|关联问题|证据截图|证据)\*\*[：:]"
 )
 EVIDENCE_TYPE_RE = re.compile(r"(?m)^\s*-\s+\*\*证据类型\*\*[：:]\s*(.*?)\s*$")
+CANONICAL_EVIDENCE_TYPE_RE = re.compile(
+    r"(文字|图像)(?:\s*(?:（([^\r\n（）()]*)）|\(([^\r\n（）()]*)\)))?"
+)
 EVIDENCE_AREA_RE = re.compile(r"(?m)^\s*-\s+\*\*证据区域\*\*[：:]\s*(.*)$")
 COMPARISON_AREA_RE = re.compile(r"(?m)^\s*-\s+\*\*对照证据区域\*\*[：:]\s*(.*)$")
 COMPARISON_BASIS_RE = re.compile(r"(?m)^\s*-\s+\*\*对照依据\*\*[：:]\s*(.*)$")
@@ -53,6 +57,22 @@ FINDING_REFERENCE_RE = re.compile(
     rf"(?:同|见)\s*`?({FINDING_ID_PATTERN})(?![A-Za-z0-9-])"
 )
 EVIDENCE_PUBLICATION_RESOURCE = SCRIPT_DIR.parent / "references" / "report" / "evidence-publication.json"
+
+
+def _normalize_evidence_type(value: str | None) -> str | None:
+    """Normalize a clear evidence type with an optional parenthetical qualifier."""
+    if value is None:
+        return None
+    cleaned = value.strip(" `*")
+    match = CANONICAL_EVIDENCE_TYPE_RE.fullmatch(cleaned)
+    if not match:
+        return cleaned
+    qualifier = match.group(2) if match.group(2) is not None else match.group(3)
+    if qualifier is not None and (
+        not qualifier.strip() or "文字" in qualifier or "图像" in qualifier
+    ):
+        return cleaned
+    return "文字" if match.group(1).startswith("文字") else "图像"
 
 
 def _evidence_area(block: str) -> tuple[bool, tuple[float, float, float, float] | None]:
@@ -102,10 +122,15 @@ def _comparison_evidence_areas(
                 end = page_mentions[index + 1].start() if index + 1 < len(page_mentions) else len(text)
                 segment = text[page_match.end():end]
                 boxes = re.findall(r"\[[^\]]*\]", segment)
-                area = _normalized_area(boxes[0]) if len(boxes) == 1 else None
-                if len(boxes) != 1 or area is None:
+                if not boxes:
                     valid = False
-                areas.append((int(page_match.group(1) or page_match.group(2)), area))
+                    areas.append((int(page_match.group(1) or page_match.group(2)), None))
+                    continue
+                for box in boxes:
+                    area = _normalized_area(box)
+                    if area is None:
+                        valid = False
+                    areas.append((int(page_match.group(1) or page_match.group(2)), area))
         # A repeated citation of the issue rectangle is not a comparison
         # rectangle.  Drop it here, while retaining the requirement that at
         # least one distinct, valid comparison region remains downstream.
@@ -188,6 +213,49 @@ def _sidecar_search_is_incomplete(image_path: Path) -> bool:
     return metadata.get("search_complete") is False
 
 
+def _sidecar_normalized_annotation_areas(
+    image_path: Path, page_bounds: tuple[float, float, float, float],
+) -> list[tuple[float, float, float, float]]:
+    """Map verified quote rectangles from PDF points to normalized page coordinates."""
+    sidecar = image_path.with_suffix(image_path.suffix + ".json")
+    try:
+        metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    x0, y0, x1, y1 = page_bounds
+    width, height = x1 - x0, y1 - y0
+    if width <= 0 or height <= 0:
+        return []
+    areas = []
+    for rect in metadata.get("annotated_rects", []):
+        if (not isinstance(rect, list) or len(rect) != 4
+                or not all(isinstance(value, (int, float)) for value in rect)):
+            continue
+        left, top, right, bottom = (float(value) for value in rect)
+        if (not all(math.isfinite(value) for value in (left, top, right, bottom))
+                or left < x0 or top < y0 or right > x1 or bottom > y1
+                or right <= left or bottom <= top):
+            continue
+        area = ((left - x0) / width, (top - y0) / height,
+                (right - x0) / width, (bottom - y0) / height)
+        if _normalized_area("[" + ",".join(map(str, area)) + "]") is not None:
+            areas.append(area)
+    return areas
+
+
+def _areas_match_as_same_region(
+    first: tuple[float, float, float, float], second: tuple[float, float, float, float],
+) -> bool:
+    """Return whether two normalized rectangles substantially describe one region."""
+    width = max(0.0, min(first[2], second[2]) - max(first[0], second[0]))
+    height = max(0.0, min(first[3], second[3]) - max(first[1], second[1]))
+    smaller_area = min(
+        (first[2] - first[0]) * (first[3] - first[1]),
+        (second[2] - second[0]) * (second[3] - second[1]),
+    )
+    return smaller_area > 0 and (width * height) / smaller_area >= 0.8
+
+
 def _evidence_verification_state(
     evidence_type: str | None, normalized_area: tuple[float, float, float, float] | None,
     page_intervals: list[tuple[int, int]], captures: list[dict[str, Any]], status: str,
@@ -223,9 +291,10 @@ def _comparison_verification_state(
     regions: list[tuple[int | None, tuple[float, float, float, float] | None]],
     images: list[dict[str, Any]], errors: list[str], issue_page: int | None,
     issue_area: tuple[float, float, float, float] | None,
+    issue_capture_areas: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[bool, str | None]:
     """Require a distinct, visibly annotated comparison region for comparative findings."""
-    if evidence_type != "图像":
+    if evidence_type not in {"文字", "图像"}:
         return False, _evidence_verification_reason("verification_comparison_type")
     if not base_verified:
         return False, _evidence_verification_reason("verification_unmarked")
@@ -233,7 +302,18 @@ def _comparison_verification_state(
         return False, _evidence_verification_reason("verification_comparison_missing")
     if not valid or any(page is None or area is None for page, area in regions):
         return False, _evidence_verification_reason("verification_comparison_invalid")
-    if any(page == issue_page and area == issue_area for page, area in regions):
+    issue_areas = ([issue_area] if issue_area is not None else []) if evidence_type == "图像" else (
+        issue_capture_areas or []
+    )
+
+    def is_self_reference(page: int | None, area: tuple[float, float, float, float] | None) -> bool:
+        if page != issue_page or area is None:
+            return False
+        if evidence_type == "图像":
+            return area == issue_area
+        return any(_areas_match_as_same_region(area, issue) for issue in issue_areas)
+
+    if all(is_self_reference(page, area) for page, area in regions):
         return False, _evidence_verification_reason("verification_comparison_self_reference")
     if errors or len(images) != len(regions) or any(not item.get("annotation_verified") for item in images):
         return False, _evidence_verification_reason("verification_comparison_capture_failed")
@@ -606,7 +686,37 @@ def _subset_and_validate_pdf(path: Path) -> None:
 def _requires_comparison(block: str, finding_id: str, *, selected_rules: bool) -> bool:
     """Use explicit comparison evidence for dynamic rules, never a historic rule number."""
     if selected_rules:
-        return bool(re.search(r"\*\*(?:需要对照截图|对照证据区域)\*\*\s*[:：]\s*(?:是|第|\[)", block))
+        basis = COMPARISON_BASIS_RE.search(block)
+        basis_text = basis.group(1) if basis else ""
+        page_reference = bool(re.search(
+            r"(?:第\s*\d+\s*页|Page\s*\d+)", basis_text, re.IGNORECASE,
+        ))
+        has_region_reference = bool(re.search(r"区域|\[[^\]]*\]", basis_text))
+        # Textual 对照依据 values are screenshot declarations only when they
+        # include both a page and a region. Image findings also declare a visual
+        # comparison with a page reference or an unpaged region.
+        basis_has_text_region = page_reference and has_region_reference
+        evidence_type_field = EVIDENCE_TYPE_RE.search(block)
+        evidence_type = _normalize_evidence_type(
+            evidence_type_field.group(1) if evidence_type_field else None
+        )
+        def is_not_applicable(value: str) -> bool:
+            normalized = value.strip(" `*_").strip("。.;；，,").casefold()
+            return normalized in {"无", "不适用", "n/a", "na", "none", "—", "-"}
+
+        basis_has_image_region = bool(
+            evidence_type == "图像"
+            and not is_not_applicable(basis_text)
+            and (page_reference or has_region_reference)
+        )
+        area_fields = list(COMPARISON_AREA_RE.finditer(block))
+        area_has_reference = any(not is_not_applicable(field.group(1)) for field in area_fields)
+        return bool(
+            area_has_reference
+            or basis_has_text_region
+            or basis_has_image_region
+            or re.search(r"\*\*需要对照截图\*\*\s*[:：]\s*是(?:\s|$|[，,。；;])", block)
+        )
     rule_match = RULE_FIELD_RE.search(block)
     return (finding_id.startswith("F-R32-") or bool(rule_match and rule_match.group(1) == "R32")
             or bool(re.search(r"[（(]R32[）)]", block.splitlines()[0] if block else "")))
@@ -683,7 +793,9 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         page_intervals, quote = resolve_context(heading.group(1), set())
         page = page_intervals[0][0] if page_intervals else None
         evidence_type_match = EVIDENCE_TYPE_RE.search(block)
-        evidence_type = evidence_type_match.group(1).strip(" `*") if evidence_type_match else None
+        evidence_type = _normalize_evidence_type(
+            evidence_type_match.group(1) if evidence_type_match else None
+        )
         evidence_area_present, normalized_area = _evidence_area(block)
         is_r32 = _requires_comparison(block, finding_id, selected_rules=selected_rules)
         comparison_regions_present, comparison_regions, comparison_regions_valid = (
@@ -703,6 +815,8 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         captures: list[dict[str, Any]] = []
         comparison_errors: list[str] = []
         comparison_images: list[dict[str, Any]] = []
+        issue_capture_areas: list[tuple[float, float, float, float]] = []
+        page_bounds: dict[int, tuple[float, float, float, float]] = {}
         requested_pages: list[int] = []
         if not page_intervals:
             capture_errors.append("缺少可解析的页码")
@@ -817,6 +931,26 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                             ) if capture_mode in {"evidence-region", "quote"} else False,
                         })
                 if is_r32:
+                    if evidence_type == "文字" and page in page_bounds:
+                        issue_capture_areas = [
+                            area
+                            for capture in captures
+                            if capture.get("page") == page and capture.get("annotation_verified")
+                            for area in _sidecar_normalized_annotation_areas(
+                                Path(capture["image"]), page_bounds[page],
+                            )
+                        ]
+                    if evidence_type == "文字":
+                        distinct_regions = [
+                            (comparison_page, comparison_area)
+                            for comparison_page, comparison_area in comparison_regions
+                            if (comparison_page != page or comparison_area is None
+                                or not any(_areas_match_as_same_region(comparison_area, issue_area)
+                                           for issue_area in issue_capture_areas))
+                        ]
+                        if distinct_regions:
+                            comparison_regions = distinct_regions
+
                     for comparison_index, (comparison_page, comparison_area) in enumerate(
                         comparison_regions, start=1,
                     ):
@@ -905,7 +1039,7 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             evidence_verified, verification_reason = _comparison_verification_state(
                 evidence_type, evidence_verified, comparison_regions_present,
                 comparison_regions_valid, comparison_regions, comparison_images,
-                comparison_errors, page, normalized_area,
+                comparison_errors, page, normalized_area, issue_capture_areas,
             )
         block = re.sub(
             rf"(?m)^!\[[^\n]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png\)\s*$",
