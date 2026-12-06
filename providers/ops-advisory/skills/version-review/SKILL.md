@@ -1,6 +1,6 @@
 ---
 name: version-review
-description: 核查操作系统与软件具体版本的厂商支持周期，以及是否存在适用的 High/Critical 漏洞公告；接受版本清单，返回带来源的结构化结果。缓存命中时不调用模型。
+description: Check vendor support lifecycles and published High/Critical security advisories for specific OS and software versions; accepts a version inventory and returns sourced structured results without calling a model on cache hits.
 category: "provider:ops-advisory"
 provider_type: "ops-advisory"
 instance_required: "false"
@@ -29,7 +29,7 @@ avoid_when:
 
 tool_review_name: ops_advisory_version_review
 tool_review_entrypoint: scripts/handler.py:review
-tool_review_description: 核查一组 OS 或软件版本的支持状态、支持截止时间，以及（check_cve 为 true 时）High/Critical 漏洞。先查集群共享缓存，只分析未命中项；cache_only 为 true 时只查缓存。
+tool_review_description: Review vendor support status, end-of-support dates, and (when check_cve is true) High/Critical advisories for OS or software versions. Checks the cluster-shared cache first and only analyzes misses; set cache_only to true to read cache only.
 tool_review_result_mode: tool_only_ok
 tool_review_read_only: true
 tool_review_parameters:
@@ -41,7 +41,7 @@ tool_review_parameters:
       type: array
       minItems: 1
       maxItems: 100
-      description: 公共产品及确切版本的清单。可传 "Ubuntu 22.04" 这类字符串或结构化对象；包版本应包含 epoch、发行版修订号或构建号。
+      description: Public product and exact version entries. Accepts strings such as "Ubuntu 22.04" or structured objects; preserve package epoch, distro revision, or build suffixes when known.
       items:
         oneOf:
           - {type: string, minLength: 1}
@@ -53,43 +53,43 @@ tool_review_parameters:
               product: {type: string, minLength: 1}
               version: {type: string, minLength: 1}
               vendor: {type: string, minLength: 1}
-              platform: {type: string, minLength: 1, description: 软件所在的 OS，例如 "Ubuntu 22.04"}
+              platform: {type: string, minLength: 1, description: Host OS for the software package, e.g. "Ubuntu 22.04"}
               edition: {type: string, minLength: 1}
               channel: {type: string, minLength: 1}
-              support_plan: {type: string, minLength: 1, description: 该产品的厂商支持计划原名；省略表示未指定}
+              support_plan: {type: string, minLength: 1, description: Exact vendor support plan name; omit when unspecified}
               architecture: {type: string, minLength: 1}
     check_cve:
       type: boolean
       default: true
-      description: 是否同时核查 High/Critical 漏洞。false 只返回支持状态和截止时间。
+      description: Whether to also check High/Critical advisories. Set false to return support lifecycle status and end date only.
     cache_only:
       type: boolean
       default: false
-      description: 只读缓存；未命中项在 needs_analysis 返回，整个调用不使用模型。
+      description: Read cache only; uncached items are returned in needs_analysis without invoking any model.
 ---
 
-# OS 与软件版本核查
+# OS and Software Version Review
 
-调用工具 `ops_advisory_version_review`，把版本清单放进 `items`。保留包的完整版本，以及已知的发行版、版本类型和支持渠道；同一产品始终使用相同的名称。只传公开的版本信息，主机名、客户名称、凭据和个人订阅信息都不属于版本标识。
+Invoke `ops_advisory_version_review` with the version inventory in `items`. Preserve exact package versions along with any known distribution, edition, channel, architecture, or support plan; use consistent product names. Pass only public release identities—never include hostnames, customer names, credentials, or private subscription identifiers.
 
-第三方系统通过同步 API `POST /api/providers/ops-advisory/default/version-reviews` 调用同一套流程，请求体与本工具参数相同，结果也相同。
+External systems call the same pipeline via `POST /api/providers/ops-advisory/default/version-reviews` using the identical request and response schema.
 
-## 结果
+## Output
 
-| 字段 | 含义 |
-|---|---|
-| `ttl_seconds` | 当前模式的集群缓存保留秒数；仅查支持周期时为 `null`（不按时间过期） |
-| `results[]` | 按输入顺序去重后的结果，包括 `item`（规范化标识）、`cache`（`hit` / `stored` / `uncached` / `reference`）、`checked_at`、`expires_at` 和 `report` |
-| `needs_analysis[]` | `cache_only` 时未命中的条目，或本次分析失败、需要重试的条目 |
-| `analysis_attempts` | 本次进入模型分析的条目数；整批最多调用一次模型 |
-| `errors[]` | `invalid_identity`、`analysis_failed`（含 `type`，可能含 `reason`、`details`）或 `analysis_busy` |
+| Field | Meaning |
+| --- | --- |
+| `ttl_seconds` | Cluster cache retention in seconds for the active mode; `null` for lifecycle-only checks (no fixed time expiry) |
+| `results[]` | Deduplicated results in input order, each containing `item` (normalized identity), `cache` (`hit` / `stored` / `uncached` / `reference`), `checked_at`, `expires_at`, and `report` |
+| `needs_analysis[]` | Uncached items when `cache_only` is true, or items whose analysis failed and can be retried |
+| `analysis_attempts` | Number of items sent to the model (at most one batched model call per request) |
+| `errors[]` | `invalid_identity`, `analysis_failed` (with `type`, optional `reason`, `details`), or `analysis_busy` |
 
-`report.support` 取值语义：
-- `supported`：截至当天标准/默认支持（或全部适用计划，或用户显式指定的 `support_plan`）仍在有效期内（即使付费订阅可进一步延长）；
-- `conditional`：仅当部分计划仍在支持、另一部分（尤其是标准/默认支持）已过期，且未指定订阅计划时使用；
-- `ended`：所有适用安全维护（或显式指定的 `support_plan`）均已结束；
-- `unknown`：无法从厂商记录确认。
+`report.support` semantics:
+- `supported`: Standard/default support (or all applicable plans, or the explicitly specified `support_plan`) is active as of today (even if paid subscriptions can extend it further).
+- `conditional`: Standard/default support has ended while a paid/extended plan remains active, and no `support_plan` was specified.
+- `ended`: All applicable security maintenance (or the explicitly specified `support_plan`) has ended.
+- `unknown`: Cannot be verified from authoritative vendor records.
 
-`report.support_end_date` 是当前支持阶段的截止时间（已结束时为最终截止时间），按厂商公布的精度返回 `YYYY-MM` 或 `YYYY-MM-DD`，未确认时为 `null`。`report.support_provenance` 为 `vendor_reference`（来自本地人工审校的厂商政策记录）或 `model_unverified`。
+`report.support_end_date` is the end date of the current support phase (or final end date when ended), formatted at vendor precision (`YYYY-MM` or `YYYY-MM-DD`, or `null` when unconfirmed). `report.support_provenance` is `vendor_reference` (curated local vendor policy record) or `model_unverified`.
 
-`check_cve` 为 true 时，额外返回 `security`（`affected` / `none_found` / `unknown`）、`security_basis`、`security_sources` 和 `findings[]`；每条 finding 包含 `id`、`severity`、`severity_basis`、`affected_versions`、`fixed_version` 和公告 `source`。`none_found` 表示本次核查没有发现匹配的高危或严重漏洞，可以展示为“未发现匹配的高危或严重 CVE”；`unknown` 表示核查没有完成。聊天回复直接沿用工具返回的结论和日期。
+When `check_cve` is `true`, the report also returns `security` (`affected` / `none_found` / `unknown`), `security_basis`, `security_sources`, and `findings[]` (`id`, `severity`, `severity_basis`, `affected_versions`, `fixed_version`, `source`). `none_found` means no matching High/Critical advisories were found in this check; `unknown` means verification did not complete. Chat replies should preserve the tool's conclusions and dates directly.

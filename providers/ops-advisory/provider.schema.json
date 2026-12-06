@@ -2,7 +2,7 @@
   "schema_version": 1,
   "provider_type": "ops-advisory",
   "catalog": {
-    "display_name": "运维技术情报",
+    "display_name": "Ops Advisory",
     "description": "Review OS and software release support lifecycles and High/Critical advisories with a cluster-shared cache.",
     "badge": "OPS",
     "icon": "OA",

@@ -11,7 +11,7 @@
     "support": {
       "support": "ended",
       "support_end_date": "2021-02-05",
-      "support_basis": "Oracle 公布 5.6 于 2021-02-05 结束维护；5.6.51 是最后一个维护版本。Sustaining Support 可访问既有材料。",
+      "support_basis": "Oracle ended maintenance for MySQL 5.6 on 2021-02-05 (5.6.51 was the final maintenance release); Sustaining Support provides access to existing materials only.",
       "support_sources": [
         "https://dev.mysql.com/blog-archive/5-6-goes-deep-six/"
       ]
@@ -29,7 +29,7 @@
     "support": {
       "support": "supported",
       "support_end_date": "2027-05",
-      "support_basis": "Ubuntu 22.04 LTS 标准安全维护至 2027 年 5 月，Pro 延长期限另计。",
+      "support_basis": "Ubuntu 22.04 LTS standard security maintenance runs through May 2027; Ubuntu Pro extends coverage separately.",
       "support_sources": [
         "https://ubuntu.com/about/release-cycle"
       ]
@@ -46,7 +46,7 @@
     "support": {
       "support": "ended",
       "support_end_date": "2024-06-30",
-      "support_basis": "CentOS Linux 7 官方维护最后一天为 2024-06-30。",
+      "support_basis": "Official CentOS Linux 7 maintenance ended on 2024-06-30.",
       "support_sources": [
         "https://centos.org/centos-linux/"
       ]
@@ -63,7 +63,7 @@
     "support": {
       "support": "conditional",
       "support_end_date": null,
-      "support_basis": "9.8 于 2026-05-19 GA。Standard 的 6 个月窗口已结束；Premium 两年和 ELCP 六年的期限不同，输入未指定订阅，无法给出唯一截止时间。",
+      "support_basis": "RHEL 9.8 reached GA on 2026-05-19. Standard 6-month support has ended; Premium (2 years) and EUS/ELCP terms differ, and no subscription plan was specified.",
       "support_sources": [
         "https://access.redhat.com/articles/3078",
         "https://access.redhat.com/support/policy/updates/errata"

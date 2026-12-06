@@ -168,12 +168,12 @@ class VersionReview:
             security = fields.get("security")
             if security == "affected" and not fields["security_sources"]:
                 warnings.append({"field": "security_sources", "rule": "missing_valid_security_source"})
-                fields.update(security="unknown", findings=[], security_basis="缺少格式有效的漏洞公告来源。")
+                fields.update(security="unknown", findings=[], security_basis="Missing valid security advisory source URL.")
             elif any(w["field"].startswith("findings.") for w in warnings):
-                fields.update(security="unknown", findings=[], security_basis="漏洞记录的公告链接无效，无法确认。")
+                fields.update(security="unknown", findings=[], security_basis="Advisory finding source URL is invalid and could not be verified.")
             elif security == "affected" and not findings:
                 warnings.append({"field": "findings", "rule": "missing_findings"})
-                fields.update(security="unknown", findings=[], security_basis="结论为受影响但未给出具体漏洞记录。")
+                fields.update(security="unknown", findings=[], security_basis="Marked affected without any specific advisory findings.")
             elif security != "affected" and findings:
                 warnings.append({"field": "findings", "rule": "unexpected_findings"})
                 fields["findings"] = []
