@@ -477,7 +477,12 @@ def test_material_classification_and_prepare_excel_are_independent_of_compile_st
     assert read_record["read_status"] == "ready"
     assert read_record["kind"] == "ledger"
     assert read_record["read_characters"] > 0
-    assert read_record["source_position_count"] == 2
+    from audit_materials import read_material
+
+    positions = read_material(Path(record["file_path"]))["source_position"]
+    assert [item["row"] for item in positions if "row" in item] == [1, 2]
+    assert {"sheet": "仪器", "excel_structure_present": True} in positions
+    assert read_record["source_position_count"] == len(positions)
 
 
 def test_prepare_standard_keeps_event_loop_responsive_while_library_lock_is_held(tmp_path: Path) -> None:

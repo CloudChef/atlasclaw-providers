@@ -1561,10 +1561,13 @@ def test_r46_template_documents_report_only_attachment_statuses():
     rules = (skill_root / "references" / "uploaded-materials-audit.md").read_text(encoding="utf-8")
     template = (skill_root / "references" / "report-template.md").read_text(encoding="utf-8")
     assert "授权" in skill and "--rules-dir" in skill
-    for text in (template,):
-        assert "未提供可用于交叉比对的附件时，R46 记为不适用" in text
-        assert "缺失、无法读取或不足以核实时，R46 记为待复核" in text
-        assert "与本报告逐项交叉比对" in text
+    # Business requirements remain in the audit contract, not a customer-facing
+    # batch appendix removed by the four-section publication layout.
+    assert "R46 仅比较当前报告与明确提供给该报告" in rules
+    assert "不跨报告比对" in rules
+    assert "报告侧和附件侧的可核实来源位置与原文" in rules
+    assert "## 3. 待复核检查" in template
+    assert "## 4. 检查覆盖表" in template
     assert "无可用附件时记不适用" in rules
     assert "附件缺失、无法读取或不足以核实时记待复核" in rules
     assert "不通过（不合格，缺材料）" not in template
