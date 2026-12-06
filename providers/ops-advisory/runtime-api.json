@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "timeout_seconds": 30,
+  "max_body_bytes": 1048576,
+  "routes": [
+    {
+      "id": "version-reviews.create",
+      "method": "POST",
+      "path": "version-reviews",
+      "module": "api/handlers.py",
+      "handler": "create_version_review",
+      "capability": "version-review",
+      "access": "user",
+      "response": "json",
+      "required_operation": "version-review.run",
+      "timeout_seconds": 600
+    }
+  ]
+}
