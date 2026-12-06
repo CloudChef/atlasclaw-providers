@@ -62,6 +62,118 @@ def _evidence(finding_id, verified, reason="未能标注问题区域"):
     return {"id": finding_id, "evidence_verified": verified, "verification_reason": reason}
 
 
+def _captured_evidence(finding_id):
+    return {
+        "id": finding_id, "status": "captured", "evidence_verified": True,
+        "images": [{"reference": f"evidence/{finding_id}-p1.png", "annotation_verified": True}],
+    }
+
+
+def test_verified_captures_remove_stale_screenshot_placeholders_and_internal_workflow_note():
+    raw = _report().replace(
+        "**一句话结论**：原结论含有 1 项成立问题。",
+        "**一句话结论**：原结论含有 1 项成立问题。\n\n"
+        "| 截图限制 | 本次汇总未随附可引用的截图文件，不能编造图片路径；"
+        "F-R01-0001 建议调用方按上述位置补制红框截图。 |",
+    ).replace(
+        "## 3. 问题清单\n\n",
+        "## 3. 问题清单\n\n### 候选处置\n"
+        "未新增全局问题，未改号或合并候选。项目候选编号原样保留。\n\n",
+    ).replace(
+        "- **问题说明**：原文事实保留。",
+        "- **问题说明**：原文事实保留。\n"
+        "- **判定依据**：本次汇总未随附可引用的截图文件；该句属于待保留的业务依据。\n"
+        "- **证据截图**：本次汇总未随附截图文件，不能编造图片路径；"
+        "问题页为第 1 页，问题处为设备表首行，需按此位置补制红框截图。",
+    )
+    raw = raw.replace(
+        "## 5. 检查覆盖表",
+        "### 旁边章节\n\n本次汇总未随附截图文件；本节不属于问题的证据截图字段。\n\n"
+        "## 5. 检查覆盖表",
+    )
+
+    published = evidence_publication.apply_evidence_publication_gate(
+        raw, [_captured_evidence("F-R01-0001")],
+    )
+
+    assert "不能编造图片路径" not in published
+    assert "需按此位置补制红框截图" not in published
+    assert "| 截图限制 |" not in published
+    assert "未新增全局问题，未改号或合并候选" not in published
+    assert "问题页为第 1 页，问题处为设备表首行" in published
+    assert "- **证据截图**： 问题页为第 1 页" in published
+    assert "**判定依据**：本次汇总未随附可引用的截图文件" in published
+    assert "### 旁边章节\n\n本次汇总未随附截图文件" in published
+    screenshot_line = next(line for line in published.splitlines() if "**证据截图**" in line)
+    assert "本次汇总未随附截图文件" not in screenshot_line
+    assert "原文事实保留。" in published
+    assert "![问题证据](evidence/F-R01-0001.png)" in published
+
+
+def test_verified_capture_removes_only_stale_limitation_not_real_resolution_limit():
+    raw = _report().replace(
+        "**一句话结论**：原结论含有 1 项成立问题。",
+        "**一句话结论**：原结论含有 1 项成立问题。\n\n"
+        "| 截图限制 | 本次汇总未随附可引用的截图文件；F-R01-0001 原始照片分辨率不足，"
+        "需使用原图核实细节。 |",
+    )
+
+    published = evidence_publication.apply_evidence_publication_gate(
+        raw, [_captured_evidence("F-R01-0001")],
+    )
+
+    assert "| 截图限制 | F-R01-0001 原始照片分辨率不足，需使用原图核实细节。 |" in published
+    assert "本次汇总未随附可引用的截图文件" not in published
+
+
+def test_verified_capture_removes_stage_image_claim_but_unverified_keeps_it():
+    raw = _report().replace(
+        "- **问题说明**：原文事实保留。",
+        "- **问题说明**：原文事实保留。\n"
+        "- **证据截图**：未随本阶段提供图像截图；文字原文见上，问题页为第 7 页。",
+    )
+
+    captured = evidence_publication.apply_evidence_publication_gate(
+        raw, [_captured_evidence("F-R01-0001")],
+    )
+    pending = evidence_publication.apply_evidence_publication_gate(
+        raw, [_evidence("F-R01-0001", False, "截图标注状态尚未核实")],
+    )
+
+    assert "未随本阶段提供图像截图" not in captured
+    assert "文字原文见上，问题页为第 7 页" in captured
+    assert "未随本阶段提供图像截图" in pending
+    assert "文字原文见上，问题页为第 7 页" in pending
+
+
+def test_failed_capture_keeps_genuine_screenshot_limitation_and_removes_workflow_note():
+    raw = _report().replace(
+        "**一句话结论**：原结论含有 1 项成立问题。",
+        "**一句话结论**：原结论含有 1 项成立问题。\n\n"
+        "| 截图限制 | 本次汇总未随附可引用的截图文件，需补制红框截图：F-R01-0001。 |",
+    ).replace(
+        "## 3. 问题清单\n\n",
+        "## 3. 问题清单\n\n### 候选处置\n"
+        "未新增全局问题，未改号或合并候选。项目候选编号原样保留。\n\n",
+    ).replace(
+        "- **问题说明**：原文事实保留。",
+        "- **问题说明**：原文事实保留。\n"
+        "- **证据截图**：本次汇总未随附截图文件，需按此位置补制红框截图。",
+    )
+    failed = {
+        "id": "F-R01-0001", "status": "error", "evidence_verified": False,
+        "images": [], "verification_reason": "第 1 页原文区域截图生成失败。",
+    }
+
+    published = evidence_publication.apply_evidence_publication_gate(raw, [failed])
+
+    assert "本次汇总未随附截图文件" in published
+    assert "需按此位置补制红框截图" in published
+    assert "| 截图限制 |" in published
+    assert "第 1 页原文区域截图生成失败" in published
+    assert "未新增全局问题，未改号或合并候选" not in published
+
+
 def test_unverified_established_finding_is_published_as_pending_without_changing_facts():
     raw = _report()
     published = evidence_publication.apply_evidence_publication_gate(

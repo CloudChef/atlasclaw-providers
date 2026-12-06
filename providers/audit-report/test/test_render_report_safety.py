@@ -197,6 +197,96 @@ def test_prepare_publication_markdown_keeps_factual_markdown_reference_and_table
     assert not prepare_publication_markdown("本表含全部全局新增问题及项目候选 FID，详见原文附录。")
 
 
+def test_publication_consolidates_missing_and_record_limits_into_rule_coverage():
+    source = (
+        "# 审核报告\n\n## 1. 审核结论\n**总评：需补充材料**\n\n"
+        "## 2. 问题清单\n| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "|---|---|---|---|---|\n| F-001-001 | R07 | 成立 | B | 标准版本不一致。 |\n\n"
+        "### F-001-001 [B] 标准版本不一致（R07）\n- **审核状态**：成立\n"
+        "- **规则号**：R07\n- **判定依据**：第4页版本与登记不一致，符合规则。\n\n"
+        "## 4. 检查覆盖表（全部已启用规则）\n"
+        "| # | 规则号 | 结果 | 证据位置/说明 |\n|---|---|---|---|\n"
+        "| R05 | A | 待复核 | 第5页照片标识不可读。 |\n"
+        "| R06 | B | 待复核 | — |\n"
+        "| R07 | B | 不通过 | 第4页标准版本与登记不一致。 |\n\n"
+        "## 5. 结构性缺失说明\n"
+        "| 缺失内容 | 位置/表现 | 影响的规则 | 说明 |\n|---|---|---|---|\n"
+        "| 无 | 全文未见整份章节缺失 | 无 | 不另计结构性缺失。 |\n"
+        "| 样品数量登记字段 | 全文未见 | R06 | 无法核对样品个数，规则待复核。 |\n\n"
+        "## 7. 审核记录\n| 项目 | 内容 |\n|---|---|\n"
+        "| 文本证据 | 已读取报告10页和材料42行。 |\n"
+        "| 图像证据 | 已提交第1—10页截图；限制：第5页照片内样品编号不可读，需清晰原图。 |\n"
+        "| 未核实事项 | R05照片编号不可读；R06样品数量字段缺失。 |\n"
+    )
+    original = source
+    prepared = prepare_publication_markdown(source)
+
+    assert source == original
+    assert "结构性缺失说明" not in prepared and "审核记录" not in prepared
+    assert "全文未见整份章节缺失" not in prepared
+    assert "样品数量登记字段" in prepared and "全文未见" in prepared
+    assert "照片内样品编号不可读" not in prepared and "需清晰原图" not in prepared
+    assert "已读取报告10页" not in prepared and "已提交第1—10页截图" not in prepared
+    assert "R06" in prepared and "无法核对样品个数" in prepared
+    assert "F-001-001" in prepared and "标准版本不一致" in prepared
+    assert "| F-001-001 | R07 | 成立 | B | 标准版本不一致。 |" in prepared
+    assert prepare_publication_markdown(prepared) == prepared
+
+
+def test_consolidation_maps_custom_rule_ids_and_structural_prose_into_coverage():
+    source = (
+        "# 报告\n## 检查覆盖表\n| # | 结果 | 证据/限制 |\n|---|---|---|\n"
+        "| X-7 | 待复核 | — |\n\n"
+        "## 结构性缺失\n缺失材料说明：X-7 所需的配置附件未提供，无法完成该项核对。\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "## 结构性缺失" not in prepared
+    assert "| X-7 | 待复核 | —；缺失材料说明：X-7 所需的配置附件未提供，无法完成该项核对。 |" in prepared
+
+
+def test_complete_publication_has_exactly_four_canonical_sections_and_na_stays_in_coverage():
+    source = (
+        "# 报告\n## 1. 审核结论\n结论。\n"
+        "## 2. 问题清单\n无已确认问题。\n"
+        "## 3. 不适用项\n| # | 规则 | 检查项 | 不适用理由 |\n|---|---|---|---|\n"
+        "| N-01 | R46 | 交叉核查 | 该理由不可覆盖规则原结论。 |\n"
+        "## 4. 检查覆盖表（全部已启用规则）\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n|---|---|---|---|---|---|\n"
+        "| R46 | 验证 | 交叉核查 | A | 不适用（NA） | 未提交专用附件；规则前提不成立。 |\n"
+        "## 5. 补充观察（不构成判定）\n这些观察不应另行展示。\n"
+        "## 6. 结构性缺失说明\n| 缺失内容 | 位置/表现 | 影响的规则 | 说明 |\n|---|---|---|---|\n"
+        "| 无 | 全文 | 无 | 无。 |\n"
+        "## 7. 审核记录\n| 项目 | 内容 |\n|---|---|\n| 未核实事项 | 无 |\n"
+        "## 8. 批量审核汇总（同批多份时追加）\n批次数据。\n"
+    )
+    original = source
+    prepared = prepare_publication_markdown(source)
+    headings = re.findall(r"^##\s+\d+\.\s+(.+)$", prepared, re.MULTILINE)
+
+    assert source == original
+    assert headings == ["审核结论", "已确认问题", "待复核检查", "审核规则检查结果"]
+    assert "无待复核项" in prepared
+    assert "不适用（NA）" in prepared and "未提交专用附件；规则前提不成立。" in prepared
+    assert "该理由不可覆盖规则原结论" not in prepared
+    assert "这些观察不应另行展示" not in prepared
+    assert "结构性缺失说明" not in prepared and "审核记录" not in prepared
+    assert "其他资料限制" not in prepared and "批次数据" not in prepared
+    assert prepare_publication_markdown(prepared) == prepared
+
+
+def test_empty_structural_section_is_removed_without_creating_coverage_content():
+    source = (
+        "# 报告\n## 检查覆盖表\n| 规则号 | 结果 | 证据/限制 |\n|---|---|---|\n"
+        "| R01 | 通过 | 页码连续。 |\n\n## 结构性缺失说明\n"
+        "| 缺失内容 | 位置/表现 | 影响的规则 | 说明 |\n|---|---|---|---|\n"
+        "| 无 | 全文未见整份章节缺失 | 无 | 无。 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "结构性缺失说明" not in prepared
+    assert "其他资料限制" not in prepared
+    assert "R01 | 通过 | 页码连续。" in prepared
+
+
 def test_appendix_removes_only_the_configured_metadata_note_prefix():
     result = prepare_publication_markdown(
         "# 报告\n# 附录：分项目审核原文\n"
@@ -619,3 +709,34 @@ def test_finding_overview_does_not_silently_drop_malformed_rows():
     )
     with pytest.raises(ValueError, match="mismatched"):
         prepare_publication_markdown(source)
+
+
+def test_pending_prose_and_wrapped_bullets_survive_republication():
+    source = (
+        "# 报告\n## 1. 审核结论\n需补充材料。\n## 2. 已确认问题\n无。\n"
+        "## 3. 待复核检查\n"
+        "原始记录第 3 页的签署日期无法辨认，需要提供清晰扫描件。\n\n"
+        "- **设备证书缺失**：报告第 6 页使用的设备需要补充证书，\n"
+        "  以确认其校准范围。\n"
+        "## 4. 审核规则检查结果\n"
+        "| 规则号 | 结果 | 证据位置/说明 |\n|---|---|---|\n"
+        "| R01 | 通过 | 已确认页码连续。 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "原始记录第 3 页的签署日期无法辨认，需要提供清晰扫描件。" in prepared
+    assert "**设备证书缺失**：报告第 6 页使用的设备需要补充证书， 以确认其校准范围。" in prepared
+    assert "无待复核项" not in prepared
+    assert prepare_publication_markdown(prepared) == prepared
+
+
+def test_empty_pending_section_is_rebuilt_from_actual_rule_causes():
+    source = (
+        "# 报告\n## 1. 审核结论\n需补充材料。\n## 2. 已确认问题\n无。\n"
+        "## 3. 待复核检查\n无待复核项。\n"
+        "## 4. 审核规则检查结果\n"
+        "| 规则号 | 结果 | 证据位置/说明 |\n|---|---|---|\n"
+        "| CUSTOM-7 | 待复核 | 未提供引用标准的限值条款。 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "CUSTOM-7：未提供引用标准的限值条款。" in prepared
+    assert "无待复核项" not in prepared

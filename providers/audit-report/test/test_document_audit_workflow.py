@@ -2,9 +2,10 @@
 """Preparation, configured API and report container integration regressions."""
 from __future__ import annotations
 
-import json
 import argparse
+import asyncio
 import io
+import json
 import re
 import subprocess
 import sys
@@ -13,6 +14,8 @@ from pathlib import Path
 import pymupdf
 import pytest
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from PIL import Image
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/audit-report/scripts"
@@ -67,6 +70,12 @@ def test_existing_desensitizer_is_called_before_text_extraction(tmp_path: Path) 
         pdf.save(source)
     result = prepare_report(source, tmp_path / "outputs")
     assert result["preparation_version"] == audit_preparation.PREPARATION_VERSION
+    assert result["source_format"] == "pdf"
+    assert result["conversion_renderer"] == "none (source PDF)"
+    assert result["pagination_matches_source"] is True
+    assert result["pagination_basis"] == "source_pdf_page_count_only"
+    assert result["source_page_count"] == 1
+    assert result["prepared_page_count"] == 1
     text, pages = report_text(result["pdf"])
     assert pages == 1
     assert "PRIVATE_CLIENT" not in text
@@ -180,6 +189,62 @@ def test_libreoffice_conversion_adds_no_fixed_timeout(tmp_path: Path, monkeypatc
     assert len(calls) == 1
 
 
+def test_docx_preparation_records_conversion_pagination_as_unverified(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "word.docx"
+    _write_test_docx(source)
+
+    def fake_convert(_source: Path, output_dir: Path, _target: str):
+        converted = output_dir / "desensitized.pdf"
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            pdf.new_page()
+            pdf.save(converted)
+        return converted, ""
+
+    monkeypatch.setattr(extract_report, "convert_office", fake_convert)
+    result = prepare_report(source, tmp_path / "prepared")
+
+    assert result["source_format"] == "docx"
+    assert result["conversion_renderer"] == "LibreOffice"
+    assert result["pagination_matches_source"] is False
+    assert result["pagination_basis"] == "converted_docx_pdf_physical_page_index"
+    assert result["prepared_page_count"] == 2
+
+
+def test_docx_word_fallback_renderer_is_recorded(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "word.docx"
+    _write_test_docx(source)
+
+    def fake_word(_source: Path, target: Path) -> Path:
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            pdf.save(target)
+        return target
+
+    monkeypatch.setattr(extract_report, "convert_office", lambda *_args: (None, "unavailable"))
+    monkeypatch.setattr(audit_preparation, "_convert_docx_with_word", fake_word)
+    result = prepare_report(source, tmp_path / "prepared")
+
+    assert result["source_format"] == "docx"
+    assert result["conversion_renderer"] == "Microsoft Word"
+    assert result["pagination_matches_source"] is False
+
+
+def test_docx_pagination_features_expose_only_structural_flags(tmp_path: Path) -> None:
+    source = tmp_path / "numbered.docx"
+    document = Document()
+    document.add_paragraph("PRIVATE NUMBERED HEADING", style="List Number")
+    field = OxmlElement("w:fldSimple")
+    field.set(qn("w:instr"), "PAGE")
+    document.sections[0].footer.paragraphs[0]._p.append(field)
+    document.save(source)
+
+    features = audit_preparation._docx_pagination_features(source)
+
+    assert features == {"has_automatic_numbering": True, "has_page_number_fields": True}
+    assert "PRIVATE NUMBERED HEADING" not in json.dumps(features)
+
+
 def test_image_spanning_header_or_footer_band_remains_visible(tmp_path: Path) -> None:
     source, output = tmp_path / "image-layout.pdf", tmp_path / "desensitized.pdf"
 
@@ -246,6 +311,39 @@ def test_model_credentials_resolve_from_core_env_without_modifying_environment(t
         "api_key": "${AUDIT_TEST_KEY}", "base_url": "https://example.invalid/v1"}]}}), encoding="utf-8")
     model = configured_model(cfg)
     assert model["api_key"] == "synthetic-value"
+
+
+def test_source_identity_still_applies_with_pagination_metadata() -> None:
+    markdown = "# 报告\n\n## 1. 审核对象\n\n| 文件名 | 模型值 |\n"
+    result = run_document_audit._apply_source_identity(markdown, {
+        "file_name": "source.docx", "size": 123, "sha256": "a" * 64,
+        "source_format": "docx", "conversion_renderer": "LibreOffice",
+        "pagination_matches_source": False,
+    })
+
+    assert result is not None
+    assert "`source.docx`" in result
+    assert "123 bytes" in result
+    assert "a" * 64 in result
+
+    context = run_document_audit._source_pagination_context({
+        "source_format": "pdf", "conversion_renderer": "none (source PDF)",
+        "pagination_matches_source": True, "pagination_basis": "source_pdf_page_count_only",
+        "source_page_count": 9, "prepared_page_count": 9,
+    })
+    assert "源 PDF 与脱敏 PDF 的物理页数是否一致：true" in context
+    assert "不表示已验证逐页内容映射、目录内容或页码正确" in context
+    docx_context = run_document_audit._source_pagination_context({
+        "source_format": "docx", "conversion_renderer": "LibreOffice",
+        "pagination_matches_source": False,
+        "pagination_basis": "converted_docx_pdf_physical_page_index", "prepared_page_count": 9,
+        "has_automatic_numbering": True, "has_page_number_fields": True,
+    })
+    assert "不要创建标题断言“原报告目录/章节编号错误”的已确认问题" in docx_context
+    assert "相应规则的待复核说明" in docx_context
+    assert "源 DOCX 是否含自动段落编号：true" in docx_context
+    assert "自动段落编号或页码字段也可能由转换器重新计算" in docx_context
+    assert "不表示具体章节使用了该字段" in docx_context
 
 
 def test_configured_model_preserves_explicit_token_limit_without_reasoning_override(tmp_path: Path) -> None:
@@ -385,13 +483,27 @@ async def test_audit_prepared_uses_text_only_workflow_and_keeps_full_materials(
     monkeypatch.setattr(audit_workflow, "execute_audit", execute)
     monkeypatch.setattr(audit_delivery, "deliver_report", _successful_delivery)
 
+    prompts: list[str] = []
     async def submit(prompt: str) -> str:
         assert isinstance(prompt, str)
+        prompts.append(prompt)
         return "text response"
 
-    await run_document_audit.audit_prepared(Path("prepared.pdf"), [Path("ledger.xlsx")], tmp_path, submit)
+    await run_document_audit.audit_prepared(
+        Path("prepared.pdf"), [Path("ledger.xlsx")], tmp_path, submit,
+        source_metadata={
+            "source_format": "docx", "conversion_renderer": "LibreOffice",
+            "pagination_matches_source": False,
+            "pagination_basis": "converted_docx_pdf_physical_page_index",
+            "prepared_page_count": 1, "file_name": "source.docx",
+        },
+    )
 
     assert calls == ["text response"]
+    assert "原始文件格式：docx" in prompts[0]
+    assert "转换渲染器：LibreOffice" in prompts[0]
+    assert "物理页索引；报告页脚或目录中的数字是原文印刷页码" in prompts[0]
+    assert "不要创建标题断言“原报告目录/章节编号错误”的已确认问题" in prompts[0]
     assert execution["report"] == report_text_value
     assert execution["count"] == 1
     assert execution["materials"][0]["content"] == "full workbook body"
@@ -400,6 +512,564 @@ async def test_audit_prepared_uses_text_only_workflow_and_keeps_full_materials(
     assert submission["materials"][0]["characters"] == len("full workbook body")
     assert not any(key.startswith("visual_") or "image" in key for key in submission)
     assert (tmp_path / "audit-report.docx").is_file()
+
+
+@pytest.mark.parametrize("scenario", ["later_failed", "first_failed", "all_failed", "corrupt_success"])
+@pytest.mark.asyncio
+async def test_audit_prepared_publishes_only_validated_visual_groups_after_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    import hashlib
+    import audit_materials
+    import audit_visual
+    import audit_index
+    import image_facts
+    from _rules import load_rules
+
+    page_count = 16 if scenario == "first_failed" else 9
+    completed_groups = {2} if scenario == "first_failed" else (
+        {1} if scenario in {"later_failed", "corrupt_success"} else set()
+    )
+    pdf_path = tmp_path / "visual.pdf"
+    with pymupdf.open() as pdf:
+        for _ in range(page_count):
+            pdf.new_page()
+        pdf.save(pdf_path)
+    report_text_value = "\n\n".join(
+        f"## Page {page}\nText page {page}" for page in range(1, page_count + 1)
+    )
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: (report_text_value, page_count))
+    monkeypatch.setattr(audit_materials, "read_material", lambda _path: {})
+    monkeypatch.setattr(image_facts, "scan_pdf", lambda _path: [])
+
+    visual_dir = tmp_path / "visual"
+    visual_dir.mkdir()
+    groups = []
+    pages = []
+    errors = []
+    for group_number, start in enumerate(range(1, page_count + 1, audit_visual.GROUP_SIZE), start=1):
+        group_pages = list(range(start, min(start + audit_visual.GROUP_SIZE, page_count + 1)))
+        context_pages = [start - 1] if start > 1 else []
+        is_complete = group_number in completed_groups
+        declared_complete = is_complete or (scenario == "corrupt_success" and group_number == 2)
+        for page in group_pages:
+            pages.append({"page": page, "group": group_number,
+                          "status": "complete" if declared_complete else "failed"})
+        if declared_complete:
+            valid_response = "\n\n".join(
+                f"### Page {page}\nValidated visual observation {page}." for page in group_pages
+            )
+            response_bytes = valid_response.encode("utf-8")
+            response_file = f"{group_number:03d}-complete.md"
+            (visual_dir / response_file).write_bytes(response_bytes)
+            groups.append({
+                "group": group_number, "pages": group_pages, "context_pages": context_pages,
+                "status": "complete", "completed_response_file": response_file,
+                "response_sha256": (
+                    "0" * 64 if scenario == "corrupt_success" and group_number == 2
+                    else hashlib.sha256(response_bytes).hexdigest()
+                ),
+            })
+        else:
+            (visual_dir / f"{group_number:03d}-raw.md").write_text(
+                "UNVALIDATED RAW SENTINEL", encoding="utf-8",
+            )
+            groups.append({"group": group_number, "pages": group_pages,
+                           "context_pages": context_pages, "status": "failed"})
+            errors.append({"group": group_number, "pages": group_pages, "status": "failed",
+                           "diagnostics": {"category": "timeout", "type": "TimeoutError",
+                                           "request_id": "private-request-id"}})
+    manifest = {
+        "status": "failed", "page_count": page_count, "group_size": audit_visual.GROUP_SIZE,
+        "pages": pages, "groups": groups, "errors": errors,
+    }
+    (visual_dir / "visual.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    inspection_kwargs: dict = {}
+
+    async def failed_inspection(*_args, **_kwargs):
+        inspection_kwargs.update(_kwargs)
+        raise TimeoutError("safe failure")
+
+    monkeypatch.setattr(audit_visual, "inspect_report", failed_inspection)
+
+    async def fake_index(*_args, **_kwargs):
+        return {"projects": [], "summary": ""}
+
+    monkeypatch.setattr(audit_index, "build_index_artifact", fake_index)
+    seen_materials: list[dict] = []
+
+    async def execute(report, materials, count, submit, output, **kwargs):
+        seen_materials.extend(materials)
+        rows = "\n".join(
+            f"| {rule} | 模块 | 检查项 | B | 通过 | 来源依据 |" for rule in load_rules().ids
+        )
+        return f"# 报告\n\n## 5. 检查覆盖表\n{rows}\n"
+
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute)
+    monkeypatch.setattr(audit_delivery, "deliver_report", _successful_delivery)
+    progress_events: list[dict] = []
+
+    async def capture_progress(event: dict) -> None:
+        progress_events.append(event)
+
+    await run_document_audit.audit_prepared(
+        pdf_path, [], tmp_path, lambda _prompt: asyncio.sleep(0, result="ok"),
+        on_progress=capture_progress,
+        visual_pdf=pdf_path, submit_visual=lambda *_args: asyncio.sleep(0, result="unused"),
+        require_visual=True,
+        source_metadata={"source_format": "docx", "pagination_matches_source": False},
+        visual_cache_context=hashlib.sha256(b"system-context").hexdigest(),
+    )
+
+    visual_material = next(item for item in seen_materials if item.get("filename") == "visual-review.md")
+    for group_number, start in enumerate(range(1, page_count + 1, audit_visual.GROUP_SIZE), start=1):
+        group_pages = list(range(start, min(start + audit_visual.GROUP_SIZE, page_count + 1)))
+        if group_number in completed_groups:
+            assert f"Validated visual observation {group_pages[0]}." in visual_material["content"]
+            assert f"视觉页组 {group_number}" in visual_material["content"]
+        else:
+            assert f"第 {group_number} 组" in visual_material["content"]
+            assert all(str(page) in visual_material["content"] for page in group_pages)
+    assert "UNVALIDATED RAW SENTINEL" not in visual_material["content"]
+    assert "private-request-id" not in visual_material["content"]
+    if scenario == "corrupt_success":
+        assert "视觉页组未能完成核查" in visual_material["content"]
+    else:
+        assert "视觉模型请求超时" in visual_material["content"]
+    expected_cache_context = hashlib.sha256((
+        run_document_audit._source_pagination_context(
+            {"source_format": "docx", "pagination_matches_source": False},
+        ) + "\0" + hashlib.sha256(b"system-context").hexdigest()
+    ).encode("utf-8")).hexdigest()
+    assert inspection_kwargs["visual_cache_context"] == expected_cache_context
+    final_visual_event = next(event for event in reversed(progress_events) if event.get("stage") == "visual")
+    if completed_groups:
+        assert final_visual_event["message"] == run_document_audit._report_resource("visual-progress-partial.md")
+    else:
+        assert final_visual_event["message"] == run_document_audit._report_resource("visual-progress-failed.md")
+    assert (tmp_path / "audit-report.docx").is_file()
+
+
+@pytest.mark.parametrize(("diagnostics", "expected_reason", "expected_trace"), [
+    ({"category": "http", "status": 502,
+      "response_metadata": {"upstream_status": 429}}, "视觉服务请求失败", "HTTP 429"),
+    ({"category": "upstream_http_error", "status": 429}, "视觉服务请求失败", "HTTP 429"),
+    ({"category": "provider_http_error", "status": 502}, "视觉服务请求失败", "HTTP 502"),
+    ({"category": "agent_validation", "code": "visual_page_format_invalid"},
+     "视觉响应未通过格式校验", "code=visual_page_format_invalid"),
+    ({"category": "validation_error", "code": "visual_page_format_invalid"},
+     "视觉响应未通过格式校验", "code=visual_page_format_invalid"),
+    ({"category": "incomplete", "finish_reason": "length"}, "视觉模型响应不完整", ""),
+    ({"category": "incomplete_output", "finish_reason": "length"}, "视觉模型响应不完整", ""),
+    ({"category": "retry_exhausted"}, "视觉服务多次尝试后仍未完成", ""),
+    ({"category": "model_error"}, "视觉模型处理未能完成", ""),
+])
+def test_visual_failure_reason_maps_core_categories(
+    diagnostics: dict, expected_reason: str, expected_trace: str,
+) -> None:
+    reason, trace = run_document_audit._visual_failure_reason(diagnostics)
+
+    assert reason == expected_reason
+    assert expected_trace in trace
+    assert "response_metadata" not in trace
+
+
+def test_visual_preparation_reasons_include_missing_source_and_pages() -> None:
+    reason, trace = run_document_audit._visual_failure_reason({
+        "stage": "preparation", "category": "preparation_error", "code": "material_image_missing",
+        "source": "rules.xlsx", "source_identifier": "M01:Sheet1!C4",
+    })
+    assert "本地准备阶段缺失" in reason
+    assert "rules.xlsx" in trace
+    assert "M01:Sheet1!C4" in trace
+
+    reason, trace = run_document_audit._visual_failure_reason({
+        "stage": "preparation", "category": "preparation_error", "code": "visual_page_markers_invalid",
+        "validation": {"missing_pages": [2, 4]},
+    })
+    assert "页面标记不完整" in reason
+    assert "missing_pages=2,4" in trace
+
+    reason, trace = run_document_audit._visual_failure_reason({
+        "stage": "preparation", "category": "preparation_error", "code": "visual_page_markers_invalid",
+        "validation": {"missing_pages": list(range(1, 301)), "missing_page_count": 300},
+    })
+    assert "missing_page_count=300" in trace
+    assert "missing_pages=" + ",".join(map(str, range(1, 31))) in trace
+    assert "31" not in trace
+
+
+def test_visual_failure_details_uses_root_preparation_diagnostics(tmp_path: Path) -> None:
+    visual_dir = tmp_path / "visual"
+    visual_dir.mkdir()
+    (visual_dir / "visual.json").write_text(json.dumps({
+        "status": "failed", "diagnostics": {
+            "stage": "preparation", "category": "preparation_error",
+            "code": "visual_page_markers_invalid",
+            "validation": {"missing_pages": [2]},
+        },
+    }), encoding="utf-8")
+    details = run_document_audit._visual_failure_details(
+        visual_dir, [], group_size=8, report_page_count=2,
+    )
+    assert "报告页面标记不完整" in details
+    assert "missing_pages=2" in details
+
+
+@pytest.mark.parametrize("failed_task", ["transcription", "inspection"])
+@pytest.mark.asyncio
+async def test_embedded_and_page_visual_tasks_start_together_and_keep_survivor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_task: str,
+) -> None:
+    import audit_materials
+    import audit_visual
+    import image_facts
+    from _rules import load_rules
+
+    prepared_pdf = tmp_path / "prepared.pdf"
+    visual_pdf = tmp_path / "visual.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.save(prepared_pdf)
+        pdf.save(visual_pdf)
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("## Page 1\nreport", 1))
+    monkeypatch.setattr(image_facts, "scan_pdf", lambda _path: [])
+    monkeypatch.setattr(run_document_audit, "_input_dependency_warnings", lambda *_args: [])
+    monkeypatch.setattr(audit_materials, "read_material", lambda _path: {
+        "filename": "material.xlsx", "kind": "rules", "content": "material text",
+        "sha256": "b" * 64,
+        "embedded_images": [{"identifier": "material-image-1", "source_filename": "material.xlsx"}],
+    })
+    started: set[str] = set()
+    both_started = asyncio.Event()
+    release = asyncio.Event()
+    visual_prompts: list[str] = []
+
+    async def pause_until_both_started(name: str) -> None:
+        started.add(name)
+        if started == {"transcription", "inspection"}:
+            both_started.set()
+        await release.wait()
+
+    async def transcribe(_images, _submit, output, **_kwargs):
+        await pause_until_both_started("transcription")
+        if failed_task == "transcription":
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "material-visual.json").write_text(json.dumps({
+                "status": "failed",
+                "diagnostics": {"category": "timeout", "code": "visual_timeout",
+                                "request_id": "private-request-id"},
+            }), encoding="utf-8")
+            raise RuntimeError("transcription failed")
+        return "transcribed material facts"
+
+    async def inspect(_pdf, _text, submit_visual, _output, **_kwargs):
+        await pause_until_both_started("inspection")
+        await submit_visual("page visual prompt", [])
+        if failed_task == "inspection":
+            raise RuntimeError("page inspection failed")
+        return [{"pages": [1], "markdown": "page visual facts"}]
+
+    monkeypatch.setattr(audit_visual, "transcribe_material_images", transcribe)
+    monkeypatch.setattr(audit_visual, "inspect_report", inspect)
+    captured_materials: list[dict] = []
+
+    async def execute(_report, materials, _count, submit, _output, **_kwargs):
+        captured_materials.extend(materials)
+        await submit("page directory prompt")
+        rows = "\n".join(
+            f"| {rule} | 模块 | 检查项 | B | 通过 | 来源依据 |" for rule in load_rules().ids
+        )
+        return f"# 报告\n\n## 5. 检查覆盖表\n{rows}\n"
+
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute)
+    monkeypatch.setattr(audit_delivery, "deliver_report", _successful_delivery)
+
+    async def submit(_prompt: str) -> str:
+        return json.dumps({"projects": [{"id": "P1", "title": "Project",
+                                         "page_start": 1, "page_end": 1}]})
+
+    async def submit_visual(prompt: str, _images: list[dict]) -> str:
+        visual_prompts.append(prompt)
+        return "visual response"
+
+    progress: list[dict] = []
+    task = asyncio.create_task(run_document_audit.audit_prepared(
+        prepared_pdf, [Path("material.xlsx")], tmp_path / "out", submit,
+        visual_pdf=visual_pdf, submit_visual=submit_visual, require_visual=True,
+        source_metadata={
+            "source_format": "docx", "conversion_renderer": "LibreOffice",
+            "pagination_matches_source": False,
+            "pagination_basis": "converted_docx_pdf_physical_page_index", "prepared_page_count": 1,
+        },
+        on_progress=lambda event: _capture_progress(progress, event),
+    ))
+    try:
+        try:
+            await asyncio.wait_for(both_started.wait(), timeout=2)
+            concurrent_start = True
+        except asyncio.TimeoutError:
+            concurrent_start = False
+    finally:
+        release.set()
+    result = await task
+
+    assert concurrent_start
+    assert any(event["stage"] == "visual" and "并行" in event["message"] for event in progress)
+    assert "原始文件格式：docx" in visual_prompts[0]
+    filenames = [item["filename"] for item in captured_materials]
+    assert filenames.index("embedded-material-images.md") < filenames.index("visual-review.md")
+    if failed_task == "transcription":
+        assert any("page visual facts" in str(item.get("content")) for item in captured_materials)
+        assert "embedded_material_visual_stage_failed" in result["warnings"]
+        unavailable = next(item for item in captured_materials
+                           if item["filename"] == "embedded-material-images.md")
+        assert "视觉模型请求超时" in unavailable["content"]
+        assert "private-request-id" not in unavailable["content"]
+        assert unavailable["source_position"][0]["identifier"].startswith("M01:material.xlsx:")
+    else:
+        assert any("transcribed material facts" in str(item.get("content")) for item in captured_materials)
+        assert "required_visual_stage_failed" in result["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_index_starts_before_visual_finishes_and_is_passed_without_repeating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import audit_visual
+    import image_facts
+    from _rules import load_rules
+
+    prepared_pdf = tmp_path / "prepared.pdf"
+    visual_pdf = tmp_path / "visual.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.save(prepared_pdf)
+        pdf.save(visual_pdf)
+    report = "## Page 1\nreport text"
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: (report, 1))
+    monkeypatch.setattr(run_document_audit, "_input_dependency_warnings", lambda *_args: [])
+    monkeypatch.setattr(image_facts, "scan_pdf", lambda _path: [])
+
+    index_started = asyncio.Event()
+    visual_started = asyncio.Event()
+    visual_finished = asyncio.Event()
+    both_started = asyncio.Event()
+    release_visual = asyncio.Event()
+    text_calls: list[str] = []
+
+    async def inspect(_pdf, _text, _submit_visual, _output, **_kwargs):
+        visual_started.set()
+        if index_started.is_set():
+            both_started.set()
+        await release_visual.wait()
+        visual_finished.set()
+        return [{"pages": [1], "markdown": "visual evidence"}]
+
+    monkeypatch.setattr(audit_visual, "inspect_report", inspect)
+    execute_kwargs: dict[str, object] = {}
+
+    async def execute(_report, _materials, _count, _submit, _output, **kwargs):
+        execute_kwargs.update(kwargs)
+        assert visual_finished.is_set()
+        rules = load_rules()
+        rows = "\n".join(
+            f"| {rule} | 模块 | 检查项 | B | 通过 | 来源依据 |" for rule in rules.ids
+        )
+        return f"# 报告\n\n## 5. 检查覆盖表\n{rows}\n"
+
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute)
+    monkeypatch.setattr(audit_delivery, "deliver_report", _successful_delivery)
+
+    async def submit(prompt: str) -> str:
+        text_calls.append(prompt)
+        index_started.set()
+        if visual_started.is_set() and not visual_finished.is_set():
+            both_started.set()
+        return json.dumps({"projects": [{"id": "P1", "title": "Project",
+                                         "page_start": 1, "page_end": 1}]})
+
+    task = asyncio.create_task(run_document_audit.audit_prepared(
+        prepared_pdf, [], tmp_path / "out", submit,
+        visual_pdf=visual_pdf,
+        submit_visual=lambda *_args: asyncio.sleep(0, result="visual response"),
+        require_visual=True,
+    ))
+    try:
+        await asyncio.wait_for(both_started.wait(), timeout=3)
+        assert not visual_finished.is_set()
+    finally:
+        release_visual.set()
+    await task
+
+    artifact = execute_kwargs["index_artifact"]
+    assert artifact.matches_inputs(report, 1, load_rules())
+    assert len(text_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page_count", [1, 3])
+@pytest.mark.parametrize("visual_mode", ["complete", "partial", "none", "missing_bridge"])
+async def test_failed_overlapped_index_does_not_import_unvalidated_visual_raw_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, page_count: int, visual_mode: str,
+) -> None:
+    import audit_visual
+    import image_facts
+    import _rules
+
+    custom_rules = _rules.RuleSet(rules={"Q01": {"severity": "B"}, "Q02": {"severity": "C"}})
+    monkeypatch.setattr(_rules, "load_rules", lambda *_args, **_kwargs: custom_rules)
+
+    prepared_pdf = tmp_path / "prepared.pdf"
+    visual_pdf = tmp_path / "visual.pdf"
+    with pymupdf.open() as pdf:
+        for _ in range(page_count):
+            pdf.new_page()
+        pdf.save(prepared_pdf)
+        pdf.save(visual_pdf)
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: (
+        "\n".join(f"## Page {page}\nreport" for page in range(1, page_count + 1)), page_count,
+    ))
+    monkeypatch.setattr(run_document_audit, "_input_dependency_warnings", lambda *_args: [])
+    monkeypatch.setattr(image_facts, "scan_pdf", lambda _path: [])
+
+    async def inspect(_pdf, _text, _submit_visual, output, **_kwargs):
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "001-raw.md").write_text("Completed visual evidence", encoding="utf-8")
+        pages = [1] if visual_mode == "partial" else list(range(1, page_count + 1))
+        return [{"pages": pages, "markdown": "Completed visual evidence"}]
+
+    monkeypatch.setattr(audit_visual, "inspect_report", inspect)
+    if visual_mode in {"complete", "partial"}:
+        monkeypatch.setattr(audit_workflow, "execute_audit", lambda *_args, **_kwargs: pytest.fail(
+            "failed precomputed index must not trigger a second index request"
+        ))
+    monkeypatch.setattr(audit_delivery, "deliver_report", _successful_delivery)
+
+    index_calls = 0
+
+    async def submit(_prompt: str) -> str:
+        nonlocal index_calls
+        index_calls += 1
+        return "partial index response"
+
+    audit_kwargs = ({
+        "visual_pdf": visual_pdf,
+        "submit_visual": lambda *_args: asyncio.sleep(0, result="visual response"),
+        "require_visual": True,
+    } if visual_mode in {"complete", "partial"} else {
+        **({"visual_pdf": visual_pdf} if visual_mode == "missing_bridge" else {}),
+        "require_visual": visual_mode == "missing_bridge",
+    })
+    result = await run_document_audit.audit_prepared(
+        prepared_pdf, [tmp_path / "missing-authorized-material.docx"], tmp_path / "out", submit,
+        **audit_kwargs,
+    )
+
+    published = (tmp_path / "out" / "audit.md").read_text(encoding="utf-8")
+    assert result["completion_status"] == "needs_review"
+    assert "Completed visual evidence" not in published
+    assert "partial index response" in published
+    assert "audit_workflow_incomplete" in result["warnings"]
+    assert index_calls == 2  # Existing index format correction attempts only.
+    stage = json.loads((tmp_path / "out" / "index" / "index-stage.json").read_text(encoding="utf-8"))
+    assert stage["index"]["status"] == "failed"
+    assert stage["index"]["input_identity"]["report_text_sha256"]
+    assert len(stage["requests"]) == 2
+    workflow = json.loads((tmp_path / "out" / "workflow.json").read_text(encoding="utf-8"))
+    coverage = json.loads((tmp_path / "out" / "coverage.json").read_text(encoding="utf-8"))
+    assert workflow["index"]["status"] == "failed"
+    assert len(workflow["requests"]) == 2
+    expected_visual_status = (
+        "validated_observations" if visual_mode == "complete" or (visual_mode == "partial" and page_count == 1) else
+        "partial" if visual_mode == "partial" else "not_submitted"
+    )
+    assert workflow.get("visual", {}).get("status", "not_submitted") == expected_visual_status
+    assert workflow.get("visual", {}).get("observed_pages", []) == (
+        ([1] if visual_mode == "partial" else list(range(1, page_count + 1)))
+        if visual_mode in {"complete", "partial"} else []
+    )
+    if visual_mode in {"complete", "partial"}:
+        assert workflow["projects"] == []
+        assert workflow["cross_group_plan"]["status"] == "not_submitted"
+        assert workflow["summary"]["status"] == "not_submitted"
+    assert coverage["page_count"] == page_count
+    assert [page["page"] for page in coverage["pages"]] == list(range(1, page_count + 1))
+    assert all(page["project_requests"] == [] for page in coverage["pages"])
+    assert coverage["rule_ids"] == ["Q01", "Q02"]
+    assert set(coverage["cross_rules"]) == {"Q01", "Q02"}
+    if visual_mode in {"complete", "partial"}:
+        assert coverage["material_statuses"]["M01"]["status"] == "read_failed"
+        assert workflow["materials"][0]["status"] == "read_failed"
+        assert workflow["index"]["reason"]
+    if visual_mode in {"complete", "partial"}:
+        assert coverage["stage_provenance"]["project-review"]["status"] == "not_submitted"
+        assert coverage["summary_stage"]["status"] == "not_submitted"
+
+
+async def _capture_progress(events: list[dict], event: dict) -> None:
+    events.append(event)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_parallel_visual_work_cancels_and_drains_every_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import audit_materials
+    import audit_index
+    import audit_visual
+
+    prepared_pdf = tmp_path / "prepared.pdf"
+    visual_pdf = tmp_path / "visual.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.save(prepared_pdf)
+        pdf.save(visual_pdf)
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("## Page 1\nreport", 1))
+    monkeypatch.setattr(audit_materials, "read_material", lambda _path: {
+        "filename": "material.xlsx", "kind": "rules", "content": "material text",
+        "sha256": "b" * 64, "embedded_images": [{"identifier": "material-image-1"}],
+    })
+    started: set[str] = set()
+    cancelled: set[str] = set()
+    both_started = asyncio.Event()
+
+    async def wait_for_cancel(name: str) -> None:
+        started.add(name)
+        if len(started) == 3:
+            both_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.add(name)
+
+    async def transcribe(*_args, **_kwargs):
+        await wait_for_cancel("transcription")
+
+    async def inspect(*_args, **_kwargs):
+        await wait_for_cancel("inspection")
+
+    async def build_index(*_args, **_kwargs):
+        await wait_for_cancel("index")
+
+    monkeypatch.setattr(audit_visual, "transcribe_material_images", transcribe)
+    monkeypatch.setattr(audit_visual, "inspect_report", inspect)
+    monkeypatch.setattr(audit_index, "build_index_artifact", build_index)
+
+    async def submit(_prompt: str) -> str:
+        return "unused"
+
+    task = asyncio.create_task(run_document_audit.audit_prepared(
+        prepared_pdf, [Path("material.xlsx")], tmp_path / "out", submit,
+        visual_pdf=visual_pdf, submit_visual=lambda *_args: asyncio.sleep(0, result="unused"),
+        require_visual=True,
+    ))
+    await asyncio.wait_for(both_started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled == {"transcription", "inspection", "index"}
 
 
 @pytest.mark.asyncio
@@ -446,7 +1116,8 @@ async def test_selected_excel_sheet_image_reaches_vision_then_text_audit(tmp_pat
         return "\n".join(f"{image['identifier']}: exact visual transcription" for image in images)
 
     async def submit_text(_prompt: str) -> str:
-        return "unused"
+        return json.dumps({"projects": [{"id": "P1", "title": "Project",
+                                         "page_start": 1, "page_end": 1}]})
 
     async def submit(prompt: str, images: list[dict] | None = None):
         return await submit_visual(prompt, images) if images is not None else await submit_text(prompt)
@@ -539,6 +1210,68 @@ async def test_audit_prepared_publishes_docx_for_incomplete_evidence_delivery(
     saved = json.loads((tmp_path / "delivery.json").read_text(encoding="utf-8"))
     assert saved["findings"] == findings
     assert (tmp_path / "audit-report.docx").is_file()
+
+
+@pytest.mark.asyncio
+async def test_unresolved_workflow_provenance_stays_pending_in_final_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _rules import load_rules
+
+    monkeypatch.setattr(run_document_audit, "report_text", lambda _path: ("## Page 1\nreport source", 1))
+    monkeypatch.setattr(run_document_audit, "_input_dependency_warnings", lambda *_args: [])
+
+    async def execute(*_args, **_kwargs):
+        workflow = {
+            "status": "needs_review",
+            "projects": [{"id": "P1", "status": "needs_review", "provenance": {
+                "status": "needs_review", "pending_reason": "引用位置不在本次提交的原文范围内。",
+                "affected_rule_ids": ["R01"], "affected_finding_ids": ["F-001-001"],
+            }}],
+            "cross_review": {"provenance": {"status": "complete"}},
+        }
+        (tmp_path / "workflow.json").write_text(json.dumps(workflow), encoding="utf-8")
+        rows = "\n".join(
+            f"| {rule_id} | 模块 | 检查项 | B | 待复核 | 来源位置尚未核实 |"
+            for rule_id in load_rules().ids
+        )
+        return (
+            "# 审核报告\n\n**总评：待复核**\n\n## 5. 检查覆盖表\n"
+            "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n| --- | --- | --- | --- | --- | --- |\n"
+            + rows
+            + "\n\n## 问题清单\n| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| F-001-001 | R01 | 待复核 | — | 来源位置尚未核实。 |\n"
+        )
+
+    def deliver(markdown_path: Path, _source_pdf: Path, output_docx: Path, **_kwargs) -> dict:
+        report = markdown_path.read_text(encoding="utf-8")
+        row = next(line for line in report.splitlines() if line.startswith("| F-001-001 |"))
+        disposition = row.split("|")[3].strip()
+        result = _successful_delivery(markdown_path, _source_pdf, output_docx)
+        published = output_docx.parent / "audit-published.md"
+        published.write_text(report, encoding="utf-8")
+        result.update(findings=[{"id": "F-001-001", "disposition": disposition}],
+                      published_markdown=str(published))
+        return result
+
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute)
+    monkeypatch.setattr(audit_delivery, "deliver_report", deliver)
+
+    async def submit(_prompt: str) -> str:
+        raise AssertionError("mocked workflow should not submit model requests")
+
+    result = await run_document_audit.audit_prepared(Path("prepared.pdf"), [], tmp_path, submit)
+    final_report = (tmp_path / "audit.md").read_text(encoding="utf-8")
+    assert result["completion_status"] == "needs_review"
+    assert any("引用位置不在本次提交" in warning for warning in result["warnings"]), result["warnings"]
+    assert any(line.startswith("| F-R01-") and "| R01 | 待复核 |" in line
+               for line in final_report.splitlines())
+    final_finding_row = next(
+        line for line in final_report.splitlines()
+        if line.startswith("| F-R01-") and "| R01 |" in line
+    )
+    assert final_finding_row.split("|")[3].strip() == "待复核"
 
 
 @pytest.mark.asyncio

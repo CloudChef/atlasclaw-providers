@@ -160,6 +160,7 @@ def test_sparse_original_numeric_ids_are_not_reenumerated(tmp_path):
 @pytest.mark.asyncio
 async def test_role_snapshot_drives_real_prompt_builders_and_full_workflow(tmp_path):
     import audit_workflow
+    from _rules import load_rules
     admin = _context(tmp_path, admin=True)
     _rule(admin, "selected", "1. 唯一授权要求：样品名称一致。", ["reviewer"])
     _rule(admin, "private", "1. PRIVATE-RULE-SENTINEL。", ["other-role"])
@@ -170,24 +171,90 @@ async def test_role_snapshot_drives_real_prompt_builders_and_full_workflow(tmp_p
         json.dumps({"projects": [{"id": "1", "title": "样品", "page_start": 1, "page_end": 1}], "no_projects_reason": ""}),
         "## 项目 1 样品\n### 核查依据\n| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n"
         "| R01 | 通过 | 第1页样品名称一致 |\n### 规则核查\n按授权规范核查样品名称。\n### 项目问题\n无。",
+            "## 独立跨项目核查\n### 跨项目覆盖\n| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n"
+            "| R01 | 不适用 | 本次授权规则按项目核查，且报告没有未归属页面。|\n### 跨项目问题\n无。",
         "# 审核报告\n**总评：通过**\n## 检查覆盖表\n"
         "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n| --- | --- | --- | --- | --- | --- |\n"
         "| R01 | 选中文档规则 | 样品名称 | C | 通过 | 第1页 |\n"
         "## 问题清单\n| 问题编号 | 复核结果 | 最终等级 | 理由/依据 |\n| --- | --- | --- | --- |\n",
     ]
     prompts = []
+    response_index = 0
     async def submit(prompt):
+        nonlocal response_index
         prompts.append(prompt)
         assert "唯一授权要求" in prompt
         assert "PRIVATE-RULE-SENTINEL" not in prompt
         assert '"id": "R46"' not in prompt
-        assert len(prompts) <= len(responses), "valid dynamic responses must not trigger structural retries"
-        return responses[len(prompts) - 1]
+        if "# 本次任务：跨项目分组规划" in prompt:
+            from test_audit_workflow import _fixture_group_plan
+            return _fixture_group_plan(prompt)
+        assert response_index < len(responses), "valid dynamic responses must not trigger structural retries"
+        response = responses[response_index]
+        response_index += 1
+        is_project = "# 本次任务：一个项目的完整审核" in prompt
+        is_cross = "# 本次任务：独立跨项目核查" in prompt
+        is_summary = "# 本次任务：全局审核与汇总" in prompt
+        if is_project or is_cross:
+            locator_heading = "## Evidence locator map for this stage"
+            assert locator_heading in prompt, "project prompt must expose canonical evidence locators"
+            locator_start = prompt.index("[", prompt.index(locator_heading))
+            depth = 0
+            in_string = escaped = False
+            for locator_end in range(locator_start, len(prompt)):
+                char = prompt[locator_end]
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        in_string = False
+                    continue
+                if char == '"':
+                    in_string = True
+                elif char == "[":
+                    depth += 1
+                elif char == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+            exposed = json.loads(prompt[locator_start:locator_end + 1])
+            citation = next(({
+                "reference_id": item["reference_id"], "line_start": item["line_start"],
+                "line_end": item["line_end"],
+            } for item in exposed if item.get("reference_id") == "REPORT"), None) if is_project else None
+            ruleset = load_rules(root=Path(snapshot["rules_dir"]))
+            rule_rows = audit_workflow._extract_rule_responses(response, ruleset)
+            contract = {
+                "schema_version": 1,
+                "rules": [{
+                    "rule_id": rule_id,
+                    "evidence": [citation] if citation and audit_workflow._normalized_rule_outcome(
+                        rule_rows.get(rule_id, {}).get("result")
+                    ) in {"PASS", "FAIL"} else [],
+                    "reason": (
+                        "Fixture cites the exposed report source for this authorized rule."
+                        if is_project else "No unassigned report pages require cross-project application."
+                    ),
+                } for rule_id in ruleset.ids],
+                "materials": [], "facts": [],
+                "facts_reason": "No cross-project fact is present in this one-project fixture.",
+            }
+            response = response.rstrip() + "\n\n```audit_contract\n" + json.dumps(
+                contract, ensure_ascii=False,
+            ) + "\n```\n"
+        elif is_summary:
+            from audit_summary_test_support import add_summary_contract
+
+            ruleset = load_rules(root=Path(snapshot["rules_dir"]))
+            response = add_summary_contract(response, prompt, ruleset)
+        return response
     result = await audit_workflow.execute_audit(
         "## Page 1\n样品名称：门板", [], 1, submit, tmp_path / "run",
         rules_dir=Path(snapshot["rules_dir"]),
     )
-    assert len(prompts) == 3
+    assert len(prompts) == 5
     assert "### 规则核查" in prompts[1]
     assert "R46" not in result
     manifest = json.loads((tmp_path / "run/workflow.json").read_text(encoding="utf-8"))

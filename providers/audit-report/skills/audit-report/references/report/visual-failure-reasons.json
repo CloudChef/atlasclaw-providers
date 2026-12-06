@@ -1,0 +1,19 @@
+{
+  "timeout": "视觉模型请求超时",
+  "incomplete_output": "视觉模型响应不完整",
+  "empty_text": "视觉模型未返回有效文本",
+  "http_error": "视觉服务请求失败",
+  "retry_exhausted": "视觉服务多次尝试后仍未完成",
+  "agent_validation": "视觉响应未通过格式校验",
+  "cancelled": "视觉核查任务已取消",
+  "missing_image": "材料图片在本地准备阶段缺失，未提交视觉模型",
+  "page_markers": "报告页面标记不完整，未提交视觉模型",
+  "preparation": "视觉材料本地准备失败，未提交视觉模型",
+  "pdf_invalid": "报告 PDF 无法在本地打开或不包含页面，未提交视觉模型",
+  "render_preparation": "报告页面图像准备失败，未提交视觉模型",
+  "prompt_preparation": "视觉核查提示内容本地构建失败，未提交视觉模型",
+  "image_read": "材料图片本地读取失败，未提交视觉模型",
+  "visual_preparation_failed": "视觉核查本地准备失败，未提交视觉模型",
+  "model_error": "视觉模型处理未能完成",
+  "fallback": "视觉页组未能完成核查"
+}

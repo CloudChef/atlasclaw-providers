@@ -7,20 +7,62 @@ import asyncio
 import hashlib
 import inspect
 import json
+import os
 import re
 import shutil
 import uuid
+from contextlib import ExitStack, contextmanager
+from collections import Counter
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 
 import pymupdf
 
 VisualSubmit = Callable[[str, list[dict[str, Any]]], Awaitable[str]]
 Progress = Callable[[dict[str, Any]], Awaitable[None]]
+VisualCacheIdentity = Callable[[], Awaitable[str | None] | str | None]
 PAGE_MARKER = re.compile(r"(?m)^## Page (\d+)\s*$")
 GROUP_SIZE = 8
 RENDER_DPI = 144
 VISUAL_HEADING = re.compile(r"(?m)^### Page (\d+)\s*$")
+WRITER_LOCK_PROTOCOL = 1
+
+
+@contextmanager
+def _visual_writer_lock(output_dir: Path):
+    """Hold an OS-released exclusive lock while this attempt owns its manifest."""
+    lock_path = output_dir / ".visual-writer.lock"
+    handle = lock_path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError("A visual attempt already owns this output directory") from exc
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise RuntimeError("A visual attempt already owns this output directory") from exc
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
 
 
 async def transcribe_material_images(
@@ -37,31 +79,135 @@ async def transcribe_material_images(
     """
     if not images:
         return ""
-    from audit_project_prompts import build_material_image_prompt
-
-    payload: list[dict[str, Any]] = []
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    final_path = output_dir / "material-images.md"
+    raw_path = output_dir / "material-images-raw.md"
+    final_path.unlink(missing_ok=True)
+    raw_path.unlink(missing_ok=True)
+    image_records = []
     for item in images:
-        source = Path(str(item.get("path") or ""))
-        if not source.is_file():
-            raise ValueError(f"Embedded material image is unavailable: {source}")
-        payload.append({
-            "data": await asyncio.to_thread(source.read_bytes),
-            "media_type": str(item.get("media_type") or "image/png"),
-            "identifier": str(item.get("identifier") or f"{item.get('sheet', '')}!{item.get('cell', '')}".strip("!")),
+        identifier = str(item.get("identifier") or f"{item.get('sheet', '')}!{item.get('cell', '')}".strip("!"))
+        filename = Path(str(item.get("path") or "").replace("\\", "/")).name[:128]
+        image_records.append({
+            "identifier": identifier[:160], "filename": filename,
             "source": {key: item.get(key) for key in ("sheet", "cell", "row", "column", "sha256")
                        if item.get(key) is not None},
+            "status": "pending",
         })
-    prompt = build_material_image_prompt(images)
-    transcription = await submit_visual(prompt, payload)
-    if not isinstance(transcription, str) or not transcription.strip():
-        raise ValueError("Embedded material image transcription is empty")
-    expected_identifiers = [str(item.get("identifier") or "") for item in payload]
-    missing_identifiers = [identifier for identifier in expected_identifiers if identifier and identifier not in transcription]
-    if missing_identifiers:
-        raise ValueError("Embedded material image transcription omitted source identifiers: "
-                         + ", ".join(missing_identifiers))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "material-images.md").write_text(transcription, encoding="utf-8")
+    attempt: dict[str, Any] = {"status": "running"}
+    manifest: dict[str, Any] = {"status": "running", "images": image_records, "attempts": [attempt]}
+    manifest_path = output_dir / "material-visual.json"
+    _save_json(manifest_path, manifest)
+    payload: list[dict[str, Any]] = []
+    preparation_code = "material_image_read_failed"
+    try:
+        for index, item in enumerate(images):
+            source = Path(str(item.get("path") or ""))
+            if not source.is_file():
+                raise _VisualPreparationError(
+                    "material_image_missing", "Embedded material image is unavailable",
+                )
+            data = await asyncio.to_thread(source.read_bytes)
+            identifier = str(item.get("identifier") or f"{item.get('sheet', '')}!{item.get('cell', '')}".strip("!"))
+            payload.append({
+                "data": data,
+                "media_type": str(item.get("media_type") or "image/png"),
+                "identifier": identifier,
+                "source": {key: item.get(key) for key in ("sheet", "cell", "row", "column", "sha256")
+                           if item.get(key) is not None},
+            })
+            image_records[index].update(
+                source=payload[-1]["source"], sha256=hashlib.sha256(data).hexdigest(),
+                bytes=len(data), status="prepared",
+            )
+        preparation_code = "material_image_prompt_build_failed"
+        from audit_project_prompts import build_material_image_prompt
+        prompt = build_material_image_prompt(images)
+    except asyncio.CancelledError:
+        diagnostics = {"category": "cancelled", "type": "CancelledError", "causes": []}
+        attempt.update(status="cancelled", diagnostics=diagnostics)
+        manifest.update(status="cancelled", diagnostics=diagnostics)
+        _save_json(manifest_path, manifest)
+        raise
+    except Exception as exc:
+        diagnostics = getattr(exc, "diagnostics", None)
+        if not isinstance(diagnostics, dict):
+            diagnostics = {"stage": "preparation", "category": "preparation_error",
+                           "code": preparation_code}
+        diagnostics = dict(diagnostics)
+        failed_index = next((index for index, record in enumerate(image_records)
+                             if record.get("status") == "pending"), None)
+        if failed_index is not None:
+            diagnostics["source_identifier"] = image_records[failed_index]["identifier"]
+            diagnostics["source"] = image_records[failed_index]["filename"]
+            image_records[failed_index]["status"] = "failed"
+        else:
+            diagnostics["source_identifiers"] = [record["identifier"] for record in image_records]
+        attempt.update(status="failed", diagnostics=diagnostics)
+        manifest.update(status="failed", diagnostics=diagnostics)
+        _save_json(manifest_path, manifest)
+        raise
+    try:
+        for record in image_records:
+            record["status"] = "submitted"
+        _save_json(manifest_path, manifest)
+        transcription = await submit_visual(prompt, payload)
+    except asyncio.CancelledError:
+        attempt.update(status="cancelled", diagnostics={
+            "category": "cancelled", "type": "CancelledError", "causes": [],
+        })
+        manifest.update(status="cancelled", diagnostics=attempt["diagnostics"])
+        _save_json(manifest_path, manifest)
+        raise
+    except Exception as exc:
+        attempt.update(status="failed", diagnostics=_safe_diagnostics(exc))
+        manifest.update(status="failed", diagnostics=attempt["diagnostics"])
+        _save_json(manifest_path, manifest)
+        raise
+
+    if isinstance(transcription, str):
+        raw_bytes = transcription.encode("utf-8")
+        raw_path.write_bytes(raw_bytes)
+        attempt.update(
+            raw_response_file=raw_path.name,
+            raw_response_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        )
+    else:
+        attempt["raw_response_type"] = type(transcription).__name__[:80]
+    validation_category = "agent_validation"
+    validation_code = "invalid_material_transcription"
+    try:
+        if not isinstance(transcription, str) or not transcription.strip():
+            validation_category = "empty_text"
+            validation_code = "empty_material_transcription"
+            raise ValueError("Embedded material image transcription is empty")
+        expected_identifiers = [str(item["identifier"] or "") for item in payload]
+        if any(not identifier for identifier in expected_identifiers):
+            validation_category = "missing_identifiers"
+            validation_code = "missing_source_identifiers"
+            raise ValueError("Embedded material images are missing source identifiers")
+        missing_identifiers = [identifier for identifier in expected_identifiers
+                               if identifier and identifier not in transcription]
+        if missing_identifiers:
+            validation_category = "missing_identifiers"
+            validation_code = "transcription_omitted_identifiers"
+            raise ValueError("Embedded material image transcription omitted source identifiers")
+    except ValueError as exc:
+        diagnostics = _safe_diagnostics(exc)
+        diagnostics.update(category=validation_category, code=validation_code)
+        attempt.update(status="invalid_format", diagnostics=diagnostics)
+        manifest.update(status="failed", diagnostics=attempt["diagnostics"])
+        _save_json(manifest_path, manifest)
+        raise
+
+    final_path.write_bytes(raw_bytes)
+    attempt.update(status="complete", response_file=final_path.name)
+    manifest.update(
+        status="complete", response_file=final_path.name,
+        response_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+    )
+    _save_json(manifest_path, manifest)
     return transcription
 
 
@@ -73,38 +219,81 @@ def _save_json(path: Path, value: Any) -> None:
 
 def _split_pages(report_text: str, page_count: int) -> dict[int, str]:
     matches = list(PAGE_MARKER.finditer(report_text))
+    actual_headings = [int(item.group(1)) for item in matches]
+    counts = Counter(actual_headings)
+    duplicate_pages = sorted(number for number, count in counts.items() if count > 1)
+    unexpected_pages = sorted(number for number in counts if not 1 <= number <= page_count)
+    missing = [number for number in range(1, page_count + 1) if number not in counts]
+    if duplicate_pages or unexpected_pages or missing:
+        raise _VisualPreparationError(
+            "visual_page_markers_invalid", "Visual page markers do not match the PDF pages",
+            {"expected_pages": list(range(1, page_count + 1)),
+             "expected_page_count": page_count, "actual_headings": actual_headings,
+             "missing_pages": missing, "missing_page_count": len(missing),
+             "duplicate_pages": duplicate_pages, "duplicate_page_count": len(duplicate_pages),
+             "unexpected_pages": unexpected_pages, "unexpected_page_count": len(unexpected_pages),
+             "empty_sections": []},
+        )
     pages: dict[int, str] = {}
     for index, match in enumerate(matches):
         page_number = int(match.group(1))
-        if page_number < 1 or page_number > page_count or page_number in pages:
-            raise ValueError(f"Invalid or duplicate page marker: {page_number}")
         end = matches[index + 1].start() if index + 1 < len(matches) else len(report_text)
         pages[page_number] = report_text[match.start():end].rstrip()
-    missing = [number for number in range(1, page_count + 1) if number not in pages]
-    if missing:
-        raise ValueError("Visual review is missing page markers: " + ", ".join(map(str, missing[:10])))
     return pages
+
+
+class _VisualPreparationError(ValueError):
+    """Describe safe local visual preparation failures without arbitrary exception text."""
+
+    def __init__(self, code: str, message: str, validation: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.diagnostics = {"stage": "preparation", "category": "preparation_error", "code": code}
+        if validation is not None:
+            self.diagnostics["validation"] = validation
+
+
+class _VisualValidationError(ValueError):
+    """Represent safe, page-structure validation details for a visual response."""
+
+    def __init__(self, message: str, code: str, validation: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.diagnostics = {
+            "cause_category": "agent_validation", "code": code, "validation": validation,
+        }
 
 
 def _validate_response(raw: Any, pages: list[int], context_pages: list[int]) -> str:
     """Check per-page response structure only; page interpretations stay with the LLM."""
     if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("Visual response is empty")
+        raise _VisualValidationError(
+            "Visual response is empty", "visual_response_empty",
+            {"expected_pages": pages, "actual_headings": [], "missing_pages": pages,
+             "duplicate_pages": [], "unexpected_pages": [], "empty_sections": []},
+        )
     matches = list(VISUAL_HEADING.finditer(raw))
     found = [int(match.group(1)) for match in matches]
     if found != pages:
         missing = [page for page in pages if found.count(page) == 0]
-        duplicates = [page for page in set(found) if found.count(page) > 1]
+        duplicates = sorted(page for page in set(found) if found.count(page) > 1)
         unexpected = [page for page in found if page not in pages]
-        raise ValueError(
+        raise _VisualValidationError(
             f"Visual page headings must exactly cover {pages} once in order; "
             f"missing={missing}, duplicates={duplicates}, unexpected={unexpected} "
-            f"(context pages are not coverage: {context_pages})"
+            f"(context pages are not coverage: {context_pages})",
+            "visual_page_headings_mismatch",
+            {"expected_pages": pages, "actual_headings": found, "missing_pages": missing,
+             "duplicate_pages": duplicates, "unexpected_pages": unexpected, "empty_sections": []},
         )
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(raw)
         if not raw[match.end():end].strip():
-            raise ValueError(f"Visual page section {pages[index]} has empty content")
+            raise _VisualValidationError(
+                f"Visual page section {pages[index]} has empty content",
+                "visual_page_section_empty",
+                {"expected_pages": pages, "actual_headings": found, "missing_pages": [],
+                 "duplicate_pages": [], "unexpected_pages": [],
+                 "empty_sections": [pages[index]]},
+            )
     return raw
 
 
@@ -126,6 +315,299 @@ def _render_pages(pdf_path: Path, page_numbers: list[int], dpi: int = RENDER_DPI
     return images
 
 
+def _safe_diagnostics(exc: BaseException) -> dict[str, Any]:
+    """Keep useful failure categories and codes without retaining arbitrary exception text."""
+    direct_diagnostics = getattr(exc, "diagnostics", None)
+    if isinstance(direct_diagnostics, Mapping) and direct_diagnostics.get("stage") == "preparation":
+        safe: dict[str, Any] = {"stage": "preparation", "category": "preparation_error"}
+        code = direct_diagnostics.get("code")
+        if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,63}", code):
+            safe["code"] = code
+        for key in ("source", "source_identifier"):
+            value = direct_diagnostics.get(key)
+            if isinstance(value, str) and len(value) <= 160 and "\\" not in value and not re.match(r"^[A-Za-z]:", value):
+                safe[key] = value
+        source_identifiers = direct_diagnostics.get("source_identifiers")
+        if isinstance(source_identifiers, list):
+            safe["source_identifiers"] = [value[:160] for value in source_identifiers[:100]
+                                          if isinstance(value, str) and "\\" not in value]
+        validation = direct_diagnostics.get("validation")
+        if isinstance(validation, Mapping):
+            safe_validation = {}
+            for key in ("expected_pages", "actual_headings", "missing_pages", "duplicate_pages",
+                        "unexpected_pages", "empty_sections"):
+                value = validation.get(key)
+                if isinstance(value, list) and all(type(item) is int and 1 <= item <= 1_000_000 for item in value):
+                    safe_validation[key] = value
+            for key in ("expected_page_count", "missing_page_count", "duplicate_page_count",
+                        "unexpected_page_count"):
+                value = validation.get(key)
+                if type(value) is int and 0 <= value <= 1_000_000:
+                    safe_validation[key] = value
+            safe["validation"] = safe_validation
+        return safe
+    def safe_code(value: Any) -> str | None:
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,63}", value):
+            return None
+        return value
+
+    def field(error: BaseException, name: str) -> Any:
+        try:
+            diagnostics = getattr(error, "diagnostics", None)
+            if isinstance(diagnostics, Mapping) and name in diagnostics:
+                return diagnostics[name]
+            return getattr(error, name, None)
+        except Exception:
+            return None
+
+    def safe_label(value: Any, limit: int = 96) -> str | None:
+        if not isinstance(value, str) or len(value) > limit \
+                or not re.fullmatch(r"[A-Za-z0-9_.:/-]+", value):
+            return None
+        return value
+
+    def safe_response_metadata(value: Any) -> dict[str, Any] | None:
+        if not isinstance(value, Mapping):
+            return None
+        safe_summaries: list[dict[str, Any]] = []
+        summaries = value.get("response_summaries")
+        if isinstance(summaries, list):
+            for summary in summaries[:8]:
+                if not isinstance(summary, Mapping):
+                    continue
+                item: dict[str, Any] = {}
+                state = summary.get("state")
+                if isinstance(state, str) and state.lower() in {
+                    "complete", "incomplete", "failed", "streaming", "cancelled", "interrupted", "unknown",
+                }:
+                    item["state"] = state.lower()
+                reason = summary.get("finish_reason")
+                if isinstance(reason, str) and reason.lower() in {
+                    "stop", "length", "max_tokens", "content_filter", "tool_calls", "incomplete", "error",
+                }:
+                    item["finish_reason"] = reason.lower()
+                part_types = summary.get("part_types")
+                if isinstance(part_types, list):
+                    item["part_types"] = [label for raw in part_types[:12]
+                                           if (label := safe_label(raw, 64)) is not None]
+                lengths = summary.get("text_lengths")
+                if isinstance(lengths, Mapping):
+                    safe_lengths = {
+                        label: count for key, count in list(lengths.items())[:12]
+                        if (label := safe_label(key, 64)) is not None
+                        and isinstance(count, int) and 0 <= count <= 1_000_000_000
+                    }
+                    if safe_lengths:
+                        item["text_lengths"] = safe_lengths
+                elif isinstance(lengths, list):
+                    item["text_lengths"] = [count for count in lengths[:12]
+                                             if isinstance(count, int) and 0 <= count <= 1_000_000_000]
+                for key in ("model_name", "provider_name", "provider_response_id"):
+                    label = safe_label(summary.get(key))
+                    if label:
+                        item[key] = label
+                if item:
+                    safe_summaries.append(item)
+        safe_metadata: dict[str, Any] = {}
+        if safe_summaries:
+            safe_metadata["response_summaries"] = safe_summaries
+        attempts = value.get("failed_attempt_count")
+        if isinstance(attempts, int) and 0 <= attempts <= 100:
+            safe_metadata["failed_attempt_count"] = attempts
+        upstream_status = value.get("upstream_status")
+        if isinstance(upstream_status, int) and 100 <= upstream_status <= 599:
+            safe_metadata["upstream_status"] = upstream_status
+        for key in ("request-id", "x-request-id", "request_id", "x_request_id"):
+            request_id = safe_label(value.get(key), 128)
+            if request_id:
+                safe_metadata[key] = request_id
+        retry_after = value.get("retry-after")
+        if isinstance(retry_after, int) and 0 <= retry_after <= 86_400:
+            safe_metadata["retry-after"] = retry_after
+        elif isinstance(retry_after, str) and re.fullmatch(r"[A-Za-z0-9 ,:./-]{1,40}", retry_after):
+            safe_metadata["retry-after"] = retry_after
+        return safe_metadata or None
+
+    def safe_validation(value: Any) -> dict[str, Any] | None:
+        if not isinstance(value, Mapping):
+            return None
+        allowed = (
+            "expected_pages", "actual_headings", "missing_pages", "duplicate_pages",
+            "unexpected_pages", "empty_sections",
+        )
+        safe: dict[str, Any] = {}
+        for key in allowed:
+            numbers = value.get(key)
+            if isinstance(numbers, list) and len(numbers) <= 200 and all(
+                type(number) is int and 1 <= number <= 1_000_000 for number in numbers
+            ):
+                safe[key] = numbers
+        return safe or None
+
+    causes: list[dict[str, Any]] = []
+    current: BaseException | None = exc
+    status: int | None = None
+    upstream_status_seen = False
+    code: str | None = None
+    finish_reason: str | None = None
+    while current is not None and len(causes) < 5:
+        item: dict[str, Any] = {"type": type(current).__name__[:80]}
+        current_code = safe_code(field(current, "code"))
+        current_status = field(current, "status")
+        if current_status is None:
+            current_status = field(current, "status_code")
+        if isinstance(current_status, int) and 100 <= current_status <= 599:
+            item["status"] = current_status
+            status = status or current_status
+            diagnostic_data = field(current, "diagnostics")
+            if not isinstance(diagnostic_data, Mapping) or "status" not in diagnostic_data:
+                upstream_status_seen = True
+        if current_code:
+            item["code"] = current_code
+            code = code or current_code
+        reason = field(current, "finish_reason")
+        if isinstance(reason, str) and reason.lower() in {
+            "stop", "length", "max_tokens", "content_filter", "tool_calls", "incomplete", "error",
+        }:
+            item["finish_reason"] = reason.lower()
+            finish_reason = finish_reason or reason.lower()
+        if not causes:
+            diagnostic_data = field(current, "diagnostics")
+            if isinstance(diagnostic_data, Mapping):
+                cause_category = safe_label(diagnostic_data.get("cause_category"), 80)
+                if cause_category:
+                    item["cause_category"] = cause_category
+                exception_chain = diagnostic_data.get("exception_chain")
+                if isinstance(exception_chain, list):
+                    safe_chain = [label for raw in exception_chain[:5]
+                                  if (label := safe_label(raw, 80)) is not None]
+                    if safe_chain:
+                        item["exception_chain"] = safe_chain
+                validation = safe_validation(diagnostic_data.get("validation"))
+                if validation:
+                    item["validation"] = validation
+            response_metadata = safe_response_metadata(field(current, "response_metadata"))
+            if response_metadata:
+                item["response_metadata"] = response_metadata
+                upstream_status_seen = upstream_status_seen or isinstance(
+                    response_metadata.get("upstream_status"), int,
+                )
+                if status is None and isinstance(response_metadata.get("upstream_status"), int):
+                    status = response_metadata["upstream_status"]
+                summaries = response_metadata.get("response_summaries", [])
+                for summary in summaries:
+                    summary_reason = summary.get("finish_reason")
+                    if summary_reason:
+                        item.setdefault("finish_reason", summary_reason)
+                        finish_reason = finish_reason or summary_reason
+        causes.append(item)
+        current = current.__cause__ or current.__context__
+
+    name = type(exc).__name__.lower()
+    core_category = causes[0].get("cause_category") if causes else None
+    known_core_categories = {
+        "agent_validation", "empty_text", "http", "incomplete", "incomplete_output", "timeout",
+        "upstream_http_error", "provider_http_error", "provider_error", "retry_exhausted",
+        "model_error", "validation_error", "cancelled",
+    }
+    if core_category in known_core_categories:
+        category = core_category
+    elif isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in name or code and "timeout" in code.lower():
+        category = "timeout"
+    elif finish_reason in {"length", "max_tokens", "incomplete"} or any(
+        item.get("response_metadata", {}).get("response_summaries")
+        and any(summary.get("state") in {"incomplete", "interrupted"}
+                for summary in item["response_metadata"]["response_summaries"])
+        for item in causes
+    ):
+        category = "incomplete_output"
+    elif upstream_status_seen:
+        category = "upstream_http_error"
+    elif isinstance(exc, (ValueError, TypeError)):
+        category = "validation_error"
+    else:
+        category = "provider_error"
+    result: dict[str, Any] = {"category": category, "type": type(exc).__name__[:80], "causes": causes}
+    if code:
+        result["code"] = code
+    if status:
+        result["status"] = status
+    if finish_reason:
+        result["finish_reason"] = finish_reason
+    if causes and causes[0].get("validation"):
+        result["validation"] = causes[0]["validation"]
+    if causes and causes[0].get("response_metadata"):
+        result["response_metadata"] = causes[0]["response_metadata"]
+    return result
+
+
+def load_completed_visual_results(output_dir: Path) -> list[dict[str, Any]]:
+    """Load only completed, hash-verified, correctly formatted groups from a visual manifest.
+
+    Failed and cancelled attempts may contain successful sibling groups. Invalid,
+    missing, traversing, or tampered response references are skipped.
+    """
+    root = Path(output_dir).resolve()
+    try:
+        manifest = json.loads((root / "visual.json").read_text(encoding="utf-8"))
+        page_count = manifest.get("page_count")
+        group_size = manifest.get("group_size")
+        page_records = manifest.get("pages")
+        groups = manifest.get("groups")
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
+        return []
+    if (not isinstance(manifest, dict) or manifest.get("status") not in {"complete", "failed", "cancelled"}
+            or not isinstance(page_count, int) or page_count < 1
+            or not isinstance(group_size, int) or group_size < 1
+            or not isinstance(page_records, list) or len(page_records) != page_count
+            or not isinstance(groups, list)):
+        return []
+    if [p.get("page") if isinstance(p, dict) else None for p in page_records] != list(range(1, page_count + 1)):
+        return []
+    group_counts = Counter(
+        group.get("group") for group in groups
+        if isinstance(group, dict) and type(group.get("group")) is int
+    )
+    duplicate_groups = {number for number, count in group_counts.items() if count > 1}
+    results: list[dict[str, Any]] = []
+    for group in groups:
+        if not isinstance(group, dict) or group.get("status") != "complete":
+            continue
+        number = group.get("group")
+        if type(number) is not int or number < 1 or number in duplicate_groups:
+            continue
+        start = (number - 1) * group_size + 1
+        expected_pages = list(range(start, min(start + group_size, page_count + 1)))
+        expected_context = [start - 1] if start > 1 else []
+        pages, context = group.get("pages"), group.get("context_pages")
+        if (not expected_pages or pages != expected_pages or context != expected_context
+                or any(page_records[p - 1].get("status") != "complete"
+                       or page_records[p - 1].get("group") != number for p in expected_pages)):
+            continue
+        relative = group.get("completed_response_file")
+        recorded_hash = group.get("response_sha256")
+        if not isinstance(relative, str) or not relative or not isinstance(recorded_hash, str) \
+                or not re.fullmatch(r"[0-9a-f]{64}", recorded_hash):
+            continue
+        response_path = (root / relative).resolve()
+        try:
+            response_path.relative_to(root)
+            response_bytes = response_path.read_bytes()
+            if hashlib.sha256(response_bytes).hexdigest() != recorded_hash:
+                continue
+            response = response_bytes.decode("utf-8")
+            _validate_response(response, pages, context)
+        except (ValueError, OSError, UnicodeError):
+            continue
+        results.append({
+            "group": number, "pages": pages, "context_pages": context, "markdown": response,
+            "response_file": response_path.relative_to(root).as_posix(),
+            "reused": bool(group.get("reused")), "submitted": bool(group.get("submitted")),
+            "cache_source": group.get("cache_source"),
+        })
+    return results
+
+
 def _load_complete_cache(
     cache_dir: Path | None, page_count: int, dpi: int,
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -139,7 +621,7 @@ def _load_complete_cache(
         manifest = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None, None
-    if not isinstance(manifest, dict) or manifest.get("status") != "complete":
+    if not isinstance(manifest, dict) or manifest.get("status") not in {"complete", "failed", "cancelled"}:
         return None, None
     try:
         cached_pages = int(manifest.get("page_count"))
@@ -154,8 +636,6 @@ def _load_complete_cache(
     pages = manifest.get("pages")
     if not isinstance(pages, list) or [item.get("page") if isinstance(item, dict) else None for item in pages] != expected_page_numbers:
         return None, None
-    if any(item.get("status") != "complete" for item in pages if isinstance(item, dict)):
-        return None, None
     expected_groups: list[tuple[int, list[int], list[int]]] = []
     for start in range(1, page_count + 1, GROUP_SIZE):
         group_number = len(expected_groups) + 1
@@ -165,10 +645,11 @@ def _load_complete_cache(
     groups = manifest.get("groups")
     if not isinstance(groups, list) or len(groups) != len(expected_groups):
         return None, None
+    if any(not isinstance(page, dict) or page.get("page") != expected
+           for page, expected in zip(pages, expected_page_numbers)):
+        return None, None
     for cached_group, (number, group_pages, context_pages) in zip(groups, expected_groups):
-        if (not isinstance(cached_group, dict)
-                or cached_group.get("group") != number
-                or cached_group.get("status") != "complete"
+        if (not isinstance(cached_group, dict) or cached_group.get("group") != number
                 or cached_group.get("pages") != group_pages
                 or cached_group.get("context_pages") != context_pages):
             return None, None
@@ -185,9 +666,14 @@ def _cached_response(
     context_pages: list[int],
     prompt_sha256: str,
     image_records: list[dict[str, Any]],
+    cache_identity: str | None,
+    cache_context: str | None,
 ) -> tuple[Path, str, dict[str, Any]] | None:
     """Return a prior group response only when prompt, rendered pages, and raw format match."""
-    if cache_dir is None or cache_manifest is None or cache_manifest_sha256 is None:
+    if (cache_dir is None or cache_manifest is None or cache_manifest_sha256 is None
+            or not cache_identity or not isinstance(cache_context, str)):
+        return None
+    if cache_manifest.get("cache_context") != cache_context:
         return None
     cached_groups = cache_manifest.get("groups")
     if not isinstance(cached_groups, list) or group_number < 1 or group_number > len(cached_groups):
@@ -197,7 +683,16 @@ def _cached_response(
             or source_group.get("group") != group_number
             or source_group.get("status") != "complete"
             or source_group.get("pages") != pages
-            or source_group.get("context_pages") != context_pages):
+            or source_group.get("context_pages") != context_pages
+            or source_group.get("cache_identity") != cache_identity):
+        return None
+    page_records = cache_manifest.get("pages")
+    if not isinstance(page_records, list) or any(
+        page > len(page_records) or not isinstance(page_records[page - 1], dict)
+        or page_records[page - 1].get("status") != "complete"
+        or page_records[page - 1].get("group") != group_number
+        for page in pages
+    ):
         return None
     source_prompt_sha256 = source_group.get("input_prompt_sha256")
     if not source_prompt_sha256:
@@ -211,8 +706,9 @@ def _cached_response(
     if not isinstance(cached_images, list):
         return None
     try:
-        current_image_fingerprints = [(item["page"], item["sha256"]) for item in image_records]
-        cached_image_fingerprints = [(item["page"], item["sha256"]) for item in cached_images]
+        image_keys = ("page", "identifier", "media_type", "sha256", "bytes")
+        current_image_fingerprints = [tuple(item[key] for key in image_keys) for item in image_records]
+        cached_image_fingerprints = [tuple(item[key] for key in image_keys) for item in cached_images]
     except (KeyError, TypeError):
         return None
     if current_image_fingerprints != cached_image_fingerprints:
@@ -237,7 +733,7 @@ def _cached_response(
         return None
     response_sha256 = hashlib.sha256(response_bytes).hexdigest()
     recorded_response_sha256 = source_group.get("response_sha256")
-    if recorded_response_sha256 and recorded_response_sha256 != response_sha256:
+    if not isinstance(recorded_response_sha256, str) or recorded_response_sha256 != response_sha256:
         return None
     source = {
         "attempt_dir": str(source_root),
@@ -272,7 +768,7 @@ async def _emit(
         await result
 
 
-async def inspect_report(
+async def _inspect_report_impl(
     pdf_path: Path,
     report_text: str,
     submit_visual: VisualSubmit,
@@ -281,6 +777,8 @@ async def inspect_report(
     *,
     rules_dir: Path | None = None,
     visual_cache_dir: Path | None = None,
+    visual_cache_identity: VisualCacheIdentity | None = None,
+    visual_cache_context: str | None = None,
     visual_dpi: int = RENDER_DPI,
 ) -> list[dict[str, Any]]:
     """Render and submit every page in groups of eight, adding prior-page context.
@@ -290,14 +788,22 @@ async def inspect_report(
     and audit judgments belong to the visual model.
     """
     pdf_path, output_dir = Path(pdf_path), Path(output_dir)
-    visual_dpi = int(visual_dpi)
-    if visual_dpi < 1:
-        raise ValueError("Visual render DPI must be a positive integer")
+    try:
+        visual_dpi = int(visual_dpi)
+        if visual_dpi < 1:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise _VisualPreparationError(
+            "visual_render_settings_invalid", "Visual render DPI must be a positive integer",
+        ) from exc
     output_dir.mkdir(parents=True, exist_ok=True)
-    with pymupdf.open(pdf_path) as pdf:
-        page_count = pdf.page_count
+    try:
+        with pymupdf.open(pdf_path) as pdf:
+            page_count = pdf.page_count
+    except Exception as exc:
+        raise _VisualPreparationError("visual_pdf_invalid", "Visual report PDF could not be opened") from exc
     if page_count < 1:
-        raise ValueError("Visual review requires a non-empty PDF")
+        raise _VisualPreparationError("visual_pdf_empty", "Visual review requires a non-empty PDF")
     text_pages = _split_pages(report_text, page_count)
     cache_manifest, cache_manifest_sha256 = _load_complete_cache(visual_cache_dir, page_count, visual_dpi)
     groups: list[dict[str, Any]] = []
@@ -319,18 +825,23 @@ async def inspect_report(
             "reused": False,
             "cache_source": None,
             "error_type": None,
+            "diagnostics": None,
+            "cache_identity": None,
         })
     manifest: dict[str, Any] = {
         "status": "running",
+        "writer_lock_protocol": WRITER_LOCK_PROTOCOL,
         "page_count": page_count,
         "render_dpi": visual_dpi,
         "group_size": GROUP_SIZE,
+        "cache_context": visual_cache_context,
         "pages": [{"page": page, "status": "pending", "group": (page - 1) // GROUP_SIZE + 1}
                   for page in range(1, page_count + 1)],
         "groups": groups,
+        "errors": [],
     }
     manifest_path = output_dir / "visual.json"
-    semaphore = asyncio.Semaphore(2)
+    semaphore = asyncio.Semaphore(16)
     completed = 0
     _save_json(manifest_path, manifest)
 
@@ -341,12 +852,22 @@ async def inspect_report(
         image_pages = context_pages + page_numbers
         async with semaphore:
             try:
-                images = await asyncio.to_thread(_render_pages, pdf_path, image_pages, visual_dpi)
+                try:
+                    images = await asyncio.to_thread(_render_pages, pdf_path, image_pages, visual_dpi)
+                except Exception as exc:
+                    raise _VisualPreparationError(
+                        "visual_page_render_failed", "Visual page rendering failed",
+                    ) from exc
                 page_text = "\n\n".join(text_pages[number] for number in image_pages)
-                prompt = await asyncio.to_thread(
-                    _build_visual_prompt, page_text, page_numbers, context_pages,
-                    page_count=page_count, rules_dir=rules_dir,
-                )
+                try:
+                    prompt = await asyncio.to_thread(
+                        _build_visual_prompt, page_text, page_numbers, context_pages,
+                        page_count=page_count, rules_dir=rules_dir,
+                    )
+                except Exception as exc:
+                    raise _VisualPreparationError(
+                        "visual_prompt_build_failed", "Visual prompt construction failed",
+                    ) from exc
                 group["prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
                 group["input_prompt_sha256"] = group["prompt_sha256"]
                 group["prompt_characters"] = len(prompt)
@@ -358,6 +879,13 @@ async def inspect_report(
                     for image in images
                 ]
                 prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                current_identity: str | None = None
+                if visual_cache_identity is not None:
+                    identity_value = visual_cache_identity()
+                    if inspect.isawaitable(identity_value):
+                        identity_value = await identity_value
+                    if isinstance(identity_value, str) and identity_value:
+                        current_identity = identity_value
                 cached = _cached_response(
                     visual_cache_dir,
                     cache_manifest,
@@ -367,6 +895,8 @@ async def inspect_report(
                     context_pages=context_pages,
                     prompt_sha256=prompt_sha256,
                     image_records=group["images"],
+                    cache_identity=current_identity,
+                    cache_context=visual_cache_context,
                 )
                 if cached is not None:
                     cached_path, _cached_response_text, cache_source = cached
@@ -391,6 +921,7 @@ async def inspect_report(
                             prompt_characters=len(prompt),
                             reused=True,
                             cache_source=cache_source,
+                            cache_identity=current_identity,
                             completed_response_file=response_path.relative_to(output_dir).as_posix(),
                             response_sha256=cache_source["response_sha256"],
                         )
@@ -398,6 +929,7 @@ async def inspect_report(
                             manifest["pages"][page_number - 1]["status"] = "complete"
                         _save_json(manifest_path, manifest)
                         return {
+                            "group": int(group["group"]),
                             "pages": page_numbers,
                             "context_pages": context_pages,
                             "markdown": copied_response,
@@ -439,11 +971,19 @@ async def inspect_report(
                         raw = await submit_visual(attempt_prompt, image_payload)
                     except asyncio.CancelledError:
                         attempt["status"] = "cancelled"
+                        attempt["diagnostics"] = {
+                            "category": "cancelled", "type": "CancelledError", "causes": [],
+                        }
                         raise
                     except Exception as exc:
                         attempt["status"] = "failed"
                         attempt["error_type"] = type(exc).__name__
+                        attempt["diagnostics"] = _safe_diagnostics(exc)
                         raise
+                    actual_identity = getattr(raw, "cache_identity", None)
+                    group["cache_identity"] = (
+                        actual_identity if isinstance(actual_identity, str) and actual_identity else None
+                    )
                     response_path = output_dir / response_name
                     response_path.parent.mkdir(parents=True, exist_ok=True)
                     if isinstance(raw, str):
@@ -458,6 +998,7 @@ async def inspect_report(
                     except ValueError as exc:
                         attempt["status"] = "invalid_format"
                         attempt["error_type"] = type(exc).__name__
+                        attempt["diagnostics"] = _safe_diagnostics(exc)
                         last_format_error = exc
                         group["completed_response_file"] = response_name
                         _save_json(manifest_path, manifest)
@@ -476,6 +1017,7 @@ async def inspect_report(
                     manifest["pages"][page_number - 1]["status"] = "complete"
                 _save_json(manifest_path, manifest)
                 return {
+                    "group": int(group["group"]),
                     "pages": page_numbers,
                     "context_pages": context_pages,
                     "markdown": completed_response,
@@ -485,12 +1027,18 @@ async def inspect_report(
                 }
             except asyncio.CancelledError:
                 group["status"] = "cancelled"
+                group["diagnostics"] = {"category": "cancelled", "type": "CancelledError", "causes": []}
                 for page_number in page_numbers:
                     manifest["pages"][page_number - 1]["status"] = "cancelled"
                 raise
             except Exception as exc:
                 group["status"] = "failed"
                 group["error_type"] = type(exc).__name__
+                group["diagnostics"] = _safe_diagnostics(exc)
+                manifest["errors"].append({
+                    "group": group["group"], "pages": page_numbers, "status": "failed",
+                    "diagnostics": group["diagnostics"],
+                })
                 for page_number in page_numbers:
                     manifest["pages"][page_number - 1]["status"] = "failed"
                 raise
@@ -505,11 +1053,22 @@ async def inspect_report(
         results = await asyncio.gather(*(review_group(group) for group in groups), return_exceptions=True)
         if any(isinstance(result, asyncio.CancelledError) for result in results):
             manifest["status"] = "cancelled"
+            for group in groups:
+                if group["status"] == "cancelled":
+                    manifest["errors"].append({
+                        "group": group["group"], "pages": group["pages"], "status": "cancelled",
+                        "diagnostics": group["diagnostics"],
+                    })
             _save_json(manifest_path, manifest)
             raise next(result for result in results if isinstance(result, asyncio.CancelledError))
         failures = [result for result in results if isinstance(result, BaseException)]
         if failures:
             manifest["status"] = "failed"
+            manifest["diagnostics"] = {
+                "category": "partial_failure" if any(group["status"] == "complete" for group in groups)
+                else "visual_failure",
+                "errors": manifest["errors"],
+            }
             _save_json(manifest_path, manifest)
             first = failures[0]
             raise RuntimeError(
@@ -521,6 +1080,15 @@ async def inspect_report(
         return [result for result in results if isinstance(result, dict)]
     except asyncio.CancelledError:
         manifest["status"] = "cancelled"
+        for group in groups:
+            if group["status"] == "cancelled" and not any(
+                error.get("group") == group["group"] for error in manifest["errors"]
+            ):
+                manifest["errors"].append({
+                    "group": group["group"], "pages": group["pages"], "status": "cancelled",
+                    "diagnostics": group["diagnostics"],
+                })
+        manifest["diagnostics"] = {"category": "cancelled", "errors": manifest["errors"]}
         _save_json(manifest_path, manifest)
         raise
     except Exception:
@@ -528,3 +1096,102 @@ async def inspect_report(
             manifest["status"] = "failed"
         _save_json(manifest_path, manifest)
         raise
+
+
+def _recover_interrupted_visual_attempt(output_dir: Path) -> bool:
+    """Finalize only a protocol-marked running manifest after its writer lock is acquired."""
+    manifest_path = output_dir / "visual.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if (not isinstance(manifest, dict) or manifest.get("status") != "running"
+            or manifest.get("writer_lock_protocol") != WRITER_LOCK_PROTOCOL):
+        return False
+    errors = manifest.get("errors")
+    if not isinstance(errors, list):
+        errors = []
+        manifest["errors"] = errors
+    groups = manifest.get("groups")
+    pages = manifest.get("pages")
+    if not isinstance(groups, list) or not isinstance(pages, list):
+        return False
+    for group in groups:
+        if not isinstance(group, dict) or group.get("status") == "complete":
+            continue
+        group["status"] = "interrupted"
+        group["diagnostics"] = {
+            "category": "interrupted", "stage": "recovery", "code": "visual_attempt_interrupted",
+        }
+        for attempt in group.get("attempts", []):
+            if isinstance(attempt, dict) and attempt.get("status") == "running":
+                attempt.update(status="interrupted", diagnostics=group["diagnostics"])
+        for page in group.get("pages", []):
+            if isinstance(page, int) and 1 <= page <= len(pages) and isinstance(pages[page - 1], dict):
+                pages[page - 1]["status"] = "interrupted"
+        errors.append({"group": group.get("group"), "pages": group.get("pages", []),
+                       "status": "interrupted", "diagnostics": group["diagnostics"]})
+    manifest["status"] = "failed"
+    manifest["diagnostics"] = {"category": "partial_failure", "stage": "recovery",
+                               "code": "visual_attempt_interrupted"}
+    _save_json(manifest_path, manifest)
+    return True
+
+
+async def inspect_report(
+    pdf_path: Path,
+    report_text: str,
+    submit_visual: VisualSubmit,
+    output_dir: Path,
+    on_progress: Progress | None = None,
+    *,
+    rules_dir: Path | None = None,
+    visual_cache_dir: Path | None = None,
+    visual_cache_identity: VisualCacheIdentity | None = None,
+    visual_cache_context: str | None = None,
+    visual_dpi: int = RENDER_DPI,
+) -> list[dict[str, Any]]:
+    """Run an exclusive, recoverable visual attempt with preparation diagnostics."""
+    output_dir = Path(output_dir)
+    cache_dir = Path(visual_cache_dir) if visual_cache_dir is not None else None
+    if cache_dir is not None and cache_dir.resolve() == output_dir.resolve():
+        raise ValueError("Visual cache must refer to a separate prior attempt directory")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock_dirs = sorted({output_dir.resolve(), *([cache_dir.resolve()] if cache_dir else [])}, key=str)
+    with ExitStack() as stack:
+        for directory in lock_dirs:
+            directory.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(_visual_writer_lock(directory))
+        _recover_interrupted_visual_attempt(output_dir)
+        if cache_dir is not None:
+            _recover_interrupted_visual_attempt(cache_dir)
+        manifest_path = output_dir / "visual.json"
+        initial = {"status": "running", "writer_lock_protocol": WRITER_LOCK_PROTOCOL}
+        _save_json(manifest_path, initial)
+        try:
+            return await _inspect_report_impl(
+                pdf_path, report_text, submit_visual, output_dir, on_progress,
+                rules_dir=rules_dir,
+                visual_cache_dir=cache_dir,
+                visual_cache_identity=visual_cache_identity,
+                visual_cache_context=visual_cache_context,
+                visual_dpi=visual_dpi,
+            )
+        except Exception as exc:
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                manifest = initial
+            if isinstance(manifest, dict) and "groups" not in manifest:
+                diagnostic = getattr(exc, "diagnostics", None)
+                if not isinstance(diagnostic, Mapping) or diagnostic.get("stage") != "preparation":
+                    diagnostic = {
+                        "stage": "preparation", "category": "preparation_error",
+                        "code": "visual_preparation_failed",
+                    }
+                else:
+                    diagnostic = dict(diagnostic)
+                diagnostic.setdefault("source", Path(str(pdf_path).replace("\\", "/")).name[:128])
+                manifest.update(status="failed", diagnostics=diagnostic)
+                _save_json(manifest_path, manifest)
+            raise

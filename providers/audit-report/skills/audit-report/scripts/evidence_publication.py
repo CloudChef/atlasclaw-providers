@@ -27,6 +27,107 @@ def _resource(path: str | Path | None) -> dict[str, str]:
     return data
 
 
+_STALE_SCREENSHOT_CLAIMS = (
+    re.compile(r"本次(?:全局)?汇总未随附(?:可引用的)?截图(?:文件)?"),
+    re.compile(r"未随本阶段提供图像截图"),
+    re.compile(r"不能编造(?:图片)?路径(?:或坐标)?"),
+    re.compile(r"(?:建议调用方(?:按(?:上述|此)位置)?|需按(?:上述|此)位置)补制红框截图"),
+)
+_INTERNAL_CANDIDATE_NOTE = re.compile(
+    r"^\s*未新增全局问题，未改号或合并候选。项目候选编号原样保留。\s*$"
+)
+
+
+def _verified_capture_ids(delivery_findings: list[dict[str, Any]]) -> set[str]:
+    """Return findings with a verified successful capture record and image locator."""
+    return {
+        str(item["id"])
+        for item in delivery_findings
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+        and item.get("status") == "captured" and item.get("evidence_verified") is True
+        and isinstance(item.get("images"), list) and any(
+            isinstance(image, dict) and isinstance(image.get("reference"), str)
+            and image["reference"].strip() for image in item["images"]
+        )
+    }
+
+
+def _clean_superseded_capture_text(markdown: str, captured_ids: set[str]) -> str:
+    """Remove stale capture claims only from a finding's explicit screenshot field."""
+    if not captured_ids:
+        return markdown
+    lines = markdown.splitlines()
+    result: list[str] = []
+    current_finding: str | None = None
+    current_field: str | None = None
+    in_fence = False
+    for line in lines:
+        if re.match(r"^#{1,3}\s+", line):
+            heading = DETAIL_HEADING_RE.match(line)
+            current_finding = heading.group(2) if heading else None
+            current_field = None
+            result.append(line)
+            continue
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            result.append(line)
+            continue
+        field = re.match(r"\s*[-*+]\s+\*\*([^*]+)\*\*[：:]", line)
+        if field:
+            current_field = field.group(1)
+        if (current_finding not in captured_ids or current_field != "证据截图"
+                or in_fence or line.lstrip().startswith(">")):
+            result.append(line)
+            continue
+        original = line
+        for pattern in _STALE_SCREENSHOT_CLAIMS:
+            line = pattern.sub("", line)
+        if line != original:
+            line = re.sub(r"([，,；;])[ \t]*([，,；;])+", r"\1", line)
+            line = re.sub(r"([：:])[ \t]*[，,；;]+[ \t]*", r"\1 ", line)
+            line = re.sub(r"^([ \t]*[-*+]\s+)?([，,；;:：\s]+)", r"\1", line)
+            line = re.sub(r"[，,；;:：\s]+([。！？!?])", r"\1", line)
+        result.append(line)
+    return "\n".join(result)
+
+
+def _remove_internal_candidate_note(markdown: str) -> str:
+    """Drop the machine-process sentence about candidate numbering and mapping."""
+    return "\n".join(line for line in markdown.splitlines()
+                     if not _INTERNAL_CANDIDATE_NOTE.fullmatch(line))
+
+
+def _remove_resolved_screenshot_limitations(markdown: str, captured_ids: set[str]) -> str:
+    """Remove stale screenshot availability text, preserving any remaining limitation."""
+    if not captured_ids:
+        return markdown
+    lines = markdown.splitlines()
+    result = []
+    for line in lines:
+        if line.lstrip().startswith("|"):
+            raw_cells = line.split("|")
+            cells = [cell.strip().strip("`* ") for cell in raw_cells[1:-1]]
+            finding_ids = set(FINDING_ID_RE.findall(line))
+            if (cells and cells[0] == "截图限制" and finding_ids
+                    and finding_ids <= captured_ids):
+                for index in range(2, len(raw_cells) - 1):
+                    original = raw_cells[index]
+                    for pattern in _STALE_SCREENSHOT_CLAIMS:
+                        raw_cells[index] = pattern.sub("", raw_cells[index])
+                    if raw_cells[index] != original:
+                        raw_cells[index] = re.sub(r"([，,；;])[ \t]*([，,；;])+", r"\1", raw_cells[index])
+                        raw_cells[index] = re.sub(r"([：:])[ \t]*[，,；;]+[ \t]*", r"\1 ", raw_cells[index])
+                        raw_cells[index] = re.sub(r"^([ \t]*)[，,；;:：]+", r"\1", raw_cells[index])
+                        raw_cells[index] = re.sub(r"[，,；;:：\s]+([。！？!?])", r"\1", raw_cells[index])
+                remaining = " ".join(raw_cells[2:-1])
+                residual = FINDING_ID_RE.sub("", remaining)
+                if not re.sub(r"[\s，,；;:：。！？!?、—-]", "", residual):
+                    continue
+                line = "|".join(raw_cells)
+        result.append(line)
+    return "\n".join(result)
+
+
 def _cells(line: str) -> list[str]:
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
 
@@ -61,6 +162,50 @@ def _is_duplicate_decision(decision: str, grade: str, reason: str) -> bool:
         re.fullmatch(r"成立[（(](?:与\s*F-[A-Za-z0-9-]+\s*)?重复(?:，|,)?(?:不另计|不再计|不重复计)?[）)]", decision)
         or re.search(r"(?:本行|本条|该候选|该项)(?:不另计|不再计|不重复计|合并计)", reason)
     )
+
+
+def _is_self_alias_mapping(identifier: str, finding_id: str, row_text: str, decision: str) -> bool:
+    mapped_ids = FINDING_ID_RE.findall(identifier)
+    same_fact = "同一" in row_text and "事实" in row_text
+    return bool(
+        re.search(r"(?:→|->|=>)", identifier)
+        and len(mapped_ids) == 2
+        and mapped_ids == [finding_id, finding_id]
+        and re.fullmatch(r"撤回[（(]\s*重复合并\s*[）)]", _comparison_text(decision))
+        and same_fact
+    )
+
+
+def _same_disposition(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    def status(value: str) -> str:
+        value = _comparison_text(value)
+        return next((item for item in ("成立", "待复核", "撤回") if value.startswith(item)), value)
+
+    return (
+        status(left["decision"]) == status(right["decision"])
+        and _comparison_text(left["grade"]) == _comparison_text(right["grade"])
+        and _comparison_text(left["rule"]) == _comparison_text(right["rule"])
+    )
+
+
+def _normalize_disposition_conflicts(
+    decisions: dict[str, dict[str, Any]], resource: dict[str, str],
+) -> dict[str, str]:
+    reasons: dict[str, str] = {}
+    for finding_id, record in decisions.items():
+        if record.get("conflict"):
+            reason = resource["conflicting_disposition_reason"]
+        elif record.get("self_alias"):
+            reason = resource["alias_without_canonical_reason"]
+        else:
+            continue
+        record["decision"] = "待复核"
+        record["grade"] = "—"
+        record["reason"] = reason
+        record["duplicate"] = False
+        record["evidence_verified"] = False
+        reasons[finding_id] = reason
+    return reasons
 
 
 def _table_regions(lines: list[str]):
@@ -98,15 +243,42 @@ def _parse_dispositions(
             decision = cells[decision_col]
             if not re.match(r"^(?:成立|待复核|撤回)(?:$|[（(：:\s])", _comparison_text(decision)):
                 continue
-            decisions[finding_id] = {
+            identifier = cells[id_col]
+            mapped_ids = FINDING_ID_RE.findall(identifier)
+            if re.search(r"(?:→|->|=>)", identifier) and (
+                len(mapped_ids) != 2 or (mapped_ids[0] == mapped_ids[-1] and not _is_self_alias_mapping(
+                    identifier, finding_id, " ".join(cells), decision,
+                ))
+            ):
+                continue
+            record = {
                 "row": index, "decision": decision, "grade": cells[grade_col],
                 "rule": cells[columns["rule"]] if "rule" in columns and columns["rule"] < len(cells) else "",
                 "reason": cells[columns["reason"]] if "reason" in columns and columns["reason"] < len(cells) else "",
                 "has_detail": finding_id in detail_ids,
             }
-            decisions[finding_id]["duplicate"] = _is_duplicate_decision(
-                decisions[finding_id]["decision"], decisions[finding_id]["grade"], decisions[finding_id]["reason"],
+            record["duplicate"] = _is_duplicate_decision(
+                record["decision"], record["grade"], record["reason"],
             )
+            record["self_alias"] = _is_self_alias_mapping(
+                identifier, finding_id, " ".join(cells), record["decision"],
+            )
+            previous = decisions.get(finding_id)
+            if previous is None:
+                decisions[finding_id] = record
+            elif previous.get("conflict"):
+                continue
+            elif (_comparison_text(previous["rule"]) == _comparison_text(record["rule"])
+                  and previous.get("self_alias") and not record["self_alias"]):
+                decisions[finding_id] = record
+            elif (_comparison_text(previous["rule"]) == _comparison_text(record["rule"])
+                  and record["self_alias"]):
+                # A same-rule self-map explicitly says this row aliases the existing canonical finding.
+                continue
+            elif _same_disposition(previous, record):
+                continue
+            else:
+                previous["conflict"] = True
     return decisions, detail_ids
 
 
@@ -120,7 +292,7 @@ def _replace_row(cells: list[str]) -> str:
 
 def _update_disposition_rows(
     lines: list[str], end: int, decisions: dict[str, dict[str, Any]], downgraded: dict[str, str],
-    resource: dict[str, str],
+    resource: dict[str, str], conflict_ids: set[str] | None = None,
 ) -> None:
     for start, stop, columns in _table_regions(lines[:end]):
         if not {"id", "decision", "grade"}.issubset(columns):
@@ -141,7 +313,14 @@ def _update_disposition_rows(
             _set_cell(cells, grade_col, "—")
             if "reason" in columns and columns["reason"] < len(cells):
                 reason_col = columns["reason"]
-                note = resource["disposition_reason_note"].format(reason=downgraded[finding_id])
+                record = decisions.get(finding_id, {})
+                if finding_id in (conflict_ids or set()):
+                    template_key = "conflicting_disposition_note"
+                elif record.get("self_alias"):
+                    template_key = "alias_without_canonical_note"
+                else:
+                    template_key = "disposition_reason_note"
+                note = resource[template_key].format(reason=downgraded[finding_id])
                 cells[reason_col] = note
             lines[index] = _replace_row(cells)
 
@@ -406,6 +585,10 @@ def apply_evidence_publication_gate(
         Publication Markdown with synchronized dispositions, coverage, grades, and summaries.
     """
     resource = _resource(resource_path)
+    captured_ids = _verified_capture_ids(delivery_findings)
+    markdown = _clean_superseded_capture_text(markdown, captured_ids)
+    markdown = _remove_resolved_screenshot_limitations(markdown, captured_ids)
+    markdown = _remove_internal_candidate_note(markdown)
     lines = markdown.splitlines()
     appendix_start = next((i for i, line in enumerate(lines)
                            if re.match(r"^#\s+附录：分项目审核原文\s*$", line)), len(lines))
@@ -414,7 +597,8 @@ def apply_evidence_publication_gate(
     evidence = {
         str(item.get("id")): item for item in delivery_findings if isinstance(item, dict) and item.get("id")
     }
-    downgraded: dict[str, str] = {}
+    conflict_reasons = _normalize_disposition_conflicts(decisions, resource)
+    downgraded: dict[str, str] = dict(conflict_reasons)
     for finding_id, record in decisions.items():
         verified = (_starts_with(record["decision"], "成立") and not record["duplicate"] and record["has_detail"]
                     and evidence.get(finding_id, {}).get("evidence_verified") is True)
@@ -436,6 +620,8 @@ def apply_evidence_publication_gate(
     appendix_start = next((i for i, line in enumerate(lines)
                            if re.match(r"^#\s+附录：分项目审核原文\s*$", line)), len(lines))
     decisions, _ = _parse_dispositions(lines, appendix_start, len(lines))
+    conflict_reasons = _normalize_disposition_conflicts(decisions, resource)
+    downgraded.update(conflict_reasons)
     detail_statuses: dict[str, tuple[str, str]] = {}
     for finding_id, record in decisions.items():
         record["evidence_verified"] = (
@@ -472,7 +658,7 @@ def apply_evidence_publication_gate(
         r"(?m)^\*\*总评(?:\*\*)?\s*[：:]\s*不通过\b", "\n".join(lines[:appendix_start]),
     ))
     has_confirmed_finding = any(record.get("evidence_verified") for record in decisions.values())
-    _update_disposition_rows(lines, len(lines), decisions, downgraded, resource)
+    _update_disposition_rows(lines, len(lines), decisions, downgraded, resource, set(conflict_reasons))
     coverage_changed = _update_rule_tables(
         lines, len(lines), decisions, confirmed_rules, resource, review_details,
     )

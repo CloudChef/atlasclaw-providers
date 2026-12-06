@@ -3,8 +3,8 @@
     "总评": "审核结论",
     "附录：分项目审核原文": "检测项目审核明细",
     "项目候选复核索引": "检测项目问题索引",
-    "检查覆盖表（全部已启用规则）": "审核规则检查结果",
-    "审核记录": "资料完整性与核查限制"
+    "问题清单": "已确认问题",
+    "检查覆盖表（全部已启用规则）": "审核规则检查结果"
   },
   "label_replacements": {
     "一句话结论": "审核结论",
@@ -44,11 +44,31 @@
     "fail_when": "判定条件"
   },
   "record_heading": "审核记录",
+  "not_applicable_headings": ["不适用项"],
+  "coverage_headings": ["检查覆盖表", "审核规则检查结果"],
+  "record_headings": ["审核记录", "资料完整性与核查限制"],
+  "structural_section_headings": ["结构性缺失说明", "结构性缺失"],
+  "structural_empty_values": ["无", "无。", "没有", "不适用"],
+  "coverage_empty_values": ["", "无", "无。", "—", "待复核"],
+  "structural_empty_patterns": ["^(?:无|没有|不适用)(?:[。；，,、：:]|$)"],
+  "record_empty_values": ["无", "无。", "没有", "不适用"],
+  "section_instruction_texts": [
+    "整份报告缺少某类内容时填写；缺失本身只按适用规则判定。",
+    "结构性缺失不替代规则判定，但会影响报告可用性。"
+  ],
+  "record_unverified_row": "未核实事项",
+  "record_evidence_rows": ["文本证据", "图像证据"],
+  "record_routine_rows": ["提取工具", "图像提交/取证", "计算校验"],
+  "record_limitation_patterns": ["限制[：:]", "未核实", "不可读", "无法", "尚未核实", "需[^。；]*确认"],
   "appendix_note_prefix": "**关于项目附录**",
   "appendix_note_replacement": "**问题结论及等级**：以问题清单为准。",
   "audit_object_heading": "审核对象",
   "original_appendix_heading": "附录：分项目审核原文",
-  "omitted_section_headings": ["审核范围", "审核方式"],
+  "omitted_section_headings": [
+    "审核范围", "审核方式", "不适用项", "补充观察", "结构性缺失说明", "结构性缺失",
+    "审核记录", "资料完整性与核查限制", "批量审核汇总"
+  ],
+  "partial_omitted_section_headings": ["审核范围", "审核方式"],
   "presentation_only_headings": ["候选处置表"],
   "metadata_order": ["文件名", "报告编号"],
   "internal_field_labels": ["证据类型", "证据区域", "对照证据区域", "规则来源"],
@@ -68,6 +88,11 @@
   "summary_basis_confirmed_heading": "**已确认问题依据**",
   "summary_basis_pending_heading": "**待复核原因**",
   "summary_pending_section_heading": "## {number}. 待复核检查",
+  "summary_pending_section_title": "待复核检查",
+  "summary_no_pending_text": "无待复核项。",
+  "pending_empty_aliases": ["无待复核项", "待复核原因：无", "无待复核事项"],
+  "pending_detail_line_labels": ["前文", "问题处", "后文", "页码", "规则号", "位置", "对照依据", "判定依据", "问题说明", "不规范说明", "影响", "整改建议", "关联问题", "证据截图", "证据区域", "证据类型", "需要对照截图", "对照证据区域"],
+  "legacy_catchall_heading": "**其他资料限制**",
   "summary_review_basis": "总评为“{verdict}”，依据如下：\n\n{reasons}",
   "footer": "报告生成时间：{timestamp}",
   "metadata_labels": {

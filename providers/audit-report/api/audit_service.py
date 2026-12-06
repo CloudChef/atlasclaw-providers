@@ -9,6 +9,7 @@ then delegates business judgment to skill LLM calls and publishes an editable Wo
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -134,6 +135,7 @@ async def start_document_audit(
     selected_standards = list(standard_ids or [])
     selected_attachments = list(attachment_ids or [])
     library_dir = attempt_dir / "library"
+    retry_visual_cache_dir: Path | None = None
     try:
         if draft_id:
             current = await asyncio.to_thread(store.material_draft, document["id"],
@@ -157,6 +159,12 @@ async def start_document_audit(
                                     code="snapshot_not_found") from exc
             if not (previous_library / "audit-library-snapshot.json").is_file():
                 raise ProviderError("Frozen audit inputs are missing.", status_code=409, code="snapshot_not_found")
+            previous_attempt = previous_library.parent.resolve()
+            try:
+                previous_attempt.relative_to(runs_root)
+            except ValueError as exc:
+                raise ProviderError("Visual retry inputs are outside document storage.", status_code=409,
+                                    code="snapshot_not_found") from exc
             frozen_manifest = json.loads(
                 (previous_library / "audit-library-snapshot.json").read_text(encoding="utf-8"),
             )
@@ -225,6 +233,14 @@ async def start_document_audit(
             standards_service.read_json, library_dir / "audit-library-snapshot.json",
         )
         await asyncio.to_thread(standards_service.validate_frozen_rule_access, context, frozen_manifest)
+        if retry_snapshot_id:
+            # Only an explicit retry may reference the same document's prior visual attempt.
+            retry_visual_cache_dir = (previous_attempt / "visual").resolve()
+            try:
+                retry_visual_cache_dir.relative_to(runs_root)
+            except ValueError as exc:
+                raise ProviderError("Visual retry inputs are outside document storage.", status_code=409,
+                                    code="snapshot_not_found") from exc
         if not retry_snapshot_id:
             await asyncio.to_thread(
                 store.set_material_selection, document["id"], str(document.get("user_id") or ""),
@@ -242,7 +258,13 @@ async def start_document_audit(
 
     async def run() -> None:
         try:
-            await _run_document_audit(context, store, document, attempt_dir)
+            if retry_visual_cache_dir is None:
+                await _run_document_audit(context, store, document, attempt_dir)
+            else:
+                await _run_document_audit(
+                    context, store, document, attempt_dir,
+                    visual_cache_dir=retry_visual_cache_dir,
+                )
         finally:
             active_task = _TASKS.get(key)
             if active_task is not None and active_task[1] is asyncio.current_task():
@@ -420,6 +442,7 @@ async def reconcile_document(store: DocumentStore, document: dict[str, Any]) -> 
 
 async def _run_document_audit(
     context: Any, store: DocumentStore, document: dict[str, Any], attempt_dir: Path | None = None,
+    *, visual_cache_dir: Path | None = None,
 ) -> None:
     """Prepare a private snapshot, run the skill LLM workflow, and persist its PDF."""
     document_id = str(document["id"])
@@ -525,14 +548,25 @@ async def _run_document_audit(
                 skill_id=AUDIT_SKILL_ID,
                 images=images,
             )
-            answer = str(answer or "")
-            if not answer.strip():
+            if not isinstance(answer, str) or not answer.strip():
                 raise ProviderError(
                     "Visual model bridge returned an empty response",
                     status_code=502,
                     code="visual_model_empty",
                 )
             return answer
+
+        identity_runner = getattr(context, "visual_cache_identity", None)
+        visual_identity_callback = None
+        if callable(identity_runner):
+            async def visual_identity_callback() -> str | None:
+                try:
+                    identity = identity_runner(skill_id=AUDIT_SKILL_ID)
+                    if asyncio.iscoroutine(identity):
+                        identity = await identity
+                    return identity if isinstance(identity, str) and identity else None
+                except Exception:  # noqa: BLE001 - unavailable identity disables reuse only
+                    return None
 
         async def on_progress(event: dict[str, Any]) -> None:
             stage = str(event.get("stage") or "audit")
@@ -541,12 +575,13 @@ async def _run_document_audit(
             total = max(1, int(event.get("total") or 1))
             ratio = min(1.0, max(0.0, completed / total))
             labels = {"index": "识别项目目录", "project-review": "审核检测项目",
-                      "projects": "准备逐项目审核",
-                      "summary": "全局审核与汇总", "delivery": "生成审核 PDF",
+                      "projects": "准备逐项目审核", "cross-review": "跨项目核查",
+                      "visual": "审核报告视觉页面", "summary": "全局审核与汇总", "delivery": "生成审核报告",
                       "complete": "审核处理完成"}
             progress = {
                 "index": 35 + int(3 * ratio),
-                "projects": 38 + int(47 * ratio),
+                "projects": 38 + int(42 * ratio),
+                "cross-review": 80 + int(5 * ratio),
                 "summary": 85 + int(8 * ratio),
                 "delivery": 93 + int(5 * ratio),
                 "complete": 98,
@@ -560,10 +595,18 @@ async def _run_document_audit(
             material_manifest=snapshot.get("manifest") or {},
             visual_pdf=visual_pdf, submit_visual=submit_visual, require_visual=True,
             visual_prepare_error=visual_prepare_error,
+            visual_cache_dir=visual_cache_dir,
+            visual_cache_identity=visual_identity_callback,
+            visual_cache_context=hashlib.sha256(text_system_prompt.encode("utf-8")).hexdigest(),
             source_metadata={
                 "file_name": document.get("file_name"),
                 "size": document.get("size"),
                 "sha256": document.get("sha256"),
+                **{key: prepared.get(key) for key in (
+                    "source_format", "conversion_renderer", "pagination_matches_source",
+                    "pagination_basis", "source_page_count", "prepared_page_count",
+                    "has_automatic_numbering", "has_page_number_fields",
+                )},
             },
         )
         report_path = Path(str(delivery.get("report_file") or delivery.get("report_docx") or "")).resolve()
@@ -748,22 +791,63 @@ def _llm_report_metadata(
     identity_column: int | None = None
     disposition_table_seen = False
     current_disposition_table = False
+    candidate_mapping_table_seen = False
+    current_candidate_mapping_table = False
     disposition_row_ids: set[str] = set()
+    disposition_rows: dict[str, list[dict[str, Any]]] = {}
+    conflicted_disposition_ids: set[str] = set()
+
+    def _same_fid_alias(record: dict[str, Any], finding_id: str) -> bool:
+        """Recognize only an explicit same-fact self-merge disposition row."""
+        target_match = re.search(r"并入\s*(F-[A-Za-z0-9-]+)", record["decision"] + " " + record["reason"])
+        return bool(target_match and target_match.group(1) == finding_id
+                    and "同一事实" in record["reason"])
+
+    def _duplicate_merge_target(identity_value: str, decision: str, row_text: str) -> str | None:
+        """Return the explicit canonical ID for a withdrawn duplicate mapping row."""
+        if not re.search(r"(?:→|->|⟶|⇒)", identity_value):
+            return None
+        identifiers = re.findall(r"F-[A-Za-z0-9-]+", identity_value)
+        if (len(identifiers) != 2 or not decision.startswith("撤回")
+                or not re.search(r"重复合并|并入", decision)
+                or "同一" not in row_text or "事实" not in row_text):
+            return None
+        return identifiers[-1]
+
+    def _compatible_alias_rows(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        rules_match = (not left.get("rule") or not right.get("rule")
+                       or left.get("rule") == right.get("rule"))
+        return (left["verdict"] == right["verdict"]
+                and left["grade"] == right["grade"] and rules_match)
     for line in main.splitlines():
         if not line.lstrip().startswith("|"):
             grade_column = decision_column = reason_column = None
             final_columns = {}
             current_disposition_table = False
+            current_candidate_mapping_table = False
             continue
         cells = [re.sub(r"[`*_]", "", cell.strip()) for cell in line.strip().strip("|").split("|")]
         decision_header = next((cell for cell in cells if re.fullmatch(r"复核结果(?:[（(][^）)]*[）)])?", cell)), None)
+        recognized_identity = next((cells.index(label) for label in ("序号/FID", "FID", "问题编号", "问题ID", "候选编号") if label in cells), None)
+        has_candidate_mapping_columns = (
+            any(label in cells for label in ("原候选编号", "原候选ID"))
+            and any(label in cells for label in ("最终问题编号", "最终问题ID", "最终编号"))
+        )
+        if recognized_identity is None and has_candidate_mapping_columns:
+            candidate_mapping_table_seen = True
+            current_candidate_mapping_table = True
+            current_disposition_table = False
+            grade_column = decision_column = reason_column = identity_column = None
+            final_columns = {}
+            continue
         if "最终等级" in cells or "等级" in cells or decision_header is not None:
+            current_candidate_mapping_table = False
             grade_column = cells.index("最终等级") if "最终等级" in cells else cells.index("等级") if "等级" in cells else None
             decision_column = cells.index(decision_header) if decision_header is not None else None
             reason_column = next((cells.index(label) for label in ("复核依据", "复核理由", "理由/依据") if label in cells), None)
             current_disposition_table = decision_header is not None
             disposition_table_seen = disposition_table_seen or current_disposition_table
-            identity_column = next((cells.index(label) for label in ("序号/FID", "FID", "问题编号", "问题ID", "候选编号") if label in cells), None)
+            identity_column = recognized_identity
             if current_disposition_table and (identity_column is None or decision_column is None or grade_column is None):
                 if not allow_incomplete:
                     raise RuntimeError("LLM report has a malformed final-disposition table schema")
@@ -776,11 +860,21 @@ def _llm_report_metadata(
                 if any(label in cells for label in labels)
             }
             continue
+        if current_candidate_mapping_table:
+            continue
         finding_id = None
+        duplicate_merge_target = None
         if current_disposition_table and identity_column is not None:
             identity_value = cells[identity_column] if identity_column < len(cells) else ""
             id_match = re.search(r"\bF-[A-Za-z0-9-]+\b", identity_value)
             finding_id = id_match.group(0) if id_match else None
+            decision = cells[decision_column] if decision_column is not None and decision_column < len(cells) else ""
+            reason = cells[reason_column] if reason_column is not None and reason_column < len(cells) else ""
+            duplicate_merge_target = _duplicate_merge_target(
+                identity_value, decision, " ".join(cells),
+            )
+            if duplicate_merge_target in findings_by_id:
+                finding_id = duplicate_merge_target
             if finding_id and finding_id not in findings_by_id:
                 if not allow_incomplete:
                     raise RuntimeError(f"LLM report has a final disposition without detailed evidence: {finding_id}")
@@ -788,16 +882,6 @@ def _llm_report_metadata(
                 finding_id = None
         elif not disposition_table_seen:
             finding_id = next((cell for cell in cells if cell in findings_by_id), None)
-        if current_disposition_table and finding_id:
-            if finding_id in disposition_row_ids:
-                if not allow_incomplete:
-                    raise RuntimeError(f"LLM report contains duplicate final dispositions: {finding_id}")
-                decisions.pop(finding_id, None)
-                warning = f"final_disposition_duplicated:{finding_id}"
-                if warning not in warnings:
-                    warnings.append(warning)
-                continue
-            disposition_row_ids.add(finding_id)
         if finding_id and decision_column is not None and decision_column < len(cells):
             decision = cells[decision_column]
             if current_disposition_table and not re.match(r"^(?:成立|待复核|撤回)(?:$|[（(：:\s])", decision):
@@ -808,14 +892,97 @@ def _llm_report_metadata(
             if re.match(r"^(?:成立|待复核|撤回)(?:$|[（(：:\s])", decision):
                 reason = cells[reason_column] if reason_column is not None and reason_column < len(cells) else ""
                 grade_text = cells[grade_column] if grade_column is not None and grade_column < len(cells) else ""
-                valid_grade = re.match(r"^[ABC](?:$|\s*·|[（(])", grade_text)
+                valid_grade = re.match(r"^([ABC])(?:$|\s*·|[（(])", grade_text)
                 no_grade = grade_text in {"—", "-"} and decision.startswith(("撤回", "待复核"))
                 if current_disposition_table and not (valid_grade or no_grade):
                     if not allow_incomplete:
                         raise RuntimeError(f"LLM report is missing a valid final grade for {finding_id}")
                     warnings.append(f"final_disposition_grade_missing:{finding_id}")
                     continue
-                decisions[finding_id] = (decision, reason)
+                if not current_disposition_table:
+                    # Preserve legacy, non-authoritative table handling; canonicalization is
+                    # scoped only to the authoritative final-disposition table.
+                    decisions[finding_id] = (decision, reason)
+                else:
+                    finding_verdict = next((value for value in ("成立", "待复核", "撤回")
+                                            if decision.startswith(value)), "")
+                    row_record = {
+                        "decision": decision,
+                        "reason": reason,
+                        "verdict": finding_verdict,
+                        "grade": valid_grade.group(1) if valid_grade else None,
+                        "rule": (cells[final_columns["rule"]]
+                                 if "rule" in final_columns and final_columns["rule"] < len(cells) else ""),
+                        "alias": bool(duplicate_merge_target),
+                        "alias_kind": "duplicate_merge" if duplicate_merge_target else None,
+                    }
+                    if not row_record["alias"]:
+                        row_record["alias"] = _same_fid_alias(row_record, finding_id)
+                        if row_record["alias"]:
+                            row_record["alias_kind"] = "same_fid"
+                    existing_rows = disposition_rows.setdefault(finding_id, [])
+                    if finding_id in conflicted_disposition_ids:
+                        existing_rows.append(row_record)
+                        continue
+                    if not existing_rows:
+                        existing_rows.append(row_record)
+                        disposition_row_ids.add(finding_id)
+                        if row_record["alias"]:
+                            # An alias may precede its canonical row; keep it pending until then.
+                            continue
+                        decisions[finding_id] = (decision, reason)
+                    else:
+                        prior_canonical = [row for row in existing_rows if not row["alias"]]
+                        accepted_alias_pair = False
+                        if row_record["alias"] and prior_canonical:
+                            if row_record["alias_kind"] == "duplicate_merge":
+                                compatible = all(
+                                    row.get("rule") == row_record.get("rule")
+                                    for row in prior_canonical
+                                )
+                            else:
+                                compatible = (all(_compatible_alias_rows(row, row_record)
+                                                  for row in prior_canonical)
+                                              and all(_same_fid_alias(row, finding_id)
+                                                      for row in existing_rows if row["alias"]))
+                            existing_rows.append(row_record)
+                            if compatible:
+                                # The explicit same-FID alias is a reference to the canonical row,
+                                # not a second disposition. Preserve the canonical decision.
+                                continue
+                        elif (not row_record["alias"] and not prior_canonical and all(
+                            row.get("alias_kind") == "duplicate_merge"
+                            and row.get("rule") == row_record.get("rule")
+                            for row in existing_rows
+                        )):
+                            existing_rows.append(row_record)
+                            decisions[finding_id] = (decision, reason)
+                            accepted_alias_pair = True
+                        elif not row_record["alias"] and not prior_canonical and all(
+                            row["alias"] and _same_fid_alias(row, finding_id)
+                            and _compatible_alias_rows(row, row_record)
+                            for row in existing_rows
+                        ):
+                            existing_rows.append(row_record)
+                            decisions[finding_id] = (decision, reason)
+                            accepted_alias_pair = True
+                        elif row_record["alias"] and not prior_canonical and all(
+                            row["alias"] and _compatible_alias_rows(row, row_record)
+                            for row in existing_rows
+                        ):
+                            existing_rows.append(row_record)
+                            continue
+                        else:
+                            existing_rows.append(row_record)
+                        if not accepted_alias_pair:
+                            if not allow_incomplete:
+                                raise RuntimeError(f"LLM report contains duplicate final dispositions: {finding_id}")
+                            decisions.pop(finding_id, None)
+                            conflicted_disposition_ids.add(finding_id)
+                            warning = f"final_disposition_duplicated:{finding_id}"
+                            if warning not in warnings:
+                                warnings.append(warning)
+                            continue
                 if (re.search(r"不另计|不再计|不重复计|合并计", decision + " " + grade_text)
                         or re.fullmatch(r"成立[（(]重复[）)]", decision)
                         or re.search(r"(?:本行|本条|该候选|该项)(?:不另计|不再计|不重复计)", reason)):
@@ -829,6 +996,13 @@ def _llm_report_metadata(
             grade = re.match(r"^([ABC])(?:$|\s*·|[（(])", cells[grade_column])
             if grade:
                 findings_by_id[finding_id]["severity"] = grade.group(1)
+    missing_disposition_reason = "模型未提供最终复核结论"
+    if candidate_mapping_table_seen and not disposition_table_seen:
+        if not allow_incomplete:
+            raise RuntimeError("LLM report is missing its authoritative final-disposition table")
+        disposition_table_seen = True
+        warnings.append("final_disposition_table_missing")
+        missing_disposition_reason = "最终问题清单缺失，无法确认每个问题的最终结论。"
     missing_dispositions: list[str] = []
     if disposition_table_seen:
         missing_dispositions = sorted(set(findings_by_id) - set(decisions))
@@ -853,8 +1027,13 @@ def _llm_report_metadata(
             finding = findings_by_id.pop(finding_id)
             finding.update({
                 "review_status": "待复核",
-                "review_reason": "模型未提供最终复核结论",
+                "review_reason": (
+                    "同一问题的最终结论或等级存在冲突，需人工复核。"
+                    if finding_id in conflicted_disposition_ids else missing_disposition_reason
+                ),
             })
+            if candidate_mapping_table_seen and not decisions:
+                finding["severity"] = ""
             review_findings.append(finding)
     ids = list(findings_by_id)
     grade_summary = {grade: sum(1 for item in findings_by_id.values() if item["severity"] == grade) for grade in ("A", "B", "C")}

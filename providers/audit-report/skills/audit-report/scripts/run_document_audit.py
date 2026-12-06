@@ -18,6 +18,7 @@ import re
 import sys
 import inspect
 import subprocess
+from string import Template
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Awaitable
@@ -320,6 +321,7 @@ def validate_markdown(markdown: str, required_rule_ids: list[str] | None = None,
     if outer_fence:
         text = outer_fence.group(2).strip()
     text = normalize_review_detail_reasons(text)
+    text = _canonicalize_confirmed_finding_coverage(text)
     visible = re.sub(r"(?ms)^[ \t]{0,3}(```|~~~)[^\n]*\n.*?^[ \t]{0,3}\1[ \t]*$", "", text)
     if not re.search(r"(?m)^#{1,6}[ \t]+\S", visible):
         raise ValueError("Model response is not a complete Markdown report")
@@ -339,7 +341,7 @@ def validate_markdown(markdown: str, required_rule_ids: list[str] | None = None,
         rows = re.findall(rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|([^\n]*)$", coverage, re.MULTILINE)
         cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")] if rows else []
         if (len(rows) != 1 or len(cells) < 5
-                or not re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:,，\s])", cells[3])
+                or not _coverage_result_is_recognized(cells[3])
                 or not cells[4] or re.search(r"<[^>]+>", "|".join(cells))):
             incomplete.append(rule_id)
     if incomplete:
@@ -377,6 +379,7 @@ def _candidate_disposition_table_complete(markdown: str) -> bool:
 
 def _report_completeness_warnings(markdown: str, required_rule_ids: list[str]) -> list[str]:
     """Describe missing model output without interpreting any business result."""
+    markdown = _canonicalize_confirmed_finding_coverage(markdown)
     warnings: list[str] = []
     overall_match = re.search(r"(?m)^\*\*总评\s*[：:]\s*([^*\n]+)\*\*", markdown)
     if not overall_match or not overall_match.group(1).strip() or "<" in overall_match.group(1):
@@ -396,7 +399,7 @@ def _report_completeness_warnings(markdown: str, required_rule_ids: list[str]) -
         rows = re.findall(rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|([^\n]*)$", coverage, re.MULTILINE)
         cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")] if len(rows) == 1 else []
         if (len(rows) != 1 or len(cells) < 5
-                or not re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:,，\s])", cells[3])
+                or not _coverage_result_is_recognized(cells[3])
                 or not cells[4] or re.search(r"<[^>]+>", "|".join(cells))):
             warnings.append(f"coverage_row_missing:{rule_id}")
     return warnings
@@ -474,13 +477,144 @@ def _coverage_rows(markdown: str, required_rule_ids: list[str]) -> dict[str, lis
     }
 
 
+_COVERAGE_RESULT = re.compile(
+    r"^(?:不通过|通过|不适用|待复核|证据不足|N/?A)(?:[（(][^（）()]*[）)])?$",
+    re.IGNORECASE,
+)
+
+
+def _coverage_result_is_recognized(value: str) -> bool:
+    """Accept only complete coverage states, optionally followed by a short note."""
+    return _COVERAGE_RESULT.fullmatch(value.strip()) is not None
+
+
+def _canonicalize_confirmed_finding_coverage(markdown: str) -> str:
+    """Map explicit confirmed Finding references to the rule-level FAIL synonym."""
+    from audit_workflow import _finding_rule_ids
+    from finding_ids import FINDING_ID_PATTERN
+
+    appendix = re.search(r"(?m)^#\s+附录：分项目审核原文\s*$", markdown)
+    main_markdown = markdown[:appendix.start()] if appendix else markdown
+    lines = main_markdown.splitlines()
+    finding_rules = _finding_rule_ids(main_markdown)
+    confirmed_issue_rows: set[tuple[str, str]] = set()
+    confirmed_dispositions: set[tuple[str, str]] = set()
+    main_dispositions: dict[tuple[str, str], set[str]] = {}
+    tables: list[tuple[list[str], list[list[str]]]] = []
+    index = 0
+    while index < len(lines):
+        if not lines[index].lstrip().startswith("|"):
+            index += 1
+            continue
+        table_lines = []
+        while index < len(lines) and lines[index].lstrip().startswith("|"):
+            table_lines.append(lines[index])
+            index += 1
+        if len(table_lines) < 2:
+            continue
+        header = [cell.strip().strip("`* ") for cell in table_lines[0].strip().strip("|").split("|")]
+        rows = [
+            [cell.strip().strip("`* ") for cell in line.strip().strip("|").split("|")]
+            for line in table_lines[2:]
+        ]
+        tables.append((header, rows))
+
+    for header, rows in tables:
+        result_label = next((label for label in ("复核结果", "处置", "全局复核结果") if label in header), None)
+        result_column = header.index(result_label) if result_label else None
+        rule_column = header.index("规则号") if "规则号" in header else None
+        id_labels = ("问题编号", "FID", "最终问题编号", "序号/FID", "原候选编号")
+        id_columns = [header.index(label) for label in id_labels if label in header]
+        if result_column is None or not id_columns:
+            continue
+        for cells in rows:
+            if result_column >= len(cells) or (rule_column is not None and rule_column >= len(cells)):
+                continue
+            rule_match = (re.fullmatch(r"[A-Z]\d{2,}", cells[rule_column])
+                          if rule_column is not None else None)
+            if rule_column is not None and not rule_match:
+                continue
+            status = cells[result_column]
+            for id_column in id_columns:
+                if id_column >= len(cells):
+                    continue
+                finding_match = re.fullmatch(FINDING_ID_PATTERN, cells[id_column])
+                if not finding_match:
+                    continue
+                matched_rules = ([rule_match.group(0)] if rule_match else
+                                 sorted(finding_rules.get(finding_match.group(0), set())))
+                for rule_id in matched_rules:
+                    pair = (finding_match.group(0), rule_id)
+                    main_dispositions.setdefault(pair, set()).add(status)
+                    if ("问题编号" in header and "规则号" in header and "复核结果" in header
+                            and status == "成立" and id_column == header.index("问题编号")):
+                        confirmed_issue_rows.add(pair)
+                    if "原候选编号" in header and status == "成立":
+                        confirmed_dispositions.add(pair)
+
+    confirmed = {
+        (finding_id, rule_id)
+        for finding_id, rule_id in confirmed_issue_rows & confirmed_dispositions
+        if rule_id in finding_rules.get(finding_id, set())
+        and main_dispositions.get((finding_id, rule_id)) == {"成立"}
+    }
+    if not confirmed:
+        return markdown
+
+    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*$", markdown)
+    if not coverage_heading:
+        return markdown
+    tail = markdown[coverage_heading.end():]
+    next_heading = re.search(r"(?m)^#{1,2}\s+", tail)
+    end = coverage_heading.end() + next_heading.start() if next_heading else len(markdown)
+    coverage_text = markdown[coverage_heading.end():end]
+    coverage_lines = coverage_text.splitlines()
+    header = None
+    changed = False
+    for offset, line in enumerate(coverage_lines):
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [cell.strip().strip("`* ") for cell in line.strip().strip("|").split("|")]
+        if "结果" in cells and "检查项" in cells:
+            header = cells
+            continue
+        if header is None or "结果" not in header or not cells or len(cells) <= header.index("结果"):
+            continue
+        rule_match = re.fullmatch(r"[A-Z]\d{2,}", cells[0])
+        if not rule_match:
+            continue
+        result_index = header.index("结果")
+        reference_match = re.fullmatch(
+            rf"成立[（(](?P<ids>{FINDING_ID_PATTERN}(?:\s*[、,，]\s*{FINDING_ID_PATTERN})*)[）)]",
+            cells[result_index],
+        )
+        if not reference_match:
+            continue
+        finding_ids = re.findall(FINDING_ID_PATTERN, reference_match.group("ids"))
+        if not finding_ids or not all((finding_id, rule_match.group(0)) in confirmed
+                                      for finding_id in finding_ids):
+            continue
+        raw_cells = line.split("|")
+        raw_cells[result_index + 1] = " 不通过 "
+        coverage_lines[offset] = "|".join(raw_cells)
+        changed = True
+
+    if not changed:
+        return markdown
+    line_ending = "\r\n" if "\r\n" in coverage_text else "\n"
+    normalized_coverage = line_ending.join(coverage_lines)
+    if coverage_text.endswith(("\n", "\r")):
+        normalized_coverage += line_ending
+    return markdown[:coverage_heading.end()] + normalized_coverage + markdown[end:]
+
+
 def _coverage_row_complete(rows: list[str]) -> bool:
     if len(rows) != 1:
         return False
     cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")[2:]]
     return (
         len(cells) >= 5
-        and bool(re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:,，\s])", cells[3]))
+        and _coverage_result_is_recognized(cells[3])
         and bool(cells[4])
         and not re.search(r"<[^>]+>", "|".join(cells))
     )
@@ -488,6 +622,48 @@ def _coverage_row_complete(rows: list[str]) -> bool:
 
 def _source_rows_as_table_data(rows: list[str]) -> str:
     return "<br>".join(html.escape(row, quote=False).replace("|", "&#124;") for row in rows)
+
+
+def _strip_summary_provenance(markdown: str) -> str:
+    """Remove the internal summary contract from publication-only Markdown."""
+    from audit_summary_provenance import strip_summary_provenance
+
+    return strip_summary_provenance(markdown)
+
+
+def _saved_summary_source_markdown(output_dir: Path) -> str | None:
+    """Read the completed summary response, falling back only for legacy manifests."""
+    workflow_path = output_dir / "workflow.json"
+    if not workflow_path.exists() and not workflow_path.is_symlink():
+        workflow = {}
+    else:
+        try:
+            workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(workflow, dict):
+            return None
+
+    summary = workflow.get("summary")
+    has_selection = isinstance(summary, dict) and "completed_response_file" in summary
+    selected_name = summary.get("completed_response_file") if has_selection else "audit-main-raw.md"
+    if (not isinstance(selected_name, str) or not selected_name
+            or selected_name in {".", ".."} or "/" in selected_name or "\\" in selected_name
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+\.md", selected_name)):
+        return None
+
+    selected_path = output_dir / selected_name
+    try:
+        output_root = output_dir.resolve(strict=True)
+        resolved_path = selected_path.resolve(strict=True)
+        if (selected_path.is_symlink() or not resolved_path.is_file()
+                or resolved_path.parent != output_root):
+            return None
+        return _strip_summary_provenance(resolved_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        # A manifest selection is authoritative: never fall back to a known-stale
+        # first attempt if its completed response artifact is missing or unreadable.
+        return None
 
 
 def normalize_publishable_report(
@@ -511,6 +687,7 @@ def normalize_publishable_report(
     # Apply the same publish-time guard used by validation so saved/regenerated
     # reports cannot retain a wholly generic REVIEW reason in finding details.
     text = normalize_review_detail_reasons(text)
+    text = _canonicalize_confirmed_finding_coverage(text)
 
     from _rules import load_rules
     rule_set = ruleset or (load_rules(rules_dir) if rules_dir is not None else load_rules())
@@ -549,7 +726,9 @@ def normalize_publishable_report(
     coverage = normalize_review_coverage_reasons(coverage)
 
     rows_by_rule: dict[str, list[str]] = {}
-    preserved_source_rows = _coverage_rows(preserved_source_markdown or "", required_rule_ids)
+    preserved_source_text = (_canonicalize_confirmed_finding_coverage(preserved_source_markdown)
+                             if preserved_source_markdown else "")
+    preserved_source_rows = _coverage_rows(preserved_source_text, required_rule_ids)
     for rule_id in required_rule_ids:
         rows_by_rule[rule_id] = re.findall(
             rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|[^\n]*$", coverage, re.MULTILINE,
@@ -574,7 +753,7 @@ def normalize_publishable_report(
                                   and cells[3].startswith("通过"))
         valid = not source_incomplete and not dependency_blocked and (
             len(rows) == 1 and len(cells) >= 5
-            and bool(re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:,，\s])", cells[3]))
+            and _coverage_result_is_recognized(cells[3])
             and bool(cells[4]) and not re.search(r"<[^>]+>", "|".join(cells))
         )
         if valid:
@@ -595,6 +774,10 @@ def normalize_publishable_report(
                 "pending-reason-input-missing.md",
                 ORIGINAL_ROWS=_source_rows_as_table_data(evidence_rows),
                 MISSING_INPUTS=", ".join(input_labels.get(kind, kind) for kind in missing_dependencies),
+            )
+        elif len(cells) >= 4 and cells[3] and not _coverage_result_is_recognized(cells[3]):
+            reason = _report_resource(
+                "pending-reason-unrecognized-status.md", ORIGINAL_STATUS=cells[3].replace("|", "&#124;"),
             )
         elif evidence_rows:
             reason = _report_resource(
@@ -718,6 +901,53 @@ def _apply_source_identity(markdown: str, source_metadata: dict[str, Any] | None
     return prefix + object_text + tail
 
 
+def _source_pagination_context(source_metadata: dict[str, Any] | None) -> str:
+    """Render the trusted source-pagination prompt context from preparation metadata."""
+    template_path = Path(__file__).resolve().parent.parent / "references/source-pagination-context.md"
+    source = source_metadata or {}
+    source_format = str(source.get("source_format") or "unknown").lower()
+    if source_format not in {"pdf", "docx"}:
+        source_format = "unknown"
+    renderer = str(source.get("conversion_renderer") or "unknown")
+    if renderer not in {"none (source PDF)", "LibreOffice", "Microsoft Word"}:
+        renderer = "unknown"
+    pagination_basis = str(source.get("pagination_basis") or "unknown")
+    if pagination_basis not in {
+        "source_pdf_page_count_only", "converted_docx_pdf_physical_page_index",
+    }:
+        pagination_basis = "unknown"
+    matches = source.get("pagination_matches_source") is True
+    source_page_count = source.get("source_page_count")
+    if isinstance(source_page_count, bool) or not isinstance(source_page_count, int) or source_page_count < 1:
+        source_page_count_text = "unknown"
+    else:
+        source_page_count_text = str(source_page_count)
+    page_count = source.get("prepared_page_count")
+    if isinstance(page_count, bool) or not isinstance(page_count, int) or page_count < 1:
+        page_count_text = "unknown"
+    else:
+        page_count_text = str(page_count)
+    automatic_numbering = source.get("has_automatic_numbering")
+    automatic_numbering_text = "N/A" if source_format == "pdf" else (
+        "true" if automatic_numbering is True else "false" if automatic_numbering is False else "unknown"
+    )
+    page_fields = source.get("has_page_number_fields")
+    page_fields_text = "N/A" if source_format == "pdf" else (
+        "true" if page_fields is True else "false" if page_fields is False else "unknown"
+    )
+    template = Template(template_path.read_text(encoding="utf-8"))
+    return template.substitute(
+        SOURCE_FORMAT=source_format,
+        CONVERSION_RENDERER=renderer,
+        PAGINATION_MATCHES_SOURCE="true" if matches else "false / unverified",
+        PAGINATION_BASIS=pagination_basis,
+        SOURCE_PAGE_COUNT=source_page_count_text,
+        PREPARED_PAGE_COUNT=page_count_text,
+        HAS_AUTOMATIC_NUMBERING=automatic_numbering_text,
+        HAS_PAGE_NUMBER_FIELDS=page_fields_text,
+    )
+
+
 async def render_saved_report(
     raw_markdown: str,
     output_dir: Path,
@@ -731,12 +961,11 @@ async def render_saved_report(
     """Regenerate a saved audit report using local formatting and delivery only."""
     from audit_delivery import deliver_report
 
+    raw_markdown = _strip_summary_provenance(raw_markdown)
     output_dir.mkdir(parents=True, exist_ok=True)
     warnings = _report_completeness_warnings(raw_markdown, required_rule_ids)
-    summary_path = output_dir / "audit-main-raw.md"
-    summary_markdown = None
-    if summary_path.is_file():
-        summary_markdown = summary_path.read_text(encoding="utf-8")
+    summary_markdown = _saved_summary_source_markdown(output_dir)
+    if summary_markdown is not None:
         warnings.extend(_report_completeness_warnings(summary_markdown, required_rule_ids))
     prior_completion_path = output_dir / "completion.json"
     if prior_completion_path.is_file():
@@ -747,10 +976,18 @@ async def render_saved_report(
         prior_warnings = prior_completion.get("warnings") if isinstance(prior_completion, dict) else []
         if isinstance(prior_warnings, list):
             delivery_only = {"delivery_evidence_incomplete", "docx_delivery_failed", "docx_render_fallback"}
-            warnings.extend(
-                item for item in prior_warnings
-                if isinstance(item, str) and item not in delivery_only
-            )
+            current_coverage_warnings = {
+                item for item in warnings
+                if isinstance(item, str) and item.startswith("coverage_row_missing:")
+            }
+            for item in prior_warnings:
+                if not isinstance(item, str) or item in delivery_only:
+                    continue
+                if item.startswith("coverage_row_missing:"):
+                    if item in current_coverage_warnings:
+                        warnings.append(item)
+                    continue
+                warnings.append(item)
     warnings = list(dict.fromkeys(_display_warning(item) for item in warnings))
     materials_path = output_dir / "materials-used.json"
     try:
@@ -887,7 +1124,8 @@ def _incomplete_report_shell(
 ) -> str:
     """Load a visible incomplete-report shell and list saved partial responses."""
     partial_paths = sorted(path for path in output_dir.rglob("*-raw.*")
-                           if path.is_file() and path.name != "audit-raw.md")
+                           if path.is_file() and path.name != "audit-raw.md"
+                           and (not path.is_relative_to(output_dir / "visual")))
     partials = [path.relative_to(output_dir).as_posix() for path in partial_paths]
     partial_text = "\n".join(f"- `{path}`" for path in partials) if partials else _report_resource("no-partial-responses.md")
     shell = _report_resource("incomplete-audit.md", FAILURE_TYPE=failure_type, PARTIAL_FILES=partial_text)
@@ -903,7 +1141,7 @@ def _incomplete_report_shell(
         path.as_posix(),
     ))
     for path in partial_paths:
-        body = path.read_text(encoding="utf-8").strip()
+        body = _strip_summary_provenance(path.read_text(encoding="utf-8")).strip()
         if body:
             relative = path.relative_to(output_dir).as_posix()
             finding_ids = {match.group(1) for match in FINDING_RE.finditer(body)}
@@ -915,26 +1153,160 @@ def _incomplete_report_shell(
             seen_finding_ids.update(finding_ids)
     if partial_appendix:
         shell = shell.rstrip() + "\n\n" + _report_resource("incomplete-appendix-heading.md") + "\n" + "".join(partial_appendix)
-    return normalize_publishable_report(shell, required_rule_ids, rules_dir=rules_dir)
+    return normalize_publishable_report(_strip_summary_provenance(shell), required_rule_ids, rules_dir=rules_dir)
 
 
-def _append_unfinished_visual_responses(markdown: str, output_dir: Path) -> str:
-    """Keep saved visual model responses in the downloadable report appendix."""
-    visual_dir = output_dir / "visual"
-    paths = sorted(path for path in visual_dir.glob("*-raw.md") if path.is_file())
-    sections = []
-    for path in paths:
-        relative = path.relative_to(output_dir).as_posix()
-        if relative in markdown:
+def _visual_failure_details(
+    visual_dir: Path, completed_results: list[dict[str, Any]], *, group_size: int,
+    report_page_count: int,
+) -> str:
+    """Describe every report page omitted from validated visual groups."""
+    try:
+        manifest = json.loads((visual_dir / "visual.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        manifest = {}
+    if not isinstance(manifest, dict):
+        manifest = {}
+    page_count = manifest.get("page_count")
+    if not isinstance(page_count, int) or page_count < 1:
+        page_count = report_page_count
+    if not isinstance(page_count, int) or page_count < 1:
+        return _report_resource("visual-incomplete.md")
+    completed_pages = {
+        page for result in completed_results
+        for page in result.get("pages", [])
+        if isinstance(page, int) and 1 <= page <= page_count
+    }
+    unavailable_pages = set(range(1, page_count + 1)) - completed_pages
+    if not unavailable_pages:
+        return ""
+
+    groups_by_number = {
+        item.get("group"): item for item in manifest.get("errors", [])
+        if isinstance(item, dict) and isinstance(item.get("group"), int)
+    } if isinstance(manifest.get("errors"), list) else {}
+    root_diagnostics = manifest.get("diagnostics")
+    rows = []
+    for group_number, start in enumerate(range(1, page_count + 1, group_size), start=1):
+        group_pages = [page for page in range(start, min(start + group_size, page_count + 1))
+                       if page in unavailable_pages]
+        if not group_pages:
             continue
-        body = path.read_text(encoding="utf-8").strip()
-        if body:
-            sections.append(
-                "\n\n" + _report_resource("partial-response-heading.md", FILE=relative) + "\n\n" + body
-            )
-    if not sections:
-        return markdown
-    return markdown.rstrip() + "\n\n" + _report_resource("visual-partial-responses.md") + "\n" + "".join(sections)
+        error = groups_by_number.get(group_number)
+        diagnostics = error.get("diagnostics") if isinstance(error, dict) else None
+        if not isinstance(diagnostics, dict) and isinstance(root_diagnostics, dict) \
+                and root_diagnostics.get("stage") == "preparation":
+            diagnostics = root_diagnostics
+        reason, trace = _visual_failure_reason(
+            diagnostics, str(error.get("status") or "failed") if isinstance(error, dict) else "failed",
+        )
+        rows.append(_report_resource(
+            "visual-failure-row.md", GROUP=str(group_number),
+            PAGES=", ".join(map(str, group_pages)), REASON=reason, TRACE=trace,
+        ))
+    if not rows:
+        return _report_resource("visual-incomplete.md")
+    return _report_resource("visual-failure-heading.md") + "\n\n" + "\n".join(rows)
+
+
+def _visual_failure_reason(diagnostics: Any, status: str = "failed") -> tuple[str, str]:
+    """Map safe diagnostics to concise report text and optional trace fields."""
+    try:
+        reasons = json.loads(
+            (Path(__file__).resolve().parent.parent / "references" / "report"
+             / "visual-failure-reasons.json").read_text(encoding="utf-8"),
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        reasons = {}
+    diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
+    category = str(diagnostics.get("category") or "")
+    code = str(diagnostics.get("code") or "")
+    stage = str(diagnostics.get("stage") or "")
+    if stage == "preparation" or category == "preparation_error":
+        if code == "material_image_missing":
+            reason_key = "missing_image"
+        elif code == "visual_page_markers_invalid":
+            reason_key = "page_markers"
+        elif code == "visual_pdf_invalid" or code == "visual_pdf_empty":
+            reason_key = "pdf_invalid"
+        elif code == "visual_page_render_failed" or code == "visual_render_settings_invalid":
+            reason_key = "render_preparation"
+        elif code in {"visual_prompt_build_failed", "material_image_prompt_build_failed"}:
+            reason_key = "prompt_preparation"
+        elif code == "material_image_read_failed":
+            reason_key = "image_read"
+        else:
+            reason_key = "preparation"
+    elif status == "cancelled" or category == "cancelled":
+        reason_key = "cancelled"
+    elif code == "visual_model_empty" or category == "empty_text":
+        reason_key = "empty_text"
+    elif category == "timeout":
+        reason_key = "timeout"
+    elif category in {"incomplete", "incomplete_output"}:
+        reason_key = "incomplete_output"
+    elif category in {"http", "provider_http_error", "upstream_http_error"}:
+        reason_key = "http_error"
+    elif category in {"agent_validation", "validation_error"}:
+        reason_key = "agent_validation"
+    elif category == "retry_exhausted":
+        reason_key = "retry_exhausted"
+    elif category in {"model_error", "provider_error"}:
+        reason_key = "model_error"
+    else:
+        reason_key = "fallback"
+    reason = reasons.get(reason_key, reasons.get("fallback", "")) if isinstance(reasons, dict) else ""
+    trace_parts = []
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,63}", code):
+        trace_parts.append(f"code={code}")
+    response_metadata = diagnostics.get("response_metadata")
+    http_status = diagnostics.get("status")
+    if isinstance(response_metadata, dict):
+        upstream_status = response_metadata.get("upstream_status")
+        if isinstance(upstream_status, int) and 100 <= upstream_status <= 599:
+            http_status = upstream_status
+    if reason_key == "http_error" and isinstance(http_status, int) and 100 <= http_status <= 599:
+        trace_parts.append(f"HTTP {http_status}")
+    source = diagnostics.get("source")
+    source_identifier = diagnostics.get("source_identifier")
+    if isinstance(source, str) and len(source) <= 128 and "/" not in source and "\\" not in source:
+        trace_parts.append(f"source={source}")
+    if isinstance(source_identifier, str) and len(source_identifier) <= 160 and "\\" not in source_identifier:
+        trace_parts.append(f"source_id={source_identifier}")
+    source_identifiers = diagnostics.get("source_identifiers")
+    if isinstance(source_identifiers, list):
+        safe_ids = [value for value in source_identifiers[:5]
+                    if isinstance(value, str) and len(value) <= 160 and "\\" not in value]
+        if safe_ids:
+            trace_parts.append("source_ids=" + ",".join(safe_ids))
+    validation = diagnostics.get("validation")
+    if isinstance(validation, dict):
+        missing = validation.get("missing_pages")
+        missing_count = validation.get("missing_page_count")
+        if isinstance(missing, list) and all(type(page) is int and 1 <= page <= 1_000_000 for page in missing):
+            if isinstance(missing_count, int) and missing_count > 30:
+                trace_parts.append(f"missing_page_count={missing_count}")
+            if missing:
+                trace_parts.append("missing_pages=" + ",".join(map(str, missing[:30])))
+    trace = f" ({', '.join(trace_parts)})" if trace_parts else ""
+    return reason, trace
+
+
+def _material_visual_failure(output_dir: Path, status: str) -> str:
+    """Render a user-facing reason for unavailable embedded image transcription."""
+    try:
+        manifest = json.loads((output_dir / "material-visual.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        manifest = {}
+    diagnostics = manifest.get("diagnostics") if isinstance(manifest, dict) else None
+    if not isinstance(diagnostics, dict) and isinstance(manifest, dict):
+        attempts = manifest.get("attempts")
+        if isinstance(attempts, list):
+            diagnostics = next((item.get("diagnostics") for item in attempts
+                                if isinstance(item, dict) and isinstance(item.get("diagnostics"), dict)), None)
+    status = str(manifest.get("status") or status) if isinstance(manifest, dict) else status
+    reason, trace = _visual_failure_reason(diagnostics, status)
+    return _report_resource("visual-material-failure.md", REASON=reason, TRACE=trace)
 
 
 def _pipeline_incomplete_block(
@@ -972,6 +1344,11 @@ def _pipeline_incomplete_block(
                     for kind in (parts[3].split(",") if len(parts) > 3 else [])
                 ) or "未提供"
             detail = _report_resource(resource, **values)
+        elif warning.startswith("stage_provenance_pending:"):
+            parts = warning.split(":", 2)
+            stage = unquote(parts[1]) if len(parts) > 1 else "审核阶段"
+            reason = unquote(parts[2]) if len(parts) > 2 else "来源位置未能核对。"
+            detail = _report_resource("pipeline-detail-provenance.md", STAGE=stage, REASON=reason)
         elif warning == "coverage_table_missing":
             detail = _report_resource("pipeline-detail-coverage-all.md")
         elif warning == "candidate_disposition_missing":
@@ -1037,6 +1414,11 @@ def _display_warning(warning: str) -> str:
         return _report_resource(
             "pipeline-detail-finding-id-unassigned.md", FINDING_ID=finding_id
         ).strip()
+    if warning.startswith("stage_provenance_pending:"):
+        parts = warning.split(":", 2)
+        stage = unquote(parts[1]) if len(parts) > 1 else "审核阶段"
+        reason = unquote(parts[2]) if len(parts) > 2 else "来源位置未能核对。"
+        return _report_resource("pipeline-detail-provenance.md", STAGE=stage, REASON=reason).strip()
     if warning == "html_preview_unavailable":
         return _report_resource("html-preview-unavailable.md").strip()
     return warning
@@ -1260,17 +1642,58 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                          visual_prepare_error: str | None = None,
                          source_metadata: dict[str, Any] | None = None,
                          material_manifest: dict[str, Any] | None = None,
-                         material_sheet_filters: dict[str, set[str] | list[str] | tuple[str, ...]] | None = None) -> dict:
-    """Submit all supplied content to an LLM and deliver its report as a PDF."""
+                         material_sheet_filters: dict[str, set[str] | list[str] | tuple[str, ...]] | None = None,
+                         visual_cache_dir: Path | None = None,
+                         visual_cache_identity: Callable[[], Awaitable[str | None] | str | None] | None = None,
+                         visual_cache_context: str | None = None) -> dict:
+    """Submit supplied content to an LLM and deliver an editable report with preview."""
     from audit_materials import read_material
     from audit_delivery import deliver_report
     from audit_workflow import execute_audit
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    source_context = _source_pagination_context(source_metadata)
+    visual_cache_context = hashlib.sha256(
+        (source_context + "\0" + str(visual_cache_context or "")).encode("utf-8")
+    ).hexdigest()
+
+    async def submit_with_source_context(prompt: str) -> str:
+        return await submit(source_context + "\n\n" + prompt)
+
+    async def submit_visual_with_source_context(
+        prompt: str, images: list[dict[str, Any]],
+    ) -> str:
+        if submit_visual is None:
+            raise RuntimeError("Visual submission is unavailable")
+        return await submit_visual(source_context + "\n\n" + prompt, images)
+
     if (visual_pdf is None) != (submit_visual is None) and not require_visual:
         raise ValueError("Visual PDF and visual model bridge must be provided together")
     incomplete_reasons: list[str] = []
     partial_failure_type = ""
+    index_task: asyncio.Task[Any] | None = None
+    index_result: Any = None
+    index_artifact: Any = None
+    index_failure: BaseException | None = None
+    visual_markdown = ""
+    visual_incomplete = False
+    visual_has_validated_groups = False
+    visual_stage_started = False
+    visual_observations_validated = False
+    visual_observed_pages: list[int] = []
+
+    async def cancel_and_drain(tasks: list[asyncio.Task[Any]]) -> None:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def start_index_task(active_rules: Any) -> asyncio.Task[Any]:
+        from audit_index import build_index_artifact
+        return asyncio.create_task(build_index_artifact(
+            text, count, submit_with_source_context, output_dir,
+            on_progress=on_progress, rules_dir=rules_dir, ruleset=active_rules,
+        ))
     try:
         text, count = await asyncio.to_thread(report_text, pdf_path)
     except Exception as exc:  # noqa: BLE001 - still publish an explicitly incomplete shell
@@ -1315,6 +1738,10 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                 failed_materials.append(filename)
             partial_failure_type = partial_failure_type or str(item["read_error"])
 
+    from _rules import load_rules
+    active_rules = load_rules(rules_dir) if rules_dir is not None else load_rules()
+    required_rule_ids = active_rules.ids
+
     if require_visual and (visual_pdf is None or submit_visual is None):
         incomplete_reasons.append("required_visual_stage_unavailable")
 
@@ -1324,6 +1751,36 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         for image in (material.get("embedded_images") or [])
         if isinstance(image, dict)
     ]
+    parallel_visual_tasks = bool(embedded_material_images and submit_visual and visual_pdf)
+    parallel_results: list[Any] | None = None
+    if parallel_visual_tasks:
+        import audit_visual
+
+        await _emit_progress(on_progress, "visual", 0, 1, "正在并行核查报告页面和材料图片")
+        visual_stage_started = True
+        transcription_task = asyncio.create_task(audit_visual.transcribe_material_images(
+            embedded_material_images, submit_visual, output_dir / "material-visual",
+            rules_dir=rules_dir,
+        ))
+        inspection_task = asyncio.create_task(audit_visual.inspect_report(
+            visual_pdf, text, submit_visual_with_source_context, output_dir / "visual",
+            on_progress=on_progress, rules_dir=rules_dir, visual_dpi=visual_dpi,
+            visual_cache_dir=visual_cache_dir, visual_cache_identity=visual_cache_identity,
+            visual_cache_context=visual_cache_context,
+        ))
+        if count > 0:
+            index_task = start_index_task(active_rules)
+        visual_tasks = [transcription_task, inspection_task]
+        if index_task is not None:
+            visual_tasks.append(index_task)
+        try:
+            parallel_results = await asyncio.gather(*visual_tasks, return_exceptions=True)
+            if index_task is not None:
+                index_result = parallel_results[2]
+        except asyncio.CancelledError:
+            await cancel_and_drain(visual_tasks)
+            raise
+
     if embedded_material_images:
         if submit_visual is None:
             incomplete_reasons.append("embedded_material_visual_stage_unavailable")
@@ -1331,10 +1788,18 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             try:
                 import audit_visual
 
-                transcription = await audit_visual.transcribe_material_images(
-                    embedded_material_images, submit_visual, output_dir / "material-visual",
-                    rules_dir=rules_dir,
-                )
+                if parallel_results is None:
+                    transcription = await audit_visual.transcribe_material_images(
+                        embedded_material_images, submit_visual, output_dir / "material-visual",
+                        rules_dir=rules_dir,
+                    )
+                else:
+                    transcription_result = parallel_results[0]
+                    if isinstance(transcription_result, asyncio.CancelledError):
+                        raise transcription_result
+                    if isinstance(transcription_result, BaseException):
+                        raise transcription_result
+                    transcription = transcription_result
                 if transcription.strip():
                     materials.append({
                         "filename": "embedded-material-images.md",
@@ -1352,36 +1817,105 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             except Exception as exc:  # noqa: BLE001 - preserve explicit partial-stage state
                 incomplete_reasons.append("embedded_material_visual_stage_failed")
                 partial_failure_type = partial_failure_type or type(exc).__name__
+                failure_content = _material_visual_failure(output_dir / "material-visual", "failed")
                 materials.append({
                     "filename": "embedded-material-images.md", "kind": "visual-facts",
-                    "content": "[Embedded workbook image transcription unavailable.]",
-                    "sha256": hashlib.sha256(b"[Embedded workbook image transcription unavailable.]").hexdigest(),
-                    "source_position": [], "read_error": type(exc).__name__,
+                    "content": failure_content,
+                    "sha256": hashlib.sha256(failure_content.encode("utf-8")).hexdigest(),
+                    "source_position": [
+                        {key: image.get(key) for key in (
+                            "source_filename", "source_reference_id", "source_document_id", "identifier",
+                            "sheet", "cell", "row", "column",
+                        ) if image.get(key) is not None}
+                        for image in embedded_material_images
+                    ],
+                    "read_error": type(exc).__name__,
                     "reference_id": _next_material_reference_id(materials),
                 })
 
     if submit_visual is not None and visual_pdf is not None:
         import audit_visual
-        await _emit_progress(on_progress, "visual", 0, 1, "正在核查页面图像")
+        if parallel_results is None:
+            await _emit_progress(on_progress, "visual", 0, 1, "正在核查页面图像")
         try:
-            visual_results = await audit_visual.inspect_report(
-                visual_pdf, text, submit_visual, output_dir / "visual",
-                on_progress=on_progress, rules_dir=rules_dir, visual_dpi=visual_dpi,
-            )
+            if parallel_results is None:
+                inspection_task = asyncio.create_task(audit_visual.inspect_report(
+                    visual_pdf, text, submit_visual_with_source_context, output_dir / "visual",
+                    on_progress=on_progress, rules_dir=rules_dir, visual_dpi=visual_dpi,
+                    visual_cache_dir=visual_cache_dir, visual_cache_identity=visual_cache_identity,
+                    visual_cache_context=visual_cache_context,
+                ))
+                if count > 0:
+                    index_task = start_index_task(active_rules)
+                    try:
+                        index_result, visual_result = await asyncio.gather(
+                            index_task, inspection_task, return_exceptions=True,
+                        )
+                    except asyncio.CancelledError:
+                        await cancel_and_drain([index_task, inspection_task])
+                        raise
+                    if isinstance(visual_result, BaseException):
+                        raise visual_result
+                    visual_results = visual_result
+                else:
+                    visual_results = await inspection_task
+            else:
+                visual_result = parallel_results[1]
+                if isinstance(visual_result, asyncio.CancelledError):
+                    raise visual_result
+                if isinstance(visual_result, BaseException):
+                    raise visual_result
+                visual_results = visual_result
             visual_sections = []
+            visual_observations_validated = bool(visual_results)
+            visual_observed_pages = sorted({
+                page for group in visual_results for page in (group.get("pages") or [])
+                if isinstance(page, int)
+            })
             for index, result in enumerate(visual_results, start=1):
                 pages = result.get("pages") or []
+                group_number = result.get("group")
+                if not isinstance(group_number, int) or group_number < 1:
+                    group_number = ((pages[0] - 1) // audit_visual.GROUP_SIZE + 1) if pages else index
                 label = f"第 {pages[0]}–{pages[-1]} 页" if pages else f"组 {index}"
                 visual_sections.append(
-                    _report_resource("visual-group-heading.md", GROUP=str(index), LABEL=label)
+                    _report_resource("visual-group-heading.md", GROUP=str(group_number), LABEL=label)
                     + "\n\n" + result.get("markdown", "").strip()
                 )
             visual_markdown = _report_resource("visual-record-title.md") + "\n\n" + "\n\n---\n\n".join(visual_sections)
+            visual_incomplete = False
         except Exception as exc:  # noqa: BLE001 - visible missing stage, continue with text and partial evidence
+            visual_stage_started = True
             incomplete_reasons.append("required_visual_stage_failed")
             partial_failure_type = partial_failure_type or type(exc).__name__
             visual_markdown = _report_resource("visual-stage-failed.md", ERROR_TYPE=type(exc).__name__)
-            visual_markdown = _append_unfinished_visual_responses(visual_markdown, output_dir)
+            visual_incomplete = True
+            try:
+                completed_results = audit_visual.load_completed_visual_results(output_dir / "visual")
+            except Exception:  # noqa: BLE001 - incompatible manifests never become evidence
+                completed_results = []
+            if completed_results:
+                sections = []
+                for index, result in enumerate(completed_results, start=1):
+                    pages = result.get("pages") or []
+                    group_number = result.get("group")
+                    if not isinstance(group_number, int) or group_number < 1:
+                        group_number = ((pages[0] - 1) // audit_visual.GROUP_SIZE + 1) if pages else index
+                    label = f"第 {pages[0]}–{pages[-1]} 页" if pages else f"组 {index}"
+                    sections.append(
+                        _report_resource("visual-group-heading.md", GROUP=str(group_number), LABEL=label)
+                        + "\n\n" + str(result.get("markdown") or "").strip()
+                    )
+                visual_markdown += "\n\n" + "\n\n---\n\n".join(sections)
+            visual_has_validated_groups = bool(completed_results)
+            visual_observed_pages = sorted({
+                page for group in completed_results for page in (group.get("pages") or [])
+                if isinstance(page, int)
+            })
+            visual_markdown += "\n\n" + _visual_failure_details(
+                output_dir / "visual", completed_results, group_size=audit_visual.GROUP_SIZE,
+                report_page_count=count,
+            )
         if visual_prepare_error:
             visual_markdown += _report_resource("visual-source-failed.md")
         (output_dir / "visual.md").write_text(visual_markdown, encoding="utf-8")
@@ -1412,7 +1946,12 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             "source_position": [{"document": "本地图片尺寸/哈希事实"}],
             "reference_id": _next_material_reference_id(materials),
         })
-        await _emit_progress(on_progress, "visual", 1, 1, "页面图像核查完成")
+        await _emit_progress(
+            on_progress, "visual", 1, 1,
+            (_report_resource("visual-progress-partial.md") if visual_has_validated_groups
+             else _report_resource("visual-progress-failed.md"))
+            if visual_incomplete else "页面图像核查完成",
+        )
     elif require_visual:
         visual_markdown = _report_resource("visual-stage-not-run.md")
         if visual_prepare_error:
@@ -1424,6 +1963,17 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             "source_position": [{"document": "视觉阶段状态"}],
             "reference_id": _next_material_reference_id(materials),
         })
+        await _emit_progress(on_progress, "visual", 1, 1, _report_resource("visual-progress-not-run.md"))
+
+    if index_result is not None:
+        if isinstance(index_result, asyncio.CancelledError):
+            raise index_result
+        if isinstance(index_result, BaseException):
+            index_failure = index_result
+            partial_failure_type = partial_failure_type or type(index_result).__name__
+            incomplete_reasons.append("audit_workflow_incomplete")
+        else:
+            index_artifact = index_result
 
     (output_dir / "materials-used.json").write_text(json.dumps([
         {"reference_id": item.get("reference_id") or f"M{index:02d}",
@@ -1433,9 +1983,6 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
          )}}
         for index, item in enumerate(materials, start=1)
     ], ensure_ascii=False, indent=2), encoding="utf-8")
-    from _rules import load_rules
-    active_rules = load_rules(rules_dir) if rules_dir is not None else load_rules()
-    required_rule_ids = active_rules.ids
     submission = {
         "page_count": count, "report_characters": len(text),
         "rule_ids": required_rule_ids,
@@ -1455,17 +2002,91 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     save_submission()
     print(f"Prepared {count} pages and {len(materials)} reference files.", flush=True)
     raw = output_dir / "audit-raw.md"
-    try:
-        markdown = await execute_audit(
-            text, materials, count, submit, output_dir, on_progress=on_progress,
-            rules_dir=rules_dir, ruleset=active_rules,
-        )
-        raw.write_text(markdown, encoding="utf-8")
-    except Exception as exc:  # noqa: BLE001 - preserve partial stage files and publish a review shell
-        partial_failure_type = partial_failure_type or type(exc).__name__
-        incomplete_reasons.append("audit_workflow_incomplete")
+    if index_failure is not None:
+        # The workflow normally creates these ledgers after accepting an index artifact. An
+        # overlapped index failure skips that boundary, so persist the same run-level evidence
+        # here without making another model request.
+        from audit_workflow import _coverage_ledger, _save_json
+
+        try:
+            index_stage = json.loads((output_dir / "index" / "index-stage.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            index_stage = {}
+        index_record = index_stage.get("index", {}) if isinstance(index_stage, dict) else {}
+        index_requests = index_stage.get("requests", []) if isinstance(index_stage, dict) else []
+        if not isinstance(index_requests, list):
+            index_requests = []
+        normalized_requests = [
+            {**request, "status": request.get("status", "unknown"),
+             "validated": False}
+            for request in index_requests if isinstance(request, dict)
+        ]
+        workflow_state = {
+            "status": "incomplete", "page_count": count, "rule_ids": list(required_rule_ids),
+            "materials": [{"reference_id": item.get("reference_id") or f"M{index:02d}",
+                           "filename": item.get("filename"),
+                           "status": "read_failed" if item.get("read_error") else "received"}
+                          for index, item in enumerate(materials, 1)],
+            "index": {**index_record, "status": "failed", "error_type": type(index_failure).__name__,
+                      "error_code": (getattr(index_failure, "code", None)
+                                     if isinstance(getattr(index_failure, "code", None), str)
+                                     else next((request.get("error_code") for request in normalized_requests
+                                                if request.get("error_code")), None)),
+                      "reason": "项目目录索引未能通过验证；项目、跨项目和总结阶段未提交。",
+                      "attempts": index_record.get("attempts", [])},
+            "requests": normalized_requests,
+            "visual": {"status": "validated_observations"
+                       if visual_observations_validated and len(visual_observed_pages) == count else
+                       "partial" if visual_has_validated_groups else
+                       "partial" if visual_observations_validated else
+                       "failed" if visual_stage_started and visual_incomplete else "not_submitted",
+                       "observed_pages": visual_observed_pages,
+                       "manifest_file": "visual/visual.json" if visual_stage_started else None},
+            "projects": [], "cross_group_plan": {"status": "not_submitted"},
+            "cross_review": {"status": "not_submitted"},
+            "summary": {"status": "not_submitted"},
+            "unavailable_project_scopes": [{"status": "not_submitted",
+                                              "page_ranges": [[1, count]] if count else [],
+                                              "rule_ids": list(required_rule_ids),
+                                              "material_ids": [item.get("reference_id") or f"M{index:02d}"
+                                                               for index, item in enumerate(materials, 1)]}],
+            "coverage_file": "coverage.json",
+        }
+        coverage = _coverage_ledger(count, [], active_rules, {}, requests=normalized_requests)
+        coverage.update({
+            "index": workflow_state["index"], "stage_provenance": {
+                "index": {"status": "failed", "request_sequences": [r.get("sequence") for r in normalized_requests]},
+                "visual": {"status": workflow_state["visual"]["status"]},
+                "project-review": {"status": "not_submitted"},
+                "cross-review": {"status": "not_submitted"},
+                "summary": {"status": "not_submitted"},
+            },
+            "material_statuses": {str(item.get("reference_id") or f"M{index:02d}"): {
+                "filename": item.get("filename"), "status": "read_failed" if item.get("read_error") else "not_submitted",
+            } for index, item in enumerate(materials, 1)},
+            "unavailable_project_scopes": workflow_state["unavailable_project_scopes"],
+            "visual": workflow_state["visual"],
+            "cross_group_plan": {"status": "not_submitted"},
+            "summary_stage": {"status": "not_submitted", "request_sequences": []},
+        })
+        _save_json(output_dir / "workflow.json", workflow_state)
+        _save_json(output_dir / "coverage.json", coverage)
         markdown = _incomplete_report_shell(output_dir, partial_failure_type, required_rule_ids, rules_dir)
         (output_dir / "audit-incomplete.md").write_text(markdown, encoding="utf-8")
+    else:
+        execute_kwargs = {"on_progress": on_progress, "rules_dir": rules_dir, "ruleset": active_rules}
+        if index_artifact is not None:
+            execute_kwargs["index_artifact"] = index_artifact
+        try:
+            markdown = await execute_audit(
+                text, materials, count, submit_with_source_context, output_dir, **execute_kwargs,
+            )
+            raw.write_text(markdown, encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001 - preserve partial stage files and publish a review shell
+            partial_failure_type = partial_failure_type or type(exc).__name__
+            incomplete_reasons.append("audit_workflow_incomplete")
+            markdown = _incomplete_report_shell(output_dir, partial_failure_type, required_rule_ids, rules_dir)
+            (output_dir / "audit-incomplete.md").write_text(markdown, encoding="utf-8")
 
     workflow_path = output_dir / "workflow.json"
     if workflow_path.is_file():
@@ -1485,18 +2106,34 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                             f"project_rule_{match.group(1)}:{match.group(2)}:{quote(project_id, safe='')}"
                             + (f":{match.group(3)}" if match.group(3) else "")
                         )
+        project_provenance = workflow_state.get("project_provenance")
+        if not isinstance(project_provenance, dict):
+            project_provenance = {
+                str(record.get("id") or "未知项目"): record.get("provenance", {})
+                for record in workflow_state.get("projects", []) if isinstance(record, dict)
+            }
+        for project_id, provenance in project_provenance.items():
+            if isinstance(provenance, dict) and provenance.get("status") == "needs_review":
+                stage = quote(f"项目 {project_id}", safe="")
+                reason = quote(str(provenance.get("pending_reason") or "来源位置未能核对。"), safe="")
+                incomplete_reasons.append(f"stage_provenance_pending:{stage}:{reason}")
+        cross_provenance = workflow_state.get("cross_review_provenance")
+        if not isinstance(cross_provenance, dict):
+            cross_provenance = workflow_state.get("cross_review", {}).get("provenance", {})
+        if isinstance(cross_provenance, dict) and cross_provenance.get("status") == "needs_review":
+            reason = quote(str(cross_provenance.get("pending_reason") or "来源位置未能核对。"), safe="")
+            incomplete_reasons.append(f"stage_provenance_pending:{quote('跨项目核查', safe='')}:{reason}")
 
     initial_warnings = _report_completeness_warnings(markdown, required_rule_ids)
     initial_warnings.extend(_input_dependency_warnings(markdown, active_rules, materials))
-    summary_raw = output_dir / "audit-main-raw.md"
-    summary_markdown = None
-    if summary_raw.is_file():
-        summary_markdown = summary_raw.read_text(encoding="utf-8")
+    summary_markdown = _saved_summary_source_markdown(output_dir)
+    if summary_markdown is not None:
         initial_warnings.extend(_report_completeness_warnings(summary_markdown, required_rule_ids))
         initial_warnings = list(dict.fromkeys(initial_warnings))
     from audit_workflow import canonicalize_combined_report_after_id_mapping
     normalized = normalize_publishable_report(
-        canonicalize_combined_report_after_id_mapping(markdown), required_rule_ids, rules_dir=rules_dir,
+        canonicalize_combined_report_after_id_mapping(_strip_summary_provenance(markdown)),
+        required_rule_ids, rules_dir=rules_dir,
         preserved_source_markdown=summary_markdown,
         materials=materials,
         ruleset=active_rules,
@@ -1514,7 +2151,6 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     if require_visual and any(reason.startswith("required_visual_") for reason in incomplete_reasons):
         if "视觉核查状态" not in normalized:
             normalized = normalized.rstrip() + "\n\n" + _report_resource("visual-incomplete.md") + "\n"
-        normalized = _append_unfinished_visual_responses(normalized, output_dir)
     pipeline_block = _pipeline_incomplete_block(
         incomplete_reasons, failure_type=partial_failure_type,
         visual_prepare_error=visual_prepare_error, failed_materials=failed_materials,
@@ -1640,6 +2276,7 @@ async def run_cli(args: argparse.Namespace) -> None:
         stage_markers = {
             "index": "本次任务：识别报告项目目录",
             "project-review": "本次任务：一个项目的完整审核",
+            "cross-review": "本次任务：独立跨项目核查",
             "summary": "本次任务：全局审核与汇总",
         }
         matches = [(prompt.find(marker), stage) for stage, marker in stage_markers.items()
@@ -1672,6 +2309,11 @@ async def run_cli(args: argparse.Namespace) -> None:
         submit_visual=submit_visual if visual else None,
         visual_dpi=getattr(args, "visual_dpi", 144),
         rules_dir=getattr(args, "rules_dir", None),
+        source_metadata={key: prepared.get(key) for key in (
+            "source_format", "conversion_renderer", "pagination_matches_source",
+            "pagination_basis", "source_page_count", "prepared_page_count",
+            "has_automatic_numbering", "has_page_number_fields",
+        )},
     )
     print("Completed: " + str(output / "audit-report.docx"), flush=True)
 

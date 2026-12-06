@@ -1,0 +1,403 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+
+Submit = Callable[[str], Awaitable[str]]
+Progress = Callable[[dict[str, Any]], Any]
+
+
+def ruleset_snapshot_sha256(ruleset: Any) -> str:
+    """Hash the resolved rule selection that determines index prompts."""
+    rules = getattr(ruleset, "rules", {})
+    snapshot = {
+        "selection_mode": getattr(ruleset, "selection_mode", "builtin"),
+        "packs": [
+            {key: pack.get(key) for key in ("pack", "version", "status")}
+            for pack in getattr(ruleset, "packs", [])
+        ],
+        "rules": [{"id": rule_id, "rule": rule} for rule_id, rule in rules.items()],
+        "builtin_ids": list(getattr(ruleset, "builtin_ids", [])),
+        "skipped_drafts": list(getattr(ruleset, "skipped_drafts", [])),
+    }
+    encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ValidatedIndexArtifact:
+    """Validated project index and the exact text-stage request records that produced it."""
+
+    index: dict[str, Any]
+    report_text_sha256: str
+    page_count: int
+    ruleset_snapshot_sha256: str
+    index_manifest: dict[str, Any]
+    requests: list[dict[str, Any]]
+
+    def matches_inputs(self, report_text: str, page_count: int, ruleset: Any) -> bool:
+        """Check that this artifact belongs to the supplied report and frozen rule selection."""
+        return (
+            self.report_text_sha256 == hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+            and self.page_count == page_count
+            and self.ruleset_snapshot_sha256 == ruleset_snapshot_sha256(ruleset)
+        )
+
+
+def validate_index_artifact(
+    artifact: ValidatedIndexArtifact,
+    report_text: str,
+    page_count: int,
+    ruleset: Any,
+    output_dir: Path,
+) -> dict[str, Any]:
+    """Revalidate an artifact's source identity, raw responses, chunks, and merged index."""
+    if not artifact.matches_inputs(report_text, page_count, ruleset):
+        if artifact.report_text_sha256 != hashlib.sha256(report_text.encode("utf-8")).hexdigest():
+            raise ValueError("Index artifact report text does not match the current input")
+        if artifact.page_count != page_count:
+            raise ValueError("Index artifact page count does not match the current input")
+        raise ValueError("Index artifact ruleset does not match the current input")
+    if not isinstance(artifact.index, dict):
+        raise ValueError("Index artifact index must be an object")
+    if not isinstance(artifact.index_manifest, dict) or artifact.index_manifest.get("status") != "complete":
+        raise ValueError("Index artifact manifest is not complete")
+    if not isinstance(artifact.requests, list):
+        raise ValueError("Index artifact requests must be an array")
+    expected_identity = {
+        "report_text_sha256": hashlib.sha256(report_text.encode("utf-8")).hexdigest(),
+        "page_count": page_count,
+        "ruleset_snapshot_sha256": ruleset_snapshot_sha256(ruleset),
+    }
+    if artifact.index_manifest.get("input_identity") != expected_identity:
+        raise ValueError("Index artifact manifest input identity does not match the current inputs")
+
+    import audit_workflow
+
+    output_dir = Path(output_dir).resolve()
+    index_dir = (output_dir / "index").resolve()
+
+    def read_index_file(root: Path, relative: str) -> bytes:
+        if not isinstance(relative, str) or not relative:
+            raise ValueError("Index artifact response file is missing")
+        path = (root / relative).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("Index artifact response file escapes its output directory") from exc
+        return path.read_bytes()
+
+    for request in artifact.requests:
+        if not isinstance(request, dict):
+            raise ValueError("Index artifact request record must be an object")
+        response_file = request.get("response_file")
+        response_digest = request.get("response_sha256")
+        if request.get("status") == "received" and (
+            not isinstance(response_file, str) or not isinstance(response_digest, str)
+        ):
+            raise ValueError("Received index request has no preserved response identity")
+        if request.get("status") == "received":
+            if not response_file.replace("\\", "/").startswith("index/"):
+                raise ValueError("Index artifact response file is outside the index directory")
+            response_bytes = read_index_file(output_dir, response_file)
+            if hashlib.sha256(response_bytes).hexdigest() != response_digest:
+                raise ValueError("Index artifact response hash does not match its request record")
+        raw_response_file = request.get("raw_response_file")
+        if isinstance(response_digest, str) and not isinstance(raw_response_file, str):
+            raise ValueError("Index artifact request has no preserved raw response")
+        if isinstance(raw_response_file, str) and isinstance(response_digest, str):
+            if not raw_response_file.replace("\\", "/").startswith("index/"):
+                raise ValueError("Index artifact raw response file is outside the index directory")
+            raw_bytes = read_index_file(output_dir, raw_response_file)
+            if hashlib.sha256(raw_bytes).hexdigest() != response_digest:
+                raise ValueError("Index artifact raw response hash does not match its request record")
+
+    index_record = artifact.index_manifest
+    chunks = index_record.get("chunks")
+    if chunks is not None and not isinstance(chunks, list):
+        raise ValueError("Index artifact chunks must be an array")
+    if chunks:
+        if len(chunks) != len(range(1, page_count + 1, 32)):
+            raise ValueError("Index artifact chunk count does not cover the current report")
+        page_map = audit_workflow._pages(report_text, page_count)
+        project_ids: set[str] = set()
+        project_segment_pages: dict[str, set[int]] = {}
+        project_bounds: dict[str, list[int]] = {}
+        for chunk_index, chunk in enumerate(chunks, 1):
+            start = (chunk_index - 1) * 32 + 1
+            formal_pages = list(range(start, min(start + 32, page_count + 1)))
+            context_pages = ([start - 1] if start > 1 else [])
+            if formal_pages[-1] < page_count:
+                context_pages.append(formal_pages[-1] + 1)
+            if (not isinstance(chunk, dict)
+                    or chunk.get("chunk_index") != chunk_index
+                    or chunk.get("status") != "complete"
+                    or chunk.get("formal_pages") != formal_pages
+                    or chunk.get("context_pages") != context_pages):
+                raise ValueError("Index artifact chunk formal pages or context pages are invalid")
+            response_file = chunk.get("completed_response_file")
+            attempts = chunk.get("attempts")
+            if not isinstance(attempts, list):
+                raise ValueError("Index artifact chunk attempts must be an array")
+            completed_attempt = next((item for item in reversed(attempts or [])
+                                      if isinstance(item, dict) and item.get("status") == "complete"), None)
+            if completed_attempt is None or completed_attempt.get("response_file") != response_file:
+                raise ValueError("Index artifact chunk completed response differs from its attempt ledger")
+            raw_bytes = read_index_file(index_dir, response_file)
+            if hashlib.sha256(raw_bytes).hexdigest() != chunk.get("response_sha256"):
+                raise ValueError("Index artifact chunk response hash does not match its manifest")
+            raw = raw_bytes.decode("utf-8")
+            scan = audit_workflow._validate_index_chunk(
+                raw, formal_pages, page_count, page_map, known_project_ids=project_ids,
+            )
+            if scan["project_ids"] != chunk.get("project_ids"):
+                raise ValueError("Index artifact chunk project IDs differ from its validated response")
+            raw_chunk = audit_workflow._parse_json_object(raw, "directory chunk response")
+            for segment in raw_chunk.get("segments", []):
+                project_id = segment["id"].strip()
+                segment_start, segment_end = segment["page_start"], segment["page_end"]
+                project_segment_pages.setdefault(project_id, set()).update(
+                    range(segment_start, segment_end + 1),
+                )
+                bounds = project_bounds.setdefault(project_id, [segment_start, segment_end])
+                bounds[0] = min(bounds[0], segment_start)
+                bounds[1] = max(bounds[1], segment_end)
+            project_ids.update(scan["project_ids"])
+
+        for project_id, bounds in project_bounds.items():
+            if project_segment_pages[project_id] != set(range(bounds[0], bounds[1] + 1)):
+                raise ValueError(f"Index artifact project {project_id} has a gap between chunks")
+        if index_record.get("chunk_project_ids") != sorted(project_ids):
+            raise ValueError("Index artifact merged project IDs differ from chunk scans")
+        merge_attempts = index_record.get("merge_attempts")
+        if (not isinstance(merge_attempts, list) or not merge_attempts
+                or not isinstance(merge_attempts[-1], dict)
+                or merge_attempts[-1].get("status") != "complete"):
+            raise ValueError("Index artifact merge response is not complete")
+        merge_file = index_record.get("merge_response_file")
+        if merge_attempts[-1].get("response_file") != merge_file:
+            raise ValueError("Index artifact merge response differs from its attempt ledger")
+        merge_raw = read_index_file(index_dir, merge_file).decode("utf-8")
+        parsed = audit_workflow._parse_index(merge_raw, page_count)
+        if parsed != artifact.index:
+            raise ValueError("Index artifact merged index differs from its preserved raw response")
+        merged_projects = {project["id"]: project for project in parsed["projects"]}
+        if set(merged_projects) != project_ids:
+            raise ValueError("Index artifact merged directory project IDs differ from chunk scans")
+        for project_id, project in merged_projects.items():
+            if [project["page_start"], project["page_end"]] != project_bounds[project_id]:
+                raise ValueError("Index artifact merged project range differs from its chunk boundaries")
+        if audit_workflow._parse_index(json.dumps(artifact.index), page_count) != artifact.index:
+            raise ValueError("Index artifact merged index is invalid")
+    else:
+        attempts = index_record.get("attempts", [])
+        if not isinstance(attempts, list):
+            raise ValueError("Index artifact attempts must be an array")
+        completed = next((item for item in reversed(attempts)
+                          if isinstance(item, dict) and item.get("status") == "complete"), None)
+        if completed is None:
+            raise ValueError("Index artifact has no completed validation attempt")
+        raw = read_index_file(index_dir, completed.get("response_file")).decode("utf-8")
+        if audit_workflow._parse_index(raw, page_count) != artifact.index:
+            raise ValueError("Index artifact index differs from its preserved raw response")
+        if audit_workflow._parse_index(json.dumps(artifact.index), page_count) != artifact.index:
+            raise ValueError("Index artifact index is invalid")
+    return artifact.index
+
+
+async def build_index_artifact(
+    report_text: str,
+    page_count: int,
+    submit: Submit,
+    output_dir: Path,
+    on_progress: Progress | None = None,
+    *,
+    rules_dir: Path | None = None,
+    ruleset: Any = None,
+) -> ValidatedIndexArtifact:
+    """Build and persist a validated project index independently of project review.
+
+    The existing workflow validators and sequential chunk runner remain the source
+    of index semantics. This helper owns only the awaitable index-stage boundary and
+    its request ledger so a caller can overlap it with visual work.
+    """
+    if not isinstance(page_count, int) or isinstance(page_count, bool) or page_count < 1:
+        raise ValueError("page_count must be a positive integer")
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    index_dir = output_dir / "index"
+    index_dir.mkdir(parents=True, exist_ok=True)
+
+    from _rules import load_rules
+    import audit_workflow
+
+    active_rules = ruleset or load_rules(Path(rules_dir) if rules_dir is not None else None)
+    input_identity = {
+        "report_text_sha256": hashlib.sha256(report_text.encode("utf-8")).hexdigest(),
+        "page_count": page_count,
+        "ruleset_snapshot_sha256": ruleset_snapshot_sha256(active_rules),
+    }
+    manifest: dict[str, Any] = {
+        "index": {"status": "pending", "attempts": [], "input_identity": input_identity},
+        "requests": [],
+    }
+    manifest_path = index_dir / "index-stage.json"
+    audit_workflow._save_json(manifest_path, manifest)
+
+    async def send(
+        stage: str, prompt: str, response_path: Path, source_pages: list[int],
+        source_materials: list[str],
+    ) -> str:
+        prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        retryable_error_codes = {"text_model_incomplete", "text_model_empty"}
+        for attempt in (1, 2):
+            started_at = datetime.now(timezone.utc).isoformat()
+            started_clock = time.perf_counter()
+            request_record = {
+                "stage": stage,
+                "attempt": attempt,
+                "source_pages": source_pages,
+                "response_file": str(response_path.relative_to(output_dir)),
+                "source_materials": source_materials,
+                "prompt_sha256": prompt_sha256,
+                "prompt_characters": len(prompt),
+                "started_at": started_at,
+                "status": "running",
+            }
+            manifest["requests"].append(request_record)
+            request_sequence = len(manifest["requests"])
+            request_record["sequence"] = request_sequence
+            audit_workflow._save_json(manifest_path, manifest)
+            try:
+                raw = await submit(prompt)
+                if not isinstance(raw, str):
+                    raise TypeError("submit callback must return a string")
+                response_sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                raw_response_path = index_dir / "raw-responses" / (
+                    f"{request_sequence:05d}-attempt-{attempt:02d}{response_path.suffix or '.txt'}"
+                )
+                raw_response_path.parent.mkdir(parents=True, exist_ok=True)
+                raw_response_path.write_bytes(raw.encode("utf-8"))
+                request_record["raw_response_file"] = str(raw_response_path.relative_to(output_dir))
+                request_record["response_sha256"] = response_sha256
+                request_record["response_characters"] = len(raw)
+                if not raw.strip():
+                    request_record.update(status="failed", error_code="text_model_empty")
+                    if attempt == 1:
+                        audit_workflow._save_json(manifest_path, manifest)
+                        continue
+                    raise RuntimeError("Text model returned an empty response after retry")
+                response_path.parent.mkdir(parents=True, exist_ok=True)
+                response_path.write_bytes(raw.encode("utf-8"))
+                request_record["status"] = "received"
+                request_record["completed_at"] = datetime.now(timezone.utc).isoformat()
+                request_record["duration_seconds"] = round(time.perf_counter() - started_clock, 3)
+                return raw
+            except asyncio.CancelledError:
+                request_record["status"] = "cancelled"
+                raise
+            except Exception as exc:
+                error_code = getattr(exc, "code", None)
+                retryable = isinstance(error_code, str) and error_code in retryable_error_codes
+                if retryable:
+                    request_record["error_code"] = error_code
+                request_record["status"] = "failed"
+                request_record["error_type"] = type(exc).__name__
+                if attempt == 1 and retryable:
+                    audit_workflow._save_json(manifest_path, manifest)
+                    continue
+                raise
+            finally:
+                request_record.setdefault("completed_at", datetime.now(timezone.utc).isoformat())
+                request_record.setdefault("duration_seconds", round(time.perf_counter() - started_clock, 3))
+                audit_workflow._save_json(manifest_path, manifest)
+        raise RuntimeError("Text model request exhausted its retry budget")
+
+    try:
+        page_map = audit_workflow._pages(report_text, page_count)
+        await audit_workflow._emit(on_progress, "index", 0, 1, "识别报告项目目录")
+        manifest["index"]["status"] = "running"
+        audit_workflow._save_json(manifest_path, manifest)
+        index: dict[str, Any] | None = None
+        if page_count <= 32:
+            index_builder, _, _ = audit_workflow._load_builders()
+            base_prompt = index_builder(
+                report_text, page_count, ruleset=active_rules,
+                **({"rules_dir": rules_dir} if rules_dir is not None else {}),
+            )
+            index_error: ValueError | None = None
+            for attempt in range(2):
+                name = "index-raw.txt" if attempt == 0 else "index-retry-raw.txt"
+                entry = {"response_file": name, "status": "pending"}
+                manifest["index"]["attempts"].append(entry)
+                audit_workflow._save_json(manifest_path, manifest)
+                prompt = base_prompt
+                if attempt:
+                    from audit_project_prompts import render_prompt_template
+                    prompt += "\n\n" + render_prompt_template("index-retry.md", ERROR=str(index_error))
+                try:
+                    raw = await send("index", prompt, index_dir / name,
+                                     list(range(1, page_count + 1)), [])
+                except asyncio.CancelledError:
+                    entry["status"] = "cancelled"
+                    manifest["index"]["status"] = "cancelled"
+                    audit_workflow._save_json(manifest_path, manifest)
+                    raise
+                except Exception as exc:
+                    entry.update(status="failed", error_type=type(exc).__name__)
+                    manifest["index"]["status"] = "failed"
+                    audit_workflow._save_json(manifest_path, manifest)
+                    raise
+                entry["status"] = "received"
+                try:
+                    index = audit_workflow._parse_index(raw, page_count)
+                    entry["status"] = "complete"
+                    manifest["index"]["status"] = "complete"
+                    break
+                except ValueError as exc:
+                    entry["status"] = "invalid_format"
+                    entry["error"] = str(exc)
+                    index_error = exc
+                    if attempt:
+                        manifest["index"]["status"] = "failed"
+                        raise
+                    audit_workflow._save_json(manifest_path, manifest)
+        else:
+            chunk_builder, merge_builder = audit_workflow._load_chunk_index_builders()
+            index = await audit_workflow._run_chunked_index(
+                page_map, page_count, chunk_builder, merge_builder,
+                send, index_dir, manifest, manifest_path, on_progress,
+                ruleset=active_rules,
+            )
+        if index is None:
+            raise ValueError("Directory response could not be validated")
+        manifest["index"]["status"] = "complete"
+        audit_workflow._save_json(manifest_path, manifest)
+        await audit_workflow._emit(on_progress, "index", 1, 1, "项目目录已读取")
+    except asyncio.CancelledError:
+        if manifest["index"].get("status") != "cancelled":
+            manifest["index"]["status"] = "cancelled"
+        audit_workflow._save_json(manifest_path, manifest)
+        raise
+    except Exception:
+        if manifest["index"].get("status") not in {"failed", "cancelled"}:
+            manifest["index"]["status"] = "failed"
+        audit_workflow._save_json(manifest_path, manifest)
+        raise
+
+    return ValidatedIndexArtifact(
+        index=index,
+        report_text_sha256=hashlib.sha256(report_text.encode("utf-8")).hexdigest(),
+        page_count=page_count,
+        ruleset_snapshot_sha256=ruleset_snapshot_sha256(active_rules),
+        index_manifest=json.loads(json.dumps(manifest["index"], ensure_ascii=False)),
+        requests=json.loads(json.dumps(manifest["requests"], ensure_ascii=False)),
+    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -16,6 +17,391 @@ sys.path.insert(0, str(SCRIPTS))
 import audit_workflow  # noqa: E402
 from review_reason import normalize_review_coverage_reasons  # noqa: E402
 from run_document_audit import normalize_publishable_report, validate_markdown  # noqa: E402
+
+
+_ORIGINAL_EXECUTE_AUDIT = audit_workflow.execute_audit
+
+
+def test_contract_demotion_reads_rule_from_finding_body_and_scopes_reasons() -> None:
+    markdown = "\n".join([
+        "| 规则号 | 结果 | 说明 |", "| --- | --- | --- |",
+        "| R01 | 通过 | 已确认 |", "| R02 | 通过 | 已确认 |", "",
+        "### F-001-001 [B] 风险一", "- **规则号**：`R01`", "详情。", "",
+        "### F-001-002 [B] 风险二", "- **规则号**：`R02`", "详情。",
+    ])
+    errors = {
+        "R01": ["rule:R01: PASS requires evidence"],
+        "R02": ["rule:R02: evidence range not exposed to stage"],
+    }
+
+    result = audit_workflow._demote_contract_affected(
+        markdown, errors, errors["R01"] + errors["R02"], "项目审核",
+    )
+
+    assert "### F-001-001 [B] 风险一 [待复核：来源位置尚未核实]" in result
+    assert "### F-001-002 [B] 风险二 [待复核：来源位置尚未核实]" in result
+    assert "| R01 | 待复核 |" in result
+    assert "| R02 | 待复核 |" in result
+    assert audit_workflow._contract_affected_finding_ids(result) == ["F-001-001", "F-001-002"]
+    assert result.index("F-001-001") < result.index("来源位置尚未核实")
+    # The per-finding note follows the source-validation error for its own rule.
+    first_note = result.split("### F-001-001", 1)[1].split("### F-001-002", 1)[0]
+    second_note = result.split("### F-001-002", 1)[1]
+    assert "没有列出可核对的来源位置" in first_note
+    assert "不在本次实际提交给审核的原文范围内" in second_note
+
+
+def test_contract_error_rules_resolves_fact_ids_containing_colons() -> None:
+    fact = {"id": "asset:serial:7", "rule_ids": ["R01"]}
+    result = audit_workflow._contract_error_rules(
+        ["fact:asset:serial:7: invalid or unknown evidence range"],
+        {"facts": [fact]}, ["R01", "R02"],
+        {"R01": "通过", "R02": "通过"},
+    )
+
+    assert list(result) == ["R01"]
+
+
+def test_stage_evidence_persists_exact_rule_definition_metadata(tmp_path: Path) -> None:
+    from audit_evidence import EvidenceStore
+    from audit_provenance import StageEvidence
+
+    stage = StageEvidence("cross-group-001", EvidenceStore([], "", 0))
+    rule_definitions = {
+        "rule_ids": ["R07"], "definitions_sha256": "expected-hash",
+        "source_refs": [{"rule_id": "R07", "source_document_id": "doc-7",
+                         "source_position": "Sheet1:9"}],
+    }
+    manifest: dict = {}
+
+    evidence_file = audit_workflow._save_stage_evidence(
+        tmp_path, stage, manifest, rule_definitions,
+    )
+
+    persisted = json.loads((tmp_path / evidence_file).read_text(encoding="utf-8"))
+    assert persisted["rule_definitions"] == rule_definitions
+    assert manifest["stage_provenance"]["cross-group-001"]["rule_definitions"] == rule_definitions
+
+
+def test_coverage_uses_actual_requests_and_stage_state_not_placeholders() -> None:
+    ruleset = type("Rules", (), {"ids": ["R01"]})()
+    projects = [{"id": "P1", "page_start": 1, "page_end": 1, "status": "failed",
+                 "failure_kind": "execution_error", "source_materials": ["M01"],
+                 "failure_scope": {"project_id": "P1", "page_ranges": [[1, 1]],
+                                   "rule_ids": ["R01"], "material_ids": ["M01"]}}]
+    planner_only = [{"stage": "cross-group-plan", "sequence": 1,
+                     "source_pages": [2], "status": "received"}]
+    placeholder = audit_workflow._coverage_ledger(
+        3, projects, ruleset, {}, "### 分组结果\n待复核", requests=planner_only,
+        cross_review_record={"status": "needs_review", "groups": []},
+    )
+    assert placeholder["pages"][1]["submitted_to_cross"] is False
+    assert placeholder["pages"][1]["cross_review"]["status"] == "not_submitted"
+    assert placeholder["pages"][1]["cross_review"]["validated"] is False
+    assert placeholder["pages"][0]["submitted_to_project"] == []
+    assert placeholder["project_stages"]["P1"]["validated"] is False
+
+    requests = planner_only + [
+        {"stage": "project-review:P1", "scope_id": "project-review:P1", "project_id": "P1",
+         "sequence": 2, "source_pages": [1], "status": "received"},
+        {"stage": "project-review:P1:evidence-001", "scope_id": "project-review:P1",
+         "project_id": "P1", "sequence": 3, "source_pages": [1], "status": "received"},
+        {"stage": "cross-group-1000:evidence-001", "scope_id": "cross-group-1000",
+         "sequence": 4, "source_pages": [2], "status": "received"},
+        {"stage": "cross-group-1001", "scope_id": "cross-group-1001",
+         "sequence": 5, "source_pages": [2], "status": "received"},
+        {"stage": "cross-group-1000:evidence-002", "scope_id": "cross-group-1000",
+         "sequence": 6, "source_pages": [2, 3], "status": "received"},
+    ]
+    actual = audit_workflow._coverage_ledger(
+        5, projects, ruleset, {}, requests=requests,
+        cross_review_record={"groups": [
+            {"group": {"id": "G1", "unassigned_pages": [2]},
+             "stage_id": "cross-group-1000", "status": "needs_review"},
+            {"group": {"id": "G2", "unassigned_pages": [2]},
+             "stage_id": "cross-group-1001", "status": "complete"},
+            {"group": {"id": "G3", "project_ids": ["P1"]},
+             "stage_id": "cross-group-1002", "status": "complete"},
+        ]},
+        stage_provenance={"cross-group-1000": {"resolved_source_pages": [3, 5]}},
+    )
+    assert actual["pages"][0]["submitted_to_project"] == ["P1"]
+    assert len(actual["pages"][0]["project_requests"]) == 2
+    assert actual["pages"][1]["submitted_to_cross"] is True
+    assert actual["pages"][1]["cross_review"]["validated"] is False
+    assert actual["pages"][1]["cross_review"]["validated_group_ids"] == ["G2"]
+    assert actual["pages"][1]["cross_review"]["failed_group_ids"] == ["G1"]
+    assert actual["pages"][0]["cross_review"]["validated"] is False
+    assert actual["pages"][0]["cross_review"]["failed_group_ids"] == ["G3"]
+    assert actual["pages"][2]["submitted_to_cross"] is True
+    assert actual["pages"][4]["submitted_to_cross"] is False
+    assert [group["request_sequences"] for group in actual["cross_groups"]] == [[4, 6], [5], []]
+
+    before_continuation = audit_workflow._coverage_ledger(
+        5, projects, ruleset, {}, requests=requests[:-1],
+        cross_review_record={"groups": [{
+            "group": {"id": "G1", "unassigned_pages": [2]},
+            "stage_id": "cross-group-1000", "status": "complete",
+        }]},
+        stage_provenance={"cross-group-1000": {"resolved_source_pages": [3, 5]}},
+    )
+    assert before_continuation["pages"][2]["submitted_to_cross"] is False
+    assert before_continuation["pages"][4]["submitted_to_cross"] is False
+
+    ambiguous = audit_workflow._coverage_ledger(
+        2,
+        [{"id": "A", "page_start": 1, "page_end": 1, "status": "failed"},
+         {"id": "A:B", "page_start": 2, "page_end": 2, "status": "failed"}],
+        ruleset, {}, requests=[{
+            "stage": "project-review:A:B", "scope_id": "project-review:A:B",
+            "project_id": "A:B", "sequence": 10, "source_pages": [2], "status": "received",
+        }],
+    )
+    assert ambiguous["project_stages"]["A"]["request_sequences"] == []
+    assert ambiguous["project_stages"]["A"]["returned"] is False
+    assert ambiguous["project_stages"]["A:B"]["request_sequences"] == [10]
+    assert ambiguous["project_stages"]["A:B"]["returned"] is True
+
+
+def test_group_inherits_only_related_project_failure_traces_without_exposing_sources() -> None:
+    from audit_evidence import EvidenceStore
+    from audit_provenance import StageEvidence
+
+    store = EvidenceStore([
+        {"reference_id": "M02", "kind": "standard", "content": "standard text"},
+        {"reference_id": "M03", "kind": "ledger", "content": "ledger text"},
+    ], "", 0)
+    no_match_request = {"reference_id": "M02", "operation": "search", "terms": ["missing"]}
+    no_match = store.resolve(no_match_request)
+    no_match["request"] = no_match_request
+    ok_request = {"reference_id": "M02", "operation": "read", "line_start": 1, "line_end": 1}
+    successful_read = store.resolve(ok_request)
+    successful_read["request"] = ok_request
+    unrelated_request = {"reference_id": "M03", "operation": "search", "terms": ["unrelated"]}
+    unrelated = store.resolve(unrelated_request)
+    unrelated["request"] = unrelated_request
+    manifest = {"stage_provenance": {
+        "project-review:P1": {"snapshot": {"resolutions": [no_match, successful_read]}},
+        "project-review:P2": {"snapshot": {"resolutions": [unrelated]}},
+    }}
+    stage = StageEvidence("cross-group-001", store)
+
+    errors = audit_workflow._record_related_upstream_failures(stage, manifest, {"P1"})
+
+    traces = stage.catalog()["upstream_resolutions"]
+    assert not errors
+    assert len(traces) == 1
+    assert traces[0]["source_stage"] == "project-review:P1"
+    assert traces[0]["reference_id"] == "M02"
+    assert traces[0]["status"] == "no_match"
+    assert "content" not in traces[0]
+    assert not stage.snapshot()["exposed_ranges"]
+
+
+def test_eager_material_exposure_keeps_submitted_blank_lines_without_exposing_page_gaps() -> None:
+    from audit_evidence import EvidenceStore
+    from audit_provenance import StageEvidence
+
+    source = "### Page 1\nline one\n\nline two\n### Page 2\nnot submitted\n### Page 3\nline three"
+    submitted = "### Page 1\nline one\n\nline two\n\n### Page 3\nline three"
+    store = EvidenceStore([{
+        "reference_id": "M01", "kind": "visual", "content": source,
+    }], "", 0)
+    stage = StageEvidence("project-review:P1", store)
+
+    audit_workflow._expose_material_body(
+        stage, store, {"reference_id": "M01", "content": submitted},
+    )
+
+    ranges = stage.catalog()["exposed_ranges"]
+    assert any(item["line_start"] <= 3 <= item["line_end"] for item in ranges)
+    assert not any(item["line_start"] <= 6 <= item["line_end"] for item in ranges)
+    assert any(item["line_start"] <= 7 <= item["line_end"] for item in ranges)
+
+
+def _fixture_contract_response(raw: str, prompt: str, ruleset, materials) -> str:
+    """Return a structurally valid contract for deterministic fake-model responses."""
+    if not raw.strip().startswith("#") or "evidence_requests" in raw:
+        return raw
+    exposure_match = re.search(r"EXPOSURE_MAP\s+(\{[^\n]*\})", prompt)
+    if exposure_match:
+        exposed = json.loads(exposure_match.group(1)).get("exposed_ranges", [])
+    else:
+        locator_heading = prompt.find("## Evidence locator map for this stage")
+        locator_tail = prompt[locator_heading:] if locator_heading >= 0 else ""
+        array_start = re.search(r"(?m)^\s*\[", locator_tail)
+        if array_start:
+            try:
+                exposed, _end = json.JSONDecoder().raw_decode(locator_tail[array_start.start():].lstrip())
+            except json.JSONDecodeError:
+                exposed = []
+        else:
+            exposed = []
+    citation = next(({
+        "reference_id": span["reference_id"], "line_start": span["line_start"],
+        "line_end": span["line_end"],
+    } for span in exposed if span.get("reference_id") == "REPORT"), None)
+    responses = audit_workflow._extract_rule_responses(raw, ruleset)
+    rules = []
+    for rule_id in ruleset.ids:
+        result = responses.get(rule_id, {}).get("result", "待复核")
+        evidence = [citation] if citation else []
+        rules.append({"rule_id": rule_id, "evidence": evidence, "reason": "Deterministic workflow fixture."})
+    material_entries = [
+        {"reference_id": str(item.get("reference_id") or f"M{index:02d}"),
+         "status": "not_applicable", "rule_ids": [],
+         "reason": "Deterministic fixture supplies no material-dependent finding.", "evidence": []}
+        for index, item in enumerate(materials, 1)
+    ]
+    contract = {
+        "schema_version": 1, "rules": rules, "materials": material_entries,
+        "facts": [], "facts_reason": "No cross-project fact is present in this deterministic fixture.",
+    }
+    return raw.rstrip() + "\n\n```audit_contract\n" + json.dumps(contract, ensure_ascii=False) + "\n```\n"
+
+
+def _fixture_group_plan(prompt: str) -> str:
+    def section(label: str):
+        match = re.search(rf"(?m)^{re.escape(label)}\s*(\[[^\n]*\])$", prompt)
+        assert match, f"planner prompt is missing compact {label} JSON"
+        return json.loads(match.group(1))
+
+    projects = section("Projects:")
+    facts = section("Validated fact index:")
+    rules = section("Enabled rule definitions:")
+    pages = section("Unassigned pages and their original text:")
+    unavailable = section("Unavailable project scopes from failed or cancelled work. These are missing review dependencies, not evidence that facts or findings are absent:")
+
+    def escape(value: str) -> str:
+        return value.replace("%", "%25").replace(":", "%3A")
+
+    rule_ids = [rule["id"] for rule in rules]
+    scopes = []
+    scope_groups = []
+    for fact in facts:
+        fact_key = f"{escape(fact['project_id'])}::{escape(fact['id'])}"
+        for rule_id in fact.get("rule_ids", []):
+            scope_id = f"S{len(scopes) + 1}"
+            scopes.append({"id": scope_id, "rule_id": rule_id, "fact_ids": [fact_key],
+                           "reason": "Fixture comparison scope for this fact and rule."})
+            scope_groups.append({"id": f"fixture-{scope_id}", "rule_ids": [rule_id],
+                                 "scope_ids": [scope_id], "fact_ids": [fact_key],
+                                 "project_ids": [fact["project_id"]], "unassigned_pages": []})
+    page_groups = [{"id": f"fixture-pages-{rule_id}", "rule_ids": [rule_id], "scope_ids": [],
+                    "fact_ids": [], "project_ids": [],
+                    "unassigned_pages": [page["page"] for page in pages]}
+                   for rule_id in rule_ids if pages]
+    compared_rules = {scope["rule_id"] for scope in scopes}
+    if not scopes and projects:
+        for rule_id in rule_ids:
+            scope_id = f"PROJECT-{rule_id}"
+            scopes.append({"id": scope_id, "rule_id": rule_id, "fact_ids": [],
+                           "project_ids": [project["id"] for project in projects],
+                           "unassigned_pages": [],
+                           "reason": "Fixture compares completed project results under this rule."})
+            compared_rules.add(rule_id)
+    grouped_scope_ids = [scope["id"] for scope in scopes]
+    grouped_rule_ids = rule_ids if pages else sorted({scope["rule_id"] for scope in scopes})
+    grouped_fact_ids = sorted({fact_id for scope in scopes for fact_id in scope["fact_ids"]})
+    grouped_projects = sorted({project_id for scope in scopes for project_id in scope.get("project_ids", [])}
+                              | {project["id"] for project in projects if any(
+                                  fact.get("project_id") == project["id"] for fact in facts
+                              )})
+    fixture_groups = []
+    if scopes or pages:
+        fixture_groups.append({
+            "id": "fixture-group", "rule_ids": grouped_rule_ids, "scope_ids": grouped_scope_ids,
+            "fact_ids": grouped_fact_ids, "project_ids": grouped_projects,
+            "unassigned_pages": [page["page"] for page in pages],
+        })
+    plan = {
+        "schema_version": 2,
+        "comparison_scopes": scopes,
+        "groups": fixture_groups if fixture_groups else scope_groups + page_groups,
+        "rule_dispositions": [{
+            "rule_id": rule_id, "disposition": "cross" if rule_id in compared_rules else "project_only",
+            "reason": "The deterministic fixture assigns this rule to its declared comparison or page-only scope.",
+        } for rule_id in rule_ids],
+        "excluded_fact_rules": [],
+        "unavailable_project_acknowledgements": [
+            {"project_id": scope["project_id"], "reason": "Fixture retains failed scope as unknown."}
+            for scope in unavailable
+        ],
+    }
+    return "```audit_group_plan\n" + json.dumps(plan, ensure_ascii=False, separators=(",", ":")) + "\n```"
+
+
+def _fixture_group_ruleset(prompt: str, ruleset):
+    from _rules import RuleSet
+
+    label = "Enabled rules for this group:"
+    start = prompt.index("[", prompt.index(label))
+    depth = 0
+    in_string = escaped = False
+    for end in range(start, len(prompt)):
+        char = prompt[end]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                break
+    selected = json.loads(prompt[start:end + 1])
+    rule_ids = [item["id"] for item in selected]
+    return RuleSet(
+        rules={rule_id: ruleset.rules[rule_id] for rule_id in rule_ids},
+        packs=ruleset.packs, skipped_drafts=ruleset.skipped_drafts,
+        builtin_ids=[rule_id for rule_id in rule_ids if rule_id in ruleset.builtin_ids],
+        selection_mode=ruleset.selection_mode,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _attach_contracts_to_fake_model_workflows(monkeypatch):
+    """Upgrade legacy fake-model workflow fixtures with explicit stage contracts."""
+    from audit_summary_test_support import add_summary_contract, finding_rules_from_markdown
+
+
+    async def execute_with_contract_fixtures(*args, **kwargs):
+        report_text, materials, _page_count, submit = args[:4]
+        ruleset = kwargs.get("ruleset")
+        if ruleset is None:
+            from _rules import load_rules
+            ruleset = load_rules(kwargs.get("rules_dir")) if kwargs.get("rules_dir") else load_rules()
+
+        upstream_findings: dict[str, str] = {}
+
+        async def submit_with_contract(prompt: str) -> str:
+            if "# 本次任务：跨项目分组规划" in prompt:
+                return _fixture_group_plan(prompt)
+            raw = await submit(prompt)
+            if prompt.startswith("PROJECT") or "# 本次任务：一个项目的完整审核" in prompt:
+                upstream_findings.update(finding_rules_from_markdown(raw))
+                return _fixture_contract_response(raw, prompt, ruleset, materials)
+            if "# 本次任务：独立跨项目核查" in prompt:
+                upstream_findings.update(finding_rules_from_markdown(raw))
+                stage_rules = (_fixture_group_ruleset(prompt, ruleset)
+                               if "# 本次任务：独立跨项目核查组" in prompt else ruleset)
+                return _fixture_contract_response(raw, prompt, stage_rules, materials)
+            if prompt.startswith("SUMMARY") or "# 本次任务：全局审核与汇总" in prompt:
+                return add_summary_contract(raw, prompt, ruleset, upstream_findings)
+            return raw
+
+        return await _ORIGINAL_EXECUTE_AUDIT(
+            *args[:3], submit_with_contract, *args[4:], **kwargs,
+        )
+
+    monkeypatch.setattr(audit_workflow, "execute_audit", execute_with_contract_fixtures)
 
 
 def _project(project_id: str, issue_id: str, filenames: tuple[str, ...]) -> str:
@@ -46,6 +432,23 @@ def _summary() -> str:
     return "\n".join(rows)
 
 
+def _pending_summary() -> str:
+    """Build an explicit unresolved summary for failure-path workflows."""
+    from _rules import load_rules
+
+    rows = [
+        "# 审核报告", "**总评：待复核**", "## 检查覆盖表",
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |", "| --- | --- | --- | --- | --- | --- |",
+    ]
+    rows.extend(f"| {rule} | 模块 | 检查项 | B | 待复核 | 项目审核范围未完整覆盖 |"
+                for rule in load_rules().ids)
+    rows.extend([
+        "## 复核结果", "| FID | 复核结果 | 最终等级 | 理由/依据 |", "| --- | --- | --- | --- |",
+        "## 全局问题",
+    ])
+    return "\n".join(rows)
+
+
 def _install_builders(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         audit_workflow,
@@ -54,17 +457,491 @@ def _install_builders(monkeypatch: pytest.MonkeyPatch) -> None:
             lambda report, count, **kwargs: f"INDEX {count}\n{report}",
             lambda project, text, frontmatter, materials, index, **kwargs: (
                 f"PROJECT {index} {project['id']}\n{text}\nFRONT\n{frontmatter}\n"
+                + "EXPOSURE_MAP " + json.dumps(kwargs.get("exposure_map", {}), ensure_ascii=False) + "\n"
+                + "CATALOG " + json.dumps(kwargs.get("material_catalog", []), ensure_ascii=False) + "\n"
                 + "\n".join(item["reference_id"] + " " + item["filename"] + "\n" + item["content"] for item in materials)
             ),
             lambda report, materials, count, reviews, **kwargs: (
                 f"SUMMARY {count}\n{report}\n"
                 + "\n".join(item["reference_id"] + " " + item["filename"] + "\n" + item["content"] for item in materials)
                 + "\n".join(review["markdown"] for review in reviews)
+                + "\nSUMMARY_CATALOG " + json.dumps(
+                    kwargs.get("summary_provenance_catalog", []), ensure_ascii=False,
+                )
+                + "\nSUMMARY_COVERAGE " + json.dumps(
+                    kwargs.get("coverage", {}), ensure_ascii=False,
+                )
             ),
         ),
     )
 
 
+@pytest.mark.asyncio
+async def test_execute_audit_adopts_validated_index_artifact_without_resubmitting_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _rules import load_rules
+    from audit_index import build_index_artifact
+
+    _install_builders(monkeypatch)
+    report = "## Page 1\nSample report"
+    index_raw = json.dumps({
+        "projects": [{"id": "P1", "title": "样品", "page_start": 1, "page_end": 1}],
+        "no_projects_reason": "",
+    }, ensure_ascii=False)
+
+    async def build_submit(prompt: str) -> str:
+        assert prompt.startswith("INDEX")
+        return index_raw
+
+    artifact = await build_index_artifact(
+        report, 1, build_submit, tmp_path, ruleset=load_rules(),
+    )
+    review_prompts: list[str] = []
+    ruleset = load_rules()
+
+    async def review_submit(prompt: str) -> str:
+        review_prompts.append(prompt)
+        if prompt.startswith("PROJECT"):
+            return _project("P1", "F-001001", ())
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
+        if prompt.startswith("SUMMARY"):
+            return _summary()
+        raise AssertionError("The adopted index must not be requested again")
+
+    await audit_workflow.execute_audit(
+        report, [], 1, review_submit, tmp_path, ruleset=ruleset, index_artifact=artifact,
+    )
+
+    assert len(review_prompts) == 3
+    group_prompt = next(prompt for prompt in review_prompts
+                        if "# 本次任务：独立跨项目核查组" in prompt)
+    assert "Fixture compares completed project results under this rule." in group_prompt
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["index"]["status"] == "complete"
+    assert manifest["requests"][0]["sequence"] == 1
+    assert manifest["requests"][0]["stage"] == "index"
+    assert json.loads((tmp_path / "index.json").read_text(encoding="utf-8")) == artifact.index
+
+
+@pytest.mark.asyncio
+async def test_invalid_group_plan_after_repair_publishes_pending_cross_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _rules import load_rules
+
+    _install_builders(monkeypatch)
+    ruleset = load_rules()
+    prompts: list[str] = []
+    index_response = json.dumps({
+        "projects": [{"id": "P1", "title": "样品", "page_start": 1, "page_end": 1}],
+        "no_projects_reason": "",
+    }, ensure_ascii=False)
+    project_response = _project("P1", "F-001001", ())
+
+    async def submit(prompt: str) -> str:
+        prompts.append(prompt)
+        if prompt.startswith("INDEX"):
+            return index_response
+        if prompt.startswith("PROJECT"):
+            return _fixture_contract_response(project_response, prompt, ruleset, [])
+        if "# 本次任务：跨项目分组规划" in prompt:
+            return "not valid plan"
+        if prompt.startswith("SUMMARY"):
+            return _summary()
+        raise AssertionError(prompt[:120])
+
+    report = await _ORIGINAL_EXECUTE_AUDIT(
+        "## Page 1\n样品来源", [], 1, submit, tmp_path, ruleset=ruleset,
+    )
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["cross_group_plan"]["status"] == "needs_review"
+    assert len(manifest["cross_group_plan"]["attempts"]) == 2
+    assert manifest["cross_review"]["provenance"]["status"] == "needs_review"
+    assert any(item["stage"] == "cross-group-plan" for item in manifest["requests"])
+    assert "未能确认跨项目事实、启用规则与未归属页面的完整分组" in report
+    assert "| R01 | 待复核 |" in report
+
+
+@pytest.mark.asyncio
+async def test_planner_repair_requires_each_rule_to_cover_all_unassigned_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _rules import load_rules
+
+    _install_builders(monkeypatch)
+    ruleset = load_rules()
+    rule_ids = ruleset.ids
+    uncovered_rule = rule_ids[-1]
+    invalid_plan = {
+        "schema_version": 2,
+        "comparison_scopes": [],
+        "groups": [
+            {"id": "page-coverage", "rule_ids": [rule for rule in rule_ids if rule != uncovered_rule],
+             "scope_ids": [], "fact_ids": [], "project_ids": [], "unassigned_pages": [2]},
+            {"id": "uncovered-rule", "rule_ids": [uncovered_rule], "scope_ids": [], "fact_ids": [],
+             "project_ids": [], "unassigned_pages": []},
+        ],
+        "rule_dispositions": [{
+            "rule_id": rule, "disposition": "project_only", "reason": "Coverage fixture requires page review.",
+        } for rule in rule_ids],
+        "excluded_fact_rules": [], "unavailable_project_acknowledgements": [],
+    }
+    planner_calls = 0
+    rules_json = json.dumps({
+        "projects": [{"id": "P1", "title": "项目", "page_start": 1, "page_end": 1}],
+        "no_projects_reason": "",
+    }, ensure_ascii=False)
+
+    async def submit(prompt: str) -> str:
+        nonlocal planner_calls
+        if prompt.startswith("INDEX"):
+            return rules_json
+        if prompt.startswith("PROJECT"):
+            return _fixture_contract_response(_project("P1", "F-001001", ()), prompt, ruleset, [])
+        if "# 本次任务：跨项目分组规划" in prompt:
+            planner_calls += 1
+            if planner_calls == 1:
+                return "```audit_group_plan\n" + json.dumps(invalid_plan, ensure_ascii=False) + "\n```"
+            return _fixture_group_plan(prompt)
+        if "# 本次任务：独立跨项目核查组" in prompt:
+            return _fixture_contract_response(
+                _cross_review_fixture(prompt), prompt, _fixture_group_ruleset(prompt, ruleset), [],
+            )
+        if prompt.startswith("SUMMARY"):
+            return _summary()
+        raise AssertionError(prompt[:120])
+
+    await _ORIGINAL_EXECUTE_AUDIT(
+        "## Page 1\n项目页\n## Page 2\n未归属英文页", [], 2, submit, tmp_path, ruleset=ruleset,
+    )
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    plan = json.loads((tmp_path / "cross-group-plan.json").read_text(encoding="utf-8"))
+    assert planner_calls == 2
+    assert manifest["cross_group_plan"]["attempts"][0]["status"] == "invalid_format"
+    assert manifest["cross_group_plan"]["attempts"][0]["errors"]
+    assert any("page" in error.lower() or "unassigned" in error.lower()
+               for error in manifest["cross_group_plan"]["attempts"][0]["errors"])
+    covering_groups = [group for group in plan["groups"] if 2 in group["unassigned_pages"]]
+    assert covering_groups
+    assert uncovered_rule in {rule_id for group in covering_groups for rule_id in group["rule_ids"]}
+    assert manifest["cross_review"]["provenance"]["status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_failed_parallel_group_is_drained_and_other_group_result_is_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _rules import load_rules
+
+    _install_builders(monkeypatch)
+    ruleset = load_rules()
+    rules = ruleset.ids
+    prompts: list[str] = []
+    completed_group: list[str] = []
+    no_projects = json.dumps({"projects": [], "no_projects_reason": "全文没有独立检测项目"}, ensure_ascii=False)
+    group_plan = {
+        "schema_version": 2,
+        "comparison_scopes": [],
+        "groups": [
+            {"id": "G1", "rule_ids": rules, "scope_ids": [], "fact_ids": [], "project_ids": [], "unassigned_pages": [1]},
+            {"id": "G2", "rule_ids": rules, "scope_ids": [], "fact_ids": [], "project_ids": [], "unassigned_pages": [2]},
+        ],
+        "rule_dispositions": [{"rule_id": rule, "disposition": "project_only", "reason": "Fixture group test."}
+                              for rule in rules],
+        "excluded_fact_rules": [], "unavailable_project_acknowledgements": [],
+    }
+
+    def group_id(prompt: str) -> str:
+        label = "Assigned group: "
+        start = prompt.index("{", prompt.index(label))
+        depth = 0
+        in_string = escaped = False
+        for end in range(start, len(prompt)):
+            char = prompt[end]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+        return json.loads(prompt[start:end + 1])["id"]
+
+    async def submit(prompt: str) -> str:
+        prompts.append(prompt)
+        if prompt.startswith("INDEX"):
+            return no_projects
+        if "# 本次任务：跨项目分组规划" in prompt:
+            return "```audit_group_plan\n" + json.dumps(group_plan, ensure_ascii=False) + "\n```"
+        if "# 本次任务：独立跨项目核查组" in prompt:
+            selected_group = group_id(prompt)
+            if selected_group == "G2":
+                raise RuntimeError("fixture group failure")
+            await asyncio.sleep(0.02)
+            completed_group.append(selected_group)
+            return _fixture_contract_response(
+                _cross_review_fixture(prompt), prompt, _fixture_group_ruleset(prompt, ruleset), [],
+            )
+        if prompt.startswith("SUMMARY"):
+            return _summary()
+        raise AssertionError(prompt[:120])
+
+    report = await _ORIGINAL_EXECUTE_AUDIT(
+        "## Page 1\n前置\n## Page 2\n附页", [], 2, submit, tmp_path, ruleset=ruleset,
+    )
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert completed_group == ["G1"]
+    assert [item["status"] for item in manifest["cross_review"]["groups"]] == ["complete", "needs_review"]
+    assert manifest["cross_review"]["provenance"]["status"] == "needs_review"
+    assert manifest["cross_review"]["groups"][1]["attempts"][0]["status"] == "failed"
+    assert "该组跨项目核查执行异常" in report
+    assert "| R01 | 待复核 |" in report
+
+
+@pytest.mark.asyncio
+async def test_unvalidated_project_fact_keeps_cross_review_needs_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _rules import load_rules
+
+    _install_builders(monkeypatch)
+    ruleset = load_rules()
+    index_response = json.dumps({
+        "projects": [{"id": "P1", "title": "样品", "page_start": 1, "page_end": 1}],
+        "no_projects_reason": "",
+    }, ensure_ascii=False)
+    project_response = _fixture_contract_response(
+        _project("P1", "F-001001", ()), "", ruleset, [],
+    )
+    contract_match = re.search(r"(?s)```audit_contract\s*\n(.*?)\n```", project_response)
+    assert contract_match
+    contract = json.loads(contract_match.group(1))
+    contract["facts"] = [{
+        "id": "asset:serial:7", "rule_ids": ["R01"], "group_key": "asset",
+        "value": "serial reference", "evidence": [{
+            "reference_id": "REPORT", "line_start": 999, "line_end": 999,
+        }],
+    }]
+    project_response = project_response[:contract_match.start()] + (
+        "```audit_contract\n" + json.dumps(contract, ensure_ascii=False) + "\n```"
+    ) + project_response[contract_match.end():]
+
+    async def submit(prompt: str) -> str:
+        if prompt.startswith("INDEX"):
+            return index_response
+        if prompt.startswith("PROJECT"):
+            return project_response
+        if "# 本次任务：跨项目分组规划" in prompt:
+            return _fixture_group_plan(prompt)
+        if "# 本次任务：独立跨项目核查组" in prompt:
+            return _fixture_contract_response(
+                _cross_review_fixture(prompt), prompt,
+                _fixture_group_ruleset(prompt, ruleset), [],
+            )
+        if prompt.startswith("SUMMARY"):
+            return _summary()
+        raise AssertionError(prompt[:120])
+
+    await _ORIGINAL_EXECUTE_AUDIT(
+        "## Page 1\n样品来源", [], 1, submit, tmp_path, ruleset=ruleset,
+    )
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    cross = manifest["cross_review"]["provenance"]
+    assert cross["status"] == "needs_review"
+    assert "asset:serial:7" in [item["id"] for item in cross["unresolved_facts"]]
+    assert "R01" in cross["affected_rule_ids"]
+    assert manifest["cross_review"]["status"] == "needs_review"
+
+
+def _is_cross_review_prompt(prompt: str) -> bool:
+    return "# 本次任务：独立跨项目核查" in prompt
+
+
+def _cross_review_fixture(prompt: str, finding_id: str | None = None,
+                          outcome: str = "待复核") -> str:
+    section = re.search(r"(?ms)^## 所有启用规则\s*\n(.*?)(?=^#{1,6}\s|\Z)", prompt)
+    assert section, "cross-review prompt must include the active rule checklist"
+    rule_ids = re.findall(r"(?m)^\|\s*([A-Z]\d+)\s*\|", section.group(1))
+    assert rule_ids, "cross-review fixture needs at least one actual rule ID"
+    rows = "\n".join(f"| {rule_id} | {outcome} | Fixture checked all supplied project and page scope. |"
+                      for rule_id in rule_ids)
+    issue = (
+        "\n\n### 跨项目问题\n"
+        + f"### {finding_id} [B] Fixture cross-project candidate（{rule_ids[0]}）\n"
+        + f"- **规则号**：`{rule_ids[0]}`\n- **等级**：`B · 主要`\n- **页码**：1\n"
+        + "- **原文上下文**：fixture cross evidence\n\nFixture comparison."
+        if finding_id else
+        "\n\n### 跨项目问题\n无（fixture 检视了所有项目和未归属页）。"
+    )
+    return (
+        "## 独立跨项目核查\n\n### 跨项目覆盖\n"
+        "| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n"
+        + rows + issue
+    )
+
+
+def _contract_block(rule_results: dict[str, str], evidence: list[dict] | None = None) -> str:
+    """Build a minimal contract for an isolated one-rule workflow fixture."""
+    source_evidence = evidence or []
+    contract = {
+        "schema_version": 1,
+        "rules": [{
+            "rule_id": rule_id,
+            "evidence": source_evidence if result in {"通过", "不通过"} else [],
+            "reason": "Fixture response cites the submitted report source." if result in {"通过", "不通过"}
+            else "The fixture has no cross-review evidence for this rule.",
+        } for rule_id, result in rule_results.items()],
+        "materials": [],
+        "facts": [],
+        "facts_reason": "The fixture contains no cross-project facts.",
+    }
+    return "```audit_contract\n" + json.dumps(contract, ensure_ascii=False) + "\n```"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid_contract", [False, True], ids=["fake-pass-rejected", "grounded-contract-accepted"])
+async def test_project_provenance_gate_repairs_fake_pass_and_accepts_grounded_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_contract: bool,
+) -> None:
+    _install_builders(monkeypatch)
+    from _rules import load_rules
+
+    base_rules = load_rules()
+    rule = base_rules.rules["R01"]
+    ruleset = type("OneRuleSet", (), {
+        "selection_mode": "builtin", "rules": {"R01": rule}, "ids": ["R01"],
+        "severity": {"R01": "B"}, "packs": base_rules.packs,
+    })()
+    index = json.dumps({"projects": [{"id": "P1", "title": "Project", "page_start": 1,
+                                       "page_end": 1}], "no_projects_reason": ""})
+    project = (
+        "## 项目 P1 Project\n### 核查依据\n| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n"
+        "| R01 | 通过 | Report page 1 condition text. |\n"
+        "### 数值核查\n已检查当前项目数值。\n### 设备台账\n无适用台账。\n"
+        "### 项目问题\n无成立问题。\n"
+    )
+    summary = (
+        "# 审核报告\n\n**总评：通过**\n\n## 检查覆盖表\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n| --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | 模块 | 检查项 | B | 通过 | REPORT page 1 |\n"
+        "## 复核结果\n| FID | 复核结果 | 最终等级 | 理由/依据 |\n| --- | --- | --- | --- |\n"
+        "## 全局问题\n无。\n"
+    )
+    project_prompts = 0
+
+    async def submit(prompt: str) -> str:
+        nonlocal project_prompts
+        if prompt.startswith("INDEX"):
+            return index
+        if prompt.startswith("PROJECT"):
+            project_prompts += 1
+            evidence = []
+            exposure_match = re.search(r"EXPOSURE_MAP\s+(\{[^\n]*\})", prompt)
+            if exposure_match:
+                exposed = json.loads(exposure_match.group(1)).get("exposed_ranges", [])
+                report_span = next((item for item in exposed if item.get("reference_id") == "REPORT"), None)
+                if report_span:
+                    evidence.append({
+                        "reference_id": "REPORT", "line_start": report_span["line_start"],
+                        "line_end": report_span["line_end"],
+                    })
+            block = _contract_block({"R01": "通过"}, evidence if valid_contract else [])
+            return project + "\n" + block
+        if "# 本次任务：独立跨项目核查" in prompt:
+            response = _cross_review_fixture(prompt)
+            return response + "\n" + _contract_block({"R01": "待复核"})
+        return summary
+
+    report = "## Page 1\nA concrete condition is recorded."
+    result = await _ORIGINAL_EXECUTE_AUDIT(report, [], 1, submit, tmp_path, ruleset=ruleset)
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    coverage = json.loads((tmp_path / "coverage.json").read_text(encoding="utf-8"))
+    project_record = manifest["projects"][0]
+
+    assert "```audit_contract" not in result
+    assert (tmp_path / "projects" / "001-raw.md").read_text(encoding="utf-8").count("```audit_contract") == 1
+    if valid_contract:
+        assert project_prompts == 1
+        assert project_record["provenance"]["status"] == "complete"
+        assert project_record["provenance"]["contract_file"]
+    else:
+        assert project_prompts == 2
+        assert project_record["status"] == "needs_review"
+        assert project_record["rule_responses"]["R01"]["result"] == "待复核"
+        assert "PASS requires evidence" in " ".join(project_record["provenance"]["contract_errors"])
+        assert "待复核" in result
+        assert "| R01 | 模块 | 检查项 | B | 待复核 |" in result
+        assert coverage["pages"][0]["submitted_to_project"] == ["P1"]
+
+
+@pytest.mark.asyncio
+async def test_project_evidence_resolution_is_persisted_before_next_submit_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_builders(monkeypatch)
+    from _rules import load_rules
+
+    base_rules = load_rules()
+    rule = base_rules.rules["R01"]
+    ruleset = type("OneRuleSet", (), {
+        "selection_mode": "builtin", "rules": {"R01": rule}, "ids": ["R01"],
+        "severity": {"R01": "B"}, "packs": base_rules.packs,
+    })()
+    index = json.dumps({"projects": [{"id": "P1", "title": "Project", "page_start": 1,
+                                       "page_end": 1}], "no_projects_reason": ""})
+    calls = 0
+
+    async def submit(prompt: str) -> str:
+        nonlocal calls
+        if prompt.startswith("INDEX"):
+            return index
+        if prompt.startswith("PROJECT"):
+            calls += 1
+            if calls == 1:
+                return json.dumps({"evidence_requests": [{
+                    "reference_id": "REPORT", "operation": "read",
+                    "line_start": 2, "line_end": 2,
+                }]})
+            raise RuntimeError("simulated failure after evidence resolution")
+        if prompt.startswith("# 本次任务：跨项目分组规划"):
+            return _fixture_group_plan(prompt)
+        if prompt.startswith("SUMMARY"):
+            from audit_summary_test_support import add_summary_contract
+            return add_summary_contract(_pending_summary(), prompt, ruleset)
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
+
+    report = "## Page 1\nA concrete condition is recorded."
+    await audit_workflow.execute_audit(report, [], 1, submit, tmp_path, ruleset=ruleset)
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    stage = manifest["stage_provenance"]["project-review:P1"]
+    evidence_file = tmp_path / stage["evidence_file"]
+    persisted = json.loads(evidence_file.read_text(encoding="utf-8"))
+    assert persisted["rule_definitions"]["rule_ids"] == ["R01"]
+    assert persisted["rule_definitions"]["definitions_sha256"]
+    assert len(persisted["resolutions"]) == 1
+    resolution = persisted["resolutions"][0]
+    assert resolution["request"] == {
+        "reference_id": "REPORT", "operation": "read", "line_start": 2, "line_end": 2,
+    }
+    assert resolution["status"] == "ok"
+    assert resolution["content_sha256"] == hashlib.sha256(report.encode("utf-8")).hexdigest()
+    assert manifest["unavailable_project_scopes"][0]["request_sequences"] == [2, 3]
 @pytest.mark.parametrize("reference", ["M01", "M01中的设备记录", "设备台账.xlsx"])
 def test_project_can_identify_each_material_once(reference: str) -> None:
     body = _project("6.1", "F-001-001", ()).replace("无设备台账资料或设备记录。", reference)
@@ -109,6 +986,7 @@ async def test_authorized_rules_workflow_accepts_dynamic_project_sections_and_su
     ruleset = type("SelectedRules", (), {
         "selection_mode": "authorized_documents", "rules": {"R01": rule},
         "ids": ["R01"], "severity": {"R01": "B"}, "packs": [],
+        "skipped_drafts": [], "builtin_ids": [],
     })()
     index = json.dumps({
         "projects": [{"id": "6.1", "title": "Project", "page_start": 1, "page_end": 1}],
@@ -137,6 +1015,8 @@ async def test_authorized_rules_workflow_accepts_dynamic_project_sections_and_su
             return index
         if prompt.startswith("PROJECT"):
             return project
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
         assert prompt.startswith("SUMMARY")
         return summary
 
@@ -144,7 +1024,7 @@ async def test_authorized_rules_workflow_accepts_dynamic_project_sections_and_su
         "## Page 1\nproject body", [], 1, submit, tmp_path, ruleset=ruleset,
     )
 
-    assert len(prompts) == 3
+    assert len(prompts) == 4
     assert "R01" in result
     assert "### 数值核查" not in project and "### 设备台账" not in project
     manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
@@ -187,6 +1067,8 @@ async def test_all_projects_run_without_local_concurrency_cap_and_keep_full_sour
             project_id = next(project_id for project_id in project_responses if f"PROJECT " in prompt and project_id in prompt)
             active -= 1
             return project_responses[project_id]
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt, outcome="通过")
         assert prompt.startswith("SUMMARY")
         return _summary()
 
@@ -210,20 +1092,38 @@ async def test_all_projects_run_without_local_concurrency_cap_and_keep_full_sour
     assert "Page four full" in prompts[2]
     assert "Page five full" in prompts[3]
     assert "Front page" in prompts[1] and "Front page" in prompts[2]
+    project_prompts = [prompt for prompt in prompts if prompt.startswith("PROJECT")]
+    assert len(project_prompts) == 3
     for filename in files:
-        assert all(filename in prompt for prompt in prompts[1:])
-    assert all("MATERIAL-END-SENTINEL" in prompt for prompt in prompts[1:])
-    assert (tmp_path / "index-raw.txt").read_text(encoding="utf-8") == index
-    assert (tmp_path / "projects" / "001-raw.md").read_text(encoding="utf-8") == project_responses["6.1"]
-    assert (tmp_path / "projects" / "002-raw.md").read_text(encoding="utf-8") == project_responses["6.2"]
-    assert (tmp_path / "projects" / "003-raw.md").read_text(encoding="utf-8") == project_responses["6.3"]
-    assert (tmp_path / "audit-main-raw.md").read_text(encoding="utf-8") == _summary()
+        assert all(filename in prompt for prompt in project_prompts)
+    assert all("MATERIAL-END-SENTINEL" not in prompt for prompt in project_prompts)
+    assert (tmp_path / "index" / "index-raw.txt").read_text(encoding="utf-8") == index
+    from _rules import load_rules
+    assert (tmp_path / "projects" / "001-raw.md").read_text(encoding="utf-8") == _fixture_contract_response(
+        project_responses["6.1"], project_prompts[0], load_rules(), materials,
+    )
+    assert (tmp_path / "projects" / "002-raw.md").read_text(encoding="utf-8") == _fixture_contract_response(
+        project_responses["6.2"], project_prompts[1], load_rules(), materials,
+    )
+    assert (tmp_path / "projects" / "003-raw.md").read_text(encoding="utf-8") == _fixture_contract_response(
+        project_responses["6.3"], project_prompts[2], load_rules(), materials,
+    )
+    from _rules import load_rules
+    from audit_summary_test_support import add_summary_contract, finding_rules_from_markdown
+    summary_prompt = next(prompt for prompt in prompts if prompt.startswith("SUMMARY"))
+    expected_findings = {}
+    for project_raw in project_responses.values():
+        expected_findings.update(finding_rules_from_markdown(project_raw))
+    assert (tmp_path / "audit-main-raw.md").read_text(encoding="utf-8") == add_summary_contract(
+        _summary(), summary_prompt, load_rules(), expected_findings,
+    )
     assert (tmp_path / "audit.md").read_text(encoding="utf-8") == result
     manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
     assert manifest["materials"][0]["sha256"] == "a" * 64
     assert [item["status"] for item in manifest["projects"]] == ["complete", "complete", "complete"]
     assert [item["stage"].split(":", 1)[0] for item in manifest["requests"]] == [
-        "index", "project-review", "project-review", "project-review", "summary",
+        "index", "project-review", "project-review", "project-review",
+        "cross-group-plan", "cross-group-001", "summary",
     ]
     assert all("images" not in item and "visual" not in item["stage"] for item in manifest["requests"])
     assert manifest["requests"][0]["source_materials"] == []
@@ -232,6 +1132,10 @@ async def test_all_projects_run_without_local_concurrency_cap_and_keep_full_sour
     assert manifest["requests"][1]["source_pages"] == [1, 2, 3]
     assert manifest["requests"][1]["source_materials"] == ["M01", "M02"]
     assert any(event["stage"] == "projects" and event["completed"] == 3 for event in events)
+    coverage = json.loads((tmp_path / "coverage.json").read_text(encoding="utf-8"))
+    sources = {item["reference_id"]: item for item in coverage["evidence_retrieval"]["sources"]}
+    assert set(sources) == {"M01", "M02", "REPORT"}
+    assert sources["M01"]["unread_line_ranges"] == [[1, 1]]
 
 
 @pytest.mark.asyncio
@@ -263,6 +1167,8 @@ async def test_long_index_scans_all_pages_in_order_and_merges_cross_chunk_projec
     async def submit(prompt: str) -> str:
         if prompt.startswith("PROJECT"):
             return _project("6.1", "F-001001", ())
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
         if prompt.startswith("SUMMARY"):
             return _summary()
         request = json.loads(prompt.splitlines()[0])
@@ -397,6 +1303,8 @@ async def test_long_index_accepts_flagless_project_continuation_across_chunks(
                 return build_merge([], 40)
             if calls == 4:
                 return _project("P", "F-001001", ())
+            if _is_cross_review_prompt(prompt):
+                return _cross_review_fixture(prompt)
             return _summary()
         if calls == 1:
             segment = {"id": "P", "title": "Project", "page_start": pages[0],
@@ -611,6 +1519,8 @@ async def test_long_index_retries_and_preserves_chunk_raw_when_start_quote_is_on
         prompts.append(prompt)
         if prompt.startswith("PROJECT"):
             return _project("P-01", "F-001001", ())
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
         if prompt.startswith("SUMMARY"):
             return _summary()
         request = json.loads(prompt.splitlines()[0])
@@ -647,8 +1557,8 @@ async def test_long_index_retries_and_preserves_chunk_raw_when_start_quote_is_on
     )
     await audit_workflow.execute_audit(report, [], 33, submit, tmp_path)
 
-    first_path = tmp_path / "index-chunks/001-raw.json.txt"
-    retry_path = tmp_path / "index-chunks/001-retry-raw.json.txt"
+    first_path = tmp_path / "index/index-chunks/001-raw.json.txt"
+    retry_path = tmp_path / "index/index-chunks/001-retry-raw.json.txt"
     assert first_path.read_text(encoding="utf-8") == original_bad
     assert retry_path.is_file()
     assert original_bad in prompts[1]
@@ -834,14 +1744,20 @@ async def test_project_severity_mismatch_reaches_final_llm_without_rewriting_raw
             return index
         if prompt.startswith("PROJECT"):
             return project
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
         return _summary()
 
     report = "## Page 1\n报告内容。"
     await audit_workflow.execute_audit(report, [], 1, submit, tmp_path)
-    assert len(requests) == 3
+    assert len(requests) == 4
     assert "F-001001 [B]" in requests[-1]
     assert "`B · 主要`" in requests[-1]
-    assert (tmp_path / "projects" / "001-raw.md").read_text(encoding="utf-8") == project
+    from _rules import load_rules
+    project_prompt = next(prompt for prompt in requests if prompt.startswith("PROJECT"))
+    assert (tmp_path / "projects" / "001-raw.md").read_text(encoding="utf-8") == _fixture_contract_response(
+        project, project_prompt, load_rules(), [],
+    )
 
 
 def test_finding_id_sequences_need_uniqueness_not_consecutive_numbers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -938,6 +1854,115 @@ def test_global_coverage_ignores_local_appendix_tables_but_requires_main_rows() 
         validate_markdown(f"# 审核报告\n\n## 5. 检查覆盖表（内置规则）\n{incomplete}\n\n{appendix}")
 
 
+def _confirmed_finding_coverage_fixture(status: str, *, finding_rule: str = "R77") -> str:
+    return (
+        "# 审核报告\n**总评：不通过**\n\n## 检查覆盖表\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n| --- | --- | --- | --- | --- | --- |\n"
+        f"| R77 | 模块 | 检查项 | B | {status} | 已核对证据 |\n\n"
+        "## 2. 问题清单\n**候选处置表**\n\n"
+        "| 原候选编号 | 最终问题编号 | 处置 | 规则号 | 说明 |\n| --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | F-000-001 | 成立 | R77 | 确认问题 |\n\n"
+        "**问题总表**\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n| --- | --- | --- | --- | --- |\n"
+        f"| F-000-001 | {finding_rule} | 成立 | B | 已核实 |\n\n"
+        f"### F-000-001 [B] 已确认问题（{finding_rule}）\n"
+        f"- **规则号**：`{finding_rule}`\n- **原文上下文**：已核实。\n\n"
+        "| FID | 复核结果 | 最终等级 | 理由/依据 |\n| --- | --- | --- | --- |\n"
+        "| F-000-001 | 成立 | B | 已核实 |\n"
+    )
+
+
+def test_global_coverage_confirmed_finding_is_canonicalized_only_for_matching_rule_and_fid():
+    from run_document_audit import _coverage_rows
+
+    raw = _confirmed_finding_coverage_fixture("成立（F-000-001）")
+    from run_document_audit import _report_completeness_warnings
+    assert "coverage_row_missing:R77" not in _report_completeness_warnings(raw, ["R77"])
+
+    normalized = audit_workflow._check_global(
+        raw, ["R77"], project_finding_ids={"F-001-001"},
+    )
+    coverage_row = _coverage_rows(normalized, ["R77"])["R77"][0]
+    assert "| B | 不通过 |" in coverage_row
+    assert "| F-001-001 | F-000-001 | 成立 | R77 | 确认问题 |" in normalized
+    assert "| F-000-001 | R77 | 成立 | B | 已核实 |" in normalized
+    from run_document_audit import normalize_publishable_report
+    rebuilt_from_source = normalize_publishable_report(
+        raw, ["R77"], preserved_source_markdown=raw,
+    )
+    assert "| R77 | 模块 | 检查项 | B | 不通过 |" in rebuilt_from_source
+
+    mismatch = _confirmed_finding_coverage_fixture("成立（F-000-001）", finding_rule="R78")
+    rebuilt = normalize_publishable_report(mismatch, ["R77"])
+    assert "| R77 | 模块 | 检查项 | B | 待复核 |" in rebuilt
+    assert "规则号一致" in rebuilt
+
+
+@pytest.mark.parametrize("status", [
+    "不成立（F-000-001）", "条件成立", "尚未成立", "成立（F-000-001）",
+])
+def test_global_coverage_unknown_or_ambiguous_states_get_format_reason(status: str):
+    from run_document_audit import normalize_publishable_report
+
+    markdown = _confirmed_finding_coverage_fixture(status).replace(
+        "| F-001-001 | F-000-001 | 成立 | R77 | 确认问题 |",
+        "| F-001-001 | F-000-001 | 待复核 | R77 | 尚未确认 |",
+    )
+    rebuilt = normalize_publishable_report(markdown, ["R77"])
+
+    assert "| R77 | 模块 | 检查项 | B | 待复核 |" in rebuilt
+    assert f"格式无法识别；规则结果必须使用" in rebuilt
+    assert status in rebuilt
+    assert "模型未提供此规则结论" not in rebuilt
+
+
+@pytest.mark.parametrize("main_decision", ["撤回", "待复核"])
+def test_coverage_canonicalization_ignores_appendix_and_rejects_main_disposition_conflict(
+    main_decision: str,
+):
+    from run_document_audit import _canonicalize_confirmed_finding_coverage
+
+    main = _confirmed_finding_coverage_fixture("成立（F-000-001）").replace(
+        "| F-000-001 | 成立 | B | 已核实 |",
+        f"| F-000-001 | {main_decision} | B | 处置未确认 |",
+    )
+    markdown = main + "\n# 附录：分项目审核原文\n\n" + _confirmed_finding_coverage_fixture(
+        "成立（F-000-001）",
+    )
+
+    normalized = _canonicalize_confirmed_finding_coverage(markdown)
+
+    assert "| R77 | 模块 | 检查项 | B | 成立（F-000-001） |" in normalized
+    assert f"| F-000-001 | {main_decision} | B | 处置未确认 |" in normalized
+
+
+def test_dynamic_rule_result_parser_accepts_complete_qualified_states_only():
+    ruleset = type("DynamicRules", (), {
+        "rules": {rule_id: {} for rule_id in ("R77", "R78", "R79", "R80", "R81", "R82")},
+    })()
+    markdown = (
+        "## 检查覆盖表\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n| --- | --- | --- | --- | --- | --- |\n"
+        "| R77 | 模块 | 项目一 | B | 不通过 | 证据 |\n"
+        "| R78 | 模块 | 项目二 | B | 通过（指定范围） | 证据 |\n"
+        "| R79 | 模块 | 项目三 | B | 待复核（原因明确） | 证据 |\n"
+        "| R80 | 模块 | 项目四 | B | 条件成立 | 说明 |\n"
+        "| R81 | 模块 | 项目五 | B | 尚未成立 | 说明 |\n"
+        "| R82 | 模块 | 项目六 | B | NA | 无适用对象 |\n"
+    )
+
+    responses = audit_workflow._extract_rule_responses(markdown, ruleset)
+
+    assert len(responses) == 6
+    assert [rule_id for rule_id, item in responses.items() if item["result"] == "不通过"] == ["R77"]
+    assert responses["R78"]["status"] == "responded"
+    assert responses["R79"]["status"] == "responded"
+    assert responses["R80"]["status"] == "malformed"
+    assert responses["R81"]["status"] == "malformed"
+    assert responses["R82"]["status"] == "responded"
+    assert responses["R82"]["result"] == "不适用"
+
+
 def test_output_metadata_severity_is_not_rewritten_or_locally_rejected():
     report = _summary().replace("[B] 全局问题（R01）", "[A] 全局问题（R01）").replace(
         "### F-000001 [A] 全局问题（R01）\n- **规则号**：`R01`\n- **等级**：`B · 主要`",
@@ -985,13 +2010,17 @@ async def test_empty_project_index_requires_reason_and_still_runs_global_audit(
 
     async def submit(prompt: str) -> str:
         prompts.append(prompt)
+        if prompt.startswith("INDEX"):
+            return next(responses)
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt, outcome="通过")
         return next(responses)
 
     result = await audit_workflow.execute_audit(
         "## Page 1\n全文", [], 1, submit, tmp_path
     )
     assert result.startswith("# 审核报告")
-    assert len(prompts) == 2
+    assert len(prompts) == 3
     assert "没有独立检测项目" in json.loads(
         (tmp_path / "index.json").read_text(encoding="utf-8")
     )["no_projects_reason"]
@@ -1024,12 +2053,12 @@ async def test_invalid_index_after_one_correction_stops_without_report(
     assert not (tmp_path / "audit.md").exists()
     manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
     assert manifest["index"]["status"] == "failed"
-    assert (tmp_path / "index-raw.txt").is_file()
-    assert (tmp_path / "index-retry-raw.txt").is_file()
+    assert (tmp_path / "index" / "index-raw.txt").is_file()
+    assert (tmp_path / "index" / "index-retry-raw.txt").is_file()
 
 
 @pytest.mark.asyncio
-async def test_bad_project_response_retries_then_prevents_publication(
+async def test_bad_project_response_retries_and_publishes_explicit_incomplete_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _install_builders(monkeypatch)
@@ -1044,20 +2073,31 @@ async def test_bad_project_response_retries_then_prevents_publication(
         prompts.append(prompt)
         if prompt.startswith("INDEX"):
             return index
+        if "# 本次任务：跨项目分组规划" in prompt:
+            return _fixture_group_plan(prompt)
+        if prompt.startswith("SUMMARY"):
+            from _rules import load_rules
+            from audit_summary_test_support import add_summary_contract
+            return add_summary_contract(_pending_summary(), prompt, load_rules())
         return bad
 
-    with pytest.raises(RuntimeError, match="project"):
-        await audit_workflow.execute_audit(
-            "## Page 1\nbody", [{"filename": "台账.xlsx", "content": "x"}],
-            1, submit, tmp_path
-        )
-    assert async_calls == 3
+    await _ORIGINAL_EXECUTE_AUDIT(
+        "## Page 1\nbody", [{"filename": "台账.xlsx", "content": "x"}],
+        1, submit, tmp_path,
+    )
+    project_prompts = [prompt for prompt in prompts if prompt.startswith("PROJECT")]
+    assert len(project_prompts) == 2
+    assert any("# 本次任务：跨项目分组规划" in prompt for prompt in prompts)
+    assert any(prompt.startswith("SUMMARY") for prompt in prompts)
     assert (tmp_path / "projects" / "001-raw.md").read_text(encoding="utf-8") == bad
     assert (tmp_path / "projects" / "001-retry-raw.md").read_text(encoding="utf-8") == bad
     assert "<PREVIOUS_PROJECT_REVIEW_RAW>" in prompts[2]
     assert bad in prompts[2]
     assert "F-001001" in prompts[2] and "M01" in prompts[2] and "台账.xlsx" in prompts[2]
-    assert not (tmp_path / "audit.md").exists()
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["projects"][0]["failure_kind"] == "invalid_return"
+    assert manifest["unavailable_project_scopes"][0]["page_ranges"] == [[1, 1]]
+    assert (tmp_path / "audit.md").exists()
 
 
 @pytest.mark.asyncio
@@ -1075,6 +2115,8 @@ async def test_global_format_retry_includes_previous_raw_without_losing_ids_or_m
         prompts.append(prompt)
         if prompt.startswith("INDEX"):
             return no_projects
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt, outcome="通过")
         summary_calls += 1
         return first_summary
 
@@ -1085,12 +2127,113 @@ async def test_global_format_retry_includes_previous_raw_without_losing_ids_or_m
 
     assert len([prompt for prompt in prompts if prompt.startswith("SUMMARY")]) == 1
     assert "报告已生成，部分结果待复核" in result
-    assert "报告正文" in prompts[-1]
+    assert "报告正文" not in prompts[-1]
     assert "| R01 | 页码 | 页码连续完整 | C | 待复核 | 模型未提供此规则结论 |" in result
     assert "| R01 | 页码 | 页码连续完整 | C | 通过 | 证据 |" not in result
     assert "F-000001" in result and "M01" in prompts[-1] and "台账.xlsx" in prompts[-1]
-    assert (tmp_path / "audit-main-raw.md").read_text(encoding="utf-8") == first_summary
+    from _rules import load_rules
+    from audit_summary_test_support import add_summary_contract
+    first_summary_prompt = next(prompt for prompt in prompts if prompt.startswith("SUMMARY"))
+    assert (tmp_path / "audit-main-raw.md").read_text(encoding="utf-8") == add_summary_contract(
+        first_summary, first_summary_prompt, load_rules(),
+    )
     assert not (tmp_path / "audit-main-retry-raw.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_summary_allows_one_format_then_one_provenance_correction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_builders(monkeypatch)
+    responses = iter([
+        "model did not return a report",
+        _pending_summary() + "\n```summary_provenance\n{}\n```",
+        _pending_summary(),
+    ])
+    summary_calls = 0
+
+    async def submit(prompt: str) -> str:
+        nonlocal summary_calls
+        if prompt.startswith("INDEX"):
+            return '{"projects":[],"no_projects_reason":"无独立项目"}'
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
+        summary_calls += 1
+        return next(responses)
+
+    await audit_workflow.execute_audit("## Page 1\n报告正文", [], 1, submit, tmp_path)
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    attempts = manifest["summary"]["attempts"]
+    assert summary_calls == 3
+    assert [item["status"] for item in attempts] == [
+        "invalid_format", "invalid_provenance", "complete",
+    ]
+    assert attempts[2]["response_file"] == "audit-main-retry-02-raw.md"
+    assert manifest["summary"]["status"] == "complete"
+    assert (tmp_path / "audit.md").is_file()
+
+
+@pytest.mark.asyncio
+async def test_repeated_summary_format_failure_stops_after_one_correction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_builders(monkeypatch)
+    responses = iter(["invalid first report", "invalid corrected report"])
+    summary_calls = 0
+
+    async def submit(prompt: str) -> str:
+        nonlocal summary_calls
+        if prompt.startswith("INDEX"):
+            return '{"projects":[],"no_projects_reason":"无独立项目"}'
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
+        summary_calls += 1
+        return next(responses)
+
+    with pytest.raises(ValueError):
+        await audit_workflow.execute_audit("## Page 1\n报告正文", [], 1, submit, tmp_path)
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert summary_calls == 2
+    assert [item["status"] for item in manifest["summary"]["attempts"]] == [
+        "invalid_format", "invalid_format",
+    ]
+    assert manifest["summary"]["status"] == "failed"
+    assert not (tmp_path / "audit.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_repeated_summary_provenance_failure_publishes_pending_after_one_correction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_builders(monkeypatch)
+    invalid = _pending_summary() + "\n```summary_provenance\n{}\n```"
+    responses = iter([invalid, invalid])
+    summary_calls = 0
+
+    async def submit(prompt: str) -> str:
+        nonlocal summary_calls
+        if prompt.startswith("INDEX"):
+            return '{"projects":[],"no_projects_reason":"无独立项目"}'
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
+        summary_calls += 1
+        return next(responses)
+
+    result = await audit_workflow.execute_audit(
+        "## Page 1\n报告正文", [], 1, submit, tmp_path,
+    )
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    attempts = manifest["summary"]["attempts"]
+    assert summary_calls == 2
+    assert [item["status"] for item in attempts] == [
+        "invalid_provenance", "invalid_provenance_pending",
+    ]
+    assert manifest["summary"]["status"] == "needs_review"
+    assert (tmp_path / "audit.md").is_file()
+    assert "```summary_provenance" not in result
 
 
 @pytest.mark.asyncio
@@ -1100,17 +2243,29 @@ async def test_duplicate_project_issue_id_is_rejected(tmp_path: Path, monkeypatc
     bad = _project("6.1", "F-001001", ("台账.xlsx",)).replace(
         "### F-001001 [A] 核查说明", "### F-001001 [A] 首项\n详情。\n### F-001001 [A] 重复项\n标题"
     )
-    responses = iter([index, bad, bad])
-
     async def submit(prompt: str) -> str:
-        return next(responses)
+        if prompt.startswith("INDEX"):
+            return index
+        if prompt.startswith("PROJECT"):
+            return bad
+        if prompt.startswith("# 本次任务：跨项目分组规划"):
+            return _fixture_group_plan(prompt)
+        if prompt.startswith("SUMMARY"):
+            from audit_summary_test_support import add_summary_contract
+            from _rules import load_rules
+            return add_summary_contract(_pending_summary(), prompt, load_rules())
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
 
-    with pytest.raises(RuntimeError, match="project"):
-        await audit_workflow.execute_audit(
-            "## Page 1\nbody", [{"filename": "台账.xlsx", "content": "x"}],
-            1, submit, tmp_path
-        )
-    assert not (tmp_path / "audit.md").exists()
+    await _ORIGINAL_EXECUTE_AUDIT(
+        "## Page 1\nbody", [{"filename": "台账.xlsx", "content": "x"}],
+        1, submit, tmp_path
+    )
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["projects"][0]["failure_kind"] == "invalid_return"
+    assert all(item["status"] == "received" for item in manifest["requests"]
+               if item["stage"].startswith("project-review:"))
+    assert manifest["unavailable_project_scopes"][0]["page_ranges"] == [[1, 1]]
+    assert (tmp_path / "audit.md").exists()
 
 
 @pytest.mark.asyncio
@@ -1124,6 +2279,10 @@ async def test_missing_page_marker_is_a_technical_error(tmp_path: Path, monkeypa
             "## Page 1\nonly page one", [], 1, submit, tmp_path
         )
     assert not (tmp_path / "audit.md").exists()
+    coverage = json.loads((tmp_path / "coverage.json").read_text(encoding="utf-8"))
+    assert coverage["pages"][0]["submitted_to_project"] == []
+    assert coverage["pages"][0]["submitted_to_cross"] is False
+    assert coverage["index"]["status"] == "failed"
 
 
 @pytest.mark.asyncio
@@ -1139,6 +2298,50 @@ async def test_cancellation_is_recorded_and_propagated(tmp_path: Path, monkeypat
     assert manifest["status"] == "cancelled"
     assert manifest["requests"][0]["status"] == "cancelled"
     assert not (tmp_path / "audit.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_user_cancellation_drains_all_project_tasks_and_persists_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_builders(monkeypatch)
+    projects = [
+        {"id": "P1", "title": "A", "page_start": 1, "page_end": 1},
+        {"id": "P2", "title": "B", "page_start": 2, "page_end": 2},
+    ]
+    started = {project["id"]: asyncio.Event() for project in projects}
+    drained = {project["id"]: asyncio.Event() for project in projects}
+
+    async def submit(prompt: str) -> str:
+        if prompt.startswith("INDEX"):
+            return json.dumps({"projects": projects, "no_projects_reason": ""})
+        for project_index, project_id in enumerate(started, 1):
+            if prompt.startswith(f"PROJECT {project_index} {project_id}"):
+                started[project_id].set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    drained[project_id].set()
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
+
+    task = asyncio.create_task(audit_workflow.execute_audit(
+        "## Page 1\nA\n## Page 2\nB", [], 2, submit, tmp_path,
+    ))
+    await asyncio.gather(*(event.wait() for event in started.values()))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert all(event.is_set() for event in drained.values())
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert [project["status"] for project in manifest["projects"]] == ["cancelled", "cancelled"]
+    assert [scope["status"] for scope in manifest["unavailable_project_scopes"]] == [
+        "cancelled", "cancelled",
+    ]
+    coverage = json.loads((tmp_path / "coverage.json").read_text(encoding="utf-8"))
+    assert [page["project_requests"][0]["status"] for page in coverage["pages"]] == [
+        "cancelled", "cancelled",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1163,6 +2366,8 @@ async def test_text_model_incomplete_request_retries_same_prompt_once_then_saves
                     return ""
                 raise _CodedSubmitError("text_model_incomplete")
             return project
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
         assert prompt.startswith("SUMMARY")
         return summary
 
@@ -1182,10 +2387,15 @@ async def test_text_model_incomplete_request_retries_same_prompt_once_then_saves
         "text_model_empty" if first_failure == "empty" else "text_model_incomplete"
     )
     assert "response_sha256" in project_requests[0] if first_failure == "empty" else "response_sha256" not in project_requests[0]
-    assert project_requests[1]["response_sha256"] == hashlib.sha256(project.encode("utf-8")).hexdigest()
+    project_prompt = next(prompt for prompt in prompts if prompt.startswith("PROJECT"))
+    from _rules import load_rules
+    fixture_response = _fixture_contract_response(
+        project, project_prompt, load_rules(), [{"filename": "设备台账.xlsx", "kind": "ledger", "content": "source"}],
+    )
+    assert project_requests[1]["response_sha256"] == hashlib.sha256(fixture_response.encode("utf-8")).hexdigest()
     project_prompts = [prompt for prompt in prompts if prompt.startswith("PROJECT")]
     assert len(project_prompts) == 2 and project_prompts[0] == project_prompts[1]
-    assert (tmp_path / "projects" / "001-raw.md").read_text(encoding="utf-8") == project
+    assert (tmp_path / "projects" / "001-raw.md").read_text(encoding="utf-8") == fixture_response
 
 
 @pytest.mark.asyncio
@@ -1193,22 +2403,31 @@ async def test_actual_technical_validation_reason_reaches_manifest_and_caller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _install_builders(monkeypatch)
+    from _rules import load_rules
+
+    ruleset = load_rules()
     index, project, _ = _request_fixture()
     invalid = project.replace("### 数值核查", "### 未完成的正文")
 
     async def submit(prompt: str) -> str:
         if prompt.startswith("INDEX"):
             return index
-        assert prompt.startswith("PROJECT")
-        return invalid
+        if prompt.startswith("PROJECT"):
+            return invalid
+        if prompt.startswith("# 本次任务：跨项目分组规划"):
+            return _fixture_group_plan(prompt)
+        if prompt.startswith("SUMMARY"):
+            from audit_summary_test_support import add_summary_contract
+            return add_summary_contract(_pending_summary(), prompt, ruleset)
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
 
-    with pytest.raises(RuntimeError, match="missing section 数值核查"):
-        await audit_workflow.execute_audit("## Page 1\nreport", [], 1, submit, tmp_path)
+    await _ORIGINAL_EXECUTE_AUDIT("## Page 1\nreport", [], 1, submit, tmp_path, ruleset=ruleset)
     manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
     assert manifest["projects"][0]["error"] == "Project response is missing section 数值核查"
+    assert manifest["projects"][0]["failure_kind"] == "invalid_return"
     assert all(attempt["error"] == manifest["projects"][0]["error"]
                for attempt in manifest["projects"][0]["attempts"])
-    assert not (tmp_path / "audit.md").exists()
+    assert (tmp_path / "audit.md").exists()
 
 
 @pytest.mark.asyncio
@@ -1226,20 +2445,175 @@ async def test_two_incomplete_model_requests_fail_without_publishing(
         if prompt.startswith("PROJECT"):
             project_calls += 1
             raise _CodedSubmitError("text_model_incomplete")
-        raise AssertionError("summary must not be requested after project failure")
+        if prompt.startswith("SUMMARY"):
+            return _pending_summary()
+        if prompt.startswith("# 本次任务：跨项目分组规划"):
+            return _fixture_group_plan(prompt)
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
 
-    with pytest.raises(RuntimeError, match="project review failed"):
-        await audit_workflow.execute_audit("## Page 1\nreport", [], 1, submit, tmp_path)
+    await audit_workflow.execute_audit("## Page 1\nreport", [], 1, submit, tmp_path)
 
     assert project_calls == 2
-    assert not (tmp_path / "audit.md").exists()
+    assert (tmp_path / "audit.md").exists()
     manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["projects"][0]["failure_kind"] == "execution_error"
+    assert manifest["unavailable_project_scopes"][0]["page_ranges"] == [[1, 1]]
+    assert manifest["unavailable_project_scopes"][0]["reason"] == "模型响应未完成，未能完成本项目审核"
+    assert manifest["summary"]["status"] == "complete"
     project_requests = [item for item in manifest["requests"] if item["stage"] == "project-review:6.1"]
     assert len(project_requests) == 2
     assert [item["status"] for item in project_requests] == ["failed", "failed"]
     assert [item["error_code"] for item in project_requests] == [
         "text_model_incomplete", "text_model_incomplete",
     ]
+
+
+@pytest.mark.asyncio
+async def test_all_failed_projects_keep_scopes_and_continue_to_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_builders(monkeypatch)
+    projects = [
+        {"id": "P1", "title": "A", "page_start": 1, "page_end": 1},
+        {"id": "P2", "title": "B", "page_start": 2, "page_end": 2},
+    ]
+    summary_called = False
+
+    async def submit(prompt: str) -> str:
+        nonlocal summary_called
+        if prompt.startswith("INDEX"):
+            return json.dumps({"projects": projects, "no_projects_reason": ""})
+        if prompt.startswith("PROJECT"):
+            raise _CodedSubmitError("text_model_incomplete")
+        if prompt.startswith("SUMMARY"):
+            summary_called = True
+            return _pending_summary()
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
+
+    report = await audit_workflow.execute_audit(
+        "## Page 1\nA\n## Page 2\nB", [], 2, submit, tmp_path,
+    )
+
+    assert summary_called
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert [project["status"] for project in manifest["projects"]] == ["failed", "failed"]
+    assert [scope["project_id"] for scope in manifest["unavailable_project_scopes"]] == ["P1", "P2"]
+    assert all(scope["error_code"] == "text_model_incomplete"
+               and scope["scope_id"] == f"project:{scope['project_id']}"
+               for scope in manifest["unavailable_project_scopes"])
+    assert "模型响应未完成" in report
+    coverage = json.loads((tmp_path / "coverage.json").read_text(encoding="utf-8"))
+    assert [page["project_requests"][0]["status"] for page in coverage["pages"]] == [
+        "failed", "failed",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "provider", "empty", "invalid_then_timeout"])
+async def test_cross_planner_send_failure_keeps_project_and_runs_pending_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    _install_builders(monkeypatch)
+    from _rules import load_rules
+
+    ruleset = load_rules()
+    index, project, _ = _request_fixture()
+    summary_called = False
+    planner_calls = 0
+
+    async def submit(prompt: str) -> str:
+        nonlocal summary_called, planner_calls
+        if prompt.startswith("INDEX"):
+            return index
+        if prompt.startswith("PROJECT"):
+            return _fixture_contract_response(project, prompt, ruleset, [])
+        if prompt.startswith("# 本次任务：跨项目分组规划"):
+            planner_calls += 1
+            if failure == "invalid_then_timeout" and planner_calls == 1:
+                return "{}"
+            if failure == "invalid_then_timeout":
+                raise TimeoutError("transport detail")
+            if failure == "timeout":
+                raise TimeoutError("transport detail")
+            if failure == "provider":
+                error = RuntimeError("fake_secret provider detail")
+                error.code = "provider_rate_limited"
+                error.status_code = 429
+                raise error
+            return ""
+        if prompt.startswith("SUMMARY"):
+            summary_called = True
+            from audit_summary_test_support import add_summary_contract
+            return add_summary_contract(_pending_summary(), prompt, ruleset)
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
+
+    report = await _ORIGINAL_EXECUTE_AUDIT("## Page 1\nreport", [], 1, submit, tmp_path,
+                                           ruleset=ruleset)
+
+    assert summary_called
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["projects"][0]["status"] == "complete"
+    completed_project = manifest["projects"][0]["completed_response_file"]
+    assert (tmp_path / completed_project).exists()
+    assert (tmp_path / "stage-evidence/project-review-6.1.json").exists()
+    assert manifest["cross_group_plan"]["status"] == "failed"
+    attempts = manifest["cross_group_plan"]["attempts"]
+    if failure == "invalid_then_timeout":
+        assert [attempt["status"] for attempt in attempts] == ["invalid_format", "failed"]
+        assert attempts[0]["errors"]
+    else:
+        assert attempts[0]["status"] == "failed"
+    expected_error_type = "RuntimeError" if failure in {"empty", "provider"} else "TimeoutError"
+    assert attempts[-1]["error_type"] == expected_error_type
+    if failure == "provider":
+        assert "code=provider_rate_limited" in attempts[-1]["error"]
+        assert "http_status=429" in attempts[-1]["error"]
+        assert "fake_secret" not in attempts[-1]["error"]
+    assert manifest["cross_review"]["status"] == "needs_review"
+    assert all(row["result"] == "待复核"
+               for row in manifest["cross_review"]["rule_responses"].values())
+    assert manifest["summary"]["status"] in {"complete", "needs_review"}
+    assert "待复核" in report
+    planner_requests = [request for request in manifest["requests"]
+                        if request["stage"] == "cross-group-plan"]
+    assert planner_requests and planner_requests[-1]["status"] == "failed"
+    if failure == "invalid_then_timeout":
+        assert planner_requests[0]["status"] == "received"
+    else:
+        assert all(request["status"] == "failed" for request in planner_requests)
+    assert (tmp_path / "coverage.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_cross_planner_cancellation_marks_attempt_cancelled_and_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_builders(monkeypatch)
+    from _rules import load_rules
+
+    ruleset = load_rules()
+    index, project, _ = _request_fixture()
+
+    async def submit(prompt: str) -> str:
+        if prompt.startswith("INDEX"):
+            return index
+        if prompt.startswith("PROJECT"):
+            return _fixture_contract_response(project, prompt, ruleset, [])
+        if prompt.startswith("# 本次任务：跨项目分组规划"):
+            raise asyncio.CancelledError
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
+
+    with pytest.raises(asyncio.CancelledError):
+        await _ORIGINAL_EXECUTE_AUDIT("## Page 1\nreport", [], 1, submit, tmp_path,
+                                      ruleset=ruleset)
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "cancelled"
+    assert manifest["cross_group_plan"]["status"] == "cancelled"
+    assert manifest["cross_group_plan"]["attempts"][0]["status"] == "cancelled"
+    planner_request = next(request for request in manifest["requests"]
+                           if request["stage"] == "cross-group-plan")
+    assert planner_request["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -1257,19 +2631,23 @@ async def test_nonretryable_submit_error_fails_without_second_request(
         if prompt.startswith("PROJECT"):
             project_calls += 1
             raise ValueError("unsupported request parameter")
-        raise AssertionError("summary must not be requested after project failure")
+        if prompt.startswith("SUMMARY"):
+            return _pending_summary()
+        if prompt.startswith("# 本次任务：跨项目分组规划"):
+            return _fixture_group_plan(prompt)
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
 
-    with pytest.raises(RuntimeError, match="project review failed"):
-        await audit_workflow.execute_audit("## Page 1\nreport", [], 1, submit, tmp_path)
+    await audit_workflow.execute_audit("## Page 1\nreport", [], 1, submit, tmp_path)
 
     assert project_calls == 1
-    assert not (tmp_path / "audit.md").exists()
+    assert (tmp_path / "audit.md").exists()
     manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
     project_requests = [item for item in manifest["requests"] if item["stage"] == "project-review:6.1"]
     assert len(project_requests) == 1
     assert project_requests[0]["status"] == "failed"
     assert project_requests[0]["error_type"] == "ValueError"
     assert "error_code" not in project_requests[0]
+    assert manifest["projects"][0]["failure_kind"] == "execution_error"
 
 
 def test_markdown_accepts_prose_before_real_project_headings_without_losing_it() -> None:
@@ -1293,12 +2671,11 @@ def test_markdown_still_rejects_plain_text_without_a_real_heading() -> None:
 
 
 @pytest.mark.asyncio
-async def test_project_failure_cancels_all_sibling_project_tasks(
+async def test_project_failure_preserves_independent_sibling_project_tasks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    never = asyncio.Event()
     sibling_started = asyncio.Event()
-    sibling_cancelled = asyncio.Event()
+    sibling_completed = asyncio.Event()
     queued_started = asyncio.Event()
     summary_called = False
     projects = [
@@ -1325,31 +2702,37 @@ async def test_project_failure_cancels_all_sibling_project_tasks(
             raise RuntimeError("simulated model output-token-limit failure")
         if prompt == "PROJECT 6.2":
             sibling_started.set()
-            try:
-                await never.wait()
-            finally:
-                sibling_cancelled.set()
+            await asyncio.sleep(0.07)
+            sibling_completed.set()
+            return _project("6.2", "F-002001", ())
         if prompt == "PROJECT 6.3":
             queued_started.set()
             return _project("6.3", "F-003001", ())
         if prompt == "SUMMARY":
             summary_called = True
-            return _summary()
+            return _pending_summary()
         raise AssertionError(f"unexpected prompt: {prompt}")
 
     pages = "\n\n".join(f"## Page {number}\npage {number}" for number in range(1, 5))
-    with pytest.raises(RuntimeError, match="project review failed"):
-        await audit_workflow.execute_audit(pages, [], 4, submit, tmp_path)
+    result = await audit_workflow.execute_audit(pages, [], 4, submit, tmp_path)
 
     assert sibling_started.is_set()
-    assert sibling_cancelled.is_set()
+    assert sibling_completed.is_set()
     assert queued_started.is_set()
-    assert not summary_called
+    assert summary_called
+    assert "### F-002001" in result
     manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
-    assert manifest["status"] == "failed"
-    assert manifest["summary"]["status"] == "skipped"
-    assert [item["status"] for item in manifest["projects"]] == ["failed", "cancelled", "complete"]
-    assert "simulated model output-token-limit failure" not in (tmp_path / "workflow.json").read_text(encoding="utf-8")
+    assert manifest["summary"]["status"] == "complete"
+    assert [item["status"] for item in manifest["projects"]] == ["failed", "complete", "complete"]
+    assert manifest["unavailable_project_scopes"][0]["project_id"] == "6.1"
+    assert manifest["projects"][0]["error_type"] == "RuntimeError"
+    assert manifest["unavailable_project_scopes"][0]["reason"] == "模型调用未完成，未返回具体原因"
+    assert manifest["projects"][0]["internal_error"] == "simulated model output-token-limit failure"
+    assert manifest["projects"][1]["status"] == "complete"
+    assert manifest["projects"][1]["issue_ids"] == ["F-002001"]
+    coverage = json.loads((tmp_path / "coverage.json").read_text(encoding="utf-8"))
+    assert coverage["pages"][2]["submitted_to_project"] == ["6.2"]
+    assert coverage["pages"][2]["project_requests"][0]["status"] == "received"
 
 def test_unbounded_finding_ids_support_large_project_and_sequence_numbers(monkeypatch):
     from audit_workflow import _check_project, _check_global
@@ -1582,6 +2965,165 @@ def test_canonicalize_after_explicit_candidate_mapping_keeps_one_final_finding()
     assert result.count("### F-R19-0001") == 1
     assert "### F-R19-0001 [B] 全局最终问题（R19）" in result
     assert "**分项问题复核：F-R19-0001 [B] 项目原始问题（R19）**" in result
+
+
+def test_explicit_merge_keeps_target_appendix_detail_and_summary_pending_disposition():
+    combined = (
+        "# 审核报告\n\n"
+        "| 原候选编号 | 最终问题编号 | 规则号 | 处置 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | F-001-001 | R17 | 待复核 | — | summary保留的原生分页待确认原因 |\n"
+        "| F-002-001 | F-001-001 | R17 | 合并至F-001-001（待复核） | — | 同一目录页码候选 |\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | R17 | 待复核 | — | summary保留的原生分页待确认原因 |\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "## 项目原文\n\n"
+        "### F-001-001 [B] 目标候选的原项目判断（R17）\n- **页码**：2\n- 项目原文曾判定成立。\n\n"
+        "## 跨项目原文\n\n"
+        "### F-002-001 [B] 显式合并的跨项目候选（R17）\n- **页码**：10\n- 跨项目候选的历史内容。\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report_after_id_mapping(combined)
+
+    active = [match.group(1) for match in audit_workflow.FINDING.finditer(result)]
+    assert active == ["F-R17-0001"]
+    assert "| F-R17-0001 | R17 | 待复核 | — | summary保留的原生分页待确认原因 |" in result
+    assert "### F-R17-0001 [B] 目标候选的原项目判断（R17）" in result
+    assert "**分项问题复核：F-002-001 [B] 显式合并的跨项目候选（R17）**" in result
+
+
+def test_explicit_alias_mapping_keeps_target_detail_without_target_self_row():
+    combined = (
+        "# 审核报告\n\n"
+        "| 原候选编号 | 最终问题编号 | 规则号 | 处置 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-002-001 | F-001-001 | R17 | 合并至F-001-001（待复核） | — | 显式关联同一事实 |\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | R17 | 待复核 | — | 保留summary的分页不确定理由 |\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-001-001 [B] 映射目标的正文详情（R17）\n- **页码**：2\n\n"
+        "## 独立跨项目审核原文\n\n"
+        "### F-002-001 [B] 映射来源的重复详情（R17）\n- **页码**：10\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report_after_id_mapping(combined)
+
+    active = [match.group(1) for match in audit_workflow.FINDING.finditer(result)]
+    assert active == ["F-R17-0001"]
+    assert "### F-R17-0001 [B] 映射目标的正文详情（R17）" in result
+    assert "**分项问题复核：F-002-001 [B] 映射来源的重复详情（R17）**" in result
+    assert "| F-R17-0001 | R17 | 待复核 | — | 保留summary的分页不确定理由 |" in result
+
+
+def test_explicit_multi_source_merge_without_target_detail_keeps_sources_archival():
+    combined = (
+        "# 审核报告\n\n"
+        "| 原候选编号 | 最终问题编号 | 规则号 | 处置 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-002-001 | F-001-001 | R17 | 待复核 | — | 主处置 |\n"
+        "| F-003-001 | F-001-001 | R17 | 待复核 | — | 同一最终处置 |\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | R17 | 待复核 | — | 主处置 |\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-002-001 [B] 第一个来源详情（R17）\n- **页码**：2\n\n"
+        "### F-003-001 [B] 第二个来源详情（R17）\n- **页码**：10\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report_after_id_mapping(combined)
+
+    active = [match.group(1) for match in audit_workflow.FINDING.finditer(result)]
+    assert active == []
+    assert "**分项问题复核：F-002-001 [B] 第一个来源详情（R17）**" in result
+    assert "**分项问题复核：F-003-001 [B] 第二个来源详情（R17）**" in result
+
+
+def test_explicit_rename_keeps_repeated_source_details_on_different_pages_active():
+    combined = (
+        "# 审核报告\n\n"
+        "| 原候选编号 | 最终问题编号 | 规则号 | 处置 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-002-001 | F-001-001 | R17 | 合并至F-001-001 | — | 显式改号 |\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | R17 | 待复核 | — | summary disposition |\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-002-001 [B] First page detail（R17）\n- **页码**：2\n\n"
+        "### F-002-001 [B] Second page detail（R17）\n- **页码**：10\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report_after_id_mapping(combined)
+
+    active = [match.group(1) for match in audit_workflow.FINDING.finditer(result)]
+    assert active == ["F-R17-0001", "F-R17-0001"]
+    assert "### F-R17-0001 [B] First page detail（R17）" in result
+    assert "### F-R17-0001 [B] Second page detail（R17）" in result
+
+
+def test_unmapped_same_rule_candidates_on_different_pages_remain_separate():
+    combined = (
+        "# 审核报告\n\n"
+        "| FID | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | R17 | 成立 | B | first page issue |\n"
+        "| F-002-001 | R17 | 成立 | B | separate page issue |\n\n"
+        "### F-001-001 [B] First page issue（R17）\n- **页码**：2\n\n"
+        "### F-002-001 [B] Separate page issue（R17）\n- **页码**：10\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report_after_id_mapping(combined)
+
+    assert [match.group(1) for match in audit_workflow.FINDING.finditer(result)] == [
+        "F-001-001", "F-002-001",
+    ]
+
+
+def test_self_mapping_does_not_hide_duplicate_same_fid_details_on_different_pages():
+    combined = (
+        "# 审核报告\n\n"
+        "| 原候选编号 | 最终问题编号 | 规则号 | 处置 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | F-001-001 | R17 | 成立 | B | final finding |\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | R17 | 成立 | B | final finding |\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-001-001 [B] First distinct page problem（R17）\n- **页码**：2\n\n"
+        "### F-001-001 [B] Second distinct page problem（R17）\n- **页码**：10\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report_after_id_mapping(combined)
+
+    assert [match.group(1) for match in audit_workflow.FINDING.finditer(result)] == [
+        "F-R17-0001", "F-R17-0001",
+    ]
+    assert "**分项问题复核：F-R17-0001" not in result
+
+
+def test_explicit_merge_prefers_main_detail_over_all_appendix_details():
+    combined = (
+        "# 审核报告\n\n"
+        "| 原候选编号 | 最终问题编号 | 规则号 | 处置 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | F-001-001 | R17 | 成立 | B | summary disposition |\n"
+        "| F-002-001 | F-001-001 | R17 | 合并至F-001-001 | B | same issue |\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 理由/依据 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | R17 | 成立 | B | summary disposition |\n\n"
+        "### F-001-001 [B] Summary final detail（R17）\n- **页码**：10\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-001-001 [B] Target appendix detail（R17）\n- **页码**：2\n\n"
+        "### F-002-001 [B] Mapped source detail（R17）\n- **页码**：10\n"
+    )
+
+    result = audit_workflow.canonicalize_combined_report_after_id_mapping(combined)
+
+    assert [match.group(1) for match in audit_workflow.FINDING.finditer(result)] == ["F-R17-0001"]
+    assert "### F-R17-0001 [B] Summary final detail（R17）" in result
+    assert "**分项问题复核：F-R17-0001 [B] Target appendix detail（R17）**" in result
+    assert "**分项问题复核：F-002-001 [B] Mapped source detail（R17）**" in result
 
 
 def test_global_new_table_finding_requires_its_detail_for_evidence_capture():
