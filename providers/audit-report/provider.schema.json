@@ -8,7 +8,8 @@
     "icon": "AR",
     "icon_path": "assets/icon.svg",
     "accent": "#1d4ed8",
-    "extension_only": true
+    "extension_only": true,
+    "requires_config_entry": true
   },
   "runtime_capabilities": [
     "documents",
