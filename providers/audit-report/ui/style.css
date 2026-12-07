@@ -587,6 +587,12 @@ select {
 #managementBody input[type="text"], #managementBody select, #managementBody textarea { width: 100%; min-height: 40px; border: 1px solid var(--audit-border); border-radius: 7px; padding: 8px 10px; background: #fff; font: inherit; }
 #managementBody textarea { min-height: 104px; resize: vertical; }
 #managementBody select[multiple] { min-height: 100px; }
+#managementBody .standard-file-picker input { width: 100%; min-width: 0; font: inherit; color: var(--audit-muted); }
+#managementBody .standard-file-picker input::file-selector-button { margin-right: 12px; padding: 10px 16px; border: 1px solid var(--audit-border); border-radius: 8px; background: #fff; color: var(--audit-accent); font: inherit; cursor: pointer; }
+#standardUploadList { margin: 0 0 16px; }
+#standardUploadList:empty { display: none; }
+#standardUploadList li span { min-width: 0; overflow-wrap: anywhere; }
+#standardUploadList li small { flex-shrink: 0; }
 .upload-results { list-style: none; padding: 0; margin: 0; max-height: 300px; overflow: auto; }
 .upload-result { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--audit-border); }
 .upload-result span:last-child { color: var(--audit-muted); text-align: right; }

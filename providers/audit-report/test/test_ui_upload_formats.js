@@ -26,8 +26,11 @@ test('all upload inputs advertise the same document whitelist', () => {
   const acceptValues = [...htmlSource.matchAll(/<input[^>]+type="file"[^>]+accept="([^"]+)"/g)]
     .map(match => match[1]);
   const expected = '.pdf,.doc,.docx,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif';
-  assert.equal(acceptValues.length, 3);
-  assert.deepEqual(acceptValues, [expected, expected, expected]);
+  assert.equal(acceptValues.length, 2);
+  assert.deepEqual(acceptValues, [expected, expected]);
+  const extensions = new Function(`${appSource.match(/const SUPPORTED_UPLOAD_EXTENSIONS = \[[\s\S]*?\];/)[0]} return SUPPORTED_UPLOAD_EXTENSIONS;`)();
+  assert.equal(extensions.join(','), expected);
+  assert.match(extractFunction('openStandardUploadDialog'), /id="standardUploadFiles" accept="\$\{SUPPORTED_UPLOAD_EXTENSIONS.join\(','\)\}" multiple/);
 });
 
 test('all upload paths share a case-insensitive suffix check', () => {
