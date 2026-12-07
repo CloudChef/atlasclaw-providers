@@ -328,7 +328,7 @@ def validate_markdown(markdown: str, required_rule_ids: list[str] | None = None,
     from _rules import load_rules
     incomplete = []
     rule_ids = load_rules().ids if required_rule_ids is None else required_rule_ids
-    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*$", text)
+    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", text)
     if coverage_heading:
         next_heading = re.search(r"(?m)^#{1,2}\s+", text[coverage_heading.end():])
         coverage = text[coverage_heading.end():
@@ -387,7 +387,7 @@ def _report_completeness_warnings(markdown: str, required_rule_ids: list[str]) -
     if ("模型未提供部分候选处置结论" in markdown
             and not _candidate_disposition_table_complete(markdown)):
         warnings.append("candidate_disposition_missing")
-    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*$", markdown)
+    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", markdown)
     coverage = markdown[coverage_heading.end():] if coverage_heading else ""
     if coverage_heading:
         next_heading = re.search(r"(?m)^#{1,2}\s+", coverage)
@@ -463,7 +463,7 @@ def _gate_after_delivery_failure(markdown: str, result: dict[str, Any]) -> str:
 
 
 def _coverage_rows(markdown: str, required_rule_ids: list[str]) -> dict[str, list[str]]:
-    heading = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*$", markdown)
+    heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", markdown)
     if not heading:
         return {}
     tail = markdown[heading.end():]
@@ -561,7 +561,7 @@ def _canonicalize_confirmed_finding_coverage(markdown: str) -> str:
     if not confirmed:
         return markdown
 
-    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*$", markdown)
+    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", markdown)
     if not coverage_heading:
         return markdown
     tail = markdown[coverage_heading.end():]
@@ -712,7 +712,7 @@ def normalize_publishable_report(
             else:
                 text = text.rstrip() + "\n\n" + _report_resource("pending-overall-section.md") + "\n\n" + verdict_line + "\n"
 
-    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*$", text)
+    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", text)
     if coverage_heading:
         tail = text[coverage_heading.end():]
         next_heading = re.search(r"(?m)^#{1,2}\s+", tail)
@@ -793,7 +793,7 @@ def normalize_publishable_report(
     # Remove malformed and duplicate rows for required IDs; retain all other model content.
     if not coverage_heading:
         text = text.rstrip() + "\n\n" + _report_resource("pending-coverage-heading.md") + "\n\n"
-        coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*$", text)
+        coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", text)
         assert coverage_heading is not None
         coverage_end = len(text)
         coverage = ""

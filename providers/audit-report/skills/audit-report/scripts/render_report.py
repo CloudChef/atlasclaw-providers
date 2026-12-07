@@ -449,7 +449,7 @@ def main() -> int:
     markdown = source.read_text(encoding="utf-8")
     if args.delivery:
         markdown = strip_sections(
-            markdown, ["检查覆盖表", "补充观察", "审核记录"]
+            markdown, ["检查覆盖表", "审核规则检查结果", "补充观察", "审核记录"]
         )
         markdown = renumber_h2(markdown)
     body = markdown_to_html(markdown, source.parent)

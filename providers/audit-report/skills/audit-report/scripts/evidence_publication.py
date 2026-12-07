@@ -682,7 +682,7 @@ def apply_evidence_publication_gate(
                     for grade in "ABC"}
     _update_grade_counts(lines, appendix_start, confirmed)
 
-    main_coverage = re.search(r"(?m)^#{1,2}[^\n]*检查覆盖表[^\n]*\n", "\n".join(lines[:appendix_start]))
+    main_coverage = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*\n", "\n".join(lines[:appendix_start]))
     main_review_rules: set[str] = set()
     main_fail = False
     if main_coverage:
