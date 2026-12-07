@@ -354,28 +354,44 @@ def _extract_rule_responses(markdown: str, ruleset: Any,
                             warnings: list[str] | None = None) -> dict[str, dict[str, str]]:
     """Capture model-returned dynamic rule rows without interpreting verdicts."""
     section = re.search(
-        r"(?m)^#{2,3}[ \t]+(?:[0-9.、 ]*)?(?:核查依据|规则核查|跨项目覆盖|检查覆盖表)(?:[（(][^\n]*[）)])?[ \t]*$",
+        r"(?m)^(?P<marks>#{2,3})[ \t]+(?:[0-9.、 ]*)?(?:核查依据|规则核查|跨项目覆盖|检查覆盖表|审核规则检查结果)(?:[（(][^\n]*[）)])?[ \t]*$",
         markdown,
     )
     if not section:
         return {}
-    end_match = re.search(r"(?m)^###[ \t]+", markdown[section.end():])
-    end = section.end() + end_match.start() if end_match else len(markdown)
+    section_level = len(section.group("marks"))
+    end = len(markdown)
+    for heading in re.finditer(r"(?m)^(#{1,6})[ \t]+", markdown[section.end():]):
+        if len(heading.group(1)) <= section_level:
+            end = section.end() + heading.start()
+            break
+    else:
+        end = len(markdown)
     responses: dict[str, dict[str, str]] = {}
     table_lines = markdown[section.end():end].splitlines()
     header: list[str] | None = None
     result_index = 1
-    for line in table_lines:
+    header_line_index = None
+    for line_index, line in enumerate(table_lines):
         if not line.lstrip().startswith("|"):
             continue
         cells = [cell.strip().strip("`*_ ") for cell in line.strip().strip("|").split("|")]
-        if any(label in cells for label in ("结果", "复核结果")):
+        if any(label in cells for label in ("结果", "复核结果")) and any(
+            label in cells for label in ("规则号", "规则ID", "规则", "#")
+        ):
             header = cells
             result_index = next((i for i, value in enumerate(cells) if value in {"结果", "复核结果"}), 1)
+            header_line_index = line_index
             break
-    for line in table_lines:
+    if header is None or header_line_index is None:
+        return {}
+    data_started = False
+    for line in table_lines[header_line_index + 1:]:
         if not line.lstrip().startswith("|"):
+            if data_started:
+                break
             continue
+        data_started = True
         cells = [cell.strip().strip("`*_ ") for cell in line.strip().strip("|").split("|")]
         if len(cells) < 3:
             continue
@@ -449,7 +465,7 @@ def _force_missing_cross_rules_pending(markdown: str, missing_rule_ids: set[str]
     basis_index: int | None = None
     changed = False
     for index, line in enumerate(lines):
-        heading = re.match(r"^##[ \t]+(?:[0-9.、 ]*)?检查覆盖表", line)
+        heading = re.match(r"^##[ \t]+(?:[0-9.、 ]*)?(?:检查覆盖表|审核规则检查结果)", line)
         if heading:
             in_coverage = True
             continue
@@ -877,9 +893,9 @@ def _preserve_upstream_pending(
     result_index: int | None = None
     basis_index: int | None = None
     for index, line in enumerate(lines):
-        heading = re.match(r"^##[ \t]+(?:[0-9.、 ]*)?(检查覆盖表|复核结果)", line)
+        heading = re.match(r"^##[ \t]+(?:[0-9.、 ]*)?(检查覆盖表|审核规则检查结果|复核结果)", line)
         if heading:
-            active_table = heading.group(1)
+            active_table = "检查覆盖表" if heading.group(1) == "审核规则检查结果" else heading.group(1)
             headers = []
             result_index = None
             basis_index = None
@@ -3437,6 +3453,7 @@ async def execute_audit(
         provenance_corrections = 0
         summary_evidence_history: list[dict[str, Any]] = []
         summary_catalog_state = dict(inherited_summary_catalog)
+        validated_summary_fallback: dict[str, Any] | None = None
         summary_evidence_stage = StageEvidence("summary", evidence_store)
         summary_rule_definitions = rule_definition_manifest(active_rules)
         manifest.setdefault("stage_provenance", {}).setdefault("summary", {})[
@@ -3479,10 +3496,34 @@ async def execute_audit(
                 _save_json(manifest_path, manifest)
                 raise
             except Exception as exc:
-                entry.update({"status": "failed", "error_type": type(exc).__name__})
-                manifest["summary"]["status"] = "failed"
+                entry.update({"status": "failed", "error_type": type(exc).__name__, "error": str(exc)})
+                error_code = getattr(exc, "code", None)
+                if isinstance(error_code, str) and error_code:
+                    entry["error_code"] = error_code
+                if validated_summary_fallback is None:
+                    manifest["summary"]["status"] = "failed"
+                    _save_json(manifest_path, manifest)
+                    raise
+                fallback = validated_summary_fallback
+                affected_rules = fallback["rules"] | fallback["unresolved_rules"]
+                affected_findings = fallback["findings"] | fallback["unresolved_findings"]
+                main_markdown = _preserve_upstream_pending(
+                    fallback["markdown"], affected_rules, affected_findings,
+                    fallback["errors"],
+                )
+                summary_provenance_pending = True
+                entry.update(
+                    status="failed_using_validated_candidate",
+                    fallback_response_file=fallback["response_file"],
+                    fallback_provenance_errors=fallback["errors"],
+                    fallback_pending_rules=sorted(affected_rules),
+                    fallback_pending_findings=sorted(affected_findings),
+                )
+                manifest["summary"].update(
+                    status="needs_review", completed_response_file=fallback["response_file"],
+                )
                 _save_json(manifest_path, manifest)
-                raise
+                break
             entry["status"] = "received"
             try:
                 main_markdown = _check_global(
@@ -3526,15 +3567,6 @@ async def execute_audit(
                         },
                     )
                 )
-                if provenance_errors and provenance_corrections == 0:
-                    entry.update(status="invalid_provenance", provenance_errors=provenance_errors)
-                    summary_error = ValueError("Summary provenance validation failed: "
-                                               + "; ".join(provenance_errors))
-                    previous_summary_raw = raw
-                    provenance_corrections += 1
-                    summary_attempt_index += 1
-                    _save_json(manifest_path, manifest)
-                    continue
                 fresh_rules = summary_evidence_rules(raw, summary_catalog_state)
                 fresh_findings = summary_evidence_findings(raw, summary_catalog_state)
                 unresolved_upstream_rules = {
@@ -3547,6 +3579,25 @@ async def execute_audit(
                     if finding_dispositions.get(finding_id) == "成立"
                     and finding_id not in fresh_findings
                 }
+                if provenance_errors:
+                    validated_summary_fallback = {
+                        "markdown": clean_summary,
+                        "rules": set(provenance_rules),
+                        "findings": set(provenance_findings),
+                        "unresolved_rules": set(unresolved_upstream_rules),
+                        "unresolved_findings": set(unresolved_upstream_findings),
+                        "errors": list(provenance_errors),
+                        "response_file": name,
+                    }
+                if provenance_errors and provenance_corrections == 0:
+                    entry.update(status="invalid_provenance", provenance_errors=provenance_errors)
+                    summary_error = ValueError("Summary provenance validation failed: "
+                                               + "; ".join(provenance_errors))
+                    previous_summary_raw = raw
+                    provenance_corrections += 1
+                    summary_attempt_index += 1
+                    _save_json(manifest_path, manifest)
+                    continue
                 if provenance_errors:
                     summary_provenance_pending = True
                     main_markdown = _preserve_upstream_pending(
@@ -3578,8 +3629,29 @@ async def execute_audit(
                     _save_json(manifest_path, manifest)
                     continue
                 _save_json(manifest_path, manifest)
-                manifest["summary"]["status"] = "failed"
-                raise
+                if validated_summary_fallback is None:
+                    manifest["summary"]["status"] = "failed"
+                    raise
+                fallback = validated_summary_fallback
+                affected_rules = fallback["rules"] | fallback["unresolved_rules"]
+                affected_findings = fallback["findings"] | fallback["unresolved_findings"]
+                main_markdown = _preserve_upstream_pending(
+                    fallback["markdown"], affected_rules, affected_findings,
+                    fallback["errors"],
+                )
+                summary_provenance_pending = True
+                entry.update(
+                    status="failed_using_validated_candidate",
+                    fallback_response_file=fallback["response_file"],
+                    fallback_provenance_errors=fallback["errors"],
+                    fallback_pending_rules=sorted(affected_rules),
+                    fallback_pending_findings=sorted(affected_findings),
+                )
+                manifest["summary"].update(
+                    status="needs_review", completed_response_file=fallback["response_file"],
+                )
+                _save_json(manifest_path, manifest)
+                break
         if main_markdown is None:
             raise ValueError("Global summary could not be validated")
         await _emit(on_progress, "summary", 1, 1, "全局审核已校验")

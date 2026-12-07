@@ -1963,6 +1963,37 @@ def test_dynamic_rule_result_parser_accepts_complete_qualified_states_only():
     assert responses["R82"]["result"] == "不适用"
 
 
+def test_dynamic_rule_result_parser_reads_published_heading_and_stops_at_next_section():
+    ruleset = type("DynamicRules", (), {"rules": {"R01": {}, "R02": {}}})()
+    markdown = (
+        "## 4. 审核规则检查结果\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | 资料 | 条目一 | B | 通过 | 报告第1页 |\n"
+        "## 附加说明\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R02 | 资料 | unrelated | B | 不通过 | 其他表格 |\n"
+    )
+
+    responses = audit_workflow._extract_rule_responses(markdown, ruleset)
+
+    assert responses == {"R01": {"status": "responded", "result": "通过", "basis": "报告第1页"}}
+
+
+def test_summary_pending_preservation_updates_published_rule_heading():
+    markdown = (
+        "## 4. 审核规则检查结果\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | 资料 | 条目一 | B | 通过 | 报告第1页 |\n"
+    )
+
+    result = audit_workflow._preserve_upstream_pending(markdown, {"R01"}, set())
+
+    assert "| R01 | 资料 | 条目一 | B | 待复核 | 报告第1页" in result
+
+
 def test_output_metadata_severity_is_not_rewritten_or_locally_rejected():
     report = _summary().replace("[B] 全局问题（R01）", "[A] 全局问题（R01）").replace(
         "### F-000001 [A] 全局问题（R01）\n- **规则号**：`R01`\n- **等级**：`B · 主要`",
@@ -2156,6 +2187,8 @@ async def test_summary_allows_one_format_then_one_provenance_correction(
         nonlocal summary_calls
         if prompt.startswith("INDEX"):
             return '{"projects":[],"no_projects_reason":"无独立项目"}'
+        if "# 本次任务：跨项目分组规划" in prompt:
+            return _fixture_group_plan(prompt)
         if _is_cross_review_prompt(prompt):
             return _cross_review_fixture(prompt)
         summary_calls += 1
@@ -2234,6 +2267,79 @@ async def test_repeated_summary_provenance_failure_publishes_pending_after_one_c
     assert manifest["summary"]["status"] == "needs_review"
     assert (tmp_path / "audit.md").is_file()
     assert "```summary_provenance" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("correction_failure", ("transport", "invalid_format"))
+async def test_failed_summary_correction_keeps_valid_candidate_and_demotes_mismatched_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, correction_failure: str,
+) -> None:
+    _install_builders(monkeypatch)
+    from _rules import load_rules
+    from audit_summary_test_support import add_summary_contract
+
+    summary_calls = 0
+
+    async def submit(prompt: str) -> str:
+        nonlocal summary_calls
+        if prompt.startswith("INDEX"):
+            return '{"projects":[],"no_projects_reason":"无独立项目"}'
+        if "# 本次任务：跨项目分组规划" in prompt:
+            return _fixture_group_plan(prompt)
+        if _is_cross_review_prompt(prompt):
+            return _cross_review_fixture(prompt)
+        summary_calls += 1
+        if summary_calls == 1:
+            candidate = _pending_summary().replace(
+                "## 全局问题",
+                "| F-000001 | 成立 | B | 核查发现 |\n## 全局问题\n"
+                "### F-000001 [B] 核查发现（R01）\n- **规则号**：`R01`\n"
+                "- **等级**：`B · 主要`\n详情。",
+            ).replace(
+                "| R02 | 模块 | 检查项 | B | 待复核 | 项目审核范围未完整覆盖 |",
+                "| R02 | 模块 | 检查项 | B | 不适用 | 不存在该类事项 |",
+            )
+            valid = add_summary_contract(candidate, prompt, load_rules())
+            opening = "```summary_provenance\n"
+            start = valid.index(opening) + len(opening)
+            end = valid.index("\n```", start)
+            contract = json.loads(valid[start:end])
+            contract["findings"] = [{
+                "finding_id": "F-000001", "rule_id": "R01", "disposition": "成立",
+                "reason": "Fixture finding evidence does not match source M02.",
+                "evidence_ids": ["M02"],
+            }]
+            return valid[:start] + json.dumps(contract, ensure_ascii=False) + valid[end:]
+        if correction_failure == "invalid_format":
+            return "corrective response did not contain a report"
+        error = RuntimeError("corrective summary request incomplete")
+        error.code = "text_model_incomplete"
+        raise error
+
+    result = await _ORIGINAL_EXECUTE_AUDIT(
+        "## Page 1\n报告正文", [], 1, submit, tmp_path,
+    )
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    attempts = manifest["summary"]["attempts"]
+    assert summary_calls == 3
+    expected_statuses = ["invalid_provenance", "failed_using_validated_candidate"]
+    if correction_failure == "invalid_format":
+        expected_statuses.insert(1, "invalid_format")
+    assert [item["status"] for item in attempts] == expected_statuses
+    failed_attempt = attempts[-1]
+    if correction_failure == "transport":
+        assert failed_attempt["error_code"] == "text_model_incomplete"
+    else:
+        assert "Markdown" in failed_attempt["error"]
+    assert failed_attempt["fallback_response_file"] == "audit-main-raw.md"
+    assert any("unknown evidence_id 'M02'" in error
+               for error in failed_attempt["fallback_provenance_errors"])
+    assert "| F-000001 | 待复核 |" in result
+    assert "| R01 | 模块 | 检查项 | B | 待复核 |" in result
+    assert "| R02 | 模块 | 检查项 | B | 不适用 | 不存在该类事项 |" in result
+    assert manifest["summary"]["status"] == "needs_review"
+    assert manifest["summary"]["completed_response_file"] == "audit-main-raw.md"
 
 
 @pytest.mark.asyncio
