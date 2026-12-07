@@ -14,6 +14,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+pytest_plugins = ("core_db_test_support",)
+USES_CORE_DB_TEST_SUPPORT = True
+pytestmark = pytest.mark.asyncio
+from core_db_test_support import LazyCoreDB
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "api"))
@@ -22,7 +26,27 @@ import batch_audit  # noqa: E402
 import standards_service  # noqa: E402
 
 
-def _create_excel(host: SimpleNamespace, standard_id: str, file_name: str, *, kind_status: str | None = None) -> dict:
+async def test_snapshot_thread_cancellation_joins_worker_before_propagating() -> None:
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def blocking_failure() -> None:
+        entered.set()
+        release.wait()
+        finished.set()
+        raise OSError("snapshot worker failed")
+
+    task = asyncio.create_task(standards_service._snapshot_thread(blocking_failure))
+    assert await asyncio.to_thread(entered.wait, 3)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()
+
+
+async def _create_excel(host: SimpleNamespace, standard_id: str, file_name: str, *, kind_status: str | None = None) -> dict:
     from openpyxl import Workbook
 
     directory = standards_service.standard_dir(host, standard_id)
@@ -34,13 +58,13 @@ def _create_excel(host: SimpleNamespace, standard_id: str, file_name: str, *, ki
     sheet.append(["序号", "设备编号", "校准日期"])
     sheet.append([1, "0007", "2026-01-02"])
     workbook.save(source)
-    record = standards_service.create_standard(
+    record = await standards_service.create_standard(
         host, standard_id=standard_id, file_name=file_name, file_path=source,
         extension=".xlsx", size=source.stat().st_size,
         sha256=hashlib.sha256(source.read_bytes()).hexdigest(), pages=None, uploader="alice",
     )
     if kind_status:
-        standards_service.update_standard(host, standard_id, status=kind_status)
+        await standards_service.update_standard(host, standard_id, status=kind_status)
     return record
 
 RULE_DOC = """
@@ -56,8 +80,13 @@ RULE_DOC = """
 def _host(tmp_path: Path) -> SimpleNamespace:
     data_dir = tmp_path / "workspace" / ".provider-data" / "audit-report" / "default" / "alice"
     data_dir.mkdir(parents=True, exist_ok=True)
-    return SimpleNamespace(data_dir=str(data_dir), shared_data_dir=data_dir.parents[1] / "_shared",
+    host = SimpleNamespace(data_dir=str(data_dir), shared_data_dir=data_dir.parents[1] / "_shared",
                            user=SimpleNamespace(user_id="alice", tenant_id="default", is_admin=True))
+    context = SimpleNamespace(host=host, user_id="alice", effective_role_ids=(),
+        allowed_operations=("@provider_user", "library.manage", "library.tags.manage", "library.access.manage"),
+        is_admin=True)
+    host.db = LazyCoreDB(context)
+    return host
 
 
 def _legacy_builtin_pack() -> dict:
@@ -79,12 +108,12 @@ def _file_tree(root: Path) -> dict[str, bytes]:
     }
 
 
-def _create(host: SimpleNamespace, standard_id: str = "std-1") -> dict:
+async def _create(host: SimpleNamespace, standard_id: str = "std-1") -> dict:
     directory = standards_service.standard_dir(host, standard_id)
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / "original.md"
     source.write_text(RULE_DOC, encoding="utf-8")
-    return standards_service.create_standard(
+    return await standards_service.create_standard(
         host,
         standard_id=standard_id,
         file_name="客户审核要求.md",
@@ -97,14 +126,14 @@ def _create(host: SimpleNamespace, standard_id: str = "std-1") -> dict:
     )
 
 
-def _create_rule_doc(
+async def _create_rule_doc(
     host: SimpleNamespace, standard_id: str = "audit-rules", content: str = RULE_DOC,
 ) -> dict:
     directory = standards_service.standard_dir(host, standard_id)
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / "original.md"
     source.write_text(content, encoding="utf-8")
-    return standards_service.create_standard(
+    return await standards_service.create_standard(
         host,
         standard_id=standard_id,
         file_name="授权审核规则.md",
@@ -118,7 +147,7 @@ def _create_rule_doc(
     )
 
 
-def test_shared_root_is_outside_the_user_directory(tmp_path: Path) -> None:
+async def test_shared_root_is_outside_the_user_directory(tmp_path: Path) -> None:
     host = _host(tmp_path)
 
     shared = standards_service.shared_root(host)
@@ -130,7 +159,7 @@ def test_shared_root_is_outside_the_user_directory(tmp_path: Path) -> None:
     assert rules.parent == shared
 
 
-def test_configured_shared_root_contains_standards_and_builtin_rules(tmp_path: Path) -> None:
+async def test_configured_shared_root_contains_standards_and_builtin_rules(tmp_path: Path) -> None:
     host = _host(tmp_path)
     configured = tmp_path / "configured-standards"
     host.config = {"standards_dir": str(configured)}
@@ -147,7 +176,7 @@ def test_configured_shared_root_contains_standards_and_builtin_rules(tmp_path: P
     assert builtin.is_file()
 
 
-def test_configured_builtin_is_not_overwritten(tmp_path: Path) -> None:
+async def test_configured_builtin_is_not_overwritten(tmp_path: Path) -> None:
     host = _host(tmp_path)
     configured = tmp_path / "configured-standards"
     host.config = {"standards_dir": str(configured)}
@@ -160,7 +189,7 @@ def test_configured_builtin_is_not_overwritten(tmp_path: Path) -> None:
     assert Path(standards_service.read_json(config_path)["builtin"]) == builtin.resolve()
 
 
-def test_configured_library_repoints_bundled_builtin_without_losing_config(tmp_path: Path) -> None:
+async def test_configured_library_repoints_bundled_builtin_without_losing_config(tmp_path: Path) -> None:
     host = _host(tmp_path)
     configured = tmp_path / "configured-standards"
     host.config = {"standards_dir": str(configured)}
@@ -182,7 +211,7 @@ def test_configured_library_repoints_bundled_builtin_without_losing_config(tmp_p
     assert (rules / "builtin" / "rules.json").is_file()
 
 
-def test_existing_shared_builtin_refresh_preserves_user_library_content(tmp_path: Path) -> None:
+async def test_existing_shared_builtin_refresh_preserves_user_library_content(tmp_path: Path) -> None:
     host = _host(tmp_path)
     configured = tmp_path / "configured-standards"
     host.config = {"standards_dir": str(configured)}
@@ -210,7 +239,7 @@ def test_existing_shared_builtin_refresh_preserves_user_library_content(tmp_path
         "allow_overrides": True,
         "customer_setting": "keep",
     })
-    _create_excel(host, "ledger-1", "设备台账.xlsx")
+    await _create_excel(host, "ledger-1", "设备台账.xlsx")
     preserved_config = config_path.read_bytes()
     preserved_packs = _file_tree(rules / "packs")
     preserved_standards = _file_tree(configured / "standards")
@@ -235,12 +264,12 @@ def test_existing_shared_builtin_refresh_preserves_user_library_content(tmp_path
     assert "X01" in {rule.rule_id for rule in loaded}
 
 
-def test_refresh_changes_new_snapshots_but_keeps_historical_rules_pinned(
+async def test_refresh_changes_new_snapshots_but_keeps_historical_rules_pinned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = _host(tmp_path)
-    record = _create_rule_doc(host, "rules", RULE_DOC)
-    historical = standards_service.snapshot_audit_library(
+    record = await _create_rule_doc(host, "rules", RULE_DOC)
+    historical = await standards_service.snapshot_audit_library(
         host, tmp_path / "run-old", standard_ids=["rules"]
     )
     historical_pack_path = historical["rules_dir"] / "selected" / "pack.json"
@@ -248,11 +277,11 @@ def test_refresh_changes_new_snapshots_but_keeps_historical_rules_pinned(
     updated_content = RULE_DOC.replace("未附试验箱温度曲线原始记录", "未附新版温度曲线原始记录")
     source = Path(record["file_path"])
     source.write_text(updated_content, encoding="utf-8")
-    standards_service.update_standard(
+    await standards_service.update_standard(
         host, "rules", sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
         size=source.stat().st_size,
     )
-    current = standards_service.snapshot_audit_library(
+    current = await standards_service.snapshot_audit_library(
         host, tmp_path / "run-new", standard_ids=["rules"]
     )
     current_pack = json.loads((current["rules_dir"] / "selected" / "pack.json").read_text(encoding="utf-8"))
@@ -263,7 +292,7 @@ def test_refresh_changes_new_snapshots_but_keeps_historical_rules_pinned(
     assert historical_pack_path.read_bytes() == historical_bytes
 
 
-def test_configured_library_preserves_custom_builtin_pointer(tmp_path: Path) -> None:
+async def test_configured_library_preserves_custom_builtin_pointer(tmp_path: Path) -> None:
     host = _host(tmp_path)
     configured = tmp_path / "configured-standards"
     host.config = {"standards_dir": str(configured)}
@@ -280,15 +309,15 @@ def test_configured_library_preserves_custom_builtin_pointer(tmp_path: Path) -> 
     assert (rules / "builtin" / "rules.json").is_file()
 
 
-def test_new_shared_material_starts_uploaded_with_separate_read_state(tmp_path: Path) -> None:
+async def test_new_shared_material_starts_uploaded_with_separate_read_state(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    record = _create(host)
+    record = await _create(host)
     assert record["status"] == standards_service.STATUS_UPLOADED
     assert record["read_status"] == standards_service.READ_READING
     assert record["kind"] == "supplement"
 
 
-def test_legacy_compile_process_has_no_fixed_timeout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_legacy_compile_process_has_no_fixed_timeout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     class Process:
         returncode = 0
 
@@ -305,12 +334,12 @@ def test_legacy_compile_process_has_no_fixed_timeout(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(standards_service.asyncio, "create_subprocess_exec", create_process)
     monkeypatch.setattr(standards_service.asyncio, "wait_for", forbidden_wait_for)
-    code, output = asyncio.run(standards_service._run(["synthetic"], cwd=tmp_path))
+    code, output = await standards_service._run(["synthetic"], cwd=tmp_path)
 
     assert code == 0 and output == "completed"
 
 
-def test_legacy_compile_process_cancellation_still_kills_child(monkeypatch: pytest.MonkeyPatch,
+async def test_legacy_compile_process_cancellation_still_kills_child(monkeypatch: pytest.MonkeyPatch,
                                                                tmp_path: Path) -> None:
     class Process:
         returncode = None
@@ -334,17 +363,17 @@ def test_legacy_compile_process_cancellation_still_kills_child(monkeypatch: pyte
 
     monkeypatch.setattr(standards_service.asyncio, "create_subprocess_exec", create_process)
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(standards_service._run(["synthetic"], cwd=tmp_path))
+        await standards_service._run(["synthetic"], cwd=tmp_path)
     assert process.killed and process.calls == 2
 
 
-def test_compile_standard_activates_rule_pack(tmp_path: Path) -> None:
+async def test_compile_standard_activates_rule_pack(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    _create(host)
+    await _create(host)
 
-    asyncio.run(standards_service.compile_standard(host, "std-1"))
+    await standards_service.compile_standard(host, "std-1")
 
-    record = standards_service.get_standard(host, "std-1")
+    record = await standards_service.get_standard(host, "std-1")
     assert record is not None
     assert record["status"] == "active", record.get("error_message")
     assert record["rules"] == 2
@@ -360,9 +389,9 @@ def test_compile_standard_activates_rule_pack(tmp_path: Path) -> None:
     assert any(pack.startswith(record["pack"]) for pack in packs)
 
 
-def test_compile_keeps_activated_pack_when_record_update_fails(tmp_path: Path, monkeypatch) -> None:
+async def test_compile_keeps_activated_pack_when_record_update_fails(tmp_path: Path, monkeypatch) -> None:
     host = _host(tmp_path)
-    _create(host)
+    await _create(host)
     original_update = standards_service.update_standard
 
     def fail_activation(host_arg, standard_id, **fields):
@@ -372,7 +401,7 @@ def test_compile_keeps_activated_pack_when_record_update_fails(tmp_path: Path, m
 
     monkeypatch.setattr(standards_service, "update_standard", fail_activation)
     with pytest.raises(OSError, match="record update failed"):
-        asyncio.run(standards_service.compile_standard(host, "std-1"))
+        await standards_service.compile_standard(host, "std-1")
 
     config = standards_service.read_json(standards_service.rules_root(host) / "config.json")
     assert len(config["packs"]) == 1
@@ -381,69 +410,69 @@ def test_compile_keeps_activated_pack_when_record_update_fails(tmp_path: Path, m
     assert standards_service.read_json(pack_path)["status"] == standards_service.STATUS_ACTIVE
 
 
-def test_delete_standard_tombstones_record_and_deactivates_but_retains_pack_bytes(tmp_path: Path) -> None:
+async def test_delete_standard_tombstones_record_and_deactivates_but_retains_pack_bytes(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    _create(host)
-    asyncio.run(standards_service.compile_standard(host, "std-1"))
-    pack = standards_service.get_standard(host, "std-1")["pack"]
+    await _create(host)
+    await standards_service.compile_standard(host, "std-1")
+    pack = (await standards_service.get_standard(host, "std-1"))["pack"]
 
-    assert standards_service.delete_standard(host, "std-1") is True
+    assert await standards_service.delete_standard(host, "std-1") is True
 
     config = json.loads((standards_service.rules_root(host) / "config.json").read_text(encoding="utf-8"))
     assert config["packs"] == []
     assert (standards_service.rules_root(host) / "packs" / pack / "pack.json").is_file()
-    assert standards_service.list_standards(host) == []
+    assert await standards_service.list_standards(host) == []
 
 
-def test_same_name_standards_keep_independent_packs(tmp_path: Path) -> None:
+async def test_same_name_standards_keep_independent_packs(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    _create(host, "std-1")
-    second = _create(host, "std-2")
+    await _create(host, "std-1")
+    second = await _create(host, "std-2")
     Path(second["file_path"]).write_text(RULE_DOC.replace("X01", "X03").replace("X02", "X04"), encoding="utf-8")
 
     async def compile_both() -> None:
         await asyncio.gather(*(standards_service.compile_standard(host, key) for key in ("std-1", "std-2")))
 
-    asyncio.run(compile_both())
-    first = standards_service.get_standard(host, "std-1")
-    second = standards_service.get_standard(host, "std-2")
+    await compile_both()
+    first = await standards_service.get_standard(host, "std-1")
+    second = await standards_service.get_standard(host, "std-2")
     assert first["status"] == second["status"] == "active"
     assert first["pack"] != second["pack"]
-    assert standards_service.delete_standard(host, "std-1")
+    assert await standards_service.delete_standard(host, "std-1")
     rules, _ = batch_audit.load_rule_set(ROOT / "skills" / "audit-report", rules_dir=standards_service.rules_root(host))
     ids = {rule.rule_id for rule in rules}
     assert {"X03", "X04"} <= ids
     assert not {"X01", "X02"} & ids
 
 
-def test_failed_recompile_and_legacy_reference_preserve_active_pack(tmp_path: Path) -> None:
+async def test_failed_recompile_and_legacy_reference_preserve_active_pack(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    first = _create(host, "std-1")
-    asyncio.run(standards_service.compile_standard(host, "std-1"))
-    pack = standards_service.get_standard(host, "std-1")["pack"]
+    first = await _create(host, "std-1")
+    await standards_service.compile_standard(host, "std-1")
+    pack = (await standards_service.get_standard(host, "std-1"))["pack"]
 
     Path(first["file_path"]).write_text("# No rules", encoding="utf-8")
-    asyncio.run(standards_service.compile_standard(host, "std-1"))
-    first = standards_service.get_standard(host, "std-1")
+    await standards_service.compile_standard(host, "std-1")
+    first = await standards_service.get_standard(host, "std-1")
     assert first["status"] == "failed"
     assert first["pack"] == pack
     assert "X01" in {rule.rule_id for rule in standards_service.load_audit_rules(host)[0]}
 
-    _create(host, "legacy")
-    standards_service.update_standard(host, "legacy", status="active", pack=pack)
-    assert standards_service.delete_standard(host, "std-1")
+    await _create(host, "legacy")
+    await standards_service.update_standard(host, "legacy", status="active", pack=pack)
+    assert await standards_service.delete_standard(host, "std-1")
     assert "X01" in {rule.rule_id for rule in standards_service.load_audit_rules(host)[0]}
-    assert standards_service.delete_standard(host, "legacy")
+    assert await standards_service.delete_standard(host, "legacy")
     assert "X01" not in {rule.rule_id for rule in standards_service.load_audit_rules(host)[0]}
 
 
-def test_unparsable_document_is_reported_as_failed(tmp_path: Path) -> None:
+async def test_unparsable_document_is_reported_as_failed(tmp_path: Path) -> None:
     host = _host(tmp_path)
     directory = standards_service.standard_dir(host, "std-bad")
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / "original.md"
     source.write_text("# 普通标准\n\n这里没有任何规则表。", encoding="utf-8")
-    standards_service.create_standard(
+    await standards_service.create_standard(
         host,
         standard_id="std-bad",
         file_name="普通标准.md",
@@ -455,24 +484,24 @@ def test_unparsable_document_is_reported_as_failed(tmp_path: Path) -> None:
         uploader="alice",
     )
 
-    asyncio.run(standards_service.compile_standard(host, "std-bad"))
+    await standards_service.compile_standard(host, "std-bad")
 
-    record = standards_service.get_standard(host, "std-bad")
+    record = await standards_service.get_standard(host, "std-bad")
     assert record["status"] == "failed"
     assert record["error_message"]
     assert record["pack"] == ""
 
 
-def test_material_classification_and_prepare_excel_are_independent_of_compile_status(tmp_path: Path) -> None:
+async def test_material_classification_and_prepare_excel_are_independent_of_compile_status(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    record = _create_excel(host, "excel-1", "检测标准与设备台账.xlsx", kind_status="failed")
-    standards_service.update_standard(host, "excel-1", material_type="equipment_ledger")
+    record = await _create_excel(host, "excel-1", "检测标准与设备台账.xlsx", kind_status="failed")
+    await standards_service.update_standard(host, "excel-1", material_type="equipment_ledger")
 
     assert standards_service.classify_material("检测标准与设备台账.xlsx") == "ledger"
     assert standards_service.classify_material("客户检测标准.xlsx") == "standard"
     assert standards_service.classify_material("随附照片.xlsx") == "supplement"
     assert record["read_status"] == "reading"
-    read_record = asyncio.run(standards_service.prepare_standard(host, "excel-1"))
+    read_record = await standards_service.prepare_standard(host, "excel-1")
     assert read_record["status"] == "failed"  # Legacy compile failure is kept separate.
     assert read_record["read_status"] == "ready"
     assert read_record["kind"] == "ledger"
@@ -485,9 +514,9 @@ def test_material_classification_and_prepare_excel_are_independent_of_compile_st
     assert read_record["source_position_count"] == len(positions)
 
 
-def test_prepare_standard_keeps_event_loop_responsive_while_library_lock_is_held(tmp_path: Path) -> None:
+async def test_prepare_standard_keeps_event_loop_responsive_while_library_lock_is_held(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    _create_excel(host, "locked", "检测标准台账.xlsx")
+    await _create_excel(host, "locked", "检测标准台账.xlsx")
     entered = threading.Event()
     release = threading.Event()
     heartbeat_ticks = [0]
@@ -513,7 +542,7 @@ def test_prepare_standard_keeps_event_loop_responsive_while_library_lock_is_held
         await asyncio.gather(standards_service.prepare_standard(host, "locked"), heartbeat())
 
     try:
-        asyncio.run(exercise())
+        await exercise()
     finally:
         release.set()
         holder.join(timeout=2)
@@ -521,21 +550,21 @@ def test_prepare_standard_keeps_event_loop_responsive_while_library_lock_is_held
     assert ticks_when_released[0] >= 3
 
 
-def test_snapshot_includes_old_failed_and_duplicate_names_without_overwrite(tmp_path: Path) -> None:
+async def test_snapshot_includes_old_failed_and_duplicate_names_without_overwrite(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    first = _create_excel(host, "legacy-failed", "检测标准台账.xlsx", kind_status="failed")
-    second = _create_excel(host, "another-id", "检测标准台账.xlsx", kind_status="failed")
-    standards_service.update_standard(host, "legacy-failed", material_type="equipment_ledger")
-    standards_service.update_standard(host, "another-id", material_type="equipment_ledger")
-    _create_rule_doc(host, "audit-rules")
+    first = await _create_excel(host, "legacy-failed", "检测标准台账.xlsx", kind_status="failed")
+    second = await _create_excel(host, "another-id", "检测标准台账.xlsx", kind_status="failed")
+    await standards_service.update_standard(host, "legacy-failed", material_type="equipment_ledger")
+    await standards_service.update_standard(host, "another-id", material_type="equipment_ledger")
+    await _create_rule_doc(host, "audit-rules")
     # Emulate a pre-read-state record that failed historical rule compilation.
-    legacy_record = standards_service.get_standard(host, "legacy-failed")
+    legacy_record = await standards_service.get_standard(host, "legacy-failed")
     legacy_record.pop("read_status", None)
     legacy_record.pop("read_error", None)
     standards_service.write_json(standards_service.standard_dir(host, "legacy-failed") / "standard.json", legacy_record)
 
     destination = tmp_path / "runs" / "attempt-1"
-    snapshot = standards_service.snapshot_audit_library(
+    snapshot = await standards_service.snapshot_audit_library(
         host, destination, standard_ids=["another-id", "audit-rules", "legacy-failed"]
     )
 
@@ -551,7 +580,7 @@ def test_snapshot_includes_old_failed_and_duplicate_names_without_overwrite(tmp_
     assert private_config["selection_mode"] == "authorized_documents"
 
     # The attempt snapshot remains usable when shared records are deleted later.
-    assert standards_service.delete_standard(host, "legacy-failed")
+    assert await standards_service.delete_standard(host, "legacy-failed")
     assert all(path.is_file() for path in snapshot["material_paths"])
     from audit_materials import read_material
     assert all(read_material(path)["sha256"] == item["sha256"]
@@ -561,14 +590,14 @@ def test_snapshot_includes_old_failed_and_duplicate_names_without_overwrite(tmp_
     assert json.loads((destination / "audit-library-snapshot.json").read_text(encoding="utf-8"))["materials"][0]["reference_id"] == "M01"
 
 
-def test_snapshot_rejects_missing_or_hash_changed_shared_material(tmp_path: Path) -> None:
+async def test_snapshot_rejects_missing_or_hash_changed_shared_material(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    record = _create_excel(host, "changed", "设备台账.xlsx")
-    _create_rule_doc(host, "audit-rules")
+    record = await _create_excel(host, "changed", "设备台账.xlsx")
+    await _create_rule_doc(host, "audit-rules")
     Path(record["file_path"]).write_bytes(b"changed after upload")
 
     try:
-        standards_service.snapshot_audit_library(
+        await standards_service.snapshot_audit_library(
             host, tmp_path / "run", standard_ids=["audit-rules", "changed"]
         )
     except ValueError as exc:
@@ -577,15 +606,15 @@ def test_snapshot_rejects_missing_or_hash_changed_shared_material(tmp_path: Path
         raise AssertionError("changed shared source must fail the snapshot")
 
 
-def test_v1_index_does_not_rescan_json_created_after_migration(tmp_path: Path) -> None:
+async def test_v1_index_does_not_rescan_json_created_after_migration(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    _create_excel(host, "valid", "有效台账.xlsx")
-    _create_rule_doc(host, "audit-rules")
+    await _create_excel(host, "valid", "有效台账.xlsx")
+    await _create_rule_doc(host, "audit-rules")
     invalid_dir = standards_service.standard_dir(host, "broken-record")
     invalid_dir.mkdir(parents=True, exist_ok=True)
     (invalid_dir / "standard.json").write_text("{bad json", encoding="utf-8")
 
-    snapshot = standards_service.snapshot_audit_library(
+    snapshot = await standards_service.snapshot_audit_library(
         host, tmp_path / "run", standard_ids=["audit-rules", "valid"]
     )
     identifiers = [item["standard_id"] for item in snapshot["manifest"]["materials"]]
@@ -593,14 +622,14 @@ def test_v1_index_does_not_rescan_json_created_after_migration(tmp_path: Path) -
     assert "broken-record" not in identifiers
 
 
-def test_snapshot_copies_enabled_rule_pack_without_mutating_shared_config(tmp_path: Path) -> None:
+async def test_snapshot_copies_enabled_rule_pack_without_mutating_shared_config(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    _create(host, "compiled")
-    asyncio.run(standards_service.compile_standard(host, "compiled"))
-    _create_rule_doc(host, "audit-rules")
+    await _create(host, "compiled")
+    await standards_service.compile_standard(host, "compiled")
+    await _create_rule_doc(host, "audit-rules")
     shared_config = json.loads((standards_service.rules_root(host) / "config.json").read_text(encoding="utf-8"))
 
-    snapshot = standards_service.snapshot_audit_library(
+    snapshot = await standards_service.snapshot_audit_library(
         host, tmp_path / "run-private", standard_ids=["audit-rules"]
     )
 
@@ -611,23 +640,23 @@ def test_snapshot_copies_enabled_rule_pack_without_mutating_shared_config(tmp_pa
     assert selected_pack["rules"][0]["source_rule_id"] == "X01"
     assert json.loads((standards_service.rules_root(host) / "config.json").read_text(encoding="utf-8")) == shared_config
 
-    assert standards_service.delete_standard(host, "compiled")
+    assert await standards_service.delete_standard(host, "compiled")
     assert (snapshot["rules_dir"] / "selected" / "pack.json").is_file()
 
 
-def test_prepare_bad_excel_sets_read_failed_without_changing_compile_fields(tmp_path: Path) -> None:
+async def test_prepare_bad_excel_sets_read_failed_without_changing_compile_fields(tmp_path: Path) -> None:
     host = _host(tmp_path)
     directory = standards_service.standard_dir(host, "bad-xlsx")
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / "broken.xlsx"
     source.write_bytes(b"not an xlsx")
-    record = standards_service.create_standard(
+    record = await standards_service.create_standard(
         host, standard_id="bad-xlsx", file_name="坏台账.xlsx", file_path=source,
         extension=".xlsx", size=source.stat().st_size,
         sha256=hashlib.sha256(source.read_bytes()).hexdigest(), pages=None, uploader="alice",
     )
 
-    result = asyncio.run(standards_service.prepare_standard(host, "bad-xlsx"))
+    result = await standards_service.prepare_standard(host, "bad-xlsx")
 
     assert result["read_status"] == "failed"
     assert result["read_error"]

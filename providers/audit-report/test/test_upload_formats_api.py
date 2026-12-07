@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+pytest_plugins = ("core_db_test_support",)
+USES_CORE_DB_TEST_SUPPORT = True
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +23,8 @@ import handlers  # noqa: E402
 import standards_service  # noqa: E402
 from upload_types import SUPPORTED_SUFFIXES, validate_upload  # noqa: E402
 from errors import ProviderError  # noqa: E402
-from store import DocumentStore  # noqa: E402
+from core_db_test_support import LazyCoreDB  # noqa: E402
+from store import HostDocumentRepository  # noqa: E402
 
 
 class Upload:
@@ -50,10 +53,13 @@ def _context(tmp_path: Path) -> SimpleNamespace:
         config={"reports_dir": str(tmp_path / "reports"), "standards_dir": str(tmp_path / "shared")},
         user=SimpleNamespace(user_id="alice", tenant_id="tenant-a"),
     )
-    return SimpleNamespace(
+    context = SimpleNamespace(
         host=host, user_id="alice", provider_type="audit-report", provider_instance="default",
         path_params={}, is_admin=True,
     )
+    host.db = LazyCoreDB(context)
+    context.allowed_operations = ("@provider_user", "library.manage", "library.tags.manage", "library.access.manage")
+    return context
 
 
 def _zip_payload(extension: str) -> bytes:
@@ -125,21 +131,21 @@ async def test_all_upload_entrances_store_each_validated_format(
 
     if entrance == "report":
         result = await handlers.upload_document(request, context)
-        stored = Path(handlers._store(context).get(result["id"], "alice")["file_path"])
+        stored = Path((await handlers._store(context).get(result["id"], "alice"))["file_path"])
     elif entrance == "standard":
         result = await handlers.upload_standard(request, context)
-        stored = Path(standards_service.get_standard(context.host, result["id"])["file_path"])
+        stored = Path((await standards_service.get_standard(context.host, result["id"]))["file_path"])
     else:
         source = tmp_path / "report.pdf"
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_bytes(_payload(".pdf"))
-        document = DocumentStore(handlers.report_data_dir(context.host)).create({
+        document = await HostDocumentRepository(context.host).create({
             "id": "report-1", "user_id": "alice", "file_name": "report.pdf",
-            "file_path": str(source), "extension": ".pdf", "sha256": "source-hash",
+            "file_path": str(source), "extension": ".pdf", "size": source.stat().st_size, "sha256": "source-hash",
         })
         context.path_params = {"document_id": document["id"]}
         result = await handlers.upload_attachment(request, context)
-        stored = Path(handlers._store(context).get_attachment("report-1", result["id"], "alice")["file_path"])
+        stored = Path((await handlers._store(context).get_attachment("report-1", result["id"], "alice"))["file_path"])
 
     assert stored.suffix == extension
     assert stored.is_file()
@@ -156,9 +162,9 @@ async def test_executable_payload_is_rejected_without_record_or_file(
     if entrance == "attachment":
         source = tmp_path / "report.pdf"
         source.write_bytes(_payload(".pdf"))
-        document = DocumentStore(handlers.report_data_dir(context.host)).create({
+        document = await HostDocumentRepository(context.host).create({
             "id": "report-1", "user_id": "alice", "file_name": "report.pdf",
-            "file_path": str(source), "extension": ".pdf", "sha256": "source-hash",
+            "file_path": str(source), "extension": ".pdf", "size": source.stat().st_size, "sha256": "source-hash",
         })
         context.path_params = {"document_id": document["id"]}
 
@@ -174,12 +180,12 @@ async def test_executable_payload_is_rejected_without_record_or_file(
 
     if entrance == "report":
         assert not list(handlers.report_data_dir(context.host).glob("documents/*/original.*"))
-        assert handlers._store(context).list("alice")["total"] == 0
+        assert (await handlers._store(context).list("alice"))["total"] == 0
     elif entrance == "standard":
-        assert standards_service.list_standards(context.host) == []
+        assert await standards_service.list_standards(context.host) == []
         assert not list(standards_service.standards_root(context.host).glob("*/original.*"))
     else:
-        assert handlers._store(context).list_attachments("report-1", "alice") == []
+        assert await handlers._store(context).list_attachments("report-1", "alice") == []
         assert not list(handlers._document_dir(context, "report-1").glob("attachments/*/original.*"))
 
 

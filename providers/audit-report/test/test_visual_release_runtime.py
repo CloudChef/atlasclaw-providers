@@ -12,6 +12,8 @@ from types import SimpleNamespace
 
 import pymupdf
 import pytest
+pytest_plugins = ("core_db_test_support",)
+USES_CORE_DB_TEST_SUPPORT = True
 from PIL import Image
 
 PROVIDER_ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +28,16 @@ import audit_visual  # noqa: E402
 import run_document_audit  # noqa: E402
 import audit_project_prompts  # noqa: E402
 from errors import ProviderError  # noqa: E402
-from store import DocumentStore  # noqa: E402
+from core_db_test_support import LazyCoreDB  # noqa: E402
+from store import HostDocumentRepository  # noqa: E402
+
+
+def _host_db(host: SimpleNamespace) -> None:
+    context = SimpleNamespace(host=host, user_id="alice", effective_role_ids=(),
+        allowed_operations=("@provider_user", "library.manage", "library.tags.manage", "library.access.manage"),
+        is_admin=True)
+    host.user = SimpleNamespace(user_id="alice", tenant_id="default", is_admin=True)
+    host.db = LazyCoreDB(context)
 
 
 def _pdf(path: Path) -> None:
@@ -77,13 +88,14 @@ async def test_provider_audit_submits_prepared_pages_through_the_visual_skill_br
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host = SimpleNamespace(data_dir=tmp_path / "provider-data", shared_data_dir=tmp_path / "shared")
+    _host_db(host)
     host.data_dir.mkdir(parents=True)
     source = host.data_dir / "original.pdf"
     source.write_bytes(b"original")
-    store = DocumentStore(host.data_dir)
-    document = store.create({
+    store = HostDocumentRepository(host)
+    document = await store.create({
         "id": "doc-visual", "user_id": "alice", "file_name": "original.pdf",
-        "file_path": str(source), "extension": ".pdf", "sha256": "",
+        "file_path": str(source), "extension": ".pdf", "size": source.stat().st_size, "sha256": "",
     })
     prepared_pdf = host.data_dir / "documents" / "doc-visual" / "prepared" / "desensitized.pdf"
     visual_pdf = host.data_dir / "documents" / "doc-visual" / "runs" / "visual-source.pdf"
@@ -107,9 +119,9 @@ async def test_provider_audit_submits_prepared_pages_through_the_visual_skill_br
         return {"pdf": str(visual_pdf)}
 
     monkeypatch.setattr(audit_preparation, "prepare_visual_pdf", prepare_visual)
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, output, **_kwargs: {
-        "material_paths": [], "rules_dir": output / "rules",
-    })
+    async def snapshot(_host, output, **_kwargs):
+        return {"material_paths": [], "rules_dir": output / "rules"}
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", snapshot)
     monkeypatch.setitem(sys.modules, "_rules", SimpleNamespace(load_rules=lambda _root: SimpleNamespace(ids=[])))
     monkeypatch.setattr(audit_service, "_llm_report_metadata", lambda *_args, **_kwargs: (
         {"verdict": "待复核", "results": [], "findings": []},
@@ -158,7 +170,7 @@ async def test_provider_audit_submits_prepared_pages_through_the_visual_skill_br
     assert model_calls[1][1]["timeout_seconds"] is None
     assert model_calls[1][1]["system_prompt"] == "system contract"
     assert model_calls[1][1]["images"][0]["data"] == b"original page pixels"
-    assert store.get(document["id"], "alice")["status"] == "completed"
+    assert (await store.get(document["id"], "alice"))["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -166,12 +178,13 @@ async def test_missing_model_bridges_publish_downloadable_pending_word_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host = SimpleNamespace(data_dir=tmp_path, shared_data_dir=tmp_path / "shared")
+    _host_db(host)
     original = tmp_path / "original.pdf"
     _pdf(original)
-    store = DocumentStore(tmp_path)
-    document = store.create({
+    store = HostDocumentRepository(host)
+    document = await store.create({
         "id": "doc-no-model", "user_id": "alice", "file_name": original.name,
-        "file_path": str(original), "extension": ".pdf", "sha256": "",
+        "file_path": str(original), "extension": ".pdf", "size": original.stat().st_size, "sha256": "",
     })
     prepared_pdf = tmp_path / "documents" / document["id"] / "prepared.pdf"
 
@@ -182,13 +195,13 @@ async def test_missing_model_bridges_publish_downloadable_pending_word_report(
 
     monkeypatch.setattr(audit_preparation, "prepare_report", prepare_report)
     monkeypatch.setattr(audit_preparation, "prepare_visual_pdf", lambda *_args: {"pdf": str(original)})
-    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", lambda _host, _output, **_kwargs: {
-        "material_paths": [], "rules_dir": SCRIPTS_DIR.parent / "rules",
-    })
+    async def snapshot(_host, _output, **_kwargs):
+        return {"material_paths": [], "rules_dir": SCRIPTS_DIR.parent / "rules"}
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", snapshot)
 
     await audit_service._run_document_audit(SimpleNamespace(host=host), store, document, tmp_path / "runs" / "attempt")
 
-    result = store.get(document["id"], "alice")
+    result = await store.get(document["id"], "alice")
     assert result["status"] == "completed"
     assert result["progress_text"] == "报告已生成，部分结果待复核"
     assert Path(result["report_path"]).is_file()

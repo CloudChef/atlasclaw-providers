@@ -39,7 +39,7 @@ def _path_segment(value: Any, name: str) -> str:
 
 
 def report_data_dir(host: Any) -> Path:
-    """Return the per-tenant and per-user report storage root, or legacy data root."""
+    """Return the per-tenant and per-user report artifact root."""
     root = _configured_root(host, "reports_dir")
     if root is None:
         return Path(host.data_dir)

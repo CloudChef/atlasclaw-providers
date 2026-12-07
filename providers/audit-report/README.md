@@ -55,15 +55,16 @@ Prefix: `/api/providers/audit-report/default`
 
 ## Storage
 
-- Per-user default data: `context.host.data_dir` containing `audit.db` and `documents/<id>/`
-- With `reports_dir`: `<reports_dir>/<tenant>/<user>/` containing `audit.db` and `documents/<id>/`
+- Per-user report artifacts use `context.host.data_dir` by default, or
+  `<reports_dir>/<tenant>/<user>/` when configured. This root contains
+  `documents/<id>/`; document metadata lives in Core's provider database.
 - Prepared PDF: `documents/<id>/prepared/desensitized.pdf`
 - Each new attempt: `documents/<id>/runs/<attempt-id>/` containing the private
   library snapshot, model originals, workflow manifests, screenshots, DOCX report,
   and HTML preview.
 - Historical `documents/<id>/report.html` and legacy results remain readable.
-- Shared library: `context.host.shared_data_dir` by default, or the configured `standards_dir`
-  - `standards/library.db` is the canonical shared metadata and ACL index; legacy `standard.json` records are migrated once.
+- Shared library artifacts use `context.host.shared_data_dir` by default, or the configured `standards_dir`.
+  - Core's provider database is authoritative for standard metadata and ACLs; legacy `standard.json` metadata is migrated once.
   - `standards/<id>/original.*` keeps source bytes for shared records, including tombstoned records; each audit attempt has its own frozen snapshot.
   - Legacy compilation tools retain `rules/config.json`, `rules/packs/<pack>/` and bundled rule files; these do not activate rules for new Provider audits.
   - Each attempt stores its selected rule pack under `library/rules/selected/pack.json` with the frozen source files.
@@ -108,11 +109,11 @@ absolute paths on the `default` instance in `/opt/atlasclaw/atlasclaw.json`:
 ```
 
 Blank values preserve the Host Services storage locations. The service account must
-have read/write access. Configured reports storage partitions the entire per-user
-workspace, including `audit.db`, as `reports/<tenant>/<user>/...`. Configured shared
-storage keeps the existing `standards/<id>/` plus `rules/` layout.
-Changing these settings does not migrate existing data or rewrite stored file paths;
-stop AtlasClaw and migrate the provider index and files before enabling new roots.
+have read/write access. Configured reports storage partitions per-user report
+artifacts as `reports/<tenant>/<user>/...`. Configured shared storage keeps the
+existing `standards/<id>/` plus `rules/` artifact layout. Changing these settings
+does not move existing files or rewrite stored file paths; migrate Core metadata
+and associated artifacts before enabling new roots.
 
 ## Dependencies
 
@@ -163,3 +164,15 @@ not install packages.
 - The prepared PDF remains available for inline preview after a later audit
   failure. A re-audit clears the prior report reference and publishes its own
   DOCX report and HTML preview.
+# Storage and migration
+
+The audit-report provider uses the AtlasClaw unified provider database. Install
+and initialize the provider through Core; no provider database path or SQLite
+setting is supported. Documents, attachments, drafts, standards, tags, role
+grants, and change records are declared in `dbschema.json` and accessed through
+`context.host.db`.
+
+Existing per-user `audit.db` and shared `library.db` files are read-only
+migration sources. Do not enable the provider until Core reports complete
+identity/ACL mapping, relationship checks, and content hashes. Existing report,
+preview, upload, and standard files remain at their configured artifact paths.

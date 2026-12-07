@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+pytest_plugins = ("core_db_test_support",)
+USES_CORE_DB_TEST_SUPPORT = True
 from docx import Document
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +21,8 @@ import handlers  # noqa: E402
 import audit_workflow  # noqa: E402
 import run_document_audit  # noqa: E402
 from errors import ProviderError  # noqa: E402
-from store import DocumentStore  # noqa: E402
+from core_db_test_support import LazyCoreDB  # noqa: E402
+from store import HostDocumentRepository  # noqa: E402
 
 
 def _write_minimal_docx(path: Path, text: str = "Editable audit report") -> None:
@@ -35,12 +38,15 @@ def _context(reports: Path, user_id: str = "alice") -> SimpleNamespace:
         config={"reports_dir": str(reports)},
         user=SimpleNamespace(user_id=user_id, tenant_id="tenant-a"),
     )
-    return SimpleNamespace(
+    context = SimpleNamespace(
         host=host, user_id=user_id, provider_type="audit-report", provider_instance="default",
         path_params={"document_id": "doc-1"},
+        effective_role_ids=(), allowed_operations=("@provider_user", "library.manage"),
         run_text=lambda **_kwargs: (_ for _ in ()).throw(AssertionError("regeneration called text model")),
         run_visual=lambda **_kwargs: (_ for _ in ()).throw(AssertionError("regeneration called visual model")),
     )
+    host.db = LazyCoreDB(context)
+    return context
 
 
 def test_saved_summary_source_uses_manifest_selection_and_keeps_legacy_fallback(tmp_path: Path) -> None:
@@ -131,8 +137,8 @@ async def test_regenerate_report_uses_saved_outputs_and_preserves_old_attempt(
     )
     (old_attempt / "audit-main-raw.md").write_text(summary, encoding="utf-8")
 
-    store = DocumentStore(user_root)
-    store.create({
+    store = HostDocumentRepository(context.host)
+    await store.create({
         "id": "doc-1", "user_id": "alice", "tenant_id": "tenant-a",
         "file_name": "known-source-name.pdf", "file_path": str(source_pdf),
         "extension": ".pdf", "size": 123456, "sha256": "a" * 64,
@@ -164,12 +170,12 @@ async def test_regenerate_report_uses_saved_outputs_and_preserves_old_attempt(
     monkeypatch.setattr(audit_delivery, "deliver_report", local_delivery)
     request = SimpleNamespace()
     result = await handlers.regenerate_report(request, context)
-    key = (store.db_path.resolve(), "doc-1")
+    key = (store.task_scope, "doc-1")
     active = audit_service._TASKS.get(key)
     if active is not None:
         await asyncio.wait_for(active[1], timeout=5)
 
-    updated = store.get("doc-1", "alice")
+    updated = await store.get("doc-1", "alice")
     new_report = Path(updated["report_path"])
     assert result["id"] == "doc-1"
     assert updated["status"] == "completed"
@@ -203,7 +209,7 @@ async def test_regenerate_report_requires_owner_and_rejects_competing_job(tmp_pa
     reports = tmp_path / "reports"
     alice_context = _context(reports)
     alice_root = reports / "tenant-a" / "alice"
-    store = DocumentStore(alice_root)
+    store = HostDocumentRepository(alice_context.host)
     original = alice_root / "documents" / "doc-1" / "runs" / "attempt" / "audit-report.pdf"
     original.parent.mkdir(parents=True)
     original.write_bytes(b"%PDF")
@@ -217,7 +223,7 @@ async def test_regenerate_report_requires_owner_and_rejects_competing_job(tmp_pa
     prepared = alice_root / "documents" / "doc-1" / "prepared.pdf"
     prepared.parent.mkdir(parents=True, exist_ok=True)
     prepared.write_bytes(b"%PDF")
-    store.create({
+    await store.create({
         "id": "doc-1", "user_id": "alice", "file_name": "source.pdf", "file_path": str(prepared),
         "extension": ".pdf", "size": 4, "sha256": "hash", "status": "completed",
         "report_path": str(original), "desensitized_path": str(prepared),
@@ -228,7 +234,7 @@ async def test_regenerate_report_requires_owner_and_rejects_competing_job(tmp_pa
         await handlers.regenerate_report(SimpleNamespace(), bob_context)
     assert not_owner.value.status_code == 404
 
-    key = (store.db_path.resolve(), "doc-1")
+    key = (store.task_scope, "doc-1")
     sentinel = asyncio.create_task(asyncio.sleep(5))
     audit_service._TASKS[key] = ("doc-1", sentinel)
     try:

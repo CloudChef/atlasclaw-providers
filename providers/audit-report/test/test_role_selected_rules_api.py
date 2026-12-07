@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+pytest_plugins = ("core_db_test_support",)
+USES_CORE_DB_TEST_SUPPORT = True
+
 from test_library_acl_api import Request, _context, _create
 import handlers
 import standards_service
@@ -18,52 +21,53 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "audit-report" / "scr
 sys.path.insert(0, str(SCRIPTS))
 
 
-def _rule(context, ident, text, roles):
-    record = _create(context, ident, "审核规则.md")
+async def _rule(context, ident, text, roles):
+    record = await _create(context, ident, "审核规则.md")
     path = Path(record["file_path"])
     path.write_text(text, encoding="utf-8")
-    standards_service.update_standard(context.host, ident, material_type="audit_rules",
+    await standards_service.update_standard(context.host, ident, material_type="audit_rules",
                                      sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-    standards_service.batch_update(context, [ident], action="access", role_ids=[
+    await standards_service.batch_update(context, [ident], action="access", role_ids=[
         {"id": role, "scope": "tenant-a", "add": True} for role in roles])
 
 
-def test_legacy_filename_never_grants_rule_category(tmp_path):
+@pytest.mark.asyncio
+async def test_legacy_filename_never_grants_rule_category(tmp_path):
     admin = _context(tmp_path, admin=True)
-    record = _create(admin, "a", "AI报告审核规则_final.xlsx")
+    record = await _create(admin, "a", "AI报告审核规则_final.xlsx")
     assert record["material_type"] == "reference"
 
 
 @pytest.mark.asyncio
 async def test_manager_can_update_category_but_normal_user_cannot(tmp_path):
     admin = _context(tmp_path, admin=True)
-    _create(admin, "a")
+    await _create(admin, "a")
     request = Request(payload={"ids": ["a"], "material_type": "audit_rules"})
     with pytest.raises(ProviderError) as error:
         await handlers.batch_standard_metadata(request, _context(tmp_path, roles=("reader",)))
     assert error.value.status_code == 403
     result = await handlers.batch_standard_metadata(request, admin)
     assert result["succeeded"] == 1
-    assert standards_service.get_standard(admin.host, "a")["material_type"] == "audit_rules"
+    assert (await standards_service.get_standard(admin.host, "a"))["material_type"] == "audit_rules"
 
 
 @pytest.mark.asyncio
 async def test_worksheet_update_preserves_category_tags_and_acl(tmp_path, monkeypatch):
     admin = _context(tmp_path, admin=True)
-    _create(admin, "a")
+    await _create(admin, "a")
     tag = await handlers.create_tag(Request(payload={"name": "kept-tag"}), admin)
-    standards_service.batch_update(admin, ["a"], action="tags", tag_ids=([tag["id"]], []))
-    standards_service.batch_update(admin, ["a"], action="access",
+    await standards_service.batch_update(admin, ["a"], action="tags", tag_ids=([tag["id"]], []))
+    await standards_service.batch_update(admin, ["a"], action="access",
                                     role_ids=[{"id": "reviewer", "scope": "tenant-a", "add": True}])
-    standards_service.update_standard(admin.host, "a", material_type="audit_rules")
+    await standards_service.update_standard(admin.host, "a", material_type="audit_rules")
     monkeypatch.setattr(handlers, "_schedule_prepare", lambda *_args: None)
     admin.path_params = {"standard_id": "a"}
     result = await handlers.update_standard(Request(payload={"rule_sheets": ["Sheet1"]}), admin)
-    record = standards_service.get_standard(admin.host, "a")
+    record = await standards_service.get_standard(admin.host, "a")
     assert result["rule_sheets"] == ["Sheet1"]
     assert record["material_type"] == "audit_rules"
     assert record["rule_sheets"] == ["Sheet1"]
-    listed = standards_service.list_standards(admin.host, context=admin)[0]
+    listed = (await standards_service.list_standards(admin.host, context=admin))[0]
     assert listed["tag_ids"] == [tag["id"]]
     assert listed["role_ids"] == ["reviewer"]
 
@@ -71,45 +75,48 @@ async def test_worksheet_update_preserves_category_tags_and_acl(tmp_path, monkey
 @pytest.mark.asyncio
 async def test_invalid_category_does_not_change_document(tmp_path):
     admin = _context(tmp_path, admin=True)
-    _create(admin, "a")
+    await _create(admin, "a")
     with pytest.raises(ProviderError):
         await handlers.batch_standard_metadata(Request(payload={"ids": ["a"], "material_type": "admin"}), admin)
-    assert standards_service.get_standard(admin.host, "a")["material_type"] == "reference"
+    assert (await standards_service.get_standard(admin.host, "a"))["material_type"] == "reference"
 
 
-def test_selected_rules_respect_role_and_never_add_builtin(tmp_path):
+@pytest.mark.asyncio
+async def test_selected_rules_respect_role_and_never_add_builtin(tmp_path):
     from _rules import load_rules
     admin = _context(tmp_path, admin=True)
-    _rule(admin, "a", "1. 检查环境温度记录一致。", ["role-a"])
-    _rule(admin, "b", "1. 检查电压记录一致。", ["role-b"])
+    await _rule(admin, "a", "1. 检查环境温度记录一致。", ["role-a"])
+    await _rule(admin, "b", "1. 检查电压记录一致。", ["role-b"])
     user = _context(tmp_path, roles=("role-a",))
-    result = standards_service.snapshot_audit_library(user.host, tmp_path / "run-a", standard_ids=["a"], access_context=user)
+    result = await standards_service.snapshot_audit_library(user.host, tmp_path / "run-a", standard_ids=["a"], access_context=user)
     rules = load_rules(result["rules_dir"])
     assert len(rules.rules) == 1
     body = json.dumps(list(rules.rules.values()), ensure_ascii=False)
     assert "环境温度" in body and "电压" not in body
     assert next(iter(rules.rules.values()))["source_document_id"] == "a"
     with pytest.raises(ValueError, match="unavailable"):
-        standards_service.snapshot_audit_library(user.host, tmp_path / "denied", standard_ids=["b"], access_context=user)
+        await standards_service.snapshot_audit_library(user.host, tmp_path / "denied", standard_ids=["b"], access_context=user)
 
 
-def test_no_selected_rules_cannot_fall_back_to_builtin(tmp_path):
+@pytest.mark.asyncio
+async def test_no_selected_rules_cannot_fall_back_to_builtin(tmp_path):
     admin = _context(tmp_path, admin=True)
     with pytest.raises(ValueError, match="audit rule"):
-        standards_service.snapshot_audit_library(admin.host, tmp_path / "empty", standard_ids=[], access_context=admin)
+        await standards_service.snapshot_audit_library(admin.host, tmp_path / "empty", standard_ids=[], access_context=admin)
 
 
-def test_retry_rejects_revoked_rule_category_and_implicit_builtin_snapshot(tmp_path):
+@pytest.mark.asyncio
+async def test_retry_rejects_revoked_rule_category_and_implicit_builtin_snapshot(tmp_path):
     admin = _context(tmp_path, admin=True)
-    _rule(admin, "a", "1. 检查记录。", ["role-a"])
+    await _rule(admin, "a", "1. 检查记录。", ["role-a"])
     user = _context(tmp_path, roles=("role-a",))
-    result = standards_service.snapshot_audit_library(user.host, tmp_path / "run", standard_ids=["a"], access_context=user)
-    standards_service.validate_frozen_rule_access(user, result["manifest"])
-    standards_service.update_standard(admin.host, "a", material_type="reference")
+    result = await standards_service.snapshot_audit_library(user.host, tmp_path / "run", standard_ids=["a"], access_context=user)
+    await standards_service.validate_frozen_rule_access(user, result["manifest"])
+    await standards_service.update_standard(admin.host, "a", material_type="reference")
     with pytest.raises(ProviderError):
-        standards_service.validate_frozen_rule_access(user, result["manifest"])
+        await standards_service.validate_frozen_rule_access(user, result["manifest"])
     with pytest.raises(ProviderError):
-        standards_service.validate_frozen_rule_access(admin, {"rules": {"rule_ids": ["R01"]}})
+        await standards_service.validate_frozen_rule_access(admin, {"rules": {"rule_ids": ["R01"]}})
 
 
 def test_dynamic_r32_has_no_builtin_photo_semantics():
@@ -119,19 +126,20 @@ def test_dynamic_r32_has_no_builtin_photo_semantics():
     assert _requires_comparison("**需要对照截图**：是", "F-R01-0001", selected_rules=True)
 
 
-def test_multiple_roles_use_union_without_duplicate_rules(tmp_path):
+@pytest.mark.asyncio
+async def test_multiple_roles_use_union_without_duplicate_rules(tmp_path):
     from _rules import load_rules
     admin = _context(tmp_path, admin=True)
-    _rule(admin, "a", "1. 样品名称一致。", ["role-a", "role-b"])
-    _rule(admin, "b", "1. 温度记录一致。", ["role-b"])
+    await _rule(admin, "a", "1. 样品名称一致。", ["role-a", "role-b"])
+    await _rule(admin, "b", "1. 温度记录一致。", ["role-b"])
     user_b = _context(tmp_path, roles=("role-b",))
-    selected = standards_service.snapshot_audit_library(
+    selected = await standards_service.snapshot_audit_library(
         user_b.host, tmp_path / "b-run", standard_ids=["b"], access_context=user_b)
     only_b = load_rules(selected["rules_dir"])
     assert {rule["source_document_id"] for rule in only_b.rules.values()} == {"b"}
     user_both = _context(tmp_path, roles=("role-a", "role-b"))
     with pytest.raises(ValueError, match="编号冲突"):
-        standards_service.snapshot_audit_library(
+        await standards_service.snapshot_audit_library(
             user_both.host, tmp_path / "both-run", standard_ids=["a", "a", "b"], access_context=user_both)
 
 
@@ -162,10 +170,10 @@ async def test_role_snapshot_drives_real_prompt_builders_and_full_workflow(tmp_p
     import audit_workflow
     from _rules import load_rules
     admin = _context(tmp_path, admin=True)
-    _rule(admin, "selected", "1. 唯一授权要求：样品名称一致。", ["reviewer"])
-    _rule(admin, "private", "1. PRIVATE-RULE-SENTINEL。", ["other-role"])
+    await _rule(admin, "selected", "1. 唯一授权要求：样品名称一致。", ["reviewer"])
+    await _rule(admin, "private", "1. PRIVATE-RULE-SENTINEL。", ["other-role"])
     user = _context(tmp_path, roles=("reviewer",))
-    snapshot = standards_service.snapshot_audit_library(
+    snapshot = await standards_service.snapshot_audit_library(
         user.host, tmp_path / "library", standard_ids=["selected"], access_context=user)
     responses = [
         json.dumps({"projects": [{"id": "1", "title": "样品", "page_start": 1, "page_end": 1}], "no_projects_reason": ""}),
@@ -268,7 +276,7 @@ async def test_old_reader_cannot_overwrite_status_after_category_changed(tmp_pat
     import threading
     import selected_rules
     admin = _context(tmp_path, admin=True)
-    _rule(admin, "a", "1. 检查记录。", ["reviewer"])
+    await _rule(admin, "a", "1. 检查记录。", ["reviewer"])
     started, release = threading.Event(), threading.Event()
     original = selected_rules.read_rule_document
     def blocked_read(*args, **kwargs):
@@ -279,13 +287,13 @@ async def test_old_reader_cannot_overwrite_status_after_category_changed(tmp_pat
     pending = asyncio.create_task(standards_service.prepare_standard(admin.host, "a"))
     try:
         assert await asyncio.to_thread(started.wait, 5)
-        await asyncio.to_thread(standards_service.batch_update, admin, ["a"], action="metadata", category="reference")
-        await asyncio.to_thread(standards_service.update_standard, admin.host, "a",
+        await standards_service.batch_update(admin, ["a"], action="metadata", category="reference")
+        await standards_service.update_standard(admin.host, "a",
                                 read_status="failed", read_error="current category read result")
     finally:
         release.set()
         await pending
-    record = standards_service.get_standard(admin.host, "a")
+    record = await standards_service.get_standard(admin.host, "a")
     assert record["material_type"] == "reference"
     assert record["read_status"] == "failed"
     assert record["read_error"] == "current category read result"
@@ -298,8 +306,8 @@ async def test_cancelled_selected_sheet_reader_marks_failed(tmp_path, monkeypatc
     import selected_rules
 
     admin = _context(tmp_path, admin=True)
-    _rule(admin, "a", "1. 检查记录。", ["reviewer"])
-    standards_service.update_standard(admin.host, "a", rule_sheets=["Sheet1"])
+    await _rule(admin, "a", "1. 检查记录。", ["reviewer"])
+    await standards_service.update_standard(admin.host, "a", rule_sheets=["Sheet1"])
     started, release = threading.Event(), threading.Event()
 
     def blocked_read(*args, **kwargs):
@@ -314,6 +322,6 @@ async def test_cancelled_selected_sheet_reader_marks_failed(tmp_path, monkeypatc
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await pending
-    record = standards_service.get_standard(admin.host, "a")
+    record = await standards_service.get_standard(admin.host, "a")
     assert record["read_status"] == "failed"
     assert "取消" in record["read_error"]

@@ -11,6 +11,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+pytest_plugins = ("core_db_test_support",)
+USES_CORE_DB_TEST_SUPPORT = True
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "api"))
@@ -18,7 +20,8 @@ sys.path.insert(0, str(ROOT / "skills" / "audit-report" / "scripts"))
 
 import audit_service  # noqa: E402
 import handlers  # noqa: E402
-from store import DocumentStore  # noqa: E402
+from core_db_test_support import LazyCoreDB  # noqa: E402
+from store import HostDocumentRepository  # noqa: E402
 
 
 def test_incomplete_metadata_marks_absent_overall_and_coverage_for_review() -> None:
@@ -149,16 +152,15 @@ async def test_document_results_refreshes_legacy_pdf_with_missing_verdict_as_rev
         "findings": [],
     }), encoding="utf-8")
 
-    store = DocumentStore(tmp_path)
-    store.create({
-        "id": "doc-1", "user_id": "alice", "file_name": "report.pdf",
-        "file_path": str(tmp_path / "source.pdf"), "extension": ".pdf", "sha256": "",
-        "status": "completed", "report_path": str(report),
-    })
     context = SimpleNamespace(
         user_id="alice", path_params={"document_id": "doc-1"},
-        host=SimpleNamespace(data_dir=tmp_path),
+        host=SimpleNamespace(data_dir=tmp_path, user=SimpleNamespace(user_id="alice", tenant_id="tenant-a")),
     )
+    context.host.db = LazyCoreDB(context)
+    await HostDocumentRepository(context.host).create({
+        "id": "doc-1", "file_name": "report.pdf", "file_path": str(tmp_path / "source.pdf"),
+        "extension": ".pdf", "size": 10, "sha256": "", "status": "completed", "report_path": str(report),
+    })
 
     result = await handlers.document_results(None, context)
 
@@ -183,16 +185,15 @@ async def test_document_results_does_not_infer_overall_pass_without_saved_markdo
         "findings": [],
     }), encoding="utf-8")
 
-    store = DocumentStore(tmp_path)
-    store.create({
-        "id": "doc-1", "user_id": "alice", "file_name": "report.pdf",
-        "file_path": str(tmp_path / "source.pdf"), "extension": ".pdf", "sha256": "",
-        "status": "completed", "report_path": str(report),
-    })
     context = SimpleNamespace(
         user_id="alice", path_params={"document_id": "doc-1"},
-        host=SimpleNamespace(data_dir=tmp_path),
+        host=SimpleNamespace(data_dir=tmp_path, user=SimpleNamespace(user_id="alice", tenant_id="tenant-a")),
     )
+    context.host.db = LazyCoreDB(context)
+    await HostDocumentRepository(context.host).create({
+        "id": "doc-1", "file_name": "report.pdf", "file_path": str(tmp_path / "source.pdf"),
+        "extension": ".pdf", "size": 10, "sha256": "", "status": "completed", "report_path": str(report),
+    })
 
     result = await handlers.document_results(None, context)
 
@@ -227,16 +228,15 @@ async def test_document_results_preserves_pipeline_incompleteness_across_metadat
         "finding_ids": [],
     }), encoding="utf-8")
 
-    store = DocumentStore(tmp_path)
-    store.create({
-        "id": "doc-1", "user_id": "alice", "file_name": "report.pdf",
-        "file_path": str(tmp_path / "source.pdf"), "extension": ".pdf", "sha256": "",
-        "status": "completed", "report_path": str(report),
-    })
     context = SimpleNamespace(
         user_id="alice", path_params={"document_id": "doc-1"},
-        host=SimpleNamespace(data_dir=tmp_path),
+        host=SimpleNamespace(data_dir=tmp_path, user=SimpleNamespace(user_id="alice", tenant_id="tenant-a")),
     )
+    context.host.db = LazyCoreDB(context)
+    await HostDocumentRepository(context.host).create({
+        "id": "doc-1", "file_name": "report.pdf", "file_path": str(tmp_path / "source.pdf"),
+        "extension": ".pdf", "size": 10, "sha256": "", "status": "completed", "report_path": str(report),
+    })
 
     first = await handlers.document_results(None, context)
     second = await handlers.document_results(None, context)
@@ -253,8 +253,9 @@ async def test_document_results_preserves_pipeline_incompleteness_across_metadat
     assert "required_visual_stage_failed" in saved["warnings"]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("completion_status", ["needs_review", "complete"])
-def test_document_dto_includes_only_valid_completion_status(
+async def test_document_dto_includes_only_valid_completion_status(
     tmp_path: Path, completion_status: str,
 ) -> None:
     report = tmp_path / "documents" / "doc-1" / "runs" / "attempt" / "audit-report.pdf"
@@ -279,7 +280,7 @@ def test_document_dto_includes_only_valid_completion_status(
         "report_path": str(report), "findings_total": 0, "findings_review": 0,
     }
 
-    dto = handlers._document_response(context, document)
+    dto = await handlers._document_response(context, document)
 
     assert dto["completion_status"] == completion_status
     assert dto["findings_total"] == 0
@@ -288,7 +289,8 @@ def test_document_dto_includes_only_valid_completion_status(
     assert "completeness" not in dto
 
 
-def test_document_dto_does_not_read_escaped_verification_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_document_dto_does_not_read_escaped_verification_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     outside_report = tmp_path.parent / "outside" / "audit-report.pdf"
     outside_report.parent.mkdir(parents=True)
     outside_report.write_bytes(b"%PDF")
@@ -311,7 +313,7 @@ def test_document_dto_does_not_read_escaped_verification_path(tmp_path: Path, mo
 
     monkeypatch.setattr(handlers, "_read_owned_file", read_owned_file)
 
-    dto = handlers._document_response(context, document)
+    dto = await handlers._document_response(context, document)
 
     assert "completion_status" not in dto
     assert reads == []
