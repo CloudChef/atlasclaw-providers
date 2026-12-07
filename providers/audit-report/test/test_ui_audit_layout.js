@@ -28,7 +28,8 @@ test('the global upload is scoped to audit while shared materials keeps its own 
   assert.match(html, /<button[^>]*id="uploadButton"[\s\S]*?<\/button>/);
   assert.match(html, /<section class="selection-toolbar">[\s\S]*?id="uploadButton"/);
   assert.doesNotMatch(html, /id="documentSelectPage"|id="documentSelectPageLabel"/);
-  assert.match(html, /<section id="standardsView"[\s\S]*?id="standardInput"/);
+  assert.match(html, /<section id="standardsView"[\s\S]*?id="libraryActions"/);
+  assert.match(source, /id="standardUploadFiles"/);
   assert.doesNotMatch(html, /id="standardUploadButton"/);
   const state = {};
   const button = { hidden: false };

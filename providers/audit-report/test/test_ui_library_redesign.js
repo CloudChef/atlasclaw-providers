@@ -511,6 +511,54 @@ test('shared library renders one permission-gated Upload standards entry', () =>
   assert.match(source, /action === 'upload'\) openStandardUploadDialog/);
 });
 
+test('library upload selects files inside the dialog and submits only on confirmation', async () => {
+  let submit;
+  let change;
+  let body;
+  let label;
+  const calls = [];
+  const files = [{ name: 'one.xlsx', size: 2048 }, { name: 'two.pdf', size: 4096 }];
+  const input = { files: [], addEventListener: (event, fn) => { assert.equal(event, 'change'); change = fn; } };
+  const list = { innerHTML: '' };
+  const controls = {
+    '#standardUploadFiles': input,
+    '#standardUploadList': list,
+    '#uploadMaterialType': { value: 'audit_rules' },
+    '#uploadTagIds': { selectedOptions: [{ value: 'tag-a' }] },
+    '#uploadRoleIds': { selectedOptions: [{ value: 'role-a' }] },
+  };
+  const state = { operations: { 'library.manage': true, 'library.access.manage': true } };
+  const els = { managementBody: { querySelector: id => controls[id] }, managementSave: {}, managementCancel: {} };
+  const open = asyncHelper('openStandardUploadDialog', {
+    state, els, t: key => key, escapeHtml: String,
+    SUPPORTED_UPLOAD_EXTENSIONS: ['.xlsx', '.pdf'],
+    loadAccessRoles: async () => [{ id: 'role-a' }],
+    renderTagOptions: () => '', roleOptions: () => '',
+    openManagementDialog: (_title, content, action, saveLabel) => { body = content; submit = action; label = saveLabel; },
+    uploadStandardFiles: async selected => { calls.push({ selected, type: state.standardUploadMaterialType, tags: state.standardUploadTagIds, roles: state.standardUploadRoleIds }); },
+    showToast: message => assert.fail(message),
+  });
+  await open();
+  assert.match(body, /type="file"[^>]*id="standardUploadFiles"[^>]*multiple/);
+  assert.match(body, /accept=".xlsx,.pdf"/);
+  assert.equal(label, 'confirmUpload');
+  assert.equal(els.managementSave.disabled, true);
+  await submit();
+  assert.equal(calls.length, 0);
+  input.files = files;
+  change();
+  assert.match(list.innerHTML, /one.xlsx/);
+  assert.match(list.innerHTML, /two.pdf/);
+  assert.equal(els.managementSave.disabled, false);
+  assert.equal(calls.length, 0, 'choosing files must not upload them');
+  const first = submit();
+  await submit();
+  await first;
+  assert.equal(calls.length, 1, 'double click must not upload twice');
+  assert.deepEqual(calls[0], { selected: files, type: 'audit_rules', tags: ['tag-a'], roles: ['role-a'] });
+  assert.equal(els.managementCancel.disabled, false);
+});
+
 test('standard upload carries selected tags and roles on each file and a failed-file retry', async () => {
   const firstFile = { name: 'first.pdf' };
   const failedFile = { name: 'retry.pdf' };

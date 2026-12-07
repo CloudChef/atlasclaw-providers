@@ -1314,12 +1314,32 @@ async function openStandardUploadDialog() {
     state.standardUploadRoleIds = [];
     state.standardUploadMaterialType = 'reference';
     const typeOptions = `<option value="audit_rules">${escapeHtml(t('materialTypeAuditRules'))}</option><option value="test_standard">${escapeHtml(t('materialTypeTestStandard'))}</option><option value="equipment_ledger">${escapeHtml(t('materialTypeEquipmentLedger'))}</option><option value="reference" selected>${escapeHtml(t('materialTypeReference'))}</option>`;
-    openManagementDialog(t('uploadStandard'), `<label>${escapeHtml(t('materialType'))}<select id="uploadMaterialType">${typeOptions}</select></label><label>${escapeHtml(t('tagName'))}<select id="uploadTagIds" multiple>${renderTagOptions()}</select></label>${state.operations['library.access.manage'] ? `<label>${escapeHtml(t('selectRoles'))}<select id="uploadRoleIds" multiple>${roleOptions()}</select></label>` : ''}`, () => {
+    let uploading = false;
+    openManagementDialog(t('uploadStandard'), `<label class="standard-file-picker">${escapeHtml(t('uploadStandard'))}<input type="file" id="standardUploadFiles" accept="${SUPPORTED_UPLOAD_EXTENSIONS.join(',')}" multiple></label><ul id="standardUploadList" class="upload-list" aria-live="polite"></ul><label>${escapeHtml(t('materialType'))}<select id="uploadMaterialType">${typeOptions}</select></label><label>${escapeHtml(t('tagName'))}<select id="uploadTagIds" multiple>${renderTagOptions()}</select></label>${state.operations['library.access.manage'] ? `<label>${escapeHtml(t('selectRoles'))}<select id="uploadRoleIds" multiple>${roleOptions()}</select></label>` : ''}`, async () => {
+      const files = [...els.managementBody.querySelector('#standardUploadFiles').files];
+      if (!files.length || uploading) return;
+      uploading = true;
+      els.managementSave.disabled = true;
+      els.managementCancel.disabled = true;
       state.standardUploadMaterialType = els.managementBody.querySelector('#uploadMaterialType').value || 'reference';
       state.standardUploadTagIds = [...(els.managementBody.querySelector('#uploadTagIds')?.selectedOptions || [])].map(option => option.value);
       state.standardUploadRoleIds = [...(els.managementBody.querySelector('#uploadRoleIds')?.selectedOptions || [])].map(option => option.value);
-      closeManagementDialog();
-      els.standardInput.click();
+      try {
+        await uploadStandardFiles(files);
+      } catch (error) {
+        showToast(error.message, 'error');
+      } finally {
+        uploading = false;
+        els.managementSave.disabled = false;
+        els.managementCancel.disabled = false;
+      }
+    }, t('confirmUpload'));
+    els.managementSave.disabled = true;
+    const input = els.managementBody.querySelector('#standardUploadFiles');
+    input.addEventListener('change', () => {
+      const files = [...input.files];
+      els.managementBody.querySelector('#standardUploadList').innerHTML = files.map(file => `<li><span>${escapeHtml(file.name)}</span><small>${(file.size / 1024 / 1024).toFixed(1)} MiB</small></li>`).join('');
+      els.managementSave.disabled = uploading || !files.length;
     });
   } catch (error) { showToast(error.message, 'error'); }
 }
@@ -2318,10 +2338,6 @@ function bindEvents() {
   els.viewTabs.forEach(tab => {
     tab.addEventListener('click', () => switchView(tab.dataset.view));
   });
-  els.standardInput.addEventListener('change', async () => {
-    await uploadStandardFiles(els.standardInput.files);
-    els.standardInput.value = '';
-  });
   els.standardRows.addEventListener('click', event => {
     const button = event.target.closest('[data-standard-action]');
     if (button) {
@@ -2601,7 +2617,6 @@ function start() {
     startConfiguredAudit: document.getElementById('startConfiguredAudit'),
     addAttachmentButton: document.getElementById('addAttachmentButton'),
     attachmentInput: document.getElementById('attachmentInput'),
-    standardInput: document.getElementById('standardInput'),
     standardRows: document.getElementById('standardRows'),
     standardTable: document.querySelector('.standards-table'),
     standardEmpty: document.getElementById('standardEmpty'),
