@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from finding_ids import FINDING_ID_PATTERN
 from report_presentation import prepare_publication_markdown, publication_footer
+from rule_tables import find_rule_tables
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 LIST_RE = re.compile(r"^(\s*)([-*]|\d+\.)\s+(.*)$")
@@ -276,8 +277,11 @@ def render_paragraph(lines: list[str], start: int, *, pending_publication: bool 
     return content, index
 
 
-def strip_sections(markdown: str, keywords: list[str]) -> str:
-    """Drop level-2 sections whose title contains any keyword."""
+def strip_sections(markdown: str, keywords: list[str], *, strip_rule_tables: bool = False) -> str:
+    """Drop delivery-only prose sections and structurally identified rule tables."""
+    if strip_rule_tables:
+        for table in reversed(find_rule_tables(markdown, full_report=True)):
+            markdown = markdown[:table.start] + markdown[table.end:]
     out: list[str] = []
     skipping = False
     for line in markdown.splitlines():
@@ -448,9 +452,7 @@ def main() -> int:
         raise SystemExit(f"File not found: {source}")
     markdown = source.read_text(encoding="utf-8")
     if args.delivery:
-        markdown = strip_sections(
-            markdown, ["检查覆盖表", "审核规则检查结果", "补充观察", "审核记录"]
-        )
+        markdown = strip_sections(markdown, ["补充观察", "审核记录"], strip_rule_tables=True)
         markdown = renumber_h2(markdown)
     body = markdown_to_html(markdown, source.parent)
     title = args.title or source.stem

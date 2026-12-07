@@ -1837,9 +1837,11 @@ def test_global_mapping_satisfies_project_disposition_without_pending_duplicate(
 def test_global_coverage_ignores_local_appendix_tables_but_requires_main_rows() -> None:
     from _rules import load_rules
 
-    main_rows = "\n".join(
-        f"| {rule} | 模块 | 检查项 | A | 通过 | 主报告依据 |" for rule in load_rules().ids
-    )
+    main_rows = "\n".join([
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |",
+        "| --- | --- | --- | --- | --- | --- |",
+        *(f"| {rule} | 模块 | 检查项 | A | 通过 | 主报告依据 |" for rule in load_rules().ids),
+    ])
     appendix = "\n".join([
         "## 附录：项目局部对照表",
         "| 规则 | 局部结果 |",
@@ -1852,6 +1854,10 @@ def test_global_coverage_ignores_local_appendix_tables_but_requires_main_rows() 
     incomplete = main_rows.replace("| R10 | 模块 | 检查项 | A | 通过 | 主报告依据 |\n", "")
     with pytest.raises(ValueError, match="R10"):
         validate_markdown(f"# 审核报告\n\n## 5. 检查覆盖表（内置规则）\n{incomplete}\n\n{appendix}")
+
+    rows_without_header = "\n".join(main_rows.splitlines()[2:])
+    with pytest.raises(ValueError, match="R01"):
+        validate_markdown(f"# 审核报告\n\n## 5. 任意标题\n{rows_without_header}\n\n{appendix}")
 
 
 def _confirmed_finding_coverage_fixture(status: str, *, finding_rule: str = "R77") -> str:
@@ -1971,9 +1977,9 @@ def test_dynamic_rule_result_parser_reads_published_heading_and_stops_at_next_se
         "| --- | --- | --- | --- | --- | --- |\n"
         "| R01 | 资料 | 条目一 | B | 通过 | 报告第1页 |\n"
         "## 附加说明\n"
-        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
-        "| --- | --- | --- | --- | --- | --- |\n"
-        "| R02 | 资料 | unrelated | B | 不通过 | 其他表格 |\n"
+        "| Item | Outcome | Notes |\n"
+        "| --- | --- | --- |\n"
+        "| R02 | Not applicable | unrelated table |\n"
     )
 
     responses = audit_workflow._extract_rule_responses(markdown, ruleset)
@@ -1981,17 +1987,94 @@ def test_dynamic_rule_result_parser_reads_published_heading_and_stops_at_next_se
     assert responses == {"R01": {"status": "responded", "result": "通过", "basis": "报告第1页"}}
 
 
-def test_summary_pending_preservation_updates_published_rule_heading():
+def test_summary_pending_preservation_updates_headingless_rule_table():
     markdown = (
-        "## 4. 审核规则检查结果\n"
-        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| Evidence | Result | Severity | Check item | Module | Rule ID |\n"
         "| --- | --- | --- | --- | --- | --- |\n"
-        "| R01 | 资料 | 条目一 | B | 通过 | 报告第1页 |\n"
+        "| p.1 | 通过 | B | First item | Accounts | R01 |\n"
     )
 
     result = audit_workflow._preserve_upstream_pending(markdown, {"R01"}, set())
 
-    assert "| R01 | 资料 | 条目一 | B | 待复核 | 报告第1页" in result
+    assert "| p.1 | 待复核 | B | First item | Accounts | R01" in result
+
+
+def test_cross_review_pending_rewriter_requires_full_main_report_schema():
+    markdown = (
+        "| Rule | Result | Basis |\n| --- | --- | --- |\n| R01 | 通过 | cross review |\n"
+    )
+
+    result = audit_workflow._force_missing_cross_rules_pending(markdown, {"R01"})
+
+    assert result == markdown
+
+
+def test_rule_table_reader_and_pending_rewriter_use_schema_not_heading_or_id_count():
+    ruleset = type("DynamicRules", (), {"rules": {"X9": {}, "Z104": {}}})()
+    markdown = (
+        "| Note | State |\n| --- | --- |\n| X9 | Pass |\n\n"
+        "```markdown\n| Rule ID | Result | Basis |\n| --- | --- | --- |\n| X9 | Fail | example |\n```\n\n"
+        "| Evidence | Result | Severity | Check item | Module | Rule ID |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| p.1 | 通过 | B | First | Accounts | X9 |\n"
+        "| absent | 通过 | C | Second | Identity | Z104 |\n"
+    )
+
+    responses = audit_workflow._extract_rule_responses(markdown, ruleset, full_report=True)
+    demoted = audit_workflow._preserve_upstream_pending(markdown, {"Z104"}, set())
+
+    assert responses["X9"] == {"status": "responded", "result": "通过", "basis": "p.1"}
+    assert responses["Z104"]["result"] == "通过"
+    assert "| absent | 待复核 | C | Second | Identity | Z104 |" in demoted
+
+
+def test_duplicate_rows_across_full_rule_tables_are_malformed_not_preferred():
+    ruleset = type("DynamicRules", (), {"rules": {"X9": {}}})()
+    table = (
+        "| # | Module | Check item | Severity | Result | Evidence |\n"
+        "| --- | --- | --- | --- | --- | --- |\n| X9 | M | A | B | Pass | p1 |\n"
+    )
+    markdown = table + "\n" + table
+
+    responses = audit_workflow._extract_rule_responses(markdown, ruleset, full_report=True)
+
+    assert responses["X9"]["status"] == "malformed"
+    assert responses["X9"]["result"] == "待复核"
+
+
+def test_short_or_extra_rule_rows_are_malformed_with_reordered_headers():
+    ruleset = type("DynamicRules", (), {"rules": {"X9": {}, "Z104": {}, "W12": {}}})()
+    markdown = (
+        "| Rule ID | Severity | Check item | Module | Result | Evidence |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| X9 | B | First | Accounts | 通过 | p.1 |\n"
+        "| Z104 | C | Second | Identity | 通过 | p.2 | extra |\n"
+        "| W12 | A | Third | Billing | 通过 |\n"
+    )
+
+    responses = audit_workflow._extract_rule_responses(markdown, ruleset, full_report=True)
+
+    assert responses["X9"]["status"] == "responded"
+    assert responses["Z104"]["status"] == "malformed"
+    assert responses["W12"]["status"] == "malformed"
+
+
+def test_compact_finding_disposition_table_does_not_shadow_project_rule_table():
+    ruleset = type("DynamicRules", (), {"rules": {"R01": {}}})()
+    markdown = (
+        "| 问题编号 | 规则号 | 复核结果 | 理由/依据 |\n"
+        "| --- | --- | --- | --- |\n"
+        "| F-001-001 | R01 | 成立 | 已确认问题 |\n\n"
+        "| 规则号 | 结果 | 依据/限制 |\n"
+        "| --- | --- | --- |\n"
+        "| R01 | 通过 | 项目核查依据 |\n"
+    )
+
+    responses = audit_workflow._extract_rule_responses(markdown, ruleset)
+
+    assert responses["R01"] == {
+        "status": "responded", "result": "通过", "basis": "项目核查依据",
+    }
 
 
 def test_output_metadata_severity_is_not_rewritten_or_locally_rejected():

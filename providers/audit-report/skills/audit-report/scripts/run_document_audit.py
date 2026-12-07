@@ -28,7 +28,8 @@ import httpx
 from dotenv import dotenv_values
 
 from audit_preparation import prepare_report, prepare_visual_pdf, report_text
-from review_reason import normalize_review_coverage_reasons, normalize_review_detail_reasons
+from review_reason import ensure_specific_review_reason, normalize_review_detail_reasons
+from rule_tables import find_rule_tables, split_cells
 
 
 async def _emit_progress(callback, stage: str, completed: int, total: int, message: str) -> None:
@@ -328,21 +329,10 @@ def validate_markdown(markdown: str, required_rule_ids: list[str] | None = None,
     from _rules import load_rules
     incomplete = []
     rule_ids = load_rules().ids if required_rule_ids is None else required_rule_ids
-    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", text)
-    if coverage_heading:
-        next_heading = re.search(r"(?m)^#{1,2}\s+", text[coverage_heading.end():])
-        coverage = text[coverage_heading.end():
-                        coverage_heading.end() + next_heading.start() if next_heading else len(text)]
-    else:
-        # Compatibility for older callers/tests that pass a minimal table without
-        # the current report-template section heading.
-        coverage = text
+    rows_by_rule = _coverage_rows(text, rule_ids)
+    malformed = _malformed_coverage_rules(text)
     for rule_id in rule_ids:
-        rows = re.findall(rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|([^\n]*)$", coverage, re.MULTILINE)
-        cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")] if rows else []
-        if (len(rows) != 1 or len(cells) < 5
-                or not _coverage_result_is_recognized(cells[3])
-                or not cells[4] or re.search(r"<[^>]+>", "|".join(cells))):
+        if rule_id in malformed or not _coverage_row_complete(rows_by_rule[rule_id]):
             incomplete.append(rule_id)
     if incomplete:
         raise ValueError("Model response has missing or incomplete coverage rows: " + ", ".join(incomplete))
@@ -387,20 +377,12 @@ def _report_completeness_warnings(markdown: str, required_rule_ids: list[str]) -
     if ("模型未提供部分候选处置结论" in markdown
             and not _candidate_disposition_table_complete(markdown)):
         warnings.append("candidate_disposition_missing")
-    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", markdown)
-    coverage = markdown[coverage_heading.end():] if coverage_heading else ""
-    if coverage_heading:
-        next_heading = re.search(r"(?m)^#{1,2}\s+", coverage)
-        if next_heading:
-            coverage = coverage[:next_heading.start()]
-    else:
+    if not find_rule_tables(markdown, full_report=True):
         warnings.append("coverage_table_missing")
+    rows_by_rule = _coverage_rows(markdown, required_rule_ids)
+    malformed = _malformed_coverage_rules(markdown)
     for rule_id in required_rule_ids:
-        rows = re.findall(rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|([^\n]*)$", coverage, re.MULTILINE)
-        cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")] if len(rows) == 1 else []
-        if (len(rows) != 1 or len(cells) < 5
-                or not _coverage_result_is_recognized(cells[3])
-                or not cells[4] or re.search(r"<[^>]+>", "|".join(cells))):
+        if rule_id in malformed or not _coverage_row_complete(rows_by_rule[rule_id]):
             warnings.append(f"coverage_row_missing:{rule_id}")
     return warnings
 
@@ -419,7 +401,7 @@ def _input_dependency_warnings(markdown: str, ruleset: Any,
         requires = {raw_requires} if isinstance(raw_requires, str) else set(raw_requires)
         missing = sorted(requires & {"standard", "ledger", "materials"} - available)
         if missing and len(rows[rule_id]) == 1:
-            cells = [cell.strip().strip("`* ") for cell in rows[rule_id][0].rstrip().rstrip("|").split("|")[2:]]
+            cells = [cell.strip().strip("`* ") for cell in split_cells(rows[rule_id][0])[1:]]
             if len(cells) >= 4 and cells[3].startswith("通过"):
                 warnings.append(f"input_dependency_missing:{rule_id}:{','.join(missing)}")
     return warnings
@@ -462,18 +444,36 @@ def _gate_after_delivery_failure(markdown: str, result: dict[str, Any]) -> str:
     return apply_evidence_publication_gate(markdown, findings if isinstance(findings, list) else [])
 
 
-def _coverage_rows(markdown: str, required_rule_ids: list[str]) -> dict[str, list[str]]:
-    heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", markdown)
-    if not heading:
-        return {}
-    tail = markdown[heading.end():]
-    next_heading = re.search(r"(?m)^#{1,2}\s+", tail)
-    coverage = tail[:next_heading.start()] if next_heading else tail
+_COVERAGE_COLUMNS = ("rule_id", "module", "item", "severity", "result", "basis")
+
+
+def _canonical_coverage_row(table: Any, row: Any) -> str:
+    """Project schema columns into the validation order without altering the source table."""
+    cells = [row.cells[table.columns[name]] if table.columns[name] < len(row.cells) else ""
+             for name in _COVERAGE_COLUMNS]
+    return "| " + " | ".join(cells) + " |"
+
+
+def _coverage_rows(markdown: str, required_rule_ids: list[str], *,
+                   preserve_layout: bool = False) -> dict[str, list[str]]:
+    """Collect all authorized result rows, retaining duplicates for completeness checks."""
+    rows_by_rule: dict[str, list[str]] = {rule_id: [] for rule_id in required_rule_ids}
+    for table in find_rule_tables(markdown, full_report=True):
+        for row in table.rows:
+            rule_id = row.cells[table.columns["rule_id"]].strip("`*_ ")
+            if rule_id in rows_by_rule:
+                rows_by_rule[rule_id].append(
+                    markdown[row.start:row.end] if preserve_layout else _canonical_coverage_row(table, row)
+                )
+    return rows_by_rule
+
+
+def _malformed_coverage_rules(markdown: str) -> set[str]:
+    """Keep ambiguous column counts from being accepted after projection."""
     return {
-        rule_id: re.findall(
-            rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|[^\n]*$", coverage, re.MULTILINE,
-        )
-        for rule_id in required_rule_ids
+        row.cells[table.columns["rule_id"]].strip("`*_ ")
+        for table in find_rule_tables(markdown, full_report=True)
+        for row in table.rows if len(row.cells) != len(table.headers)
     }
 
 
@@ -561,62 +561,44 @@ def _canonicalize_confirmed_finding_coverage(markdown: str) -> str:
     if not confirmed:
         return markdown
 
-    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", markdown)
-    if not coverage_heading:
-        return markdown
-    tail = markdown[coverage_heading.end():]
-    next_heading = re.search(r"(?m)^#{1,2}\s+", tail)
-    end = coverage_heading.end() + next_heading.start() if next_heading else len(markdown)
-    coverage_text = markdown[coverage_heading.end():end]
-    coverage_lines = coverage_text.splitlines()
-    header = None
-    changed = False
-    for offset, line in enumerate(coverage_lines):
-        if not line.lstrip().startswith("|"):
-            continue
-        cells = [cell.strip().strip("`* ") for cell in line.strip().strip("|").split("|")]
-        if "结果" in cells and "检查项" in cells:
-            header = cells
-            continue
-        if header is None or "结果" not in header or not cells or len(cells) <= header.index("结果"):
-            continue
-        rule_match = re.fullmatch(r"[A-Z]\d{2,}", cells[0])
-        if not rule_match:
-            continue
-        result_index = header.index("结果")
-        reference_match = re.fullmatch(
-            rf"成立[（(](?P<ids>{FINDING_ID_PATTERN}(?:\s*[、,，]\s*{FINDING_ID_PATTERN})*)[）)]",
-            cells[result_index],
-        )
-        if not reference_match:
-            continue
-        finding_ids = re.findall(FINDING_ID_PATTERN, reference_match.group("ids"))
-        if not finding_ids or not all((finding_id, rule_match.group(0)) in confirmed
-                                      for finding_id in finding_ids):
-            continue
-        raw_cells = line.split("|")
-        raw_cells[result_index + 1] = " 不通过 "
-        coverage_lines[offset] = "|".join(raw_cells)
-        changed = True
+    replacements: list[tuple[int, int, str]] = []
+    for table in find_rule_tables(markdown, full_report=True):
+        for row in table.rows:
+            result_index = table.columns["result"]
+            if result_index >= len(row.cells):
+                continue
+            rule_id = row.cells[table.columns["rule_id"]].strip("`*_ ")
+            reference_match = re.fullmatch(
+                rf"成立[（(](?P<ids>{FINDING_ID_PATTERN}(?:\s*[、,，]\s*{FINDING_ID_PATTERN})*)[）)]",
+                row.cells[result_index].strip("`*_ "),
+            )
+            if not reference_match:
+                continue
+            finding_ids = re.findall(FINDING_ID_PATTERN, reference_match.group("ids"))
+            if finding_ids and all((finding_id, rule_id) in confirmed for finding_id in finding_ids):
+                cells = list(row.cells)
+                cells[result_index] = "不通过"
+                replacements.append((row.start, row.end, "| " + " | ".join(cells) + " |"))
+    for start, end, replacement in reversed(replacements):
+        markdown = markdown[:start] + replacement + markdown[end:]
+    return markdown
 
-    if not changed:
-        return markdown
-    line_ending = "\r\n" if "\r\n" in coverage_text else "\n"
-    normalized_coverage = line_ending.join(coverage_lines)
-    if coverage_text.endswith(("\n", "\r")):
-        normalized_coverage += line_ending
-    return markdown[:coverage_heading.end()] + normalized_coverage + markdown[end:]
+
+def _coverage_has_placeholder(cells: list[str]) -> bool:
+    """Allow Markdown line breaks but reject unfilled template fields."""
+    content = re.sub(r"<br\s*/?>", "", "|".join(cells), flags=re.IGNORECASE)
+    return re.search(r"<[^>]+>", content) is not None
 
 
 def _coverage_row_complete(rows: list[str]) -> bool:
     if len(rows) != 1:
         return False
-    cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")[2:]]
+    cells = [cell.strip().strip("`* ") for cell in split_cells(rows[0])[1:]]
     return (
         len(cells) >= 5
         and _coverage_result_is_recognized(cells[3])
         and bool(cells[4])
-        and not re.search(r"<[^>]+>", "|".join(cells))
+        and not _coverage_has_placeholder(cells)
     )
 
 
@@ -712,36 +694,24 @@ def normalize_publishable_report(
             else:
                 text = text.rstrip() + "\n\n" + _report_resource("pending-overall-section.md") + "\n\n" + verdict_line + "\n"
 
-    coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", text)
-    if coverage_heading:
-        tail = text[coverage_heading.end():]
-        next_heading = re.search(r"(?m)^#{1,2}\s+", tail)
-        coverage_end = coverage_heading.end() + next_heading.start() if next_heading else len(text)
-        coverage = text[coverage_heading.end():coverage_end]
-    else:
-        coverage_heading = None
-        coverage_end = len(text)
-        coverage = ""
-
-    coverage = normalize_review_coverage_reasons(coverage)
-
-    rows_by_rule: dict[str, list[str]] = {}
+    # Identify tables by schema. Chapter wording and ordering are presentation only.
+    tables = find_rule_tables(text, full_report=True)
+    rows_by_rule = _coverage_rows(text, required_rule_ids)
+    malformed = _malformed_coverage_rules(text)
     preserved_source_text = (_canonicalize_confirmed_finding_coverage(preserved_source_markdown)
                              if preserved_source_markdown else "")
     preserved_source_rows = _coverage_rows(preserved_source_text, required_rule_ids)
-    for rule_id in required_rule_ids:
-        rows_by_rule[rule_id] = re.findall(
-            rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|[^\n]*$", coverage, re.MULTILINE,
-        )
+    original_rows = _coverage_rows(text, required_rule_ids, preserve_layout=True)
+    original_source_rows = _coverage_rows(preserved_source_text, required_rule_ids, preserve_layout=True)
+    malformed_source = _malformed_coverage_rules(preserved_source_text)
     pending_rows: list[str] = []
-    preserved_rows: dict[str, str] = {}
     for rule_id in required_rule_ids:
         rows = rows_by_rule[rule_id]
-        cells = [cell.strip().strip("`* ") for cell in rows[0].rstrip().rstrip("|").split("|")[2:]] if len(rows) == 1 else []
+        cells = [cell.strip().strip("`* ") for cell in split_cells(rows[0])[1:]] if len(rows) == 1 else []
         source_rows = preserved_source_rows.get(rule_id, [])
-        source_incomplete = bool(source_rows) and not _coverage_row_complete(source_rows)
-        evidence_rows = source_rows if source_incomplete else (
-            rows if rows and not _coverage_row_complete(rows) else []
+        source_incomplete = bool(source_rows) and (rule_id in malformed_source or not _coverage_row_complete(source_rows))
+        evidence_rows = original_source_rows[rule_id] if source_incomplete else (
+            original_rows[rule_id] if rows and (rule_id in malformed or not _coverage_row_complete(rows)) else []
         )
         raw_requires = rule_set.rules.get(rule_id, {}).get("requires") or []
         requires = {raw_requires} if isinstance(raw_requires, str) else set(raw_requires)
@@ -751,23 +721,23 @@ def normalize_publishable_report(
         ) if available_kinds is not None else []
         dependency_blocked = bool(missing_dependencies and len(rows) == 1 and len(cells) >= 4
                                   and cells[3].startswith("通过"))
-        valid = not source_incomplete and not dependency_blocked and (
+        valid = rule_id not in malformed and not source_incomplete and not dependency_blocked and (
             len(rows) == 1 and len(cells) >= 5
             and _coverage_result_is_recognized(cells[3])
-            and bool(cells[4]) and not re.search(r"<[^>]+>", "|".join(cells))
+            and bool(cells[4]) and not _coverage_has_placeholder(cells)
         )
         if valid:
-            preserved_rows[rule_id] = rows[0]
             continue
         rule = getattr(rule_set, "rules", {}).get(rule_id, {})
-        evidence_cells = [cell.strip().strip("`* ") for cell in evidence_rows[0].rstrip().rstrip("|").split("|")[2:]] if evidence_rows else []
+        metadata_rows = source_rows if source_incomplete else rows
+        evidence_cells = [cell.strip().strip("`* ") for cell in split_cells(metadata_rows[0])[1:]] if metadata_rows else []
         row_cells = cells if cells else evidence_cells
         module = str((row_cells[0] if len(row_cells) > 0 else "") or rule.get("module") or _report_resource("pending-rule-module.md"))
         name = str((row_cells[1] if len(row_cells) > 1 else "") or rule.get("name") or rule.get("title") or _report_resource("pending-rule-name.md"))
         severity = str((row_cells[2] if len(row_cells) > 2 else "") or rule.get("severity") or _report_resource("pending-rule-severity.md"))
         status = _report_resource("pending-rule-status.md")
         if dependency_blocked:
-            evidence_rows = rows
+            evidence_rows = original_rows[rule_id]
         if dependency_blocked:
             input_labels = {"standard": "检测标准", "ledger": "设备台账", "materials": "配套材料"}
             reason = _report_resource(
@@ -790,57 +760,55 @@ def normalize_publishable_report(
             SEVERITY=severity, STATUS=status, REASON=reason,
         ))
 
-    # Remove malformed and duplicate rows for required IDs; retain all other model content.
-    if not coverage_heading:
-        text = text.rstrip() + "\n\n" + _report_resource("pending-coverage-heading.md") + "\n\n"
-        coverage_heading = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*$", text)
-        assert coverage_heading is not None
-        coverage_end = len(text)
-        coverage = ""
+    # Edit only identified table rows, preserving column order, extra fields and prose.
+    pending_by_rule = {split_cells(row)[0].strip("`*_ "): row for row in pending_rows}
+    emitted: set[str] = set()
+    replacements: list[tuple[int, int, str]] = []
+    for table in tables:
+        for row in table.rows:
+            rule_id = row.cells[table.columns["rule_id"]].strip("`*_ ")
+            if rule_id not in rows_by_rule:
+                continue
+            if rule_id in emitted:
+                replacements.append((row.start, row.end, ""))
+                continue
+            emitted.add(rule_id)
+            cells = list(row.cells)
+            if rule_id in pending_by_rule:
+                canonical = split_cells(pending_by_rule[rule_id])
+                cells.extend([""] * (len(table.headers) - len(cells)))
+                cells = cells[:len(table.headers)]
+                for name, value in zip(_COVERAGE_COLUMNS, canonical):
+                    cells[table.columns[name]] = value
+            result_index, basis_index = table.columns["result"], table.columns["basis"]
+            if cells[result_index].strip("`*_ ").startswith("待复核"):
+                cells[basis_index] = ensure_specific_review_reason(cells[basis_index])
+            replacement = "| " + " | ".join(cells) + " |"
+            replacements.append((row.start, row.end, replacement))
 
-    coverage_lines = coverage.splitlines()
-    first_table_line = next((index for index, line in enumerate(coverage_lines) if line.lstrip().startswith("|")), None)
-    if first_table_line is None:
-        table_prefix = coverage_lines
-        table_header = _report_resource("pending-coverage-header.md").splitlines()
-        table_body: list[str] = []
-        table_suffix: list[str] = []
+    missing_rows = [row for rule_id, row in pending_by_rule.items() if rule_id not in emitted]
+    if tables:
+        first = tables[0]
+        header_width = len(split_cells(text[first.start:].splitlines()[0]))
+        additions = []
+        for row in missing_rows:
+            cells = [""] * header_width
+            for name, value in zip(_COVERAGE_COLUMNS, split_cells(row)):
+                cells[first.columns[name]] = value
+            additions.append("| " + " | ".join(cells) + " |")
+        if additions:
+            # Apply insertions before row edits at the same ending offset.
+            replacements.append((first.end, first.end, "\n" + "\n".join(additions)))
+        for start, end, replacement in sorted(replacements, reverse=True):
+            text = text[:start] + replacement + text[end:]
     else:
-        last_table_line = max(index for index, line in enumerate(coverage_lines) if line.lstrip().startswith("|"))
-        table_prefix = coverage_lines[:first_table_line]
-        table_suffix = coverage_lines[last_table_line + 1:]
-        candidate_header = coverage_lines[first_table_line:first_table_line + 2]
-        header_cells = [cell.strip() for cell in candidate_header[0].strip().strip("|").split("|")]
-        separator_valid = len(candidate_header) == 2 and bool(re.fullmatch(r"\|?\s*[:|\-\s]+\|?", candidate_header[1]))
-        if (len(header_cells) == 6 and "检查项" in header_cells
-                and ({"结果", "结论"} & set(header_cells)) and separator_valid):
-            table_header = candidate_header
-            body_start = first_table_line + 2
-        else:
-            table_header = _report_resource("pending-coverage-header.md").splitlines()
-            body_start = first_table_line
-        table_body = []
-        for line in coverage_lines[body_start:last_table_line + 1]:
-            if not line.lstrip().startswith("|"):
-                continue
-            if "检查项" in line and ({"结果", "结论"} & set(line.strip().strip("|").split("|"))):
-                continue
-            required_match = next((rule_id for rule_id in required_rule_ids
-                                   if re.match(rf"^\|\s*`?{re.escape(rule_id)}`?\s*\|", line)), None)
-            if required_match is not None:
-                if required_match in preserved_rows and line == preserved_rows[required_match]:
-                    table_body.append(line)
-                continue
-            if re.fullmatch(r"\|?\s*[:|\-\s]+\|?", line):
-                continue
-            table_body.append(line)
-    table_body.extend(pending_rows)
-    table = "\n".join([*table_header, *table_body]).rstrip()
-    prefix = "\n".join(table_prefix).rstrip()
-    clean_coverage = (prefix + "\n\n" if prefix else "") + table + "\n"
-    if table_suffix and any(line.strip() for line in table_suffix):
-        clean_coverage += "\n" + "\n".join(table_suffix).strip() + "\n"
-    text = text[:coverage_heading.end()] + "\n\n" + clean_coverage + text[coverage_end:]
+        table = _report_resource("pending-coverage-header.md")
+        if missing_rows:
+            table += "\n" + "\n".join(missing_rows)
+        appendix = re.search(r"(?m)^#\s+附录：分项目审核原文\s*$", text)
+        insert_at = appendix.start() if appendix else len(text)
+        text = (text[:insert_at].rstrip() + "\n\n" + _report_resource("pending-coverage-heading.md")
+                + "\n\n" + table + "\n\n" + text[insert_at:])
 
     warnings = _report_completeness_warnings(original, required_rule_ids)
     if not warnings and _candidate_disposition_table_complete(original):

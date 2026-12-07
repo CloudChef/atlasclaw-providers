@@ -38,6 +38,7 @@ from audit_summary_provenance import (
 )
 from finding_ids import FINDING_ID_PATTERN, _explicit_candidate_mappings, normalize_published_finding_ids
 from review_reason import ensure_specific_review_reason, normalize_review_detail_reasons
+from rule_tables import clean_cell, find_rule_tables
 _ensure_specific_review_reason = ensure_specific_review_reason
 normalize_review_reasons = normalize_review_detail_reasons
 
@@ -351,79 +352,55 @@ def _project_failure_reason(failure_kind: str, project_id: str,
 
 
 def _extract_rule_responses(markdown: str, ruleset: Any,
-                            warnings: list[str] | None = None) -> dict[str, dict[str, str]]:
+                            warnings: list[str] | None = None,
+                            full_report: bool | None = None) -> dict[str, dict[str, str]]:
     """Capture model-returned dynamic rule rows without interpreting verdicts."""
-    section = re.search(
-        r"(?m)^(?P<marks>#{2,3})[ \t]+(?:[0-9.、 ]*)?(?:核查依据|规则核查|跨项目覆盖|检查覆盖表|审核规则检查结果)(?:[（(][^\n]*[）)])?[ \t]*$",
-        markdown,
-    )
-    if not section:
-        return {}
-    section_level = len(section.group("marks"))
-    end = len(markdown)
-    for heading in re.finditer(r"(?m)^(#{1,6})[ \t]+", markdown[section.end():]):
-        if len(heading.group(1)) <= section_level:
-            end = section.end() + heading.start()
-            break
+    active_ids = set(ruleset.rules)
+    full_tables = find_rule_tables(markdown, active_ids, full_report=True)
+    if full_report is True:
+        tables = full_tables
+    elif full_report is False:
+        tables = find_rule_tables(markdown, active_ids)
     else:
-        end = len(markdown)
+        tables = full_tables or find_rule_tables(markdown, active_ids)
     responses: dict[str, dict[str, str]] = {}
-    table_lines = markdown[section.end():end].splitlines()
-    header: list[str] | None = None
-    result_index = 1
-    header_line_index = None
-    for line_index, line in enumerate(table_lines):
-        if not line.lstrip().startswith("|"):
-            continue
-        cells = [cell.strip().strip("`*_ ") for cell in line.strip().strip("|").split("|")]
-        if any(label in cells for label in ("结果", "复核结果")) and any(
-            label in cells for label in ("规则号", "规则ID", "规则", "#")
-        ):
-            header = cells
-            result_index = next((i for i, value in enumerate(cells) if value in {"结果", "复核结果"}), 1)
-            header_line_index = line_index
-            break
-    if header is None or header_line_index is None:
-        return {}
-    data_started = False
-    for line in table_lines[header_line_index + 1:]:
-        if not line.lstrip().startswith("|"):
-            if data_started:
-                break
-            continue
-        data_started = True
-        cells = [cell.strip().strip("`*_ ") for cell in line.strip().strip("|").split("|")]
-        if len(cells) < 3:
-            continue
-        match = re.fullmatch(r"`?([A-Z]\d+)`?", cells[0])
-        if match and match.group(1) in ruleset.rules:
-            rule_id = match.group(1)
-            if rule_id in responses:
+    for table in tables:
+        for row in table.rows:
+            cells = [clean_cell(cell) for cell in row.cells]
+            rule_id = clean_cell(cells[table.columns["rule_id"]])
+            if rule_id in active_ids:
+                if rule_id in responses:
+                    responses[rule_id] = {
+                        "status": "malformed", "result": "待复核",
+                        "basis": (Path(__file__).resolve().parent.parent / "references" / "prompts"
+                                  / "coverage-duplicate.md").read_text(encoding="utf-8").strip(),
+                    }
+                    continue
+                if len(cells) != len(table.headers):
+                    responses[rule_id] = {
+                        "status": "malformed", "result": "待复核",
+                        "basis": "规则行列数与表头不一致，无法可靠读取结果",
+                    }
+                    continue
+                warning = any(value.startswith(f"project_rule_{kind}:{rule_id}:")
+                              or value == f"project_rule_{kind}:{rule_id}"
+                              for kind in ("missing", "malformed") for value in (warnings or []))
+                result_index = table.columns["result"]
+                basis_index = table.columns["basis"]
+                raw_result = cells[result_index].strip("`*_ ") if result_index < len(cells) else ""
+                result_match = re.fullmatch(
+                    r"(不通过|通过|不适用|待复核|证据不足|N/?A)(?:[（(][^（）()]*[）)])?",
+                    raw_result, re.IGNORECASE,
+                )
+                result = result_match.group(1) if result_match else raw_result
+                if result.upper() in {"NA", "N/A"}:
+                    result = "不适用"
+                basis = cells[basis_index] if basis_index < len(cells) else ""
                 responses[rule_id] = {
-                    "status": "malformed", "result": "待复核",
-                    "basis": (Path(__file__).resolve().parent.parent / "references" / "prompts"
-                              / "coverage-duplicate.md").read_text(encoding="utf-8").strip(),
+                    "status": ("missing_or_malformed" if warning else
+                               "responded" if result_match else "malformed"),
+                    "result": result, "basis": basis,
                 }
-                continue
-            warning = any(value.startswith(f"project_rule_{kind}:{rule_id}:")
-                          or value == f"project_rule_{kind}:{rule_id}"
-                          for kind in ("missing", "malformed") for value in (warnings or []))
-            raw_result = cells[result_index].strip("`*_ ") if result_index < len(cells) else ""
-            result_match = re.fullmatch(
-                r"(不通过|通过|不适用|待复核|证据不足|N/?A)(?:[（(][^（）()]*[）)])?",
-                raw_result, re.IGNORECASE,
-            )
-            result = result_match.group(1) if result_match else raw_result
-            if result.upper() in {"NA", "N/A"}:
-                result = "不适用"
-            basis_index = next((i for i, value in enumerate(header or [])
-                                if value in {"依据/限制", "证据/限制", "证据位置/说明"}), 2)
-            basis = cells[basis_index] if basis_index < len(cells) else ""
-            responses[rule_id] = {
-                "status": ("missing_or_malformed" if warning else
-                           "responded" if result_match else "malformed"),
-                "result": result, "basis": basis,
-            }
     return responses
 
 
@@ -458,44 +435,25 @@ def _force_missing_cross_rules_pending(markdown: str, missing_rule_ids: set[str]
     """Keep rules with no independent cross-review response from being reported as passed."""
     if not missing_rule_ids:
         return markdown
-    lines = markdown.splitlines()
-    in_coverage = False
-    header: list[str] | None = None
-    result_index: int | None = None
-    basis_index: int | None = None
-    changed = False
-    for index, line in enumerate(lines):
-        heading = re.match(r"^##[ \t]+(?:[0-9.、 ]*)?(?:检查覆盖表|审核规则检查结果)", line)
-        if heading:
-            in_coverage = True
-            continue
-        if in_coverage and re.match(r"^##[ \t]+", line):
-            in_coverage = False
-        if not in_coverage or not line.lstrip().startswith("|"):
-            continue
-        cells = [cell.strip().strip("`*_ ") for cell in line.strip().strip("|").split("|")]
-        if "结果" in cells and "检查项" in cells:
-            header = cells
-            result_index = cells.index("结果")
-            basis_index = next((i for i, value in enumerate(cells)
-                                if value in {"证据位置/说明", "证据/限制", "依据/限制"}), None)
-            continue
-        if header is None or result_index is None or not cells:
-            continue
-        match = re.fullmatch(r"`?([A-Z]\d+)`?", cells[0])
-        if not match or match.group(1) not in missing_rule_ids or result_index >= len(cells):
-            continue
-        if cells[result_index] == "不通过":
-            continue
-        cells[result_index] = "待复核"
-        if basis_index is not None and basis_index < len(cells):
-            notice = (Path(__file__).resolve().parent.parent / "references" / "prompts"
-                      / "cross-coverage-missing.md").read_text(encoding="utf-8").strip()
-            if notice not in cells[basis_index]:
+    notice = (Path(__file__).resolve().parent.parent / "references" / "prompts"
+              / "cross-coverage-missing.md").read_text(encoding="utf-8").strip()
+    replacements: list[tuple[int, int, str]] = []
+    for table in find_rule_tables(markdown, missing_rule_ids, full_report=True):
+        id_index = table.columns["rule_id"]
+        result_index = table.columns["result"]
+        basis_index = table.columns["basis"]
+        for row in table.rows:
+            cells = list(row.cells)
+            rule_id = cells[id_index].strip("`*_ ")
+            if rule_id not in missing_rule_ids or result_index >= len(cells) or cells[result_index] == "不通过":
+                continue
+            cells[result_index] = "待复核"
+            if basis_index < len(cells) and notice not in cells[basis_index]:
                 cells[basis_index] = (cells[basis_index].rstrip("；。") + "；" + notice).strip("；")
-        lines[index] = "| " + " | ".join(cells) + " |"
-        changed = True
-    return "\n".join(lines) + ("\n" if markdown.endswith("\n") else "") if changed else markdown
+            replacements.append((row.start, row.end, "| " + " | ".join(cells) + " |"))
+    for start, end, replacement in reversed(replacements):
+        markdown = markdown[:start] + replacement + markdown[end:]
+    return markdown
 
 
 def _load_builders() -> tuple[Callable, Callable, Callable]:
@@ -887,53 +845,70 @@ def _preserve_upstream_pending(
     """Prevent summary output from promoting source-contract failures to settled results."""
     if not rule_ids and not finding_ids:
         return markdown
+    rule_replacements: list[tuple[int, int, str]] = []
+    for table in find_rule_tables(markdown, rule_ids, full_report=True):
+        id_index = table.columns["rule_id"]
+        result_index = table.columns["result"]
+        basis_index = table.columns["basis"]
+        for row in table.rows:
+            cells = list(row.cells)
+            row_id = cells[id_index].strip("`*_ ")
+            if row_id not in rule_ids:
+                continue
+            while len(cells) <= max(result_index, basis_index):
+                cells.append("")
+            cells[result_index] = "待复核"
+            row_errors = [reason for reason in reasons or []
+                          if reason.startswith(f"rule:{row_id}:")
+                          or reason.startswith("summary_provenance:")]
+            if row_errors or not cells[basis_index]:
+                notice = summary_validation_notice(row_errors)
+                if notice not in cells[basis_index]:
+                    cells[basis_index] = (cells[basis_index] + " " + notice).strip()
+            rule_replacements.append((row.start, row.end, "| " + " | ".join(cells) + " |"))
+    for start, end, replacement in reversed(rule_replacements):
+        markdown = markdown[:start] + replacement + markdown[end:]
+
     lines = markdown.splitlines()
-    active_table = ""
+    active_table = False
     headers: list[str] = []
     result_index: int | None = None
     basis_index: int | None = None
     for index, line in enumerate(lines):
-        heading = re.match(r"^##[ \t]+(?:[0-9.、 ]*)?(检查覆盖表|审核规则检查结果|复核结果)", line)
-        if heading:
-            active_table = "检查覆盖表" if heading.group(1) == "审核规则检查结果" else heading.group(1)
+        if re.match(r"^#{1,6}[ \t]+", line):
+            active_table = False
             headers = []
             result_index = None
             basis_index = None
             continue
-        if line.startswith("## "):
-            active_table = ""
-            continue
         if not line.lstrip().startswith("|"):
+            if not line.strip():
+                active_table = False
+                headers = []
+                result_index = None
+                basis_index = None
             continue
         cells = [cell.strip().strip("`*_ ") for cell in line.strip().strip("|").split("|")]
         if "复核结果" in cells and any(value in cells for value in ("FID", "问题编号")):
-            active_table = "复核结果"
+            active_table = True
             headers = cells
             result_index = cells.index("复核结果")
             basis_index = next((i for i, value in enumerate(cells)
-                                if value in {"理由/依据", "证据/限制", "依据/限制"}), None)
+                                if value in {"理由/依据", "证据/限制", "依据/限制", "理由", "Basis"}), None)
             continue
-        if not active_table:
-            continue
-        if active_table == "检查覆盖表" and "结果" in cells and any(
-            label in cells for label in ("检查项", "规则号", "规则ID", "规则", "#")
-        ):
-            headers = cells
-            result_index = cells.index("结果")
-            basis_index = next((i for i, value in enumerate(cells)
-                                if value in {"证据位置/说明", "证据/限制", "依据/限制"}), None)
-            continue
-        if active_table == "复核结果" and any(value in {"复核结果", "最终处置"} for value in cells):
+        if active_table and any(value in {"复核结果", "最终处置"} for value in cells):
             headers = cells
             result_index = next(i for i, value in enumerate(cells)
                                 if value in {"复核结果", "最终处置"})
             basis_index = next((i for i, value in enumerate(cells)
-                                if value in {"理由/依据", "证据/限制", "依据/限制"}), None)
+                                if value in {"理由/依据", "证据/限制", "依据/限制", "理由", "Basis"}), None)
             continue
         if not headers or result_index is None or result_index >= len(cells):
             continue
+        if not active_table:
+            continue
         row_id = cells[0].strip("`*_ ") if cells else ""
-        affected = row_id in rule_ids if active_table == "检查覆盖表" else row_id in finding_ids
+        affected = row_id in finding_ids
         if not affected or (cells and re.fullmatch(r"[:|\-\s]+", "".join(cells))):
             continue
         cells[result_index] = "待复核"
@@ -3548,7 +3523,7 @@ async def execute_audit(
                                             manifest["cross_review"].get("provenance", {})]
                     for finding_id in item.get("affected_finding_ids", [])
                 }
-                rule_responses = _extract_rule_responses(main_markdown, active_rules)
+                rule_responses = _extract_rule_responses(main_markdown, active_rules, full_report=True)
                 finding_dispositions = extract_final_finding_dispositions(main_markdown)
                 expected_summary_findings = (
                     {match.group(1) for review in reviews for match in FINDING.finditer(review["markdown"])}
@@ -3701,7 +3676,9 @@ async def execute_audit(
         manifest["status"] = "needs_review" if provenance_warnings else "complete"
         manifest["summary"]["status"] = "needs_review" if summary_provenance_pending else "complete"
         manifest["report_file"] = "audit.md"
-        coverage["summary_rules"] = _extract_rule_responses(main_markdown, active_rules)
+        coverage["summary_rules"] = _extract_rule_responses(
+            main_markdown, active_rules, full_report=True,
+        )
         coverage["evidence_retrieval"] = _compact_evidence_snapshot(evidence_store.snapshot())
         _save_stage_evidence(
             output_dir, summary_evidence_stage, manifest, summary_rule_definitions,
