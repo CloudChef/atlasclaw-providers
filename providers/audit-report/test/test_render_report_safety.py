@@ -120,6 +120,28 @@ def test_each_rule_has_its_own_table_while_numeric_readings_stay_in_grid(tmp_pat
     assert "42.9" in rendered and "53.75" in rendered
 
 
+def test_delivery_strips_structural_rule_tables_without_dropping_neighboring_prose():
+    source = (
+        "# Report\n## Unusual chapter title\n"
+        "Prose before the table must remain.\n\n"
+        "| Reference | Rule ID | Severity | Result | Check item | Module | Basis |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| p. 4 | RULE-X9 | A | Pass | Page count | Document | p. 4 |\n\n"
+        "Prose after the table must remain.\n"
+        "## Supplementary observations\nObservation should be removed.\n"
+    )
+
+    result = render_report.strip_sections(
+        source, ["Supplementary observations"], strip_rule_tables=True,
+    )
+
+    assert "Unusual chapter title" in result
+    assert "Prose before the table must remain." in result
+    assert "Prose after the table must remain." in result
+    assert "RULE-X9" not in result
+    assert "Observation should be removed." not in result
+
+
 def test_external_document_template_escapes_title_and_footer():
     result = render_report.build_html('<title onload="x">', "<p>safe body</p>", "<footer onload=x>")
     assert "&lt;title onload=&quot;x&quot;&gt;" in result
@@ -513,6 +535,35 @@ def test_pending_summary_adds_coverage_reason_when_no_finding_exists():
     prepared = prepare_publication_markdown(source)
     assert re.search(r"## \d+\. 待复核检查", prepared)
     assert "R43：模型未说明具体原因，尚不能确定缺少哪项证据" in prepared
+
+
+def test_pending_summary_finds_rule_table_under_arbitrary_heading():
+    source = (
+        "# Report\n## Conclusion\n待复核。\n## Findings\n无。\n"
+        "## Evidence matrix, revised\n"
+        "| Module | Check item | Severity | Rule ID | Result | Basis |\n"
+        "|---|---|---|---|---|---|\n"
+        "| Document | Signature | B | CUSTOM-A | 待复核 | Missing signed original |\n"
+    )
+
+    prepared = prepare_publication_markdown(source)
+
+    assert "CUSTOM-A：Missing signed original" in prepared
+    assert "Evidence matrix, revised" in prepared
+
+
+def test_pending_rule_reason_survives_finding_reference_in_basis():
+    source = (
+        "# Report\n## Conclusion\n待复核。\n## Findings\n无。\n"
+        "## Arbitrary results\n"
+        "| Module | Check item | Severity | Rule ID | Result | Basis |\n"
+        "|---|---|---|---|---|---|\n"
+        "| Document | Signature | B | CUSTOM-B | 待复核 | F-123-456 has no supporting page evidence |\n"
+    )
+
+    prepared = prepare_publication_markdown(source)
+
+    assert "CUSTOM-B：F-123-456 has no supporting page evidence" in prepared
 
 
 def test_pending_reason_does_not_use_business_comparison_as_missing_cause():

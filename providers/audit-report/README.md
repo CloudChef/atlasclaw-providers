@@ -92,6 +92,15 @@ It does not append the historic 46 rules or other configured packs. The original
 is the source document ID, worksheet (for Excel), and original rule number; internal run IDs provide unambiguous
 coverage and finding references while retaining the source name, number and location.
 
+Rule-result parsing uses the Markdown table schema, not chapter titles. Project and
+cross-project results carry rule ID, result and evidence/reason columns. The main
+report additionally carries module, check item and severity columns. Column order
+may vary; required rows come from the attempt's authorized rule snapshot, without
+a fixed rule count. Quoted examples, fenced code and the appended project originals
+do not satisfy main-report coverage. Missing, malformed or duplicate result rows
+remain explicitly pending; the original model response is retained. Publication
+still requires verified evidence before a finding can be confirmed.
+
 Before rollout, administrators must classify the existing intended requirement documents and
 grant them to the appropriate roles. Empty/unreadable rule sources cannot start an audit.
 Retries recheck current grants and rule categories. Old implicit-builtin snapshots require a

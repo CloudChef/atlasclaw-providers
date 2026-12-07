@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from rule_tables import clean_cell, find_rule_tables
+
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_RESOURCE = SCRIPT_DIR.parent / "references" / "report" / "evidence-publication.json"
@@ -377,13 +379,6 @@ def _append_missing_dispositions(
                                    resource["missing_disposition_table_separator"], *rows, ""]
 
 
-def _rule_status_cell(cells: list[str]) -> int | None:
-    for index, cell in enumerate(cells[1:], 1):
-        if re.match(r"^(?:不通过|通过|不适用|待复核|证据不足|成立)(?:$|[（(：:\s])", _comparison_text(cell)):
-            return index
-    return None
-
-
 def _project_scope(lines: list[str], index: int) -> tuple[int, int] | None:
     headings = [i for i, line in enumerate(lines) if re.match(r"^##\s+项目\s+\d+(?:\.\d+)?\b", line)]
     for position, start in enumerate(headings):
@@ -399,8 +394,10 @@ def _update_rule_tables(
     review_details: dict[str, list[str]] | None = None,
 ) -> bool:
     changed = False
-    for start, stop, _columns in _table_regions(lines[:end]):
-        scope = _project_scope(lines, start)
+    source = "\n".join(lines[:end])
+    for table in find_rule_tables(source):
+        columns = table.columns
+        scope = _project_scope(lines, source.count("\n", 0, table.start))
         if scope:
             project_start, project_end = scope
             project_ids = {
@@ -424,12 +421,13 @@ def _update_rule_tables(
                 finding_id for finding_id, record in decisions.items()
                 if record.get("evidence_verified") is True
             }
-        for index in range(start + 2, stop):
-            cells = _cells(lines[index])
-            if not cells or not re.fullmatch(r"R\d{2,}", cells[0].strip("`*_ ")):
+        for row in table.rows:
+            index = source.count("\n", 0, row.start)
+            cells = list(row.cells)
+            id_col, status_col, basis_col = (columns[key] for key in ("rule_id", "result", "basis"))
+            if max(id_col, status_col, basis_col) >= len(cells):
                 continue
-            status_col = _rule_status_cell(cells)
-            rule = cells[0].strip("`*_ ")
+            rule = clean_cell(cells[id_col])
             referenced_confirmed_finding = any(
                 finding_id in local_confirmed_findings
                 for finding_id in FINDING_ID_RE.findall(" | ".join(cells))
@@ -438,7 +436,7 @@ def _update_rule_tables(
                     or not _starts_with(cells[status_col], "不通过")):
                 continue
             cells[status_col] = "待复核"
-            reason_col = status_col + 1
+            reason_col = basis_col
             note = resource["coverage_review_note"]
             if reason_col < len(cells):
                 referenced_ids = FINDING_ID_RE.findall(" | ".join(cells))
@@ -453,7 +451,7 @@ def _update_rule_tables(
                         existing += "；" + note_part
                 cells[reason_col] = existing
             lines[index] = _replace_row(cells)
-            changed = True
+        changed = True
     return changed
 
 
@@ -682,26 +680,19 @@ def apply_evidence_publication_gate(
                     for grade in "ABC"}
     _update_grade_counts(lines, appendix_start, confirmed)
 
-    main_coverage = re.search(r"(?m)^#{1,2}[^\n]*(?:检查覆盖表|审核规则检查结果)[^\n]*\n", "\n".join(lines[:appendix_start]))
     main_review_rules: set[str] = set()
     main_fail = False
-    if main_coverage:
-        main_text = "\n".join(lines[:appendix_start])
-        tail = main_text[main_coverage.end():]
-        next_heading = re.search(r"(?m)^#{1,2}\s", tail)
-        section = tail[:next_heading.start()] if next_heading else tail
-        for row in section.splitlines():
-            if not row.lstrip().startswith("|"):
+    main_text = "\n".join(lines[:appendix_start])
+    for table in find_rule_tables(main_text, full_report=True):
+        id_col, result_col = table.columns["rule_id"], table.columns["result"]
+        for row in table.rows:
+            if max(id_col, result_col) >= len(row.cells):
                 continue
-            cells = _cells(row)
-            if len(cells) < 2 or not re.fullmatch(r"R\d{2,}", cells[0].strip("`*_ ")):
-                continue
-            result_index = _rule_status_cell(cells)
-            if result_index is None:
-                continue
-            main_fail |= _starts_with(cells[result_index], "不通过")
-            if _starts_with(cells[result_index], "待复核") or _starts_with(cells[result_index], "证据不足"):
-                main_review_rules.add(cells[0].strip("`*_ "))
+            rule_id = clean_cell(row.cells[id_col])
+            result = row.cells[result_col]
+            main_fail |= _starts_with(result, "不通过")
+            if _starts_with(result, "待复核") or _starts_with(result, "证据不足"):
+                main_review_rules.add(rule_id)
     review_rule_count = len(main_review_rules)
     verdict = "不通过" if main_fail else "待复核" if review_count or review_rule_count else ""
     if unsupported_overall_failure:

@@ -10,12 +10,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills" / "audit-report" / "scripts" / "evidence_publication.py"
+sys.path.insert(0, str(ROOT / "skills" / "audit-report" / "scripts"))
 spec = importlib.util.spec_from_file_location("evidence_publication", SCRIPT)
 evidence_publication = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
 spec.loader.exec_module(evidence_publication)
 sys.path.insert(0, str(ROOT / "api"))
-sys.path.insert(0, str(ROOT / "skills" / "audit-report" / "scripts"))
 import audit_service  # noqa: E402
 
 
@@ -108,6 +108,32 @@ def test_verified_captures_remove_stale_screenshot_placeholders_and_internal_wor
     assert "本次汇总未随附截图文件" not in screenshot_line
     assert "原文事实保留。" in published
     assert "![问题证据](evidence/F-R01-0001.png)" in published
+
+
+def test_structural_rule_tables_update_custom_ids_across_arbitrary_sections():
+    raw = _report().replace("## 5. 检查覆盖表", "## 5. Evidence matrix")
+    raw = raw.replace(
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |",
+        "| Reference | Rule ID | Severity | Result | Check item | Module | Basis |",
+    ).replace(
+        "| --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ).replace(
+        "| R01 | 内容 | 检查项 | A | 不通过 | 原始规则结论 |",
+        "| evidence note | DOC-AUD-731 | A | 不通过 | Checked item | Module X | initial basis |",
+    )
+    raw += (
+        "\n## 6. Second matrix, no recognized title\n"
+        "| Module | Check item | Severity | Rule ID | Result | Basis |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| Module Y | Another item | B | CUSTOM:9 | 不通过 | pending source |\n"
+    )
+
+    published = evidence_publication.apply_evidence_publication_gate(raw, [])
+
+    assert "| evidence note | DOC-AUD-731 | A | 待复核 |" in published
+    assert "| Module Y | Another item | B | CUSTOM:9 | 待复核 |" in published
+    assert "待复核规则 2 条" in published
 
 
 def test_verified_capture_removes_only_stale_limitation_not_real_resolution_limit():

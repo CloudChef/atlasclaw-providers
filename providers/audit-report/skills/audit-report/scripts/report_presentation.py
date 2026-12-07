@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from finding_ids import FINDING_ID_PATTERN
+from rule_tables import clean_cell, find_rule_tables
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LANGUAGE_PATH = SCRIPT_DIR.parent / "references" / "report" / "publication-language.json"
@@ -137,30 +138,21 @@ def _pending_coverage_basis(markdown: str, language: dict, known_rules: set[str]
     """Collect pending rule reasons not already represented by a Finding."""
     appendix = re.search(r"^#\s+" + re.escape(language["original_appendix_heading"]) + r"\s*$", markdown, re.MULTILINE)
     main = markdown[:appendix.start()] if appendix else markdown
-    section = None
-    for candidate in re.finditer(r"^##\s+([^\n]+).*?(?=^##\s+|\Z)", main, re.MULTILINE | re.DOTALL):
-        title = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", candidate.group(1).strip())
-        if any(heading in title for heading in language["coverage_headings"]):
-            section = candidate
-            break
-    if not section:
-        return []
-    markdown = section.group(0)
     grouped: dict[str, list[str]] = {}
-    for line in markdown.splitlines():
-        if not line.lstrip().startswith("|"):
-            continue
-        cells = _table_cells(line)
-        if len(cells) < 3 or cells[0] in {"规则号", "#", "---"}:
-            continue
-        rule = cells[0].strip("` ")
-        result = next((cell for cell in cells if cell in {"待复核", "成立", "不通过", "通过", "不适用"}), "")
-        if result != "待复核":
-            continue
-        reason = cells[-1].strip() or language["summary_generic_review_reason"]
-        if reason in {"模型未提供此规则结论", "证据不足", "待人工复核"}:
-            reason = language["summary_generic_review_reason"]
-        grouped.setdefault(reason.rstrip("。"), []).append(rule)
+    for table in _publication_rule_tables(main):
+        id_col, result_col, basis_col = (table.columns[key] for key in ("rule_id", "result", "basis"))
+        for row in table.rows:
+            if max(id_col, result_col, basis_col) >= len(row.cells):
+                continue
+            rule = clean_cell(row.cells[id_col])
+            if known_rules and rule not in known_rules:
+                continue
+            if clean_cell(row.cells[result_col]) != "待复核":
+                continue
+            reason = clean_cell(row.cells[basis_col]) or language["summary_generic_review_reason"]
+            if reason in {"模型未提供此规则结论", "证据不足", "待人工复核"}:
+                reason = language["summary_generic_review_reason"]
+            grouped.setdefault(reason.rstrip("。"), []).append(rule)
     return [("待复核", f"{'、'.join(rules)}：{reason}。") for reason, rules in grouped.items()]
 
 
@@ -233,35 +225,32 @@ def _has_usable_coverage_table(lines: list[str], language: dict) -> bool:
         return False
     if not any(title in {"问题清单", "已确认问题"} for title in titles):
         return False
-    for start, line in enumerate(lines):
-        match = re.match(r"^##\s+(.*)$", line)
-        if not match:
-            continue
-        title = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", match.group(1).strip())
-        if not any(heading in title for heading in language["coverage_headings"]):
-            continue
-        end = next((pos for pos in range(start + 1, len(lines))
-                    if re.match(r"^#{1,2}\s+", lines[pos])), len(lines))
-        index = start + 1
-        while index < end and not lines[index].lstrip().startswith("|"):
-            index += 1
-        if index >= end:
-            continue
-        header = _table_cells(lines[index])
-        rule_index = header.index("#") if "#" in header else header.index("规则号") if "规则号" in header else -1
-        result_index = next((header.index(value) for value in ("结果", "结论", "状态") if value in header), -1)
-        if rule_index < 0 or result_index < 0:
-            continue
-        statuses = {"通过", "不通过", "待复核", "不适用", "不适用（NA）", "NA"}
-        for row_line in lines[index + 2:end]:
-            if not row_line.lstrip().startswith("|"):
-                break
-            cells = _table_cells(row_line)
-            if len(cells) > max(rule_index, result_index) and cells[rule_index].strip() not in {"", "---"}:
-                result = cells[result_index].strip()
-                if result in statuses or any(result.startswith(status + "（") for status in statuses):
-                    return True
+    statuses = {"通过", "不通过", "待复核", "不适用", "不适用（NA）", "NA"}
+    for table in _publication_rule_tables("\n".join(lines)):
+        id_col, result_col = table.columns["rule_id"], table.columns["result"]
+        for row in table.rows:
+            if max(id_col, result_col) >= len(row.cells):
+                continue
+            result = clean_cell(row.cells[result_col])
+            if result in statuses or any(result.startswith(status + "（") for status in statuses):
+                return True
     return False
+
+
+def _publication_rule_tables(markdown: str):
+    """Exclude finding-disposition tables from structurally discovered rule matrices."""
+    return sorted(find_rule_tables(markdown), key=lambda table: not table.full_report)
+
+
+def _coverage_section_index(lines: list[str]) -> int:
+    """Locate the heading that owns the first structurally recognized rule table."""
+    markdown = "\n".join(lines)
+    table = next(iter(_publication_rule_tables(markdown)), None)
+    if table is None:
+        return len(lines)
+    table_line = markdown.count("\n", 0, table.start)
+    return next((pos for pos in range(table_line, -1, -1)
+                 if re.match(r"^##\s+", lines[pos])), table_line)
 
 
 def _consolidate_redundant_sections(markdown: str, language: dict) -> str:
@@ -283,12 +272,17 @@ def _consolidate_redundant_sections(markdown: str, language: dict) -> str:
                     if re.match(r"^#{1,2}\s+", lines[pos])), appendix_start)
         sections.append((index, end, title, lines[index + 1:end]))
 
-    coverage = next(((start, end) for start, line in enumerate(lines[:appendix_start])
-                     if (match := re.match(r"^##\s+(.*)$", line))
-                     and any(heading in re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", match.group(1))
-                             for heading in language["coverage_headings"])
-                     for end in [next((pos for pos in range(start + 1, appendix_start)
-                                       if re.match(r"^#{1,2}\s+", lines[pos])), appendix_start)]), None)
+    main_markdown = "\n".join(lines[:appendix_start])
+    coverage_table = next(iter(_publication_rule_tables(main_markdown)), None)
+    coverage = None
+    if coverage_table:
+        table_line = main_markdown.count("\n", 0, coverage_table.start)
+        start = next((pos for pos in range(table_line, -1, -1)
+                      if re.match(r"^##\s+", lines[pos])), None)
+        if start is not None:
+            end = next((pos for pos in range(start + 1, appendix_start)
+                        if re.match(r"^##\s+", lines[pos])), appendix_start)
+            coverage = (start, end)
     has_catchall = any(line.strip() == language["legacy_catchall_heading"] for line in lines[:appendix_start])
     if not sections and not has_catchall:
         return markdown
@@ -297,23 +291,14 @@ def _consolidate_redundant_sections(markdown: str, language: dict) -> str:
 
     coverage_start, coverage_end = coverage
     coverage_lines = lines[coverage_start:coverage_end]
-    table_start = next((pos for pos, line in enumerate(coverage_lines)
-                        if line.lstrip().startswith("|")
-                        and any(label in _table_cells(line) for label in ("规则号", "#"))), None)
-    if table_start is None:
-        return markdown
-    table_end = table_start
-    while table_end < len(coverage_lines) and coverage_lines[table_end].lstrip().startswith("|"):
-        table_end += 1
-    header = _table_cells(coverage_lines[table_start])
-    rule_index = header.index("#") if "#" in header else header.index("规则号")
-    evidence_index = next((header.index(label) for label in ("证据位置/说明", "证据/限制", "理由/依据")
-                           if label in header), len(header) - 1)
+    rule_index = coverage_table.columns["rule_id"]
+    evidence_index = coverage_table.columns["basis"]
     rule_rows: dict[str, tuple[int, list[str]]] = {}
-    for row_pos in range(table_start + 2, table_end):
-        cells = _table_cells(coverage_lines[row_pos])
+    for row in coverage_table.rows:
+        row_pos = main_markdown.count("\n", 0, row.start) - coverage_start
+        cells = list(row.cells)
         if len(cells) > max(rule_index, evidence_index):
-            rule_rows[cells[rule_index].strip("` ")] = (row_pos, cells)
+            rule_rows[clean_cell(cells[rule_index])] = (row_pos, cells)
 
     def find_rule_ids(text: str) -> list[str]:
         return [rule for rule in rule_rows if re.search(
@@ -863,10 +848,7 @@ def prepare_publication_markdown(markdown: str) -> str:
             output = cleaned_output
         missing_detail_ids = pending_finding_ids - emitted_pending_ids
         pending_detail_blocks.extend(_pending_finding_details(markdown, missing_detail_ids, language))
-        insert_at = next((i for i, line in enumerate(output)
-                          if (match := re.match(r"^##\s+(.*)$", line))
-                          and any(heading in re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", match.group(1))
-                                  for heading in language["coverage_headings"])), len(output))
+        insert_at = _coverage_section_index(output)
         while insert_at > 0 and not output[insert_at - 1].strip():
             del output[insert_at - 1]
             insert_at -= 1
@@ -897,10 +879,7 @@ def prepare_publication_markdown(markdown: str) -> str:
             pending_prefix, pending_suffix = pending_template.split("{number}", 1)
             pending_re = re.compile(rf"^{re.escape(pending_prefix)}\d+{re.escape(pending_suffix)}$")
             if not any(pending_re.match(line) for line in output):
-                insert_at = next((i for i, line in enumerate(output)
-                                  if (match := re.match(r"^##\s+(.*)$", line))
-                                  and any(heading in re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", match.group(1))
-                                          for heading in language["coverage_headings"])), len(output))
+                insert_at = _coverage_section_index(output)
                 target = re.match(r"^##\s+(\d+)\.\s+", output[insert_at]) if insert_at < len(output) else None
                 next_number = int(target.group(1)) if target else 1 + max(
                     (int(match.group(1)) for line in output
