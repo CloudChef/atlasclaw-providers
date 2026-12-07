@@ -131,8 +131,14 @@ fail the task; they are never published as a pass.
 - Backend API prefix: `/api/providers/audit-report/default`
 - Optional instance settings `reports_dir` and `standards_dir` must be absolute
   paths when nonblank. Blank values retain Host Services defaults.
-- `extension_only` is enabled so AtlasClaw registers an implicit `default`
-  instance.
+- `requires_config_entry` requires an explicit instance under
+  `service_providers.audit-report` in `atlasclaw.json`. Installing this package
+  or saving a database configuration does not activate it. The default Core
+  configuration does not enable audit-report. Restart AtlasClaw after editing
+  the configuration file. Existing database records and role grants are retained
+  when the provider is disabled.
+- `extension_only` identifies a provider without external service credentials;
+  it does not create an implicit instance for this opt-in provider.
 
 Example `atlasclaw.json` configuration:
 

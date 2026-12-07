@@ -15,6 +15,12 @@ Provider-owned document workspace for third-party inspection reports.
 
 Prefix: `/api/providers/audit-report/default`
 
+This provider is disabled by default. Explicitly configure
+`service_providers.audit-report.default` in `atlasclaw.json` and restart AtlasClaw
+to load its UI, API and skills. Installing the package or saving a database
+provider configuration alone does not enable it. See `PROVIDER.md` for the
+configuration example. Disabling it does not delete existing data or grants.
+
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/documents` | List (`q`, `status`, `page`, `page_size`) |

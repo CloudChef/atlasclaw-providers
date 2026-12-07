@@ -21,6 +21,7 @@ def test_manifest_declares_v1_extension() -> None:
 
     assert manifest["provider_type"] == "audit-report"
     assert manifest["catalog"]["extension_only"] is True
+    assert manifest["catalog"]["requires_config_entry"] is True
     assert set(manifest["runtime_capabilities"]) == {"documents", "audit"}
     extensions = manifest["extensions"]
     assert extensions["version"] == 1
