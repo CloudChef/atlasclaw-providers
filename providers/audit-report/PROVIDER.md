@@ -49,14 +49,26 @@ It contributes:
   desensitized PDF; visual pages are rendered from the original report file. The
   Provider neither reads nor forwards model credentials.
 
-The provider owns its SQLite indexes and never writes to core tables. By default,
-the report data root is `context.host.data_dir`.
-An instance can set absolute `reports_dir` and `standards_dir` roots to place
-the per-user index and documents, and the shared standards library outside the
-workspace. The report root is partitioned by tenant and user; standards metadata
-is shared in the canonical `standards/library.db` index under the shared root.
-The provider migrates legacy `standard.json` records into this index once;
-subsequent reads use the index as authoritative metadata.
+Core owns the provider database, including engine, schema, transactions, and
+authorization. Runtime metadata is accessed through `context.host.db`; the
+provider keeps report, upload, and shared-source files in configured artifact
+roots. By default, the report artifact root is `context.host.data_dir`. An
+instance can set absolute `reports_dir` and `standards_dir` roots to place
+per-user reports and shared library files outside the workspace. Core's
+provider database is authoritative for standards metadata and ACLs. Legacy
+`standard.json` metadata is migrated once, then retained only as a migration
+source if its original file remains.
+
+Batch replacement by tag name uses Core's atomic create-or-reuse operation on
+the declared normalized-name unique key. Concurrent edits can therefore attach
+the same shared tag to different documents while preserving the original tag
+creator metadata.
+
+Shared-document updates patch only requested metadata fields inside Core
+transactions. Tag-only edits preserve the document payload, and reader results
+are applied only while the document remains live with the same category and
+selected workbook sheets; a conflicting edit is retried from a fresh
+transaction.
 
 ## Audit pipeline
 
@@ -93,6 +105,9 @@ The standards library uses the provider-wide `context.host.shared_data_dir` by
 default, or `standards_dir` when configured. Document reads require an explicit
 role grant; library maintainers can manage documents, tags, and access through
 separate Core-granted operations. Tag management does not provide content access.
+Role and tag associations use Core's scoped insert-if-absent operation, so
+concurrent additions retain each unique grant and keep the actor attribution on
+an association that already existed.
 Ordinary reference uploads are read locally and do not automatically create
 rule packs. Readability is separate from rule compilation and audit verdicts.
 
@@ -135,12 +150,13 @@ Example `atlasclaw.json` configuration:
 ```
 
 The service account needs read/write access to both configured roots. The
-report data root is `reports/<tenant>/<user>/` and contains `audit.db` plus
-`documents/<id>/`. The shared root contains
+report artifact root is `reports/<tenant>/<user>/` and contains
+`documents/<id>/`. Core stores document and standards metadata in its unified
+provider database. The shared artifact root contains
 `standards/<id>/` and `rules/`, including the provider's builtin rules at
 `rules/builtin/rules.json`. Existing builtin files are preserved.
-Changing either setting does not migrate existing files or rewrite persisted
-paths; stop AtlasClaw and migrate the provider data before enabling new roots.
+Changing either setting does not move existing files or rewrite persisted
+paths; migrate Core metadata and associated artifacts before enabling new roots.
 
 ## Runtime dependencies
 
@@ -148,3 +164,21 @@ Python dependencies are supplied by the AtlasClaw runtime: `pymupdf`,
 `python-docx`, `openpyxl`, `httpx`, and `python-dotenv`. `python-docx` is provided
 by Core; Word conversion uses LibreOffice. PDF rendering uses an installed CJK
 font or MuPDF's CJK fallback.
+# Unified provider database
+
+`dbschema.json` and `db/models.py` are the provider's complete database
+declaration. AtlasClaw owns the engine, sessions, schema initialization,
+migrations, transactions, and authorization. The provider does not create
+`audit.db`/`library.db`, open SQLite connections, or define users and roles.
+Runtime handlers receive the scoped asynchronous service as `context.host.db`.
+
+The public operations are `query`, `get`, `count`, `create`, `update`, and
+`delete`, plus `transaction()`. Filters and ordering are schema-validated by
+Core. `api/store.py:HostDocumentRepository` and
+`api/library_repository.py:LibraryRepository` are the provider adapters; file
+paths remain artifacts and are never used as a metadata database.
+
+Legacy SQLite files are migration inputs only. Runtime must be quiesced during
+the Core migration, and activation is blocked for unknown identities, grants,
+broken references, or failed hash/relationship validation. Keep source files
+read-only and retain the migration report for restart and rollback analysis.

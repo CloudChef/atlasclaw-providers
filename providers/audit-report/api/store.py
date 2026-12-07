@@ -1,488 +1,319 @@
 # -*- coding: utf-8 -*-
 # Copyright 2026 Qianyun, Inc., www.cloudchef.io, All rights reserved.
-"""SQLite index for provider-owned audit documents."""
+"""Async repository for provider-owned audit documents."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Optional
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS audit_documents (
-  id              TEXT PRIMARY KEY,
-  user_id         TEXT NOT NULL,
-  tenant_id       TEXT NOT NULL DEFAULT '',
-  file_name       TEXT NOT NULL,
-  file_path       TEXT NOT NULL,
-  extension       TEXT NOT NULL,
-  size            INTEGER NOT NULL,
-  sha256          TEXT NOT NULL,
-  pages           INTEGER,
-  report_no       TEXT,
-  status          TEXT NOT NULL,
-  run_id          TEXT,
-  progress        INTEGER NOT NULL DEFAULT 0,
-  progress_text   TEXT NOT NULL DEFAULT '',
-  findings_total  INTEGER NOT NULL DEFAULT 0,
-  findings_review INTEGER NOT NULL DEFAULT 0,
-  grade_summary   TEXT,
-  report_path     TEXT,
-  report_name     TEXT,
-  report_format   TEXT NOT NULL DEFAULT '',
-  report_generated_at TEXT,
-  desensitized_path TEXT,
-  desensitized_name TEXT,
-  material_configured INTEGER NOT NULL DEFAULT 0,
-  standard_ids TEXT NOT NULL DEFAULT '[]',
-  attachment_ids TEXT NOT NULL DEFAULT '[]',
-  snapshot_attempt_id TEXT NOT NULL DEFAULT '',
-  error_code      TEXT,
-  error_message   TEXT,
-  created_at      TEXT NOT NULL,
-  updated_at      TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ix_audit_documents_owner
-  ON audit_documents(user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS ix_audit_documents_status
-  ON audit_documents(user_id, status);
-"""
+from typing import Any
 
 
-def _now() -> str:
-    """Return a UTC ISO timestamp."""
-    return datetime.now(timezone.utc).isoformat()
+class HostDocumentRepository:
+    """Async document repository backed exclusively by Core's scoped DB service."""
 
+    resource = "documents"
 
-def _row_to_document(row: sqlite3.Row) -> dict[str, Any]:
-    """Convert one SQLite row into a JSON-safe document record."""
-    document = dict(row)
-    raw_summary = document.get("grade_summary")
-    if raw_summary:
-        try:
-            document["grade_summary"] = json.loads(raw_summary)
-        except (TypeError, ValueError):
-            document["grade_summary"] = {}
-    else:
-        document["grade_summary"] = {}
-    for key in ("standard_ids", "attachment_ids"):
-        try:
-            value = json.loads(document.get(key) or "[]")
-        except (TypeError, ValueError):
-            value = []
-        document[key] = value if isinstance(value, list) else []
-    document["material_configured"] = bool(document.get("material_configured"))
-    return document
+    def __init__(self, host: Any) -> None:
+        self.host = host
+        self.db = getattr(host, "db", None)
+        if self.db is None:
+            raise RuntimeError("Core host database service is required")
 
+    @property
+    def task_scope(self) -> str:
+        """Return a stable in-process identity for this Core owner namespace."""
+        namespace = getattr(self.db, "namespace_for", None)
+        instance_scope = namespace(self.resource) if callable(namespace) else str(getattr(self.db, "instance", "default"))
+        return ":".join((str(getattr(self.db, "provider_type", "audit-report")),
+                         instance_scope, str(getattr(self.db, "user_id", ""))))
 
-class DocumentStore:
-    """Provider-private document index stored next to the provider data files."""
-
-    def __init__(self, data_dir: str | Path) -> None:
-        self.data_dir = Path(data_dir)
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.data_dir / "audit.db"
-        self._init()
-
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=15)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA busy_timeout=5000")
-        return connection
-
-    def _init(self) -> None:
-        with self._connect() as connection:
-            connection.executescript(_SCHEMA)
-            # Serialize schema inspection and ALTER together so concurrent provider
-            # workers cannot both observe a missing migration column.
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                columns = {
-                    row["name"] for row in connection.execute("PRAGMA table_info(audit_documents)")
-                }
-                for name in (
-                    "desensitized_path", "desensitized_name", "material_configured",
-                    "standard_ids", "attachment_ids", "snapshot_attempt_id",
-                    "report_format", "report_generated_at",
-                ):
-                    if name not in columns:
-                        declaration = "INTEGER NOT NULL DEFAULT 0" if name == "material_configured" else (
-                            "TEXT NOT NULL DEFAULT '[]'" if name in {"standard_ids", "attachment_ids"}
-                            else "TEXT NOT NULL DEFAULT ''" if name in {"desensitized_path", "desensitized_name", "snapshot_attempt_id", "report_format"}
-                            else "TEXT"
-                        )
-                        connection.execute(f"ALTER TABLE audit_documents ADD COLUMN {name} {declaration}")
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS audit_attachments ("
-                    "id TEXT PRIMARY KEY, document_id TEXT NOT NULL, user_id TEXT NOT NULL, "
-                    "file_name TEXT NOT NULL, file_path TEXT NOT NULL, extension TEXT NOT NULL, "
-                    "size INTEGER NOT NULL, sha256 TEXT NOT NULL, created_at TEXT NOT NULL, "
-                    "FOREIGN KEY(document_id) REFERENCES audit_documents(id) ON DELETE CASCADE)"
-                )
-                connection.execute(
-                    "CREATE INDEX IF NOT EXISTS ix_audit_attachments_owner "
-                    "ON audit_attachments(document_id, user_id, created_at)"
-                )
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS audit_material_drafts ("
-                    "id TEXT PRIMARY KEY, document_id TEXT NOT NULL, user_id TEXT NOT NULL, "
-                    "revision INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
-                    "UNIQUE(document_id,user_id))"
-                )
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS audit_material_draft_items ("
-                    "draft_id TEXT NOT NULL, standard_id TEXT NOT NULL, "
-                    "PRIMARY KEY(draft_id,standard_id), FOREIGN KEY(draft_id) "
-                    "REFERENCES audit_material_drafts(id) ON DELETE CASCADE)"
-                )
-                connection.commit()
-            except BaseException:
-                connection.rollback()
-                raise
-
-    def create(self, document: dict[str, Any]) -> dict[str, Any]:
-        """Insert one document record and return it."""
-        now = _now()
-        record = {
-            "id": document.get("id") or uuid.uuid4().hex,
-            "user_id": document["user_id"],
-            "tenant_id": document.get("tenant_id", ""),
-            "file_name": document["file_name"],
-            "file_path": document["file_path"],
-            "extension": document["extension"],
-            "size": int(document.get("size") or 0),
-            "sha256": document["sha256"],
-            "pages": document.get("pages"),
-            "report_no": document.get("report_no") or "",
-            "status": document.get("status") or "pending",
-            "run_id": document.get("run_id") or "",
-            "progress": int(document.get("progress") or 0),
-            "progress_text": document.get("progress_text") or "",
-            "findings_total": int(document.get("findings_total") or 0),
-            "findings_review": int(document.get("findings_review") or 0),
-            "grade_summary": json.dumps(document.get("grade_summary") or {}, ensure_ascii=False),
-            "report_path": document.get("report_path") or "",
-            "report_name": document.get("report_name") or "",
-            "report_format": document.get("report_format") or Path(str(document.get("report_path") or "")).suffix.lstrip("."),
-            "report_generated_at": document.get("report_generated_at"),
-            "desensitized_path": document.get("desensitized_path") or "",
-            "desensitized_name": document.get("desensitized_name") or "",
-            "material_configured": int(bool(document.get("material_configured", False))),
-            "standard_ids": json.dumps(document.get("standard_ids") or [], ensure_ascii=False),
-            "attachment_ids": json.dumps(document.get("attachment_ids") or [], ensure_ascii=False),
-            "snapshot_attempt_id": document.get("snapshot_attempt_id") or "",
-            "error_code": document.get("error_code") or "",
-            "error_message": document.get("error_message") or "",
-            "created_at": now,
-            "updated_at": now,
-        }
-        columns = ", ".join(record.keys())
-        placeholders = ", ".join("?" for _ in record)
-        with self._connect() as connection:
-            connection.execute(
-                f"INSERT INTO audit_documents ({columns}) VALUES ({placeholders})",
-                tuple(record.values()),
-            )
-        return self.get(record["id"], record["user_id"]) or record
-
-    def get(self, document_id: str, user_id: str) -> Optional[dict[str, Any]]:
-        """Return one document owned by the user."""
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT * FROM audit_documents WHERE id = ? AND user_id = ?",
-                (document_id, user_id),
-            ).fetchone()
-        return _row_to_document(row) if row is not None else None
-
-    def list(
-        self,
-        user_id: str,
-        *,
-        query: str = "",
-        status: str = "",
-        page: int = 1,
-        page_size: int = 20,
-    ) -> dict[str, Any]:
-        """Return a filtered, paginated document list."""
-        page = max(1, int(page or 1))
-        page_size = max(1, min(int(page_size or 20), 100))
-        where = ["user_id = ?"]
-        params: list[Any] = [user_id]
-        if status:
-            where.append("status = ?")
-            params.append(status)
-        normalized_query = str(query or "").strip()
-        if normalized_query:
-            where.append("(file_name LIKE ? OR report_no LIKE ?)")
-            like = f"%{normalized_query}%"
-            params.extend([like, like])
-        where_sql = " AND ".join(where)
-        with self._connect() as connection:
-            total = connection.execute(
-                f"SELECT COUNT(*) FROM audit_documents WHERE {where_sql}",
-                tuple(params),
-            ).fetchone()[0]
-            rows = connection.execute(
-                f"SELECT * FROM audit_documents WHERE {where_sql} "
-                "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-                tuple(params + [page_size, (page - 1) * page_size]),
-            ).fetchall()
-        return {
-            "items": [_row_to_document(row) for row in rows],
-            "total": int(total),
-            "page": page,
-            "page_size": page_size,
-        }
-
-    def update(self, document_id: str, **fields: Any) -> Optional[dict[str, Any]]:
-        """Update mutable document fields."""
-        if not fields:
+    def _decode(self, record: dict[str, Any] | None) -> dict[str, Any] | None:
+        if record is None:
             return None
-        if "grade_summary" in fields and not isinstance(fields["grade_summary"], str):
-            fields["grade_summary"] = json.dumps(fields["grade_summary"] or {}, ensure_ascii=False)
-        for key in ("standard_ids", "attachment_ids"):
-            if key in fields and not isinstance(fields[key], str):
-                fields[key] = json.dumps(fields[key] or [], ensure_ascii=False)
-        fields["updated_at"] = _now()
-        assignments = ", ".join(f"{key} = ?" for key in fields)
-        with self._connect() as connection:
-            connection.execute(
-                f"UPDATE audit_documents SET {assignments} WHERE id = ?",
-                tuple(list(fields.values()) + [document_id]),
-            )
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT * FROM audit_documents WHERE id = ?", (document_id,),
-            ).fetchone()
-        return _row_to_document(row) if row is not None else None
-
-    def set_material_selection(
-        self, document_id: str, user_id: str, standard_ids: list[str], attachment_ids: list[str],
-    ) -> Optional[dict[str, Any]]:
-        """Persist explicit per-document shared and attachment selections."""
-        with self._connect() as connection:
-            cursor = connection.execute(
-                "UPDATE audit_documents SET material_configured = 1, standard_ids = ?, "
-                "attachment_ids = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                (json.dumps(standard_ids, ensure_ascii=False), json.dumps(attachment_ids, ensure_ascii=False),
-                 _now(), document_id, user_id),
-            )
-            if cursor.rowcount == 0:
-                return None
-        return self.get(document_id, user_id)
-
-    def reserve_audit(self, document_id: str, user_id: str) -> bool:
-        """Atomically reserve a non-running owned report before snapshot I/O."""
-        with self._connect() as connection:
-            cursor = connection.execute("UPDATE audit_documents SET status='running',progress=1,"
-                "progress_text='正在准备审核',updated_at=? WHERE id=? AND user_id=? AND status!='running'",
-                (_now(), document_id, user_id))
-            return cursor.rowcount == 1
-
-    def get_or_create_material_draft(self, document_id: str, user_id: str,
-                                     default_ids: list[str]) -> dict[str, Any] | None:
-        """Load or create one persistent material draft, preserving explicit empty selection."""
-        now = _now()
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("SELECT * FROM audit_material_drafts WHERE document_id=? AND user_id=?",
-                                     (document_id, user_id)).fetchone()
-            if row is None:
-                draft_id = uuid.uuid4().hex
-                connection.execute("INSERT INTO audit_material_drafts VALUES(?,?,?,?,?,?)",
-                                   (draft_id, document_id, user_id, 1, now, now))
-                connection.executemany("INSERT INTO audit_material_draft_items(draft_id,standard_id) VALUES(?,?)",
-                                       [(draft_id, ident) for ident in dict.fromkeys(default_ids)])
-                row = connection.execute("SELECT * FROM audit_material_drafts WHERE id=?", (draft_id,)).fetchone()
-            items = connection.execute("SELECT standard_id FROM audit_material_draft_items WHERE draft_id=? ORDER BY standard_id",
-                                       (row["id"],)).fetchall()
-        return {**dict(row), "standard_ids": [item[0] for item in items]}
-
-    def update_material_draft(self, draft_id: str, document_id: str, user_id: str, revision: int,
-                              *, add_ids: list[str] = (), remove_ids: list[str] = (),
-                              replace_ids: list[str] | None = None) -> dict[str, Any]:
-        """Update a draft only at its current revision, returning 409 on stale writers."""
-        from errors import ProviderError
-        now = _now()
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("SELECT revision FROM audit_material_drafts WHERE id=? AND document_id=? AND user_id=?",
-                                     (draft_id, document_id, user_id)).fetchone()
-            if row is None:
-                raise ProviderError("Material draft not found.", status_code=404, code="draft_not_found")
-            parent = connection.execute("SELECT status FROM audit_documents WHERE id=? AND user_id=?",
-                                        (document_id, user_id)).fetchone()
-            if parent is None:
-                raise ProviderError("Document not found.", status_code=404, code="document_not_found")
-            if parent["status"] == "running":
-                raise ProviderError("Material selection is frozen while the audit is running.",
-                                    status_code=409, code="document_running")
-            if int(row[0]) != int(revision):
-                raise ProviderError("Material draft changed in another window; reload it.", status_code=409, code="draft_revision_conflict")
-            if replace_ids is not None:
-                connection.execute("DELETE FROM audit_material_draft_items WHERE draft_id=?", (draft_id,))
-                connection.executemany("INSERT INTO audit_material_draft_items(draft_id,standard_id) VALUES(?,?)",
-                                       [(draft_id, ident) for ident in dict.fromkeys(replace_ids)])
-            else:
-                connection.executemany("INSERT OR IGNORE INTO audit_material_draft_items(draft_id,standard_id) VALUES(?,?)",
-                                       [(draft_id, ident) for ident in dict.fromkeys(add_ids)])
-                connection.executemany("DELETE FROM audit_material_draft_items WHERE draft_id=? AND standard_id=?",
-                                       [(draft_id, ident) for ident in dict.fromkeys(remove_ids)])
-            connection.execute("UPDATE audit_material_drafts SET revision=revision+1,updated_at=? WHERE id=?", (now, draft_id))
-            row = connection.execute("SELECT * FROM audit_material_drafts WHERE id=?", (draft_id,)).fetchone()
-            items = connection.execute("SELECT standard_id FROM audit_material_draft_items WHERE draft_id=? ORDER BY standard_id",
-                                       (draft_id,)).fetchall()
-        return {**dict(row), "standard_ids": [item[0] for item in items]}
-
-    def material_draft(self, document_id: str, user_id: str, draft_id: str) -> dict[str, Any] | None:
-        """Return a draft owned by the requesting report owner."""
-        with self._connect() as connection:
-            row = connection.execute("SELECT * FROM audit_material_drafts WHERE id=? AND document_id=? AND user_id=?",
-                                     (draft_id, document_id, user_id)).fetchone()
-            if row is None:
-                return None
-            items = connection.execute("SELECT standard_id FROM audit_material_draft_items WHERE draft_id=? ORDER BY standard_id",
-                                       (draft_id,)).fetchall()
-        return {**dict(row), "standard_ids": [item[0] for item in items]}
-
-    def current_material_draft(self, document_id: str, user_id: str) -> dict[str, Any] | None:
-        """Return the single active draft for an owned report, if one exists."""
-        with self._connect() as connection:
-            row = connection.execute("SELECT id FROM audit_material_drafts WHERE document_id=? AND user_id=?",
-                                     (document_id, user_id)).fetchone()
-        return self.material_draft(document_id, user_id, row[0]) if row else None
-
-    def create_attachment(self, record: dict[str, Any]) -> dict[str, Any]:
-        """Register one file owned by a report and its owner."""
-        value = {**record, "created_at": record.get("created_at") or _now()}
-        with self._connect() as connection:
-            connection.execute(
-                "INSERT INTO audit_attachments "
-                "(id, document_id, user_id, file_name, file_path, extension, size, sha256, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                tuple(value[key] for key in (
-                    "id", "document_id", "user_id", "file_name", "file_path", "extension",
-                    "size", "sha256", "created_at",
-                )),
-            )
+        value = dict(record)
+        current_user = getattr(getattr(self.host, "user", None), "user_id", None)
+        value["user_id"] = str(current_user or value.get("owner_id", ""))
+        for key, default in (("grade_summary", {}), ("standard_ids", []), ("attachment_ids", [])):
+            raw = value.get(key, default)
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except (TypeError, ValueError):
+                    raw = default
+            value[key] = raw if isinstance(raw, (dict, list)) else default
+        value["material_configured"] = bool(value.get("material_configured", False))
         return value
 
-    def list_attachments(self, document_id: str, user_id: str) -> list[dict[str, Any]]:
-        """List attachments owned by one document and user."""
-        with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM audit_attachments WHERE document_id = ? AND user_id = ? "
-                "ORDER BY created_at, id", (document_id, user_id),
-            ).fetchall()
-        return [dict(row) for row in rows]
+    async def _all(self, resource: str, filters: dict[str, Any], db: Any = None,
+                   order_by: list[tuple[str, str]] | None = None) -> list[dict[str, Any]]:
+        """Read every matching row by exhausting bounded service pages."""
+        rows: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            result = await (db or self.db).query(resource, filters=filters, order_by=order_by or (),
+                                                 page=page, page_size=100)
+            batch = result.get("items", [])
+            rows.extend(batch)
+            if len(rows) >= int(result.get("total", 0)) or not batch:
+                return rows
+            page += 1
 
-    def list_attachments_page(self, document_id: str, user_id: str, *, page: int = 1,
-                              page_size: int = 20) -> dict[str, Any]:
-        """Return one owner-scoped attachment page and total."""
-        page = max(1, int(page))
-        page_size = max(1, min(int(page_size), 100))
-        with self._connect() as connection:
-            total = connection.execute("SELECT COUNT(*) FROM audit_attachments WHERE document_id=? AND user_id=?",
-                                       (document_id, user_id)).fetchone()[0]
-            rows = connection.execute("SELECT * FROM audit_attachments WHERE document_id=? AND user_id=? "
-                "ORDER BY created_at,id LIMIT ? OFFSET ?",
-                (document_id, user_id, page_size, (page - 1) * page_size)).fetchall()
-        return {"items": [dict(row) for row in rows], "total": total, "page": page, "page_size": page_size}
+    async def get(self, document_id: str, user_id: str) -> dict[str, Any] | None:
+        if not self._matches_user(user_id):
+            return None
+        row = await self.db.get(self.resource, document_id)
+        if row is None:
+            return None
+        return self._decode(row)
 
-    def get_attachment(self, document_id: str, attachment_id: str, user_id: str) -> Optional[dict[str, Any]]:
-        """Return one owned attachment, or None when it belongs elsewhere."""
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT * FROM audit_attachments WHERE id = ? AND document_id = ? AND user_id = ?",
-                (attachment_id, document_id, user_id),
-            ).fetchone()
-        return dict(row) if row is not None else None
+    def _matches_user(self, user_id: str) -> bool:
+        owner = str(getattr(getattr(self.host, "user", None), "user_id", "") or "")
+        return bool(owner) and str(user_id or "") == owner
 
-    def delete_attachment(self, document_id: str, attachment_id: str, user_id: str) -> Optional[dict[str, Any]]:
-        """Remove an attachment row and return its record for current-file cleanup."""
-        from errors import ProviderError
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            parent = connection.execute("SELECT status FROM audit_documents WHERE id=? AND user_id=?",
-                                        (document_id, user_id)).fetchone()
-            if parent is None:
-                return None
-            if parent["status"] == "running":
-                raise ProviderError("Cannot change attachments while the audit is running.",
-                                    status_code=409, code="document_running")
-            row = connection.execute("SELECT * FROM audit_attachments WHERE id=? AND document_id=? AND user_id=?",
-                                     (attachment_id, document_id, user_id)).fetchone()
-            if row is None:
-                return None
-            record = dict(row)
-            connection.execute(
-                "DELETE FROM audit_attachments WHERE id = ? AND document_id = ? AND user_id = ?",
-                (attachment_id, document_id, user_id),
-            )
-            row = connection.execute(
-                "SELECT attachment_ids FROM audit_documents WHERE id = ? AND user_id = ?",
-                (document_id, user_id),
-            ).fetchone()
-            if row is not None:
-                try:
-                    selected = json.loads(row["attachment_ids"] or "[]")
-                except ValueError:
-                    selected = []
-                if attachment_id in selected:
-                    selected.remove(attachment_id)
-                    connection.execute(
-                        "UPDATE audit_documents SET attachment_ids = ?, updated_at = ? "
-                        "WHERE id = ? AND user_id = ?",
-                        (json.dumps(selected, ensure_ascii=False), _now(), document_id, user_id),
-                    )
+    async def delete(self, document_id: str, user_id: str) -> bool:
+        document = await self.get(document_id, user_id)
+        if document is None or document.get("status") == "running":
+            return False
+        async with self.db.transaction() as tx:
+            claimed = await tx.compare_and_update(self.resource, document_id,
+                {"status": document.get("status"), "updated_at": document.get("updated_at")},
+                {"status": document.get("status"), "updated_at": document.get("updated_at")})
+            if not claimed:
+                return False
+            attachments = await self._all("attachments", {"document_id": {"eq": document_id}}, tx)
+            for row in attachments:
+                await tx.delete("attachments", row["id"])
+            drafts = await self._all("material_drafts", {"document_id": {"eq": document_id}}, tx)
+            for draft in drafts:
+                items = await self._all("material_draft_items", {"draft_id": {"eq": draft["id"]}}, tx)
+                for item in items:
+                    await tx.delete("material_draft_items", {"draft_id": draft["id"], "standard_id": item["standard_id"]})
+                await tx.delete("material_drafts", draft["id"])
+            return await tx.delete(self.resource, document_id)
+
+    async def create_attachment(self, record: dict[str, Any]) -> dict[str, Any]:
+        values = dict(record)
+        values.pop("owner_id", None)
+        values.pop("user_id", None)
+        values.setdefault("id", uuid.uuid4().hex)
+        values.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+        return await self.db.create("attachments", values)
+
+    async def list_attachments(self, document_id: str, user_id: str) -> list[dict[str, Any]]:
+        if not self._matches_user(user_id):
+            return []
+        return await self._all("attachments", {"document_id": {"eq": document_id}},
+                               order_by=[("created_at", "asc"), ("id", "asc")])
+
+    async def get_attachment(self, document_id: str, attachment_id: str, user_id: str) -> dict[str, Any] | None:
+        if not self._matches_user(user_id):
+            return None
+        row = await self.db.get("attachments", attachment_id)
+        if row is None or row.get("document_id") != document_id:
+            return None
+        return row
+
+    async def delete_attachment(self, document_id: str, attachment_id: str, user_id: str) -> bool:
+        return await self.delete_attachment_record(document_id, attachment_id, user_id) is not None
+
+    async def delete_attachment_record(self, document_id: str, attachment_id: str, user_id: str) -> dict[str, Any] | None:
+        record = await self.get_attachment(document_id, attachment_id, user_id)
+        if record is None:
+            return None
+        parent = await self.get(document_id, user_id)
+        if parent and parent.get("status") == "running":
+            from errors import ProviderError
+            raise ProviderError("Cannot change attachments while the audit is running.", status_code=409, code="document_running")
+        selected = list(parent.get("attachment_ids") or [])
+        if attachment_id in selected:
+            selected.remove(attachment_id)
+        async with self.db.transaction() as tx:
+            claimed = await tx.compare_and_update(self.resource, document_id,
+                {"status": parent.get("status"), "updated_at": parent.get("updated_at")},
+                {"status": parent.get("status"), "updated_at": parent.get("updated_at")})
+            if not claimed or parent.get("status") == "running":
+                from errors import ProviderError
+                raise ProviderError("Cannot change attachments while the audit is running.", status_code=409, code="document_running")
+            await tx.delete("attachments", attachment_id)
+            if selected != parent.get("attachment_ids"):
+                await tx.update(self.resource, document_id, {"attachment_ids": json.dumps(selected, ensure_ascii=False), "updated_at": datetime.now(timezone.utc).isoformat()})
         return record
 
-    def has_running(self, user_id: str) -> bool:
-        """Return whether the user already has a running audit."""
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT 1 FROM audit_documents WHERE user_id = ? AND status = 'running' LIMIT 1",
-                (user_id,),
-            ).fetchone()
-        return row is not None
+    async def get_or_create_material_draft(self, document_id: str, user_id: str,
+                                           default_ids: list[str]) -> dict[str, Any] | None:
+        if not self._matches_user(user_id):
+            return None
+        found = await self.db.query("material_drafts", filters={"document_id": {"eq": document_id}},
+                                    page=1, page_size=1)
+        rows = found.get("items", [])
+        if rows:
+            draft = rows[0]
+        else:
+            try:
+                async with self.db.transaction() as tx:
+                    draft = await tx.create("material_drafts", {"id": uuid.uuid4().hex, "document_id": document_id, "revision": 1,
+                        "created_at": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat()})
+                    for standard_id in dict.fromkeys(default_ids):
+                        await tx.create("material_draft_items", {"draft_id": draft["id"], "standard_id": standard_id})
+            except Exception:
+                # The document_id uniqueness constraint arbitrates concurrent first loads.
+                found = await self.db.query("material_drafts", filters={"document_id": {"eq": document_id}},
+                                            page=1, page_size=1)
+                rows = found.get("items", [])
+                if not rows:
+                    raise
+                draft = rows[0]
+        items = await self._all("material_draft_items", {"draft_id": {"eq": draft["id"]}},
+                                order_by=[("standard_id", "asc")])
+        return {**draft, "standard_ids": [item["standard_id"] for item in items]}
 
-    def fail_interrupted(self, user_id: str, document: dict[str, Any] | None = None) -> None:
-        """Fail orphaned audits, optionally matching a previously observed row."""
-        where = "user_id = ? AND status = 'running'"
-        params = [_now(), user_id]
-        if document is not None:
-            where += " AND id = ? AND updated_at = ?"
-            params.extend((document["id"], document["updated_at"]))
-        with self._connect() as connection:
-            connection.execute(
-                "UPDATE audit_documents SET status = 'failed', progress = 100, "
-                "progress_text = '审核中断', error_code = 'host_restarted', "
-                f"error_message = '服务已重启，请重新审核。', updated_at = ? WHERE {where}",
-                params,
-            )
+    async def material_draft(self, document_id: str, user_id: str, draft_id: str) -> dict[str, Any] | None:
+        if not self._matches_user(user_id):
+            return None
+        row = await self.db.get("material_drafts", draft_id)
+        if row is None or row.get("document_id") != document_id:
+            return None
+        items = await self._all("material_draft_items", {"draft_id": {"eq": draft_id}},
+                                order_by=[("standard_id", "asc")])
+        return {**row, "standard_ids": [item["standard_id"] for item in items]}
 
-    def delete(self, document_id: str, user_id: str) -> bool:
-        """Delete one owned document row."""
-        with self._connect() as connection:
-            connection.execute(
-                "DELETE FROM audit_attachments WHERE document_id = ? AND user_id = ? "
-                "AND EXISTS (SELECT 1 FROM audit_documents WHERE id = ? AND user_id = ? AND status != 'running')",
-                (document_id, user_id, document_id, user_id),
-            )
-            cursor = connection.execute(
-                "DELETE FROM audit_documents WHERE id = ? AND user_id = ? AND status != 'running'",
-                (document_id, user_id),
-            )
-            if cursor.rowcount:
-                draft_rows = connection.execute("SELECT id FROM audit_material_drafts WHERE document_id=? AND user_id=?",
-                                                (document_id, user_id)).fetchall()
-                draft_ids = [row[0] for row in draft_rows]
-                if draft_ids:
-                    marks = ",".join("?" for _ in draft_ids)
-                    connection.execute(f"DELETE FROM audit_material_draft_items WHERE draft_id IN ({marks})", draft_ids)
-                    connection.execute(f"DELETE FROM audit_material_drafts WHERE id IN ({marks})", draft_ids)
-            return cursor.rowcount > 0
+    async def current_material_draft(self, document_id: str, user_id: str) -> dict[str, Any] | None:
+        if not self._matches_user(user_id):
+            return None
+        result = await self.db.query("material_drafts", filters={"document_id": {"eq": document_id}}, page=1, page_size=1)
+        return await self.material_draft(document_id, user_id, result["items"][0]["id"]) if result.get("items") else None
+
+    async def update_material_draft(self, draft_id: str, document_id: str, user_id: str, revision: int, *, add_ids: list[str] = (), remove_ids: list[str] = (), replace_ids: list[str] | None = None) -> dict[str, Any]:
+        draft = await self.material_draft(document_id, user_id, draft_id)
+        if draft is None:
+            from errors import ProviderError
+            raise ProviderError("Material draft not found.", status_code=404, code="draft_not_found")
+        parent = await self.get(document_id, user_id)
+        if parent is None:
+            from errors import ProviderError
+            raise ProviderError("Document not found.", status_code=404, code="document_not_found")
+        if parent.get("status") == "running":
+            from errors import ProviderError
+            raise ProviderError("Material selection is frozen while the audit is running.", status_code=409, code="document_running")
+        if int(draft.get("revision", 0)) != int(revision):
+            from errors import ProviderError
+            raise ProviderError("Material draft changed in another window; reload it.", status_code=409, code="draft_revision_conflict")
+        selected = set(replace_ids if replace_ids is not None else draft["standard_ids"])
+        if replace_ids is None:
+            selected.update(add_ids); selected.difference_update(remove_ids)
+        async with self.db.transaction() as tx:
+            parent_claimed = await tx.compare_and_update(self.resource, document_id,
+                {"status": parent.get("status"), "updated_at": parent.get("updated_at")},
+                {"status": parent.get("status"), "updated_at": parent.get("updated_at")})
+            if not parent_claimed or parent.get("status") == "running":
+                from errors import ProviderError
+                raise ProviderError("Material selection is frozen while the audit is running.", status_code=409, code="document_running")
+            changed = await tx.compare_and_update("material_drafts", draft_id,
+                {"revision": int(revision)}, {"revision": int(revision) + 1,
+                    "updated_at": datetime.now(timezone.utc).isoformat()})
+            if not changed:
+                from errors import ProviderError
+                raise ProviderError("Material draft changed in another window; reload it.", status_code=409, code="draft_revision_conflict")
+            for ident in draft["standard_ids"]:
+                await tx.delete("material_draft_items", {"draft_id": draft_id, "standard_id": ident})
+            for ident in sorted(selected):
+                await tx.create("material_draft_items", {"draft_id": draft_id, "standard_id": ident})
+        return await self.material_draft(document_id, user_id, draft_id) or draft
+
+    async def list_attachments_page(self, document_id: str, user_id: str, *, page: int = 1, page_size: int = 20) -> dict[str, Any]:
+        if not self._matches_user(user_id):
+            return {"items": [], "total": 0, "page": page, "page_size": page_size}
+        result = await self.db.query("attachments", filters={"document_id": {"eq": document_id}}, order_by=[("created_at", "asc"), ("id", "asc")], page=page, page_size=min(page_size, 500))
+        return result
+
+    async def fail_interrupted(self, user_id: str, document: dict[str, Any]) -> dict[str, Any] | None:
+        await self.db.compare_and_update(
+            self.resource, document["id"],
+            {"status": "running", "updated_at": document.get("updated_at")},
+            {"status": "failed", "error_code": "host_restarted",
+             "error_message": "The audit host restarted before completion.", "progress": 100,
+             "progress_text": "审核中断", "updated_at": datetime.now(timezone.utc).isoformat()},
+        )
+        return await self.get(document["id"], user_id)
+
+    async def create(self, document: dict[str, Any]) -> dict[str, Any]:
+        values = dict(document)
+        values.pop("owner_id", None)
+        values.pop("user_id", None)
+        values.pop("tenant_id", None)
+        values.setdefault("id", uuid.uuid4().hex)
+        now = datetime.now(timezone.utc).isoformat()
+        values.setdefault("created_at", now)
+        values.setdefault("updated_at", now)
+        values.setdefault("status", "pending")
+        values.setdefault("progress", 0)
+        values.setdefault("progress_text", "")
+        values.setdefault("findings_total", 0)
+        values.setdefault("findings_review", 0)
+        values.setdefault("size", 0)
+        values.setdefault("sha256", "")
+        values.setdefault("extension", "")
+        values.setdefault("grade_summary", {})
+        values.setdefault("standard_ids", [])
+        values.setdefault("attachment_ids", [])
+        values.setdefault("material_configured", False)
+        values.setdefault("report_format", "")
+        values.setdefault("snapshot_attempt_id", "")
+        for key in ("grade_summary", "standard_ids", "attachment_ids"):
+            if isinstance(values.get(key), (dict, list)):
+                values[key] = json.dumps(values[key], ensure_ascii=False)
+        row = await self.db.create(self.resource, values)
+        return self._decode(row) or row
+
+    async def update(self, document_id: str, **fields: Any) -> dict[str, Any] | None:
+        values = dict(fields)
+        values.pop("owner_id", None)
+        values.pop("user_id", None)
+        values.pop("tenant_id", None)
+        values["updated_at"] = datetime.now(timezone.utc).isoformat()
+        for key in ("grade_summary", "standard_ids", "attachment_ids"):
+            if isinstance(values.get(key), (dict, list)):
+                values[key] = json.dumps(values[key], ensure_ascii=False)
+        return self._decode(await self.db.update(self.resource, document_id, values))
+
+    async def set_material_selection(self, document_id: str, user_id: str, standard_ids: list[str],
+                                     attachment_ids: list[str], *, reserved: bool = False) -> dict[str, Any] | None:
+        document = await self.get(document_id, user_id)
+        if document is None or (document.get("status") == "running") != reserved:
+            return None
+        values = {"standard_ids": json.dumps(standard_ids, ensure_ascii=False),
+            "attachment_ids": json.dumps(attachment_ids, ensure_ascii=False), "material_configured": True,
+            "updated_at": datetime.now(timezone.utc).isoformat()}
+        changed = await self.db.compare_and_update(self.resource, document_id,
+            {"status": document.get("status"), "updated_at": document.get("updated_at")}, values)
+        return await self.get(document_id, user_id) if changed else None
+
+    async def reserve_audit(self, document_id: str, user_id: str) -> bool:
+        document = await self.get(document_id, user_id)
+        if document is None or document.get("status") == "running":
+            return False
+        return await self.db.compare_and_update(self.resource, document_id,
+            {"status": document.get("status")}, {"status": "running", "progress": 1,
+                "progress_text": "正在准备审核", "updated_at": datetime.now(timezone.utc).isoformat()})
+
+    async def has_running(self, user_id: str) -> bool:
+        if not self._matches_user(user_id):
+            return False
+        return bool((await self.db.query(self.resource, {"status": {"eq": "running"}}, page=1, page_size=1)).get("items"))
+
+    async def list(self, user_id: str, *, query: str = "", status: str = "", page: int = 1, page_size: int = 20) -> dict[str, Any]:
+        if not self._matches_user(user_id):
+            return {"items": [], "total": 0, "page": max(page, 1), "page_size": min(max(page_size, 1), 100)}
+        filters: dict[str, Any] = {}
+        if status:
+            filters["status"] = {"eq": status}
+        if query.strip():
+            needle = query.strip()
+            filters["$search"] = {"any_of": [
+                {"file_name": {"contains": needle}},
+                {"report_no": {"contains": needle}},
+            ]}
+        result = await self.db.query(self.resource, filters=filters, order_by=[("created_at", "desc"), ("id", "desc")], page=max(page, 1), page_size=min(max(page_size, 1), 100))
+        return {**result, "items": [self._decode(row) for row in result.get("items", [])]}

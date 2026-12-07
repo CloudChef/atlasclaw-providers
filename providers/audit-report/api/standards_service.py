@@ -2,13 +2,12 @@
 # Copyright 2026 Qianyun, Inc., www.cloudchef.io, All rights reserved.
 """Provider-shared audit reference materials and legacy rule-pack operations.
 
-Standards live in a provider-shared library with per-document role grants.
-Files live under ``<provider-data-root>/_shared`` instead of the
-per-user provider directory::
+Standards metadata and role grants live in the scoped Core provider database.
+Original sources and local rule-pack artifacts live under the provider-shared
+file root instead of the per-user report directory::
 
     _shared/
-    |-- standards/<id>/original.<ext>   uploaded reference file
-    |-- standards/<id>/standard.json    metadata + read/legacy compile state
+    |-- standards/<id>/original.<ext>   uploaded reference source
     `-- rules/
         |-- config.json                 active packs (absolute or relative paths)
         `-- packs/<slug>/{pack.json,rules.md,source/}
@@ -26,16 +25,15 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import sys
 import uuid
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 from typing import Any
 
 from storage import has_configured_shared_data_dir, shared_data_dir
+from library_repository import LibraryRepository
 
 import batch_audit
 
@@ -48,9 +46,10 @@ STATUS_UPLOADED = "uploaded"
 READ_READING = "reading"
 READ_READY = "ready"
 READ_FAILED = "failed"
-_LIBRARY_LOCK = RLock()
 MATERIAL_TYPES = {"audit_rules": "audit_rules", "test_standard": "standard",
                   "equipment_ledger": "ledger", "reference": "supplement"}
+_LIBRARY_LOCK = RLock()
+_ASYNC_LIBRARY_LOCK = asyncio.Lock()
 
 
 def validate_material_type(value: Any) -> str:
@@ -67,107 +66,18 @@ def material_type(record: dict[str, Any]) -> str:
     return value if isinstance(value, str) and value in MATERIAL_TYPES else "reference"
 
 
-def _db_path(host: Any) -> Path:
-    return standards_root(host) / "library.db"
+def _db(host: Any) -> Any:
+    """Return the scoped Core database service or fail without a local fallback."""
+    db = getattr(host, "db", None)
+    if db is None:
+        raise RuntimeError("Core host database service is required")
+    return db
 
 
-def _scope(host: Any) -> str:
-    return str(standards_root(host).resolve())
-
-
-@contextmanager
-def _connect(host: Any):
-    """Yield a configured SQLite connection and always close its file handle."""
-    path = _db_path(host)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=15)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA busy_timeout=5000")
-    db.execute("PRAGMA journal_mode=WAL")
-    try:
-        yield db
-        db.commit()
-    except BaseException:
-        db.rollback()
-        raise
-    finally:
-        db.close()
-
-
-def _ensure_library(host: Any) -> None:
-    """Create the shared library index and idempotently import legacy JSON records."""
-    if _db_path(host).is_file():
-        with _connect(host) as existing:
-            if existing.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone():
-                if existing.execute("SELECT 1 FROM schema_migrations WHERE version=1").fetchone():
-                    return
-    with _LIBRARY_LOCK, _connect(host) as db:
-        db.executescript("""
-        CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS library_documents(
-          scope TEXT NOT NULL, id TEXT NOT NULL, file_name TEXT NOT NULL DEFAULT '',
-          file_path TEXT NOT NULL DEFAULT '', extension TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
-          sha256 TEXT NOT NULL DEFAULT '', uploaded_by TEXT NOT NULL DEFAULT '',
-          created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
-          read_status TEXT NOT NULL DEFAULT '', read_error TEXT NOT NULL DEFAULT '', pack TEXT NOT NULL DEFAULT '',
-          payload TEXT NOT NULL, deleted_at TEXT,
-          PRIMARY KEY(scope,id));
-        CREATE TABLE IF NOT EXISTS library_tags(
-          scope TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,normalized_name TEXT NOT NULL,
-          created_by TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
-          PRIMARY KEY(scope,id),UNIQUE(scope,normalized_name));
-        CREATE TABLE IF NOT EXISTS library_document_tags(
-          scope TEXT NOT NULL,document_id TEXT NOT NULL,tag_id TEXT NOT NULL,
-          PRIMARY KEY(scope,document_id,tag_id));
-        CREATE INDEX IF NOT EXISTS ix_library_document_tags_tag ON library_document_tags(scope,tag_id,document_id);
-        CREATE TABLE IF NOT EXISTS library_document_roles(
-          scope TEXT NOT NULL,document_id TEXT NOT NULL,role_scope TEXT NOT NULL,role_id TEXT NOT NULL,
-          granted_by TEXT NOT NULL,granted_at TEXT NOT NULL,
-          PRIMARY KEY(scope,document_id,role_scope,role_id));
-        CREATE INDEX IF NOT EXISTS ix_library_document_roles_role
-          ON library_document_roles(scope,role_scope,role_id,document_id);
-        CREATE TABLE IF NOT EXISTS library_changes(
-          id INTEGER PRIMARY KEY AUTOINCREMENT,actor_id TEXT NOT NULL,action TEXT NOT NULL,
-          affected_ids TEXT NOT NULL,created_at TEXT NOT NULL);
-        """)
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(library_documents)").fetchall()}
-        for name, declaration in {
-            "file_name": "TEXT NOT NULL DEFAULT ''", "file_path": "TEXT NOT NULL DEFAULT ''",
-            "extension": "TEXT NOT NULL DEFAULT ''", "size": "INTEGER NOT NULL DEFAULT 0",
-            "sha256": "TEXT NOT NULL DEFAULT ''", "uploaded_by": "TEXT NOT NULL DEFAULT ''",
-            "created_at": "TEXT NOT NULL DEFAULT ''", "updated_at": "TEXT NOT NULL DEFAULT ''",
-            "read_status": "TEXT NOT NULL DEFAULT ''", "read_error": "TEXT NOT NULL DEFAULT ''",
-            "pack": "TEXT NOT NULL DEFAULT ''", "payload": "TEXT NOT NULL DEFAULT '{}'", "deleted_at": "TEXT",
-        }.items():
-            if name not in columns:
-                db.execute(f"ALTER TABLE library_documents ADD COLUMN {name} {declaration}")
-        db.execute("CREATE INDEX IF NOT EXISTS ix_library_documents_order ON library_documents(scope,deleted_at,created_at DESC,id DESC)")
-        db.execute("CREATE INDEX IF NOT EXISTS ix_library_documents_name ON library_documents(scope,file_name)")
-        migration = db.execute("SELECT 1 FROM schema_migrations WHERE version=1").fetchone()
-        if migration:
-            return
-        db.execute("BEGIN IMMEDIATE")
-        scope = _scope(host)
-        rows = db.execute("SELECT id FROM library_documents WHERE scope=?", (scope,)).fetchall()
-        known = {row[0] for row in rows}
-        root = standards_root(host)
-        for folder in root.iterdir() if root.is_dir() else ():
-            if not folder.is_dir() or folder.name in known:
-                continue
-            record = read_json(folder / "standard.json")
-            if record:
-                record.setdefault("id", folder.name)
-                db.execute("INSERT OR IGNORE INTO library_documents(scope,id,file_name,file_path,extension,size,sha256,uploaded_by,created_at,updated_at,read_status,read_error,pack,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (scope, folder.name, str(record.get("file_name") or ""), str(record.get("file_path") or ""),
-                            str(record.get("extension") or ""), int(record.get("size") or 0), str(record.get("sha256") or ""),
-                            str(record.get("uploaded_by") or ""), str(record.get("created_at") or ""),
-                            str(record.get("updated_at") or ""), str(record.get("read_status") or ""),
-                            str(record.get("read_error") or ""), str(record.get("pack") or ""),
-                            json.dumps(record, ensure_ascii=False)))
-            elif (folder / "standard.json").is_file():
-                raise ValueError(f"legacy shared material metadata is unreadable: {folder.name}/standard.json")
-        db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(1,?)", (_now(),))
-        db.commit()
+def _retryable_concurrency_error(exc: Exception) -> bool:
+    """Recognize Core's narrowly classified transactional write conflicts."""
+    from app.atlasclaw.core.provider_storage import ProviderStorageConflict
+    return isinstance(exc, ProviderStorageConflict)
 
 
 def access_values(context: Any) -> tuple[bool, set[str], set[str]]:
@@ -188,6 +98,14 @@ def access_values(context: Any) -> tuple[bool, set[str], set[str]]:
     return admin, {str(item) for item in (roles or ())}, {str(item) for item in (operations or ())}
 
 
+def _storage_user_id(context: Any, fallback: str = "") -> str:
+    """Return Core's stable identity key while keeping display names in payloads."""
+    host = getattr(context, "host", context)
+    user = getattr(host, "user", None)
+    return str(getattr(user, "storage_user_id", None) or getattr(user, "user_id", None)
+               or getattr(context, "user_id", None) or fallback)
+
+
 def can_operation(context: Any, operation: str) -> bool:
     """Check the trusted admin flag or an explicitly granted provider operation."""
     admin, _, operations = access_values(context)
@@ -201,240 +119,268 @@ def _require_operation(context: Any, operation: str) -> None:
         raise ProviderError("This operation is not allowed.", status_code=403, code="operation_forbidden")
 
 
-def standard_accessible(context: Any, standard_id: str) -> bool:
-    """Return whether the current request may read one shared source document."""
-    admin, roles, _ = access_values(context)
-    if admin or can_operation(context, "library.manage"):
-        return get_standard(getattr(context, "host", context), standard_id) is not None
-    if not roles:
-        return False
-    host = getattr(context, "host", context)
-    _ensure_library(host)
-    marks = ",".join("?" for _ in roles)
-    with _connect(host) as db:
-        row = db.execute(
-            f"SELECT 1 FROM library_document_roles WHERE scope=? AND document_id=? AND role_id IN ({marks}) "
-            "AND EXISTS (SELECT 1 FROM library_documents d WHERE d.scope=library_document_roles.scope "
-            "AND d.id=library_document_roles.document_id AND d.deleted_at IS NULL) LIMIT 1",
-            [_scope(host), standard_id, *sorted(roles)],
-        ).fetchone()
+async def standard_accessible(context: Any, standard_id: str) -> bool:
+    """Return whether Core permits this request to read one live shared standard."""
+    row = await LibraryRepository(getattr(context, "host", context)).get(standard_id)
     return row is not None
 
 
-def standard_authorized_for_retry(context: Any, standard_id: str) -> bool:
-    """Check current access evidence for a frozen source, including a deleted tombstone."""
-    admin, roles, _ = access_values(context)
-    if admin or can_operation(context, "library.manage"):
+async def standard_authorized_for_retry(context: Any, standard_id: str) -> bool:
+    """Check that a frozen source remains authorized under the current Core ACL."""
+    if can_operation(context, "library.manage"):
         return True
-    if not roles:
-        return False
     host = getattr(context, "host", context)
-    _ensure_library(host)
-    marks = ",".join("?" for _ in roles)
-    with _connect(host) as db:
-        row = db.execute(f"SELECT 1 FROM library_document_roles WHERE scope=? AND document_id=? AND role_id IN ({marks}) LIMIT 1",
-                         [_scope(host), standard_id, *sorted(roles)]).fetchone()
-    return row is not None
+    checker = getattr(_db(host), "has_shared_role_access", None)
+    return bool(await checker("library_documents", standard_id)) if callable(checker) else False
 
 
-def require_standard_access(context: Any, standard_id: str) -> dict[str, Any]:
+async def require_standard_access(context: Any, standard_id: str) -> dict[str, Any]:
     """Return a readable standard or hide unauthorized IDs as not found."""
     from errors import ProviderError
-    host = getattr(context, "host", context)
-    record = get_standard(host, standard_id) if standard_accessible(context, standard_id) else None
+    record = await LibraryRepository(getattr(context, "host", context)).get(standard_id)
     if record is None:
         raise ProviderError("Standard not found", status_code=404, code="standard_not_found")
     return record
 
 
-def tag_list(context: Any, *, manageable: bool = False) -> list[dict[str, Any]]:
-    """Return tags visible through accessible documents, or the full directory for managers."""
-    host = getattr(context, "host", context)
-    _ensure_library(host)
-    scope = _scope(host)
-    admin, roles, _ = access_values(context)
+async def tag_list(context: Any, *, manageable: bool = False) -> list[dict[str, Any]]:
+    """List Core-filtered tags and counts of linked documents visible to the request."""
+    repo = LibraryRepository(getattr(context, "host", context))
+    admin, _, _ = access_values(context)
     manage = manageable and (admin or can_operation(context, "library.tags.manage")
                              or can_operation(context, "library.manage")
                              or can_operation(context, "library.access.manage"))
-    if manage:
-        query = "SELECT t.id,t.name,COUNT(x.document_id) AS document_count FROM library_tags t LEFT JOIN library_document_tags x ON x.scope=t.scope AND x.tag_id=t.id WHERE t.scope=? GROUP BY t.id ORDER BY lower(t.name),t.id"
-        args: list[Any] = [scope]
-    else:
-        acl = "" if admin or can_operation(context, "library.manage") else " AND EXISTS (SELECT 1 FROM library_document_roles r WHERE r.scope=x.scope AND r.document_id=x.document_id AND r.role_id IN (" + (",".join("?" for _ in roles) or "NULL") + "))"
-        query = "SELECT t.id,t.name,COUNT(DISTINCT x.document_id) AS document_count FROM library_tags t JOIN library_document_tags x ON x.scope=t.scope AND x.tag_id=t.id JOIN library_documents d ON d.scope=x.scope AND d.id=x.document_id AND d.deleted_at IS NULL WHERE t.scope=?" + acl + " GROUP BY t.id ORDER BY lower(t.name),t.id"
-        args = [scope, *([] if admin or can_operation(context, "library.manage") else sorted(roles))]
-    with _connect(host) as db:
-        return [dict(row) for row in db.execute(query, args).fetchall()]
+    page, rows = 1, []
+    management_operation = next((operation for operation in (
+        "library.tags.manage", "library.access.manage"
+    ) if can_operation(context, operation)), "") if manage else ""
+    while True:
+        result = (await repo.db.management_query(
+            "library_tags", management_operation, page=page, page_size=100,
+        ) if management_operation else await repo.db.query("library_tags", page=page, page_size=100))
+        batch = result.get("items", [])
+        rows.extend(batch)
+        if not batch or page * 100 >= int(result.get("total", 0)):
+            break
+        page += 1
+    output = []
+    for row in rows:
+        count = (await repo.db.management_query(
+            "library_documents", management_operation,
+            {"deleted_at": {"is_null": True}, "tag_ids": {"in": [row["id"]]}},
+            page=1, page_size=1,
+        )).get("total", 0) if management_operation else await repo.db.count("library_documents", {
+            "deleted_at": {"is_null": True}, "tag_ids": {"in": [row["id"]]},
+        })
+        if manage or count:
+            output.append({"id": row["id"], "name": row["name"], "document_count": count})
+    return sorted(output, key=lambda item: (item["name"].casefold(), item["id"]))
 
 
-def mutate_tags(context: Any, action: str, *, tag_id: str = "", name: str = "") -> dict[str, Any] | bool:
-    """Create, rename, or delete one tag while preserving document and role links."""
+async def mutate_tags(context: Any, action: str, *, tag_id: str = "", name: str = "") -> dict[str, Any] | bool:
+    """Create, rename, or delete one shared library tag through the Core DB service."""
     from errors import ProviderError
     _require_operation(context, "library.tags.manage")
-    host = getattr(context, "host", context)
-    _ensure_library(host)
-    scope = _scope(host)
-    now = _now()
-    with _connect(host) as db:
-        if action == "create" or action == "rename":
-            clean = str(name or "").strip()
-            if not clean:
-                raise ProviderError("Tag name is required.", status_code=422, code="invalid_tag")
-            ident = tag_id or uuid.uuid4().hex
+    repo = LibraryRepository(getattr(context, "host", context))
+    if action in {"create", "rename"}:
+        clean = str(name or "").strip()
+        if not clean:
+            raise ProviderError("Tag name is required.", status_code=422, code="invalid_tag")
+        ident = tag_id or uuid.uuid4().hex
+        existing = await repo.db.management_query(
+            "library_tags", "library.tags.manage", {"normalized_name": {"eq": clean.casefold()}},
+            page=1, page_size=1,
+        )
+        if existing.get("items") and str(existing["items"][0]["id"]) != tag_id:
+            raise ProviderError("A tag with this name already exists.", status_code=409, code="tag_duplicate")
+        now = _now()
+        if action == "create":
+            await repo.create_tag({"id": ident, "name": clean, "normalized_name": clean.casefold(),
+                "created_by": _storage_user_id(context), "created_at": now, "updated_at": now})
+        else:
+            current = await repo.db.management_get("library_tags", tag_id, "library.tags.manage")
+            if current is None:
+                raise ProviderError("Tag not found.", status_code=404, code="tag_not_found")
             try:
-                if action == "create":
-                    db.execute("INSERT INTO library_tags(scope,id,name,normalized_name,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                               (scope, ident, clean, clean.casefold(), str(getattr(context, "user_id", "")), now, now))
-                else:
-                    cur = db.execute("UPDATE library_tags SET name=?,normalized_name=?,updated_at=? WHERE scope=? AND id=?",
-                                     (clean, clean.casefold(), now, scope, tag_id))
-                    if not cur.rowcount:
-                        raise ProviderError("Tag not found.", status_code=404, code="tag_not_found")
-            except sqlite3.IntegrityError as exc:
-                raise ProviderError("A tag with this name already exists.", status_code=409, code="tag_duplicate") from exc
-            return {"id": ident, "name": clean}
-        cur = db.execute("DELETE FROM library_tags WHERE scope=? AND id=?", (scope, tag_id))
-        db.execute("DELETE FROM library_document_tags WHERE scope=? AND tag_id=?", (scope, tag_id))
-        return bool(cur.rowcount)
+                await repo.update_tag(tag_id, {"name": clean, "normalized_name": clean.casefold(), "updated_at": now})
+            except KeyError as exc:
+                raise ProviderError("Tag not found.", status_code=404, code="tag_not_found") from exc
+        return {"id": ident, "name": clean}
+    if action == "delete":
+        return await repo.delete_tag(tag_id)
+    raise ProviderError("Unknown tag operation.", status_code=422, code="invalid_tag_action")
 
 
-def batch_update(context: Any, ids: list[str], *, action: str,
+async def batch_update(context: Any, ids: list[str], *, action: str,
                  tag_ids: Any = None, role_ids: list[dict[str, str]] | None = None,
                  replace_role_ids: list[dict[str, str]] | None = None,
                  replace_tag_names: list[str] | None = None,
                  category: str | None = None,
                  rule_sheets: list[str] | None = None) -> dict[str, Any]:
-    """Apply tag changes or incremental/replacement role updates with item-level results."""
+    """Apply tag, role, and metadata changes through scoped CRUD transactions."""
     from errors import ProviderError
-    _require_operation(context, "library.manage" if action in {"tags", "metadata"} else "library.access.manage")
+    operation = "library.manage" if action in {"tags", "metadata"} else "library.access.manage"
+    _require_operation(context, operation)
     if category is not None:
         validate_material_type(category)
-    if rule_sheets is not None:
-        if (not isinstance(rule_sheets, list)
-                or any(not isinstance(item, str) or not item.strip() for item in rule_sheets)):
-            from errors import ProviderError
-            raise ProviderError("rule_sheets must be a list of worksheet names.", status_code=422,
-                                code="invalid_rule_sheets")
-        rule_sheets = list(dict.fromkeys(item.strip() for item in rule_sheets))
+    repo = LibraryRepository(getattr(context, "host", context))
+    tag_management_operation = next((operation for operation in (
+        "library.tags.manage", "library.manage", "library.access.manage"
+    ) if can_operation(context, operation)), "")
     update_tags = action == "tags" or (action == "metadata" and replace_tag_names is not None)
-    host = getattr(context, "host", context)
-    _ensure_library(host)
-    scope = _scope(host)
-    actor = str(getattr(context, "user_id", "") or getattr(getattr(host, "user", None), "user_id", ""))
+    add_tags, remove_tags = tag_ids or ([], [])
+    wanted_tag_ids = set(add_tags) | set(remove_tags)
+    if wanted_tag_ids:
+        found = await repo.db.management_query(
+            "library_tags", tag_management_operation,
+            {"id": {"in": sorted(wanted_tag_ids)}}, page=1, page_size=len(wanted_tag_ids),
+        ) if tag_management_operation else await repo.db.query(
+            "library_tags", {"id": {"in": sorted(wanted_tag_ids)}}, page=1,
+            page_size=len(wanted_tag_ids),
+        )
+        if {str(row["id"]) for row in found.get("items", [])} != {str(x) for x in wanted_tag_ids}:
+            raise ProviderError("One or more tags are unavailable.", status_code=422, code="invalid_tags")
+    if replace_tag_names is not None:
+        replace_tag_names = list(dict.fromkeys(name.strip() for name in replace_tag_names if name.strip()))
     results = []
-    with _LIBRARY_LOCK, _connect(host) as db:
-        if update_tags and replace_tag_names is not None:
-            db.execute("BEGIN IMMEDIATE")
-        if update_tags:
-            if replace_tag_names is not None:
-                normalized_names = [name.casefold() for name in replace_tag_names]
-                if normalized_names:
-                    present_names = {row[0] for row in db.execute(
-                        f"SELECT normalized_name FROM library_tags WHERE scope=? AND normalized_name IN ({','.join('?' for _ in normalized_names)})",
-                        [scope, *normalized_names]).fetchall()}
-                else:
-                    present_names = set()
-                missing_tag_names = [name for name in replace_tag_names if name.casefold() not in present_names]
-                has_valid_document = any(db.execute(
-                    "SELECT 1 FROM library_documents WHERE scope=? AND id=? AND deleted_at IS NULL",
-                    (scope, ident)).fetchone() for ident in ids)
-                if missing_tag_names and has_valid_document:
-                    _require_operation(context, "library.tags.manage")
-            else:
-                add_tags, remove_tags = tag_ids or ([], [])
-                requested_tags = set(add_tags) | set(remove_tags)
-                if requested_tags:
-                    present = {row[0] for row in db.execute(
-                        f"SELECT id FROM library_tags WHERE scope=? AND id IN ({','.join('?' for _ in requested_tags)})",
-                        [scope, *sorted(requested_tags)]).fetchall()}
-                    if present != requested_tags:
-                        raise ProviderError("One or more tags are unavailable.", status_code=422, code="invalid_tags")
-        for ident in ids:
-            exists = db.execute("SELECT 1 FROM library_documents WHERE scope=? AND id=? AND deleted_at IS NULL",
-                                (scope, ident)).fetchone()
-            if not exists:
-                results.append({"id": ident, "success": False, "error_code": "not_found", "message": "Document not found."})
-                continue
-            replace_savepoint = False
-            if action == "metadata":
-                db.execute("SAVEPOINT document_metadata")
-            try:
-                if update_tags:
-                    if replace_tag_names is not None:
-                        db.execute("SAVEPOINT replace_document_tags")
-                        replace_savepoint = True
-                        for name in missing_tag_names:
-                            db.execute("INSERT OR IGNORE INTO library_tags(scope,id,name,normalized_name,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                                       (scope, uuid.uuid4().hex, name, name.casefold(), actor, _now(), _now()))
-                        if replace_tag_names:
-                            rows = db.execute(
-                                f"SELECT id,normalized_name FROM library_tags WHERE scope=? AND normalized_name IN ({','.join('?' for _ in replace_tag_names)})",
-                                [scope, *[name.casefold() for name in replace_tag_names]]).fetchall()
-                            tag_by_name = {row["normalized_name"]: row["id"] for row in rows}
-                            tag_ids_to_add = [tag_by_name[name.casefold()] for name in replace_tag_names]
-                        else:
-                            tag_ids_to_add = []
-                        db.execute("DELETE FROM library_document_tags WHERE scope=? AND document_id=?", (scope, ident))
-                        for tag_id in tag_ids_to_add:
-                            db.execute("INSERT INTO library_document_tags(scope,document_id,tag_id) VALUES(?,?,?)",
-                                       (scope, ident, tag_id))
-                        db.execute("RELEASE SAVEPOINT replace_document_tags")
-                        replace_savepoint = False
-                    else:
-                        add, remove = tag_ids or ([], [])
-                        for tag in add:
-                            db.execute("INSERT OR IGNORE INTO library_document_tags(scope,document_id,tag_id) VALUES(?,?,?)", (scope, ident, tag))
-                        for tag in remove:
-                            db.execute("DELETE FROM library_document_tags WHERE scope=? AND document_id=? AND tag_id=?", (scope, ident, tag))
-                elif action == "access":
-                    if replace_role_ids is not None:
-                        db.execute("SAVEPOINT replace_document_roles")
-                        replace_savepoint = True
-                        db.execute("DELETE FROM library_document_roles WHERE scope=? AND document_id=?", (scope, ident))
-                        for entry in replace_role_ids:
-                            db.execute("INSERT INTO library_document_roles(scope,document_id,role_scope,role_id,granted_by,granted_at) VALUES(?,?,?,?,?,?)",
-                                       (scope, ident, str(entry["scope"]), str(entry["id"]), actor, _now()))
-                        db.execute("RELEASE SAVEPOINT replace_document_roles")
-                        replace_savepoint = False
-                    else:
-                        for entry in role_ids or []:
-                            role_id, role_scope = str(entry["id"]), str(entry["scope"])
-                            if entry.get("add"):
-                                db.execute("INSERT OR IGNORE INTO library_document_roles(scope,document_id,role_scope,role_id,granted_by,granted_at) VALUES(?,?,?,?,?,?)",
-                                           (scope, ident, role_scope, role_id, actor, _now()))
+    actor = _storage_user_id(context)
+    for ident in ids:
+        document = (await repo.db.management_get(
+            "library_documents", ident, "library.access.manage",
+        ) if action == "access" else await repo.get(ident))
+        if document is None:
+            results.append({"id": ident, "success": False, "error_code": "not_found", "message": "Document not found."})
+            continue
+        now = _now()
+        retry = False
+        missing = False
+        try:
+            for _attempt in range(5):
+                try:
+                    async with repo.db.transaction() as tx:
+                        if action in {"tags", "metadata"}:
+                            raw_document = await tx.get("library_documents", ident)
+                            if raw_document is None or raw_document.get("deleted_at") is not None:
+                                missing = True
+                                break
+                            expected = {"payload": raw_document.get("payload", {}),
+                                        "updated_at": raw_document.get("updated_at"), "deleted_at": None}
+                            guarded_values: dict[str, Any] = {"updated_at": now}
+                            if action == "metadata" and (category is not None or rule_sheets is not None):
+                                current = repo._decode(raw_document) or {}
+                                payload = current.get("payload", {})
+                                payload = dict(payload) if isinstance(payload, dict) else {}
+                                if category is not None:
+                                    payload.update(material_type=category, kind=MATERIAL_TYPES[category])
+                                if rule_sheets is not None:
+                                    payload["rule_sheets"] = rule_sheets
+                                guarded_values["payload"] = json.dumps(payload, ensure_ascii=False)
+                            if not await tx.compare_and_update(
+                                    "library_documents", ident, expected, guarded_values):
+                                retry = True
+                                continue
+                        if update_tags:
+                            if replace_tag_names is not None:
+                                tag_by_name = {}
+                                for name in replace_tag_names:
+                                    normalized = name.casefold()
+                                    found = await tx.management_query(
+                                        "library_tags", tag_management_operation,
+                                        {"normalized_name": {"eq": normalized}}, page=1, page_size=1,
+                                    ) if tag_management_operation else await tx.query(
+                                        "library_tags", {"normalized_name": {"eq": normalized}}, page=1, page_size=1,
+                                    )
+                                    if found.get("items"):
+                                        tag_by_name[normalized] = found["items"][0]["id"]
+                                    else:
+                                        _require_operation(context, "library.tags.manage")
+                                        tag = await tx.create_or_get_by_unique_key("library_tags", {
+                                            "id": uuid.uuid4().hex, "name": name,
+                                            "normalized_name": normalized, "created_by": actor,
+                                            "created_at": now, "updated_at": now,
+                                        }, ("normalized_name",))
+                                        tag_by_name[normalized] = tag["id"]
+                                links = await repo._all("library_document_tags", {"document_id": {"eq": ident}}, tx)
+                                for link in links:
+                                    await tx.delete("library_document_tags", {"document_id": ident, "tag_id": link["tag_id"]})
+                                for tag_id in tag_by_name.values():
+                                    await tx.create_if_absent(
+                                        "library_document_tags", {"document_id": ident, "tag_id": tag_id}
+                                    )
                             else:
-                                db.execute("DELETE FROM library_document_roles WHERE scope=? AND document_id=? AND role_scope=? AND role_id=?",
-                                           (scope, ident, role_scope, role_id))
-                if action == "metadata" and category is not None:
-                    row = db.execute("SELECT payload FROM library_documents WHERE scope=? AND id=?", (scope, ident)).fetchone()
-                    record = json.loads(row[0])
-                    record.update(material_type=category, kind=MATERIAL_TYPES[category], updated_at=_now())
-                    db.execute("UPDATE library_documents SET payload=?,updated_at=? WHERE scope=? AND id=?",
-                               (json.dumps(record, ensure_ascii=False), record["updated_at"], scope, ident))
-                if action == "metadata" and rule_sheets is not None:
-                    row = db.execute("SELECT payload FROM library_documents WHERE scope=? AND id=?", (scope, ident)).fetchone()
-                    record = json.loads(row[0])
-                    record["rule_sheets"] = rule_sheets
-                    record["updated_at"] = _now()
-                    db.execute("UPDATE library_documents SET payload=?,updated_at=? WHERE scope=? AND id=?",
-                               (json.dumps(record, ensure_ascii=False), record["updated_at"], scope, ident))
-                if action == "metadata":
-                    db.execute("RELEASE SAVEPOINT document_metadata")
-                results.append({"id": ident, "success": True, "error_code": "", "message": ""})
-            except sqlite3.Error:
-                if replace_savepoint:
-                    savepoint = "replace_document_tags" if update_tags else "replace_document_roles"
-                    db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-                    db.execute(f"RELEASE SAVEPOINT {savepoint}")
-                if action == "metadata":
-                    db.execute("ROLLBACK TO SAVEPOINT document_metadata")
-                    db.execute("RELEASE SAVEPOINT document_metadata")
-                results.append({"id": ident, "success": False, "error_code": "storage_error", "message": "Update failed."})
-        if results:
-            db.execute("INSERT INTO library_changes(actor_id,action,affected_ids,created_at) VALUES(?,?,?,?)",
-                       (actor, action, json.dumps([x["id"] for x in results if x["success"]]), _now()))
-    succeeded = sum(1 for item in results if item["success"])
-    return {"items": results, "succeeded": succeeded, "failed": len(results) - succeeded}
+                                links = await repo._all_management(
+                                    "library_document_tags", "library.tags.manage",
+                                    {"document_id": {"eq": ident}}, tx,
+                                ) if can_operation(context, "library.tags.manage") else await repo._all(
+                                    "library_document_tags", {"document_id": {"eq": ident}}, tx
+                                )
+                                existing_tag_ids = {str(link["tag_id"]) for link in links}
+                                for tag_id in set(add_tags) - existing_tag_ids:
+                                    await tx.create_if_absent(
+                                        "library_document_tags", {"document_id": ident, "tag_id": tag_id}
+                                    )
+                                for tag_id in set(remove_tags):
+                                    await tx.delete("library_document_tags", {"document_id": ident, "tag_id": tag_id})
+                        if action == "access":
+                            if replace_role_ids is not None:
+                                links = await repo._all_management(
+                                    "library_document_roles", "library.access.manage",
+                                    {"document_id": {"eq": ident}}, tx,
+                                )
+                                for link in links:
+                                    await tx.management_delete(
+                                        "library_document_roles",
+                                        {"document_id": ident, "role_scope": link["role_scope"], "role_id": link["role_id"]},
+                                        "library.access.manage",
+                                    )
+                                entries = replace_role_ids
+                            else:
+                                entries = role_ids or []
+                            current_links = await repo._all_management(
+                                "library_document_roles", "library.access.manage",
+                                {"document_id": {"eq": ident}}, tx,
+                            )
+                            existing_roles = {(str(item["role_scope"]), str(item["role_id"]))
+                                               for item in current_links}
+                            for entry in entries:
+                                role_id, role_scope = str(entry["id"]), str(entry.get("scope") or "")
+                                association = (role_scope, role_id)
+                                if replace_role_ids is not None or entry.get("add"):
+                                    if association not in existing_roles:
+                                        await tx.create_if_absent("library_document_roles", {
+                                            "document_id": ident, "role_scope": role_scope,
+                                            "role_id": role_id, "granted_by": actor, "granted_at": now,
+                                        })
+                                        existing_roles.add(association)
+                                else:
+                                    await tx.delete("library_document_roles", {"document_id": ident, "role_scope": role_scope, "role_id": role_id})
+                                    existing_roles.discard(association)
+                        event = {"id": uuid.uuid4().hex, "actor_id": actor, "action": action,
+                            "affected_ids": json.dumps([ident]), "created_at": now}
+                        await tx.create("library_changes", event)
+                        retry = False
+                        break
+                except Exception as exc:
+                    if not _retryable_concurrency_error(exc):
+                        raise
+                    retry = True
+            if missing:
+                results.append({"id": ident, "success": False, "error_code": "not_found",
+                                "message": "Document not found."})
+                continue
+            if retry:
+                from errors import ProviderError
+                raise ProviderError("Document changed repeatedly; retry the operation.",
+                                    status_code=409, code="library_update_conflict")
+        except ProviderError:
+            raise
+        except Exception as exc:
+            results.append({"id": ident, "success": False, "error_code": "storage_error",
+                "message": str(exc)[:300]})
+            continue
+        results.append({"id": ident, "success": True, "error_code": "", "message": ""})
+    return {"items": results, "succeeded": sum(item["success"] for item in results),
+            "failed": sum(not item["success"] for item in results)}
 
 
 def shared_root(host: Any) -> Path:
@@ -581,244 +527,216 @@ def standard_dir(host: Any, standard_id: str) -> Path:
     return standards_root(host) / str(standard_id)
 
 
-def get_standard(host: Any, standard_id: str) -> dict[str, Any] | None:
-    """Return one standard record, or ``None`` when it does not exist."""
-    _ensure_library(host)
-    with _connect(host) as db:
-        row = db.execute("SELECT payload FROM library_documents WHERE scope=? AND id=? AND deleted_at IS NULL",
-                         (_scope(host), str(standard_id))).fetchone()
-    if not row:
+async def _all_documents(repo: LibraryRepository, filters: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read all matching shared materials using bounded database pages."""
+    rows: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        result = await repo.list(page=page, page_size=100, filters=filters)
+        batch = result.get("items", [])
+        rows.extend(batch)
+        if not batch or page * 100 >= int(result.get("total", 0)):
+            return rows
+        page += 1
+
+
+async def get_standard(host: Any, standard_id: str) -> dict[str, Any] | None:
+    """Return one live shared material through Core's ACL-filtered service."""
+    record = await LibraryRepository(host).get(str(standard_id))
+    if record is None:
         return None
-    record = json.loads(row[0])
     record["material_type"] = material_type(record)
     record["kind"] = MATERIAL_TYPES[record["material_type"]]
     return record
 
 
-def _tag_snapshot(host: Any, standard_id: str) -> dict[str, Any]:
+async def _tag_snapshot(host: Any, standard_id: str) -> dict[str, Any]:
     """Capture current tag IDs and names for an immutable audit manifest."""
-    _ensure_library(host)
-    with _connect(host) as db:
-        rows = db.execute("SELECT t.id,t.name FROM library_document_tags x JOIN library_tags t "
-                          "ON t.scope=x.scope AND t.id=x.tag_id WHERE x.scope=? AND x.document_id=? "
-                          "ORDER BY lower(t.name),t.id", (_scope(host), standard_id)).fetchall()
-    return {"tag_ids": [row["id"] for row in rows], "tag_names_at_run": [row["name"] for row in rows]}
+    tags = await LibraryRepository(host).tag_records(standard_id)
+    tags.sort(key=lambda tag: (str(tag.get("name", "")).casefold(), str(tag.get("id", ""))))
+    return {"tag_ids": [tag["id"] for tag in tags], "tag_names_at_run": [tag["name"] for tag in tags]}
 
 
-def list_standards(host: Any, *, context: Any = None, page: int = 1, page_size: int = 20,
+async def list_standards(host: Any, *, context: Any = None, page: int = 1, page_size: int = 20,
                    query: str = "", tag_ids: list[str] | None = None,
                    untagged: bool = False, include_total: bool = False,
                    assigned_role: str = "", assigned_only: bool = False) -> Any:
-    """Return the ACL-filtered, stable page of shared materials."""
-    _ensure_library(host)
-    page = max(1, int(page or 1))
-    page_size = max(1, min(int(page_size or 20), 100))
-    scope = _scope(host)
-    admin, role_ids, _ = access_values(context) if context is not None else (False, set(), set())
-    show_role_ids = context is not None and (admin or can_operation(context, "library.access.manage"))
-    tag_ids = list(dict.fromkeys(str(i) for i in (tag_ids or [])))
+    """Return one Core-filtered page of shared materials and their visible associations."""
+    from errors import ProviderError
     if untagged and tag_ids:
-        from errors import ProviderError
         raise ProviderError("untagged cannot be combined with tag_ids.", status_code=422, code="invalid_filter")
-    where = ["d.scope=?", "d.deleted_at IS NULL"]
-    args: list[Any] = [scope]
-    if not admin and not can_operation(context, "library.manage"):
-        if not role_ids:
-            return {"items": [], "total": 0, "page": page, "page_size": page_size} if include_total else []
-        marks = ",".join("?" for _ in role_ids)
-        where.append(f"EXISTS (SELECT 1 FROM library_document_roles r WHERE r.scope=d.scope AND r.document_id=d.id AND r.role_id IN ({marks}))")
-        args.extend(sorted(role_ids))
+    page, page_size = max(1, int(page or 1)), max(1, min(int(page_size or 20), 100))
+    filters: dict[str, Any] = {"deleted_at": {"is_null": True}}
     if query.strip():
-        where.append("lower(d.file_name) LIKE ?")
-        args.append(f"%{query.strip().lower()}%")
+        filters["file_name"] = {"contains": query.strip()}
+    if tag_ids:
+        filters["tag_ids"] = {"in": list(dict.fromkeys(str(value) for value in tag_ids))}
     if untagged:
-        where.append("NOT EXISTS (SELECT 1 FROM library_document_tags x WHERE x.scope=d.scope AND x.document_id=d.id)")
-    elif tag_ids:
-        marks = ",".join("?" for _ in tag_ids)
-        where.append(f"EXISTS (SELECT 1 FROM library_document_tags x WHERE x.scope=d.scope AND x.document_id=d.id AND x.tag_id IN ({marks}))")
-        args.extend(tag_ids)
+        filters["untagged"] = {"eq": True}
     if assigned_role and assigned_only:
-        where.append("EXISTS (SELECT 1 FROM library_document_roles ar WHERE ar.scope=d.scope AND ar.document_id=d.id AND ar.role_id=?)")
-        args.append(assigned_role)
-    predicate = " AND ".join(where)
-    with _connect(host) as db:
-        total = db.execute(f"SELECT COUNT(*) FROM library_documents d WHERE {predicate}", args).fetchone()[0]
-        rows = db.execute(f"SELECT d.id,d.payload FROM library_documents d WHERE {predicate} "
-                          "ORDER BY d.created_at DESC,d.id DESC LIMIT ? OFFSET ?",
-                          [*args, page_size, (page - 1) * page_size]).fetchall()
-        items = []
-        for row in rows:
-            item = json.loads(row["payload"])
-            item["material_type"] = material_type(item)
-            item["kind"] = MATERIAL_TYPES[item["material_type"]]
-            tags = db.execute("SELECT t.id,t.name FROM library_document_tags x JOIN library_tags t "
-                              "ON t.scope=x.scope AND t.id=x.tag_id WHERE x.scope=? AND x.document_id=? ORDER BY lower(t.name),t.id",
-                              (scope, row["id"])).fetchall()
-            item["tag_ids"] = [tag["id"] for tag in tags]
-            item["tags"] = [{"id": tag["id"], "name": tag["name"]} for tag in tags]
-            if show_role_ids:
-                assignments = db.execute(
-                    "SELECT role_id FROM library_document_roles WHERE scope=? AND document_id=? ORDER BY role_id",
-                    (scope, row["id"]),
-                ).fetchall()
-                item["role_ids"] = [assignment["role_id"] for assignment in assignments]
-            items.append(item)
+        filters["assigned_role"] = {"in": [assigned_role]}
+    repo = LibraryRepository(host)
+    result = await repo.list(page=page, page_size=page_size, filters=filters)
+    admin = access_values(context)[0] if context is not None else False
+    show_roles = context is not None and (admin or can_operation(context, "library.access.manage"))
+    items = []
+    for row in result.get("items", []):
+        item = LibraryRepository._decode(row) or {}
+        item["material_type"] = material_type(item)
+        item["kind"] = MATERIAL_TYPES[item["material_type"]]
+        tags = await repo.tag_records(str(item["id"]))
+        tags.sort(key=lambda tag: (str(tag.get("name", "")).casefold(), str(tag.get("id", ""))))
+        item["tag_ids"] = [tag["id"] for tag in tags]
+        item["tags"] = [{"id": tag["id"], "name": tag["name"]} for tag in tags]
+        if show_roles:
+            grants = await repo.grants(str(item["id"]))
+            item["role_ids"] = sorted({str(grant["role_id"]) for grant in grants})
+        items.append(item)
     if include_total:
-        return {"items": items, "total": total, "page": page, "page_size": page_size}
+        return {**result, "items": items, "page": page, "page_size": page_size}
     return items
 
 
-def list_standard_ids(host: Any, *, context: Any, query: str = "", tag_ids: list[str] | None = None,
+async def list_standard_ids(host: Any, *, context: Any, query: str = "", tag_ids: list[str] | None = None,
                      untagged: bool = False) -> list[str]:
-    """Return all matching accessible IDs for explicit default/replacement selection actions."""
-    _ensure_library(host)
-    admin, roles, _ = access_values(context)
-    tags = list(dict.fromkeys(str(value) for value in (tag_ids or [])))
-    if untagged and tags:
-        from errors import ProviderError
+    """Return every Core-filtered ID for explicit default/replacement selections."""
+    from errors import ProviderError
+    if untagged and tag_ids:
         raise ProviderError("untagged cannot be combined with tag_ids.", status_code=422, code="invalid_filter")
-    where, args = ["d.scope=?", "d.deleted_at IS NULL"], [_scope(host)]
-    if not admin and not can_operation(context, "library.manage"):
-        if not roles:
-            return []
-        where.append("EXISTS (SELECT 1 FROM library_document_roles r WHERE r.scope=d.scope AND r.document_id=d.id AND r.role_id IN (" + ",".join("?" for _ in roles) + "))")
-        args.extend(sorted(roles))
+    filters: dict[str, Any] = {"deleted_at": {"is_null": True}}
     if query.strip():
-        where.append("lower(d.file_name) LIKE ?")
-        args.append(f"%{query.strip().lower()}%")
+        filters["file_name"] = {"contains": query.strip()}
+    if tag_ids:
+        filters["tag_ids"] = {"in": list(dict.fromkeys(str(value) for value in tag_ids))}
     if untagged:
-        where.append("NOT EXISTS (SELECT 1 FROM library_document_tags x WHERE x.scope=d.scope AND x.document_id=d.id)")
-    elif tags:
-        where.append("EXISTS (SELECT 1 FROM library_document_tags x WHERE x.scope=d.scope AND x.document_id=d.id AND x.tag_id IN (" + ",".join("?" for _ in tags) + "))")
-        args.extend(tags)
-    with _connect(host) as db:
-        return [row[0] for row in db.execute("SELECT d.id FROM library_documents d WHERE " + " AND ".join(where) +
-            " ORDER BY d.created_at DESC,d.id DESC", args).fetchall()]
+        filters["untagged"] = {"eq": True}
+    repo = LibraryRepository(host)
+    return [str(row["id"]) for row in await _all_documents(repo, filters)]
 
 
-def list_role_catalog(host: Any, role_id: str, *, page: int = 1, page_size: int = 20,
+async def list_role_catalog(host: Any, role_id: str, *, page: int = 1, page_size: int = 20,
                       query: str = "", tag_ids: list[str] | None = None, assigned: str = "all",
                       untagged: bool = False) -> dict[str, Any]:
-    """Return assignment-only metadata for a Core role without exposing source paths or read errors."""
+    """Return assignment-only metadata for a Core role without exposing source paths."""
     from errors import ProviderError
-    _ensure_library(host)
-    page, page_size = max(1, int(page)), max(1, min(int(page_size), 100))
-    tags = list(dict.fromkeys(str(value) for value in (tag_ids or [])))
-    if untagged and tags:
+    if untagged and tag_ids:
         raise ProviderError("untagged cannot be combined with tag_ids.", status_code=422, code="invalid_filter")
     if assigned not in {"all", "true", "false"}:
         raise ProviderError("assigned must be all, true, or false.", status_code=422, code="invalid_filter")
-    where, args = ["d.scope=?", "d.deleted_at IS NULL"], [_scope(host)]
+    page, page_size = max(1, int(page)), max(1, min(int(page_size), 100))
+    filters: dict[str, Any] = {"deleted_at": {"is_null": True}}
     if query.strip():
-        where.append("lower(d.file_name) LIKE ?")
-        args.append(f"%{query.strip().lower()}%")
+        filters["file_name"] = {"contains": query.strip()}
+    if tag_ids:
+        filters["tag_ids"] = {"in": list(dict.fromkeys(tag_ids))}
     if untagged:
-        where.append("NOT EXISTS (SELECT 1 FROM library_document_tags x WHERE x.scope=d.scope AND x.document_id=d.id)")
-    elif tags:
-        where.append("EXISTS (SELECT 1 FROM library_document_tags x WHERE x.scope=d.scope AND x.document_id=d.id AND x.tag_id IN (" + ",".join("?" for _ in tags) + "))")
-        args.extend(tags)
+        filters["untagged"] = {"eq": True}
     if assigned == "true":
-        where.append("EXISTS (SELECT 1 FROM library_document_roles r WHERE r.scope=d.scope AND r.document_id=d.id AND r.role_id=?)")
-        args.append(role_id)
-    elif assigned == "false":
-        where.append("NOT EXISTS (SELECT 1 FROM library_document_roles r WHERE r.scope=d.scope AND r.document_id=d.id AND r.role_id=?)")
-        args.append(role_id)
-    condition = " AND ".join(where)
-    scope = _scope(host)
-    with _connect(host) as db:
-        total = db.execute("SELECT COUNT(*) FROM library_documents d WHERE " + condition, args).fetchone()[0]
-        assigned_count = db.execute("SELECT COUNT(*) FROM library_document_roles WHERE scope=? AND role_id=? AND document_id IN (SELECT id FROM library_documents WHERE scope=? AND deleted_at IS NULL)",
-                                    (scope, role_id, scope)).fetchone()[0]
-        rows = db.execute("SELECT d.id,d.file_name,d.payload,d.created_at FROM library_documents d WHERE " + condition +
-                          " ORDER BY d.created_at DESC,d.id DESC LIMIT ? OFFSET ?",
-                          [*args, page_size, (page - 1) * page_size]).fetchall()
-        items = []
-        for row in rows:
-            tags_rows = db.execute("SELECT t.id,t.name FROM library_document_tags x JOIN library_tags t ON t.scope=x.scope AND t.id=x.tag_id WHERE x.scope=? AND x.document_id=? ORDER BY lower(t.name),t.id",
-                                   (scope, row["id"])).fetchall()
-            is_assigned = db.execute("SELECT 1 FROM library_document_roles WHERE scope=? AND document_id=? AND role_id=?",
-                                     (scope, row["id"], role_id)).fetchone() is not None
-            items.append({"id": row["id"], "file_name": row["file_name"],
-                          "created_at": row["created_at"], "tags": [dict(tag) for tag in tags_rows],
-                          "assigned": is_assigned})
-    return {"items": items, "total": total, "assigned_count": assigned_count,
+        filters["assigned_role"] = {"in": [role_id]}
+    if assigned == "false":
+        filters["unassigned_role"] = {"eq": role_id}
+    repo = LibraryRepository(host)
+    result = await repo.db.management_query(
+        "library_documents", "library.access.manage", filters,
+        order_by=[("created_at", "desc"), ("id", "desc")], page=page, page_size=page_size,
+    )
+    items = []
+    for row in result.get("items", []):
+        tag_links = await repo._all_management(
+            "library_document_tags", "library.access.manage",
+            {"document_id": {"eq": row["id"]}},
+        )
+        tag_ids_for_document = [item["tag_id"] for item in tag_links]
+        tags = await repo._all_management(
+            "library_tags", "library.access.manage", {"id": {"in": tag_ids_for_document}},
+        ) if tag_ids_for_document else []
+        grant_rows = await repo._all_management(
+            "library_document_roles", "library.access.manage",
+            {"document_id": {"eq": row["id"]}},
+        )
+        items.append({"id": row["id"], "file_name": row["file_name"], "created_at": row["created_at"],
+                      "tags": [{"id": tag["id"], "name": tag["name"]} for tag in tags],
+                      "assigned": any(str(grant["role_id"]) == str(role_id) for grant in grant_rows)})
+    assigned_count = await repo.db.management_query("library_documents", "library.access.manage", {
+        "deleted_at": {"is_null": True}, "assigned_role": {"in": [role_id]},
+    }, page=1, page_size=1)
+    return {"items": items, "total": result.get("total", 0),
+            "assigned_count": assigned_count.get("total", 0),
             "page": page, "page_size": page_size}
 
-
-def create_standard(
-    host: Any,
-    *,
-    standard_id: str,
-    file_name: str,
-    file_path: Path,
-    extension: str,
-    size: int,
-    sha256: str,
-    pages: int | None,
-    uploader: str,
-    material_type: str = "reference",
-    rule_sheets: list[str] | None = None,
-) -> dict[str, Any]:
+async def create_standard(host: Any, *, standard_id: str, file_name: str, file_path: Path,
+                          extension: str, size: int, sha256: str, pages: int | None,
+                          uploader: str, material_type: str = "reference",
+                          rule_sheets: list[str] | None = None) -> dict[str, Any]:
     """Persist a shared source record before local reading starts."""
-    record = {
-        "id": standard_id,
-        "file_name": file_name,
-        "file_path": str(file_path),
-        "extension": extension,
-        "size": int(size),
-        "sha256": sha256,
-        "pages": pages,
-        "status": STATUS_UPLOADED,
-        "error_message": "",
-        "material_type": validate_material_type(material_type),
-        "kind": MATERIAL_TYPES[material_type],
+    now = _now()
+    record = {"id": standard_id, "file_name": file_name, "file_path": str(file_path),
+        "extension": extension, "size": int(size), "sha256": sha256, "pages": pages,
+        "status": STATUS_UPLOADED, "error_message": "",
+        "material_type": validate_material_type(material_type), "kind": MATERIAL_TYPES[material_type],
         "rule_sheets": list(dict.fromkeys(rule_sheets)) if rule_sheets else None,
-        "read_status": READ_READING,
-        "read_error": "",
-        "pack": "",
-        "rules": 0,
-        "shared": True,
-        "uploaded_by": uploader,
-        "created_at": _now(),
-        "updated_at": _now(),
-    }
-    with _LIBRARY_LOCK:
-        _ensure_library(host)
-        with _connect(host) as db:
-            db.execute("INSERT OR REPLACE INTO library_documents(scope,id,file_name,file_path,extension,size,sha256,uploaded_by,created_at,updated_at,read_status,read_error,pack,payload,deleted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
-                       (_scope(host), standard_id, record["file_name"], record["file_path"], record["extension"],
-                        record["size"], record["sha256"], record["uploaded_by"], record["created_at"],
-                        record["updated_at"], record["read_status"], record["read_error"], record["pack"],
-                        json.dumps(record, ensure_ascii=False)))
+        "read_status": READ_READING, "read_error": "", "pack": "", "rules": 0,
+        "shared": True, "uploaded_by": uploader, "created_at": now, "updated_at": now}
+    physical = {"id", "file_name", "file_path", "extension", "size", "sha256", "uploaded_by",
+                "created_at", "updated_at", "read_status", "read_error", "pack"}
+    payload = {key: value for key, value in record.items() if key not in physical}
+    payload["uploaded_by_display"] = uploader
+    physical_values = {key: record[key] for key in physical}
+    physical_values["uploaded_by"] = _storage_user_id(host, uploader)
+    await LibraryRepository(host).create({**physical_values, "payload": payload, "deleted_at": None})
     return record
 
 
-def _update_read_state(host: Any, standard_id: str, expected_category: str,
-                       expected_rule_sheets: list[str] | None = None,
-                       **fields: Any) -> dict[str, Any] | None:
-    """Do not let a previous-category reader overwrite the current reading state."""
-    with _LIBRARY_LOCK:
-        record = get_standard(host, standard_id)
-        if (record is None or material_type(record) != expected_category
-                or (record.get("rule_sheets") or None) != (expected_rule_sheets or None)):
-            return record
-        return update_standard(host, standard_id, **fields)
-
+async def _update_read_state(host: Any, standard_id: str, expected_category: str,
+                       expected_rule_sheets: list[str] | None = None, **fields: Any) -> dict[str, Any] | None:
+    """Apply read results only while the live category and sheet selection still match."""
+    repo = LibraryRepository(host)
+    for _attempt in range(5):
+        try:
+            async with repo.db.transaction() as tx:
+                raw = await repo.get_raw(standard_id, tx)
+                record = repo._decode(raw)
+                if record is None or raw.get("deleted_at") is not None:
+                    return None
+                if (material_type(record) != expected_category
+                        or (record.get("rule_sheets") or None) != (expected_rule_sheets or None)):
+                    return record
+                payload_raw = raw.get("payload", {})
+                payload = record.get("payload", {})
+                if not isinstance(payload, dict):
+                    payload = {}
+                physical = {key: value for key, value in fields.items()
+                            if key in {"read_status", "read_error", "pack", "sha256"}}
+                payload_fields = {key: value for key, value in fields.items() if key not in physical}
+                payload.update(payload_fields)
+                values = {**physical, "updated_at": _now()}
+                if payload_fields:
+                    values["payload"] = json.dumps(payload, ensure_ascii=False)
+                expected = {"payload": payload_raw, "updated_at": raw.get("updated_at"), "deleted_at": None}
+                if await repo.compare_and_update(standard_id, expected, values, tx):
+                    updated = await repo.get_raw(standard_id, tx)
+                    return repo._decode(updated)
+        except Exception as exc:
+            if not _retryable_concurrency_error(exc):
+                raise
+    from errors import ProviderError
+    raise ProviderError("Document changed repeatedly; retry the read.", status_code=409,
+                        code="library_update_conflict")
 
 async def prepare_standard(host: Any, standard_id: str) -> dict[str, Any] | None:
     """Read one shared source file locally and track its independent read state.
 
     This does not compile or activate rules; legacy compile fields are retained.
     """
-    record = get_standard(host, standard_id)
+    record = await get_standard(host, standard_id)
     if record is None:
         return None
     category = material_type(record)
     try:
-        await asyncio.to_thread(_update_read_state, host, standard_id, category,
+        await _update_read_state(host, standard_id, category,
                                 record.get("rule_sheets"), read_status=READ_READING, read_error="")
     except asyncio.CancelledError:
-        await asyncio.shield(asyncio.to_thread(_update_read_state, host, standard_id, category,
+        await asyncio.shield(_update_read_state(host, standard_id, category,
                                                record.get("rule_sheets"),
                                                read_status=READ_FAILED, read_error="读取任务已取消"))
         raise
@@ -846,70 +764,101 @@ async def prepare_standard(host: Any, standard_id: str) -> dict[str, Any] | None
         expected = str(record.get("sha256") or "").strip().lower()
         if expected and material["sha256"] != expected:
             raise ValueError("source SHA-256 differs from the uploaded record")
-        return await asyncio.to_thread(
-            _update_read_state, host, standard_id, category, record.get("rule_sheets"),
+        return await _update_read_state(host, standard_id, category, record.get("rule_sheets"),
             read_status=READ_READY,
             read_error="", read_characters=len(material["content"]),
             source_position_count=len(material["source_position"]),
             sha256=material["sha256"],
         )
     except asyncio.CancelledError:
-        await asyncio.shield(asyncio.to_thread(_update_read_state, host, standard_id, category,
+        await asyncio.shield(_update_read_state(host, standard_id, category,
                                                record.get("rule_sheets"),
                                                read_status=READ_FAILED, read_error="读取任务已取消"))
         raise
     except Exception as exc:
         # Keep the detail bounded and local; never interpret extraction failure as a business result.
-        return await asyncio.to_thread(_update_read_state, host, standard_id, category, record.get("rule_sheets"), read_status=READ_FAILED,
+        return await _update_read_state(host, standard_id, category, record.get("rule_sheets"), read_status=READ_FAILED,
                                        read_error=f"{type(exc).__name__}: {exc}"[:500])
 
 
-def update_standard(host: Any, standard_id: str, **fields: Any) -> dict[str, Any] | None:
-    """Update fields on a standard record."""
-    with _LIBRARY_LOCK:
-        record = get_standard(host, standard_id)
-        if record is None:
-            return None
-        if "material_type" in fields:
-            fields["kind"] = MATERIAL_TYPES[validate_material_type(fields["material_type"])]
-        record.update(fields)
-        record["updated_at"] = _now()
-        _ensure_library(host)
-        with _connect(host) as db:
-            db.execute("UPDATE library_documents SET payload=?,file_name=?,file_path=?,extension=?,size=?,sha256=?,uploaded_by=?,created_at=?,updated_at=?,read_status=?,read_error=?,pack=? WHERE scope=? AND id=? AND deleted_at IS NULL",
-                       (json.dumps(record, ensure_ascii=False), str(record.get("file_name") or ""),
-                        str(record.get("file_path") or ""), str(record.get("extension") or ""),
-                        int(record.get("size") or 0), str(record.get("sha256") or ""),
-                        str(record.get("uploaded_by") or ""), str(record.get("created_at") or ""),
-                        str(record.get("updated_at") or ""), str(record.get("read_status") or ""),
-                        str(record.get("read_error") or ""), str(record.get("pack") or ""), _scope(host), standard_id))
-        return record
+async def update_standard(host: Any, standard_id: str, **fields: Any) -> dict[str, Any] | None:
+    """Patch intended fields on one live standard using fresh transactional CAS retries."""
+    repo = LibraryRepository(host)
+    if "material_type" in fields:
+        fields["material_type"] = validate_material_type(fields["material_type"])
+        fields["kind"] = MATERIAL_TYPES[fields["material_type"]]
+    physical_fields = {"file_name", "file_path", "extension", "size", "sha256", "created_at",
+                       "read_status", "read_error", "pack", "uploaded_by"}
+    for _attempt in range(5):
+        try:
+            async with repo.db.transaction() as tx:
+                raw = await repo.get_raw(standard_id, tx)
+                record = repo._decode(raw)
+                if record is None or raw.get("deleted_at") is not None:
+                    return None
+                payload_raw = raw.get("payload", {})
+                payload = record.get("payload", {})
+                if not isinstance(payload, dict):
+                    payload = {}
+                physical = {key: value for key, value in fields.items() if key in physical_fields}
+                payload_fields = {key: value for key, value in fields.items()
+                                  if key not in physical_fields and key not in {
+                                      "id", "owner_id", "tenant_id", "instance_namespace", "payload",
+                                      "uploaded_by_id", "deleted_at", "updated_at",
+                                  }}
+                payload.update(payload_fields)
+                values = {**physical, "updated_at": _now()}
+                if payload_fields:
+                    values["payload"] = json.dumps(payload, ensure_ascii=False)
+                expected = {"payload": payload_raw, "updated_at": raw.get("updated_at"), "deleted_at": None}
+                if await repo.compare_and_update(standard_id, expected, values, tx):
+                    updated = await repo.get_raw(standard_id, tx)
+                    return repo._decode(updated)
+        except Exception as exc:
+            if not _retryable_concurrency_error(exc):
+                raise
+    from errors import ProviderError
+    raise ProviderError("Document changed repeatedly; retry the update.", status_code=409,
+                        code="library_update_conflict")
 
 
-def delete_standard(host: Any, standard_id: str) -> bool:
-    """Tombstone a standard while retaining source bytes for frozen runs and rollback."""
-    with _LIBRARY_LOCK:
-        record = get_standard(host, standard_id)
-        if record is None:
-            return False
-        pack_name = str(record.get("pack") or "")
-        if pack_name and not _pack_used_by_other_standard(host, standard_id, pack_name):
-            deactivate_pack(host, pack_name)
-        _ensure_library(host)
-        with _connect(host) as db:
-            cursor = db.execute("UPDATE library_documents SET deleted_at=? WHERE scope=? AND id=? AND deleted_at IS NULL",
-                                (_now(), _scope(host), standard_id))
-        return cursor.rowcount > 0
+async def delete_standard(host: Any, standard_id: str) -> bool:
+    """Tombstone a standard while retaining source bytes for frozen runs."""
+    repo = LibraryRepository(host)
+    record = await repo.get(standard_id)
+    if record is None:
+        return False
+    pack_name = ""
+    for _attempt in range(5):
+        try:
+            async with repo.db.transaction() as tx:
+                raw = await repo.get_raw(standard_id, tx)
+                if raw is None or raw.get("deleted_at") is not None:
+                    return False
+                current = repo._decode(raw) or {}
+                expected = {"payload": raw.get("payload", {}), "updated_at": raw.get("updated_at"),
+                            "deleted_at": None}
+                if await repo.compare_and_update(standard_id, expected,
+                                                 {"deleted_at": _now(), "updated_at": _now()}, tx):
+                    pack_name = str(current.get("pack") or "")
+                    break
+        except Exception as exc:
+            if not _retryable_concurrency_error(exc):
+                raise
+    else:
+        from errors import ProviderError
+        raise ProviderError("Document changed repeatedly; retry the delete.", status_code=409,
+                            code="library_update_conflict")
+    if pack_name and not await _pack_used_by_other_standard(host, standard_id, pack_name):
+        deactivate_pack(host, pack_name)
+    return True
 
 
-def _pack_used_by_other_standard(host: Any, standard_id: str, pack_name: str) -> bool:
-    # Legacy records can refer to the same filename-derived pack.
-    _ensure_library(host)
-    with _connect(host) as db:
-        rows = db.execute("SELECT payload FROM library_documents WHERE scope=? AND deleted_at IS NULL AND id!=?",
-                          (_scope(host), standard_id)).fetchall()
-    return any(json.loads(row[0]).get("pack") == pack_name for row in rows)
-
+async def _pack_used_by_other_standard(host: Any, standard_id: str, pack_name: str) -> bool:
+    """Return whether any other live shared material still references a rule pack."""
+    repo = LibraryRepository(host)
+    rows = await _all_documents(repo, {"pack": {"eq": pack_name}, "deleted_at": {"is_null": True}})
+    return any(str(row.get("id")) != str(standard_id) and str((LibraryRepository._decode(row) or {}).get("pack") or "") == pack_name for row in rows)
 
 def deactivate_pack(host: Any, pack_name: str) -> None:
     """Remove a pack from active configuration while retaining its bytes for snapshots."""
@@ -924,19 +873,19 @@ def deactivate_pack(host: Any, pack_name: str) -> None:
 
 async def compile_standard(host: Any, standard_id: str) -> None:
     """Compile one uploaded standard into an active rule pack."""
-    record = get_standard(host, standard_id)
+    record = await get_standard(host, standard_id)
     if record is None:
         return
     await asyncio.to_thread(ensure_rules_config, host)
     source = Path(str(record.get("file_path") or ""))
     if not source.is_file():
-        await asyncio.to_thread(update_standard, host, standard_id, status=STATUS_FAILED, error_message="原始标准文件已丢失")
+        await update_standard(host, standard_id, status=STATUS_FAILED, error_message="原始标准文件已丢失")
         return
     # Build a fresh revision so failed recompiles cannot remove an active pack.
     pack_name = f"standard-{uuid.uuid4().hex}"
     pack_dir = rules_root(host) / "packs" / pack_name
     pack_path = pack_dir / "pack.json"
-    await asyncio.to_thread(update_standard, host, standard_id, status=STATUS_COMPILING, error_message="")
+    await update_standard(host, standard_id, status=STATUS_COMPILING, error_message="")
 
     scripts = skill_root() / "scripts"
     compile_cmd = [
@@ -950,37 +899,30 @@ async def compile_standard(host: Any, standard_id: str) -> None:
     try:
         code, output = await _run(compile_cmd, cwd=scripts)
         if code != 0 or not pack_path.is_file():
-            await asyncio.to_thread(update_standard, host, standard_id, status=STATUS_FAILED, error_message=_first_error(output) or "未从标准文件中解析出规则")
+            await update_standard(host, standard_id, status=STATUS_FAILED, error_message=_first_error(output) or "未从标准文件中解析出规则")
             return
 
         validate_cmd = [sys.executable, str(scripts / "rules_validate.py"), str(pack_path)]
         code, output = await _run(validate_cmd, cwd=scripts)
         if code != 0:
-            await asyncio.to_thread(update_standard, host, standard_id, status=STATUS_FAILED, error_message=_first_error(output) or "规则包校验未通过")
+            await update_standard(host, standard_id, status=STATUS_FAILED, error_message=_first_error(output) or "规则包校验未通过")
             return
 
-        publish_task = asyncio.create_task(asyncio.to_thread(
-            _publish_compiled_standard, host, standard_id, pack_name, pack_path,
-        ))
-        try:
-            published = await asyncio.shield(publish_task)
-        except asyncio.CancelledError:
-            published = await publish_task
-            raise
+        published = await _publish_compiled_standard(host, standard_id, pack_name, pack_path)
     finally:
         if not published:
             if not await asyncio.to_thread(_configured_pack_is_active, host, pack_name):
                 shutil.rmtree(pack_dir, ignore_errors=True)
 
 
-def _publish_compiled_standard(host: Any, standard_id: str, pack_name: str, pack_path: Path) -> bool:
+async def _publish_compiled_standard(host: Any, standard_id: str, pack_name: str, pack_path: Path) -> bool:
     """Atomically activate a validated pack while holding the shared-library lock."""
-    with _LIBRARY_LOCK:
-        current = get_standard(host, standard_id)
+    async with _ASYNC_LIBRARY_LOCK:
+        current = await get_standard(host, standard_id)
         if current is None:
             return False
         previous = str(current.get("pack") or "")
-        drop_previous = previous and not _pack_used_by_other_standard(host, standard_id, previous)
+        drop_previous = previous and not await _pack_used_by_other_standard(host, standard_id, previous)
         config_path = rules_root(host) / "config.json"
         config = read_json(config_path)
         packs = [entry for entry in config.get("packs", []) if not drop_previous or Path(entry).name != previous]
@@ -989,7 +931,7 @@ def _publish_compiled_standard(host: Any, standard_id: str, pack_name: str, pack
         write_json(pack_path, pack)
         config["packs"] = [*packs, f"packs/{pack_name}"]
         write_json(config_path, config)
-        update_standard(
+        await update_standard(
             host, standard_id, status=STATUS_ACTIVE, error_message="", pack=pack_name,
             rules=len(pack.get("rules") or []), pack_version=str(pack.get("version") or "1.0.0"),
         )
@@ -1056,96 +998,7 @@ def _contained_file(path: Path, root: Path) -> Path:
     return resolved
 
 
-def _snapshot_rules(
-    host: Any, destination: Path, selected_standard_ids: set[str] | None = None,
-) -> dict[str, Any]:
-    """Copy base rules and only rule packs selected through shared standards."""
-    config_path = ensure_rules_config(host)
-    source_root = rules_root(host).resolve()
-    config = read_json(config_path)
-    builtin_configured = Path(str(config.get("builtin") or "builtin/rules.json"))
-    builtin_source = builtin_configured if builtin_configured.is_absolute() else source_root / builtin_configured
-    if not builtin_source.is_file():
-        raise FileNotFoundError(f"enabled builtin rules are missing: {builtin_source}")
-    try:
-        builtin_payload = json.loads(builtin_source.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"enabled builtin rules are unreadable: {builtin_source.name}") from exc
-    if not isinstance(builtin_payload, dict) or not isinstance(builtin_payload.get("rules"), list):
-        raise ValueError(f"enabled builtin rules have invalid structure: {builtin_source.name}")
-
-    destination.mkdir(parents=True, exist_ok=True)
-    builtin_target = destination / "builtin" / "rules.json"
-    builtin_target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(builtin_source, builtin_target)
-    pack_targets: list[str] = []
-    pack_sources: list[dict[str, str]] = []
-    used_names: set[str] = set()
-    selected_pack_names: set[str] | None = None
-    if selected_standard_ids is not None:
-        selected_pack_names = {
-            str(record.get("pack") or "")
-            for standard_id in selected_standard_ids
-            if (record := get_standard(host, standard_id)) is not None and record.get("pack")
-        }
-    for entry in config.get("packs") or []:
-        configured = Path(str(entry))
-        source = configured if configured.is_absolute() else source_root / configured
-        if selected_pack_names is not None:
-            configured_name = source.parent.name if source.suffix.lower() == ".json" else source.name
-            if not configured_name or configured_name not in selected_pack_names:
-                continue
-        if source.is_dir():
-            pack_dir = source
-            pack_file = pack_dir / "pack.json"
-        else:
-            pack_file = source
-            pack_dir = pack_file.parent
-        if not pack_file.is_file():
-            raise FileNotFoundError(f"enabled rule pack is missing: {entry}")
-        try:
-            payload = json.loads(pack_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"enabled rule pack is unreadable: {entry}") from exc
-        if not isinstance(payload, dict) or not isinstance(payload.get("rules"), list):
-            raise ValueError(f"enabled rule pack has invalid structure: {entry}")
-        if payload.get("status", "active") != "active":
-            # Drafts are intentionally not enabled in a private audit snapshot.
-            continue
-        pack_name = safe_name(str(payload.get("pack") or pack_dir.name))
-        if selected_pack_names is not None and pack_name not in selected_pack_names:
-            continue
-        if pack_name in used_names:
-            raise ValueError(f"enabled rule packs collide in private snapshot: {pack_name}")
-        used_names.add(pack_name)
-        target = destination / "packs" / pack_name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            raise FileExistsError(f"private rule snapshot already exists: {target.name}")
-        shutil.copytree(pack_dir, target)
-        pack_targets.append(f"packs/{pack_name}")
-        pack_sources.append({"pack": pack_name, "sha256": _sha256(target / "pack.json")})
-
-    private_config = {
-        "version": int(config.get("version") or 1),
-        "builtin": "builtin/rules.json",
-        "packs": pack_targets,
-        "allow_overrides": bool(config.get("allow_overrides", False)),
-    }
-    write_json(destination / "config.json", private_config)
-    rules, labels = batch_audit.load_rule_set(skill_root(), rules_dir=destination)
-    if len(rules) < len(builtin_payload["rules"]) or len(labels) < 1 + len(pack_targets):
-        raise ValueError("private rule snapshot did not load every enabled rule source")
-    return {
-        "rules_dir": str(destination),
-        "builtin_sha256": _sha256(builtin_target),
-        "packs": pack_sources,
-        "rule_ids": [rule.rule_id for rule in rules],
-        "labels": labels,
-    }
-
-
-def validate_frozen_rule_access(context: Any, manifest: dict[str, Any]) -> None:
+async def validate_frozen_rule_access(context: Any, manifest: dict[str, Any]) -> None:
     """Reject old implicit rules or sources whose role grant/category was revoked."""
     from errors import ProviderError
     rules = manifest.get("rules") or {}
@@ -1154,9 +1007,9 @@ def validate_frozen_rule_access(context: Any, manifest: dict[str, Any]) -> None:
         raise ProviderError("请重新选择已授权的审核规范后发起审核。", status_code=409, code="audit_rules_reselection_required")
     for source in sources:
         ident = str(source.get("document_id") or "")
-        record = get_standard(context.host, ident)
+        record = await get_standard(context.host, ident)
         if (not record or material_type(record) != "audit_rules"
-                or not standard_accessible(context, ident)):
+                or not await standard_accessible(context, ident)):
             raise ProviderError("审核规范授权或资料类别已变更，请重新选择。", status_code=409, code="audit_rules_revoked")
         if (source.get("rule_sheets") or None) != (record.get("rule_sheets") or None):
             raise ProviderError("审核规范工作表选择已变更，请重新选择。", status_code=409,
@@ -1184,7 +1037,7 @@ def _snapshot_selected_rules(destination: Path, documents: list[dict[str, Any]])
             "labels": [pack["pack"]], "packs": [{"pack": pack["pack"], "sha256": _sha256(pack_path)}]}
 
 
-def snapshot_audit_library(
+async def snapshot_audit_library(
     host: Any, destination: Path, *, standard_ids: list[str] | None = None,
     attachment_records: list[dict[str, Any]] | None = None,
     prepare_materials: bool = True, access_context: Any = None,
@@ -1205,16 +1058,16 @@ def snapshot_audit_library(
     materials: list[dict[str, Any]] = []
     manifest_items: list[dict[str, Any]] = []
     rule_documents: list[dict[str, Any]] = []
-    with _LIBRARY_LOCK:
+    async with _ASYNC_LIBRARY_LOCK:
         selected_set = None if standard_ids is None else {str(item) for item in standard_ids}
         effective_context = access_context if access_context is not None else host
         if selected_set is None:
-            selected_set = set(list_standard_ids(host, context=effective_context))
+            selected_set = set(await list_standard_ids(host, context=effective_context))
         records = []
         for ident in sorted(selected_set):
-            if not standard_accessible(effective_context, ident):
+            if not await standard_accessible(effective_context, ident):
                 raise ValueError(f"selected shared material is unavailable: {ident}")
-            record = get_standard(host, ident)
+            record = await get_standard(host, ident)
             if record is not None:
                 records.append(record)
         records.sort(key=lambda item: str(item.get("id") or ""))
@@ -1235,11 +1088,13 @@ def snapshot_audit_library(
             ids.add(standard_id)
             record_root = standard_dir(host, standard_id)
             try:
-                source_path = _contained_file(Path(str(record.get("file_path") or "")), record_root)
+                source_path = await _snapshot_thread(
+                    _contained_file, Path(str(record.get("file_path") or "")), record_root,
+                )
             except (OSError, ValueError) as exc:
                 raise ValueError(f"shared material {standard_id} source is unavailable: {exc}") from exc
             recorded_hash = str(record.get("sha256") or "").strip().lower()
-            source_hash = _sha256(source_path) if prepare_materials or not recorded_hash else recorded_hash
+            source_hash = await _snapshot_thread(_sha256, source_path) if prepare_materials or not recorded_hash else recorded_hash
             if recorded_hash and prepare_materials and source_hash != recorded_hash:
                 raise ValueError(f"shared material {standard_id} hash differs from its record")
             original_name = safe_name(str(record.get("file_name") or source_path.name))
@@ -1252,14 +1107,14 @@ def snapshot_audit_library(
             target_dir = materials_root / id_dir_name
             target_dir.mkdir(parents=True, exist_ok=False)
             target = target_dir / original_name
-            _link_or_copy(source_path, target)
-            copied_hash = _sha256(target) if prepare_materials or not recorded_hash else recorded_hash
+            await _snapshot_thread(_link_or_copy, source_path, target)
+            copied_hash = await _snapshot_thread(_sha256, target) if prepare_materials or not recorded_hash else recorded_hash
             if prepare_materials and copied_hash != source_hash:
                 raise ValueError(f"shared material {standard_id} changed during snapshot copy")
             reference_id = f"M{index:02d}"
             category = material_type(record)
             if category == "audit_rules":
-                if recorded_hash and _sha256(target) != recorded_hash:
+                if recorded_hash and await _snapshot_thread(_sha256, target) != recorded_hash:
                     raise ValueError(f"selected audit rule document changed: {standard_id}")
                 rule_documents.append({"document_id": standard_id, "file_name": original_name, "path": target,
                                        "rule_sheets": record.get("rule_sheets")})
@@ -1269,7 +1124,7 @@ def snapshot_audit_library(
                     "reference_id": reference_id, "standard_id": standard_id,
                     "source": "shared_standard", "filename": original_name,
                     "kind": MATERIAL_TYPES[category], "material_type": category,
-                    "sha256": copied_hash, **_tag_snapshot(host, standard_id),
+                    "sha256": copied_hash, **(await _tag_snapshot(host, standard_id)),
                 })
                 continue
             scripts = skill_root() / "scripts"
@@ -1277,7 +1132,7 @@ def snapshot_audit_library(
                 sys.path.insert(0, str(scripts))
             if category == "audit_rules":
                 from selected_rules import read_rule_document
-                parsed_rules = read_rule_document(
+                parsed_rules = await _snapshot_thread(read_rule_document,
                     target, document_id=standard_id, file_name=original_name,
                     rule_sheets=record.get("rule_sheets"),
                 )
@@ -1288,7 +1143,7 @@ def snapshot_audit_library(
                 }
             else:
                 from audit_materials import read_material
-                extracted = read_material(target, destination / "extract" / id_dir_name)
+                extracted = await _snapshot_thread(read_material, target, destination / "extract" / id_dir_name)
             if extracted["sha256"] != copied_hash:
                 raise ValueError(f"snapshot material {standard_id} hash changed during reading")
             material = {
@@ -1308,7 +1163,7 @@ def snapshot_audit_library(
                 "filename": original_name, "kind": MATERIAL_TYPES[category], "material_type": category,
                 "sha256": copied_hash, "characters": len(extracted["content"]),
                 "source_position_count": len(extracted["source_position"]),
-                **_tag_snapshot(host, standard_id),
+                **(await _tag_snapshot(host, standard_id)),
             })
         selected_attachments = list(attachment_records or [])
         for attachment in selected_attachments:
@@ -1317,18 +1172,18 @@ def snapshot_audit_library(
             if not attachment_id or Path(original_name).suffix.lower() not in SUPPORTED_SUFFIXES:
                 raise ValueError(f"selected report attachment has invalid metadata: {attachment_id!r}")
             source_path = Path(str(attachment.get("file_path") or ""))
-            if not source_path.is_file():
+            if not await _snapshot_thread(source_path.is_file):
                 raise ValueError(f"selected report attachment is unavailable: {original_name}")
             expected_hash = str(attachment.get("sha256") or "").strip().lower()
-            source_hash = _sha256(source_path) if prepare_materials or not expected_hash else expected_hash
+            source_hash = await _snapshot_thread(_sha256, source_path) if prepare_materials or not expected_hash else expected_hash
             if expected_hash and prepare_materials and expected_hash != source_hash:
                 raise ValueError(f"selected report attachment changed: {original_name}")
             id_dir_name = safe_name(attachment_id)
             target_dir = materials_root / f"attachment-{id_dir_name}"
             target_dir.mkdir(parents=True, exist_ok=False)
             target = target_dir / original_name
-            _link_or_copy(source_path, target)
-            copied_hash = _sha256(target) if prepare_materials or not expected_hash else expected_hash
+            await _snapshot_thread(_link_or_copy, source_path, target)
+            copied_hash = await _snapshot_thread(_sha256, target) if prepare_materials or not expected_hash else expected_hash
             if prepare_materials and copied_hash != source_hash:
                 raise ValueError(f"selected report attachment changed during snapshot copy: {original_name}")
             reference_id = f"M{len(manifest_items) + 1:02d}"
@@ -1345,7 +1200,7 @@ def snapshot_audit_library(
             if str(scripts) not in sys.path:
                 sys.path.insert(0, str(scripts))
             from audit_materials import read_material
-            extracted = read_material(target, destination / "extract" / f"attachment-{id_dir_name}")
+            extracted = await _snapshot_thread(read_material, target, destination / "extract" / f"attachment-{id_dir_name}")
             if extracted["sha256"] != copied_hash:
                 raise ValueError(f"snapshot report attachment changed during reading: {original_name}")
             material = {
@@ -1367,20 +1222,40 @@ def snapshot_audit_library(
                 "characters": len(extracted["content"]),
                 "source_position_count": len(extracted["source_position"]),
             })
-        rule_snapshot = _snapshot_selected_rules(private_rules_root, rule_documents)
+        rule_snapshot = await _snapshot_thread(_snapshot_selected_rules, private_rules_root, rule_documents)
     snapshot = {
         "material_paths": material_paths,
         "materials": materials,
         "rules_dir": Path(rule_snapshot["rules_dir"]),
         "manifest": {"materials": manifest_items, "rules": rule_snapshot},
     }
-    write_json(destination / "audit-library-snapshot.json", {
+    await _snapshot_thread(write_json, destination / "audit-library-snapshot.json", {
         **snapshot["manifest"],
         "material_paths": [str(path) for path in material_paths],
         "rules_dir": str(snapshot["rules_dir"]),
         "prepared": bool(prepare_materials),
     })
     return snapshot
+
+
+async def _snapshot_thread(function: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run blocking snapshot work off-loop and join it before cancellation releases locks."""
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        try:
+            worker.result()
+        except Exception:
+            pass
+        raise
 
 
 def _link_or_copy(source: Path, destination: Path) -> None:

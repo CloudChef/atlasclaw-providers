@@ -32,7 +32,7 @@ from errors import ProviderError
 from report_no import extract_report_no
 import standards_service
 from storage import report_data_dir
-from store import DocumentStore
+from store import HostDocumentRepository
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 ALLOWED_EXTENSIONS = frozenset(standards_service.SUPPORTED_SUFFIXES)
@@ -43,8 +43,8 @@ CONTENT_TYPES = {
 }
 
 
-def _store(context: Any) -> DocumentStore:
-    return DocumentStore(report_data_dir(context.host))
+def _store(context: Any) -> HostDocumentRepository:
+    return HostDocumentRepository(context.host)
 
 
 def _user_id(context: Any) -> str:
@@ -153,7 +153,7 @@ def _snapshot_manifest(context: Any, document: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def _audit_attachment_dto(
+async def _audit_attachment_dto(
     context: Any, document: dict[str, Any], snapshot: dict[str, Any] | None,
 ) -> list[dict[str, str]]:
     """Return only supplementary attachments used by this audit or selected while pending."""
@@ -170,7 +170,7 @@ def _audit_attachment_dto(
             result.append({"id": attachment_id, "file_name": str(item.get("filename") or "")})
         return result
 
-    records = _store(context).list_attachments(str(document["id"]), _user_id(context))
+    records = await _store(context).list_attachments(str(document["id"]), _user_id(context))
     records_by_id = {str(item["id"]): item for item in records}
     if document.get("material_configured"):
         selected_ids = [str(ident) for ident in document.get("attachment_ids", [])]
@@ -277,7 +277,7 @@ def _owned_file_exists(context: Any, path_value: str) -> bool:
         return False
 
 
-def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]:
+async def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]:
     base = f"{_provider_base(context)}/documents/{document['id']}"
     report_path = str(document.get("report_path") or "")
     desensitized_path = str(document.get("desensitized_path") or "")
@@ -326,7 +326,7 @@ def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]
         "report_generated_at": document.get("report_generated_at"),
         "created_at": document.get("created_at") or "",
         "updated_at": document.get("updated_at") or "",
-        "audit_attachments": _audit_attachment_dto(context, document, snapshot),
+        "audit_attachments": await _audit_attachment_dto(context, document, snapshot),
         "actions": _actions({
             **document,
             "can_regenerate_word": bool(report_path and Path(report_path).suffix.lower() in {".pdf", ".docx"}
@@ -351,9 +351,9 @@ def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]
     return response
 
 
-def _require_document(context: Any, store: DocumentStore) -> dict[str, Any]:
+async def _require_document(context: Any, store: HostDocumentRepository) -> dict[str, Any]:
     document_id = str(context.path_params.get("document_id") or "").strip()
-    document = store.get(document_id, _user_id(context))
+    document = await store.get(document_id, _user_id(context))
     if document is None:
         raise ProviderError("Document not found", status_code=404, code="document_not_found")
     return document
@@ -377,8 +377,7 @@ async def list_documents(request: Any, context: Any) -> dict[str, Any]:
     """List the current user's documents with search, status and pagination."""
     store = _store(context)
     params = request.query_params
-    result = await asyncio.to_thread(
-        store.list,
+    result = await store.list(
         _user_id(context),
         query=str(params.get("q") or ""),
         status=str(params.get("status") or ""),
@@ -390,7 +389,7 @@ async def list_documents(request: Any, context: Any) -> dict[str, Any]:
         if document.get("status") == "running":
             items[index] = await reconcile_document(store, document)
     return {
-        "items": [_document_response(context, document) for document in items],
+        "items": [await _document_response(context, document) for document in items],
         "total": result["total"],
         "page": result["page"],
         "page_size": result["page_size"],
@@ -429,7 +428,7 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
     report_no = str(form.get("report_no") or "").strip() or extract_report_no(probe.get("text", ""))
 
     store = _store(context)
-    document = await asyncio.to_thread(store.create, {
+    document = await store.create({
         "id": document_id,
         "user_id": _user_id(context),
         "tenant_id": str(getattr(context.host.user, "tenant_id", "") or ""),
@@ -442,22 +441,22 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
         "report_no": report_no,
         "status": "pending",
     })
-    return _document_response(context, document)
+    return await _document_response(context, document)
 
 
 async def get_document(request: Any, context: Any) -> dict[str, Any]:
     """Return one document, reconciling interrupted runs."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     if document.get("status") == "running":
         document = await reconcile_document(store, document)
-    return _document_response(context, document)
+    return await _document_response(context, document)
 
 
 async def start_audit(request: Any, context: Any) -> dict[str, Any]:
     """Start a new audit with explicit materials or retry its frozen input snapshot."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     if document.get("status") == "running" or is_document_audit_active(store, document["id"]):
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
     try:
@@ -479,7 +478,7 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
         standard_ids = list(document.get("standard_ids") or [])
         attachment_ids = list(document.get("attachment_ids") or [])
     elif draft_id:
-        draft = store.material_draft(document["id"], _user_id(context), draft_id)
+        draft = await store.material_draft(document["id"], _user_id(context), draft_id)
         if draft is None:
             raise ProviderError("Material draft not found.", status_code=404, code="draft_not_found")
         try:
@@ -490,7 +489,7 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
             raise ProviderError("Material draft changed; reload and confirm the selection.", status_code=409, code="draft_revision_conflict")
         standard_ids = list(draft["standard_ids"])
         attachment_ids = _selection_ids(payload.get("attachment_ids"), "attachment_ids")
-        _validate_material_selection(context, store, document, standard_ids, attachment_ids)
+        await _validate_material_selection(context, store, document, standard_ids, attachment_ids)
     else:
         has_standard_ids = "standard_ids" in payload
         has_attachment_ids = "attachment_ids" in payload
@@ -499,32 +498,32 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
         if has_standard_ids:
             standard_ids = _selection_ids(payload["standard_ids"], "standard_ids")
             attachment_ids = _selection_ids(payload["attachment_ids"], "attachment_ids")
-            _validate_material_selection(context, store, document, standard_ids, attachment_ids)
+            await _validate_material_selection(context, store, document, standard_ids, attachment_ids)
         elif document.get("material_configured"):
             standard_ids = list(document.get("standard_ids") or [])
             attachment_ids = list(document.get("attachment_ids") or [])
         else:
             # Legacy callers without an explicit selection get base rules only.
             standard_ids, attachment_ids = [], []
-        _validate_material_selection(context, store, document, standard_ids, attachment_ids)
+        await _validate_material_selection(context, store, document, standard_ids, attachment_ids)
     await start_document_audit(
         context, store, document, standard_ids=standard_ids, attachment_ids=attachment_ids,
         retry_snapshot_id=snapshot_id if retry else "", draft_id=draft_id,
         draft_revision=draft_revision if draft_id else None,
     )
-    updated = store.get(document["id"], _user_id(context)) or document
-    return _document_response(context, updated)
+    updated = await store.get(document["id"], _user_id(context)) or document
+    return await _document_response(context, updated)
 
 
-def _validate_material_selection(
-    context: Any, store: DocumentStore, document: dict[str, Any],
+async def _validate_material_selection(
+    context: Any, store: HostDocumentRepository, document: dict[str, Any],
     standard_ids: list[str], attachment_ids: list[str],
 ) -> list[dict[str, Any]]:
     """Reject unknown or missing selected files before queueing model work."""
     rule_sources = []
     for standard_id in standard_ids:
-        standard = standards_service.get_standard(context.host, standard_id)
-        if standard is None or not standards_service.standard_accessible(context, standard_id):
+        standard = await standards_service.get_standard(context.host, standard_id)
+        if standard is None or not await standards_service.standard_accessible(context, standard_id):
             raise ProviderError(
                 f"Selected shared standard is unavailable: {standard_id}",
                 status_code=409, code="selected_standard_unavailable",
@@ -547,7 +546,7 @@ def _validate_material_selection(
             rule_sources.append(standard_id)
     attachments = []
     for attachment_id in attachment_ids:
-        record = store.get_attachment(document["id"], attachment_id, _user_id(context))
+        record = await store.get_attachment(document["id"], attachment_id, _user_id(context))
         if record is None:
             raise ProviderError(
                 f"Selected report attachment is unavailable: {attachment_id}",
@@ -576,15 +575,14 @@ def _validate_material_selection(
 async def get_document_materials(request: Any, context: Any) -> dict[str, Any]:
     """Return saved/default per-report material selection and latest safe manifest."""
     store = _store(context)
-    document = _require_document(context, store)
-    attachments = await asyncio.to_thread(store.list_attachments, document["id"], _user_id(context))
+    document = await _require_document(context, store)
+    attachments = await store.list_attachments(document["id"], _user_id(context))
     configured = bool(document.get("material_configured"))
     if configured:
         standard_ids = list(document.get("standard_ids") or [])
         attachment_ids = list(document.get("attachment_ids") or [])
     else:
-        standard_ids = await asyncio.to_thread(
-            standards_service.list_standard_ids, context.host, context=context)
+        standard_ids = await standards_service.list_standard_ids(context.host, context=context)
         attachment_ids = [str(item["id"]) for item in attachments if Path(item["file_path"]).is_file()]
     return {
         "configured": configured,
@@ -598,15 +596,14 @@ async def get_document_materials(request: Any, context: Any) -> dict[str, Any]:
 async def create_or_load_material_draft(request: Any, context: Any) -> dict[str, Any]:
     """Create or retrieve the current report's persistent shared-material selection."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     if document.get("material_configured"):
         defaults = [str(ident) for ident in document.get("standard_ids", [])]
     else:
-        defaults = await asyncio.to_thread(
-            standards_service.list_standard_ids, context.host, context=context)
-    draft = await asyncio.to_thread(store.get_or_create_material_draft, document["id"], _user_id(context), defaults)
-    attachments = await asyncio.to_thread(store.list_attachments, document["id"], _user_id(context))
-    invalid_count = _invalid_selection_count(context, draft["standard_ids"])
+        defaults = await standards_service.list_standard_ids(context.host, context=context)
+    draft = await store.get_or_create_material_draft(document["id"], _user_id(context), defaults)
+    attachments = await store.list_attachments(document["id"], _user_id(context))
+    invalid_count = await _invalid_selection_count(context, draft["standard_ids"])
     return {"draft_id": draft["id"], "revision": draft["revision"],
             "selected_count": len(draft["standard_ids"]),
             "invalid_selection_count": invalid_count,
@@ -615,45 +612,45 @@ async def create_or_load_material_draft(request: Any, context: Any) -> dict[str,
             "invalid_attachment_count": sum(not Path(str(item["file_path"])).is_file() for item in attachments)}
 
 
-def _invalid_selection_count(context: Any, selected_ids: list[str]) -> int:
+async def _invalid_selection_count(context: Any, selected_ids: list[str]) -> int:
     """Count saved draft IDs that the current request can no longer read."""
     if not selected_ids:
         return 0
-    accessible = set(standards_service.list_standard_ids(context.host, context=context))
+    accessible = set(await standards_service.list_standard_ids(context.host, context=context))
     return sum(ident not in accessible for ident in selected_ids)
 
 
 async def list_draft_standards(request: Any, context: Any) -> dict[str, Any]:
     """Return one filtered library page marked with persistent draft selection state."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     draft_id = str(request.query_params.get("draft_id") or "")
-    draft = (store.material_draft(document["id"], _user_id(context), draft_id)
-             if draft_id else store.current_material_draft(document["id"], _user_id(context)))
+    draft = (await store.material_draft(document["id"], _user_id(context), draft_id)
+             if draft_id else await store.current_material_draft(document["id"], _user_id(context)))
     if draft is None:
         raise ProviderError("Material draft not found.", status_code=404, code="draft_not_found")
     params = request.query_params
     raw = params.getlist("tag_ids") if hasattr(params, "getlist") else str(params.get("tag_ids") or "").split(",")
-    result = await asyncio.to_thread(standards_service.list_standards, context.host, context=context,
+    result = await standards_service.list_standards(context.host, context=context,
         page=_query_int(params, "page", 1, maximum=2**31-1), page_size=_query_int(params, "page_size", 20),
         query=str(params.get("q") or ""), tag_ids=[str(x) for x in raw if str(x)],
         untagged=str(params.get("untagged") or "").lower() in {"1", "true"}, include_total=True)
     selected = set(draft["standard_ids"])
     for item in result["items"]:
         item["selected"] = item["id"] in selected
-    filtered_ids = await asyncio.to_thread(standards_service.list_standard_ids, context.host, context=context,
+    filtered_ids = await standards_service.list_standard_ids(context.host, context=context,
         query=str(params.get("q") or ""), tag_ids=[str(x) for x in raw if str(x)],
         untagged=str(params.get("untagged") or "").lower() in {"1", "true"})
     return {**result, "items": [_standard_response(context, item) for item in result["items"]],
             "selected_count": len(selected),
-            "invalid_selection_count": _invalid_selection_count(context, draft["standard_ids"]),
+            "invalid_selection_count": await _invalid_selection_count(context, draft["standard_ids"]),
             "filtered_selected_count": len(selected.intersection(filtered_ids))}
 
 
 async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
     """Apply one explicit selection mutation or freeze a current filtered result into the draft."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     payload = await request.json()
     draft_id = str(payload.get("draft_id") or "")
     try:
@@ -683,14 +680,14 @@ async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
                 or any(not isinstance(tag_id, str) or not tag_id.strip() for tag_id in tag_ids)
                 or not isinstance(untagged, bool)):
             raise ProviderError(f"{field} contains an invalid filter.", status_code=422, code="invalid_selection")
-        resolved_ids = await asyncio.to_thread(standards_service.list_standard_ids, context.host, context=context,
+        resolved_ids = await standards_service.list_standard_ids(context.host, context=context,
             query=query, tag_ids=[tag_id.strip() for tag_id in tag_ids], untagged=untagged)
         target.extend(resolved_ids)
     if "replace_with_filter" in payload:
         filt = payload["replace_with_filter"]
         if not isinstance(filt, dict):
             raise ProviderError("replace_with_filter must be an object.", status_code=422, code="invalid_selection")
-        replace = await asyncio.to_thread(standards_service.list_standard_ids, context.host, context=context,
+        replace = await standards_service.list_standard_ids(context.host, context=context,
             query=str(filt.get("q") or ""), tag_ids=[str(x) for x in filt.get("tag_ids", [])],
             untagged=bool(filt.get("untagged")))
     elif "clear" in payload:
@@ -698,20 +695,20 @@ async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
             raise ProviderError("clear must be true.", status_code=422, code="invalid_selection")
         replace = []
     for ident in add:
-        if not standards_service.standard_accessible(context, ident):
+        if not await standards_service.standard_accessible(context, ident):
             raise ProviderError("One or more selected materials are no longer available; confirm the selection.",
                                 status_code=409, code="selection_revoked")
-    draft = await asyncio.to_thread(store.update_material_draft, draft_id, document["id"], _user_id(context), revision,
+    draft = await store.update_material_draft(draft_id, document["id"], _user_id(context), revision,
         add_ids=add, remove_ids=remove, replace_ids=replace)
     return {"draft_id": draft["id"], "revision": draft["revision"],
             "selected_count": len(draft["standard_ids"]),
-            "invalid_selection_count": _invalid_selection_count(context, draft["standard_ids"])}
+            "invalid_selection_count": await _invalid_selection_count(context, draft["standard_ids"])}
 
 
 async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
     """Upload one extra reference file owned only by the selected report."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     form = await request.form()
     upload = form.get("file")
     if upload is None or not hasattr(upload, "read"):
@@ -737,7 +734,7 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
         file_path = attachment_dir / f"original{extension}"
         await asyncio.to_thread(temp_path.replace, file_path)
         sha256 = await asyncio.to_thread(_sha256_file, file_path)
-        record = await asyncio.to_thread(store.create_attachment, {
+        record = await store.create_attachment({
             "id": attachment_id, "document_id": document["id"], "user_id": _user_id(context),
             "file_name": file_name, "file_path": str(file_path), "extension": extension,
             "size": total_bytes, "sha256": sha256,
@@ -751,9 +748,9 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
 async def download_attachment(request: Any, context: Any) -> Response:
     """Download one attachment after document and user ownership checks."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     attachment_id = str(context.path_params.get("attachment_id") or "").strip()
-    record = store.get_attachment(document["id"], attachment_id, _user_id(context))
+    record = await store.get_attachment(document["id"], attachment_id, _user_id(context))
     if record is None:
         raise ProviderError("Attachment not found", status_code=404, code="attachment_not_found")
     data, path = _read_owned_file(context, str(record.get("file_path") or ""))
@@ -772,13 +769,11 @@ async def download_attachment(request: Any, context: Any) -> Response:
 async def delete_attachment(request: Any, context: Any) -> dict[str, Any]:
     """Remove one current report attachment while preserving archived snapshots."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     if document.get("status") == "running" or is_document_audit_active(store, document["id"]):
         raise ProviderError("Cannot change attachments while the audit is running.", status_code=409, code="document_running")
     attachment_id = str(context.path_params.get("attachment_id") or "").strip()
-    record = await asyncio.to_thread(
-        store.delete_attachment, document["id"], attachment_id, _user_id(context),
-    )
+    record = await store.delete_attachment_record(document["id"], attachment_id, _user_id(context))
     if record is None:
         raise ProviderError("Attachment not found", status_code=404, code="attachment_not_found")
     current_dir = (_document_dir(context, str(document["id"])) / "attachments" / attachment_id).resolve()
@@ -793,9 +788,9 @@ async def delete_attachment(request: Any, context: Any) -> dict[str, Any]:
 async def list_attachments(request: Any, context: Any) -> dict[str, Any]:
     """Return one page of attachments belonging to the current user's report."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     params = request.query_params
-    result = await asyncio.to_thread(store.list_attachments_page, document["id"], _user_id(context),
+    result = await store.list_attachments_page(document["id"], _user_id(context),
         page=_query_int(params, "page", 1, maximum=2**31-1), page_size=_query_int(params, "page_size", 20))
     return {**result, "items": [_attachment_response(item) for item in result["items"]]}
 
@@ -803,7 +798,7 @@ async def list_attachments(request: Any, context: Any) -> dict[str, Any]:
 async def batch_delete_attachments(request: Any, context: Any) -> dict[str, Any]:
     """Delete explicit current-report attachments independently with ownership checks."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     payload = await request.json()
     ids = _selection_ids(payload.get("ids"), "ids")
     running = document.get("status") == "running" or is_document_audit_active(store, document["id"])
@@ -813,7 +808,7 @@ async def batch_delete_attachments(request: Any, context: Any) -> dict[str, Any]
             results.append({"id": ident, "success": False, "error_code": "document_running", "message": "Audit is running."})
             continue
         try:
-            record = await asyncio.to_thread(store.delete_attachment, document["id"], ident, _user_id(context))
+            record = await store.delete_attachment_record(document["id"], ident, _user_id(context))
         except ProviderError as exc:
             results.append({"id": ident, "success": False, "error_code": exc.code, "message": exc.detail})
             continue
@@ -835,15 +830,15 @@ async def batch_delete_attachments(request: Any, context: Any) -> dict[str, Any]
 async def regenerate_report(request: Any, context: Any) -> dict[str, Any]:
     """Regenerate an editable Word report from an owned document's saved model output."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     await start_report_regeneration(context, store, document)
-    updated = await asyncio.to_thread(store.get, document["id"], _user_id(context)) or document
-    return _document_response(context, updated)
+    updated = await store.get(document["id"], _user_id(context)) or document
+    return await _document_response(context, updated)
 
 
 async def download_document(request: Any, context: Any) -> Response:
     """Return the original report file."""
-    document = _require_document(context, _store(context))
+    document = await _require_document(context, _store(context))
     data, path = _read_owned_file(context, document["file_path"])
     media_type = CONTENT_TYPES.get(Path(path).suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     filename = quote(str(document["file_name"]))
@@ -855,7 +850,7 @@ async def download_document(request: Any, context: Any) -> Response:
 
 async def download_report(request: Any, context: Any) -> Response:
     """Return the saved HTML result preview without invoking the audit model."""
-    document = _require_document(context, _store(context))
+    document = await _require_document(context, _store(context))
     report_path = str(document.get("report_path") or "")
     if not report_path:
         raise ProviderError("Audit report is not ready", status_code=404, code="report_not_ready")
@@ -872,7 +867,7 @@ async def download_report(request: Any, context: Any) -> Response:
 
 async def download_report_file(request: Any, context: Any) -> Response:
     """Download the generated editable DOCX report."""
-    document = _require_document(context, _store(context))
+    document = await _require_document(context, _store(context))
     report_path = str(document.get("report_path") or "")
     if not report_path:
         raise ProviderError("Audit report is not ready", status_code=404, code="report_not_ready")
@@ -891,7 +886,7 @@ async def download_report_file(request: Any, context: Any) -> Response:
 async def document_results(request: Any, context: Any) -> dict[str, Any]:
     """Return the per-rule verdicts for one completed document."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     if document.get("status") != "completed":
         raise ProviderError("Audit results are not ready", status_code=404, code="results_not_ready")
     raw_report_path = str(document.get("report_path") or "").strip()
@@ -964,7 +959,7 @@ async def document_results(request: Any, context: Any) -> dict[str, Any]:
         # The JSON file may have been refreshed before a prior DB update failed.
         # Compare against the stored row so a retry can repair the index.
         if any(document.get(key) != value for key, value in summary.items()):
-            await asyncio.to_thread(store.update, document["id"], **summary)
+            await store.update(document["id"], **summary)
         payload = refreshed
     results = [item for item in payload.get("results") or [] if isinstance(item, dict)]
     findings = [item for item in payload.get("findings") or [] if isinstance(item, dict)]
@@ -1008,7 +1003,7 @@ async def document_results(request: Any, context: Any) -> dict[str, Any]:
 
 async def document_evidence(request: Any, context: Any) -> Response:
     """Return one rendered evidence screenshot for a completed document."""
-    document = _require_document(context, _store(context))
+    document = await _require_document(context, _store(context))
     name = str(context.path_params.get("evidence_name") or "").strip()
     if not name or "/" in name or "\\" in name or name.startswith("."):
         raise ProviderError("Evidence image not found", status_code=404, code="evidence_not_found")
@@ -1025,11 +1020,11 @@ async def document_evidence(request: Any, context: Any) -> Response:
 async def delete_document(request: Any, context: Any) -> dict[str, Any]:
     """Delete one document and its provider-owned files."""
     store = _store(context)
-    document = _require_document(context, store)
+    document = await _require_document(context, store)
     if document.get("status") == "running" or is_document_audit_active(store, document["id"]):
         raise ProviderError("Cannot delete a document while its audit is running.", status_code=409, code="audit_running")
-    deleted = await asyncio.to_thread(store.delete, document["id"], _user_id(context))
-    if not deleted and (await asyncio.to_thread(store.get, document["id"], _user_id(context)) or {}).get("status") == "running":
+    deleted = await store.delete(document["id"], _user_id(context))
+    if not deleted and (await store.get(document["id"], _user_id(context)) or {}).get("status") == "running":
         raise ProviderError("Cannot delete a document while its audit is running.", status_code=409, code="audit_running")
     if deleted:
         await asyncio.to_thread(shutil.rmtree, _document_dir(context, document["id"]), True)
@@ -1043,12 +1038,12 @@ async def batch_delete_documents(request: Any, context: Any) -> dict[str, Any]:
     ids = _selection_ids(payload.get("ids"), "ids")
     results = []
     for ident in ids:
-        document = store.get(ident, _user_id(context))
+        document = await store.get(ident, _user_id(context))
         if document is None:
             results.append({"id": ident, "success": False, "error_code": "not_found", "message": "Document not found."})
         elif document.get("status") == "running" or is_document_audit_active(store, ident):
             results.append({"id": ident, "success": False, "error_code": "document_running", "message": "Audit is running."})
-        elif await asyncio.to_thread(store.delete, ident, _user_id(context)):
+        elif await store.delete(ident, _user_id(context)):
             await asyncio.to_thread(shutil.rmtree, _document_dir(context, ident), True)
             results.append({"id": ident, "success": True, "error_code": "", "message": ""})
         else:
@@ -1059,7 +1054,7 @@ async def batch_delete_documents(request: Any, context: Any) -> dict[str, Any]:
 
 async def download_desensitized(request: Any, context: Any) -> Response:
     """Return the prepared, desensitized PDF inline."""
-    document = _require_document(context, _store(context))
+    document = await _require_document(context, _store(context))
     data, path = _read_owned_file(context, str(document.get("desensitized_path") or ""))
     filename = quote(str(document.get("desensitized_name") or path.name))
     return Response(content=data, media_type="application/pdf", headers={
@@ -1070,7 +1065,7 @@ async def download_desensitized(request: Any, context: Any) -> Response:
 
 async def download_desensitized_file(request: Any, context: Any) -> Response:
     """Keep the legacy path authenticated but render the PDF inline for compatibility."""
-    document = _require_document(context, _store(context))
+    document = await _require_document(context, _store(context))
     data, path = _read_owned_file(context, str(document.get("desensitized_path") or ""))
     filename = quote(str(document.get("desensitized_name") or path.name))
     return Response(content=data, media_type="application/pdf", headers={
@@ -1124,16 +1119,15 @@ def _schedule_prepare(context: Any, standard_id: str) -> None:
     task.add_done_callback(_STANDARD_TASKS.discard)
 
 
-def _require_standard(context: Any, standard_id: str) -> dict[str, Any]:
-    return standards_service.require_standard_access(context, standard_id)
+async def _require_standard(context: Any, standard_id: str) -> dict[str, Any]:
+    return await standards_service.require_standard_access(context, standard_id)
 
 
 async def list_standards(request: Any, context: Any) -> dict[str, Any]:
     """Return the current user's ACL-filtered, server-paginated library page."""
     params = request.query_params
     raw_tags = params.getlist("tag_ids") if hasattr(params, "getlist") else str(params.get("tag_ids") or "").split(",")
-    result = await asyncio.to_thread(
-        standards_service.list_standards, context.host, context=context,
+    result = await standards_service.list_standards(context.host, context=context,
         page=_query_int(params, "page", 1, maximum=2**31-1), page_size=_query_int(params, "page_size", 20),
         query=str(params.get("q") or ""), tag_ids=[str(value).strip() for value in raw_tags if str(value).strip()],
         untagged=str(params.get("untagged") or "").lower() in {"1", "true"}, include_total=True,
@@ -1152,25 +1146,25 @@ async def library_access(request: Any, context: Any) -> dict[str, Any]:
 
 async def list_tags(request: Any, context: Any) -> dict[str, Any]:
     """List tags attached to accessible documents, or the full directory for tag managers."""
-    return {"items": await asyncio.to_thread(standards_service.tag_list, context, manageable=True)}
+    return {"items": await standards_service.tag_list(context, manageable=True)}
 
 
 async def create_tag(request: Any, context: Any) -> dict[str, Any]:
     """Create one shared-library tag."""
     payload = await request.json()
-    return await asyncio.to_thread(standards_service.mutate_tags, context, "create", name=str(payload.get("name") or ""))
+    return await standards_service.mutate_tags( context, "create", name=str(payload.get("name") or ""))
 
 
 async def update_tag(request: Any, context: Any) -> dict[str, Any]:
     """Rename one shared-library tag."""
     payload = await request.json()
-    return await asyncio.to_thread(standards_service.mutate_tags, context, "rename",
+    return await standards_service.mutate_tags( context, "rename",
         tag_id=str(context.path_params.get("tag_id") or ""), name=str(payload.get("name") or ""))
 
 
 async def delete_tag(request: Any, context: Any) -> dict[str, Any]:
     """Delete a tag and its document associations without changing ACLs."""
-    deleted = await asyncio.to_thread(standards_service.mutate_tags, context, "delete",
+    deleted = await standards_service.mutate_tags( context, "delete",
         tag_id=str(context.path_params.get("tag_id") or ""))
     return {"deleted": bool(deleted)}
 
@@ -1186,13 +1180,13 @@ async def batch_standard_tags(request: Any, context: Any) -> dict[str, Any]:
         raise ProviderError("Replace and incremental tag updates cannot be combined.", status_code=422, code="invalid_tags")
     if replace_mode:
         names = _replacement_tag_names(payload.get("tag_names"))
-        return await asyncio.to_thread(standards_service.batch_update, context, ids, action="tags",
+        return await standards_service.batch_update( context, ids, action="tags",
             replace_tag_names=names)
     add = _selection_ids(payload.get("add_tag_ids", []), "add_tag_ids")
     remove = _selection_ids(payload.get("remove_tag_ids", []), "remove_tag_ids")
     if set(add) & set(remove):
         raise ProviderError("A tag cannot be both added and removed.", status_code=422, code="invalid_tags")
-    return await asyncio.to_thread(standards_service.batch_update, context, ids, action="tags", tag_ids=(add, remove))
+    return await standards_service.batch_update( context, ids, action="tags", tag_ids=(add, remove))
 
 
 async def batch_standard_metadata(request: Any, context: Any) -> dict[str, Any]:
@@ -1207,7 +1201,7 @@ async def batch_standard_metadata(request: Any, context: Any) -> dict[str, Any]:
     names = _replacement_tag_names(payload["tag_names"]) if "tag_names" in payload else None
     if category is None and names is None and rule_sheets is None:
         raise ProviderError("Choose a category or tags to update.", status_code=422, code="invalid_metadata")
-    result = await asyncio.to_thread(standards_service.batch_update, context, ids, action="metadata",
+    result = await standards_service.batch_update( context, ids, action="metadata",
                                      category=category, replace_tag_names=names, rule_sheets=rule_sheets)
     if category is not None or rule_sheets is not None:
         for item in result["items"]:
@@ -1220,26 +1214,25 @@ async def update_standard(request: Any, context: Any) -> dict[str, Any]:
     """Update metadata for one shared document using explicit tag add/remove sets."""
     standards_service._require_operation(context, "library.manage")
     ident = str(context.path_params.get("standard_id") or "")
-    standards_service.require_standard_access(context, ident)
+    await standards_service.require_standard_access(context, ident)
     payload = await request.json()
     if "rule_sheets" in payload:
-        result = await asyncio.to_thread(
-            standards_service.batch_update, context, [ident], action="metadata",
+        result = await standards_service.batch_update(context, [ident], action="metadata",
             rule_sheets=payload.get("rule_sheets"),
         )
         if result["failed"]:
             raise ProviderError("The document worksheet selection could not be updated.", status_code=409,
                                 code="update_failed")
         _schedule_prepare(context, ident)
-        return _standard_response(context, standards_service.require_standard_access(context, ident))
+        return _standard_response(context, await standards_service.require_standard_access(context, ident))
     add = _selection_ids(payload.get("add_tag_ids", []), "add_tag_ids")
     remove = _selection_ids(payload.get("remove_tag_ids", []), "remove_tag_ids")
     if set(add) & set(remove):
         raise ProviderError("A tag cannot be both added and removed.", status_code=422, code="invalid_tags")
-    result = await asyncio.to_thread(standards_service.batch_update, context, [ident], action="tags", tag_ids=(add, remove))
+    result = await standards_service.batch_update( context, [ident], action="tags", tag_ids=(add, remove))
     if result["failed"]:
         raise ProviderError("The document metadata could not be updated.", status_code=409, code="update_failed")
-    return _standard_response(context, standards_service.require_standard_access(context, ident))
+    return _standard_response(context, await standards_service.require_standard_access(context, ident))
 
 
 async def batch_standard_access(request: Any, context: Any) -> dict[str, Any]:
@@ -1267,11 +1260,11 @@ async def batch_standard_access(request: Any, context: Any) -> dict[str, Any]:
         raise ProviderError("One or more roles are unavailable.", status_code=422, code="invalid_roles")
     if replace_mode:
         entries = [role_by_id[item] for item in replace_ids or []]
-        return await asyncio.to_thread(standards_service.batch_update, context, ids, action="access",
+        return await standards_service.batch_update( context, ids, action="access",
             replace_role_ids=entries)
     entries = [{**role_by_id[item], "add": True} for item in add_ids] + [
         {**role_by_id[item], "add": False} for item in remove_ids]
-    return await asyncio.to_thread(standards_service.batch_update, context, ids, action="access", role_ids=entries)
+    return await standards_service.batch_update( context, ids, action="access", role_ids=entries)
 
 
 async def access_roles(request: Any, context: Any) -> dict[str, Any]:
@@ -1297,7 +1290,7 @@ async def role_standards(request: Any, context: Any) -> dict[str, Any]:
         raise ProviderError("Role not found.", status_code=404, code="role_not_found")
     params = request.query_params
     raw_tags = params.getlist("tag_ids") if hasattr(params, "getlist") else str(params.get("tag_ids") or "").split(",")
-    result = await asyncio.to_thread(standards_service.list_role_catalog, context.host, role_id,
+    result = await standards_service.list_role_catalog( context.host, role_id,
         page=_query_int(params, "page", 1, maximum=2**31-1), page_size=_query_int(params, "page_size", 20),
         query=str(params.get("q") or ""), tag_ids=[str(x) for x in raw_tags if str(x)],
         assigned=str(params.get("assigned") or "all").lower(),
@@ -1352,11 +1345,9 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
     rule_sheets = _form_rule_sheets(form)
     role_ids = _form_id_list(form, "role_ids")
     if tag_ids:
-        standards_service._ensure_library(context.host)
-        with standards_service._connect(context.host) as db:
-            found_tags = {row[0] for row in db.execute(
-                f"SELECT id FROM library_tags WHERE scope=? AND id IN ({','.join('?' for _ in tag_ids)})",
-                [standards_service._scope(context.host), *tag_ids]).fetchall()}
+        found = await context.host.db.query("library_tags", {"id": {"in": tag_ids}}, page=1,
+                                           page_size=max(1, len(tag_ids)))
+        found_tags = {str(row["id"]) for row in found.get("items", [])}
         if found_tags != set(tag_ids):
             raise ProviderError("One or more tags are unavailable.", status_code=422, code="invalid_tags")
     role_entries = []
@@ -1403,8 +1394,7 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
         await asyncio.to_thread(shutil.rmtree, standard_dir, True)
         raise
 
-    standard = await asyncio.to_thread(
-        standards_service.create_standard,
+    standard = await standards_service.create_standard(
         context.host,
         standard_id=standard_id,
         file_name=file_name,
@@ -1418,9 +1408,9 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
         rule_sheets=rule_sheets,
     )
     if tag_ids:
-        await asyncio.to_thread(standards_service.batch_update, context, [standard_id], action="tags", tag_ids=(tag_ids, []))
+        await standards_service.batch_update( context, [standard_id], action="tags", tag_ids=(tag_ids, []))
     if role_entries:
-        await asyncio.to_thread(standards_service.batch_update, context, [standard_id], action="access", role_ids=role_entries)
+        await standards_service.batch_update( context, [standard_id], action="access", role_ids=role_entries)
     _schedule_prepare(context, standard_id)
     return _standard_response(context, standard)
 
@@ -1428,7 +1418,7 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
 async def list_standard_rule_sheets(request: Any, context: Any) -> dict[str, Any]:
     """List worksheet names and local rule recognizability for an Excel source."""
     standard_id = str(context.path_params.get("standard_id") or "").strip()
-    standard = _require_standard(context, standard_id)
+    standard = await _require_standard(context, standard_id)
     path = standards_service._contained_file(
         Path(str(standard.get("file_path") or "")), standards_service.standard_dir(context.host, standard_id),
     )
@@ -1444,7 +1434,7 @@ async def refresh_standard(request: Any, context: Any) -> dict[str, Any]:
     """Refresh the local text extraction state for one shared reference."""
     standards_service._require_operation(context, "library.manage")
     standard_id = str(context.path_params.get("standard_id") or "").strip()
-    standard = await asyncio.to_thread(_require_standard, context, standard_id)
+    standard = await _require_standard(context, standard_id)
     _schedule_prepare(context, standard_id)
     standard["read_status"] = standards_service.READ_READING
     standard["read_error"] = ""
@@ -1455,11 +1445,10 @@ async def recompile_standard(request: Any, context: Any) -> dict[str, Any]:
     """Re-run compilation for one standard after the source document changed."""
     standards_service._require_operation(context, "library.manage")
     standard_id = str(context.path_params.get("standard_id") or "").strip()
-    standard = await asyncio.to_thread(_require_standard, context, standard_id)
+    standard = await _require_standard(context, standard_id)
     if standard.get("status") == standards_service.STATUS_COMPILING:
         raise ProviderError("This standard is already compiling.", status_code=409, code="compiling")
-    await asyncio.to_thread(
-        standards_service.update_standard,
+    await standards_service.update_standard(
         context.host, standard_id, status=standards_service.STATUS_COMPILING, error_message="",
     )
     task = asyncio.create_task(standards_service.compile_standard(context.host, standard_id))
@@ -1471,7 +1460,7 @@ async def recompile_standard(request: Any, context: Any) -> dict[str, Any]:
 async def download_standard(request: Any, context: Any) -> Response:
     """Return one shared audit standard file."""
     standard_id = str(context.path_params.get("standard_id") or "").strip()
-    standard = await asyncio.to_thread(_require_standard, context, standard_id)
+    standard = await _require_standard(context, standard_id)
     path = Path(str(standard.get("file_path") or ""))
     if not path.is_file():
         raise ProviderError("Standard file is missing", status_code=404, code="file_not_found")
@@ -1488,8 +1477,8 @@ async def delete_standard(request: Any, context: Any) -> dict[str, Any]:
     """Delete one standard, its compiled rule pack and its config entry."""
     standards_service._require_operation(context, "library.manage")
     standard_id = str(context.path_params.get("standard_id") or "").strip()
-    await asyncio.to_thread(_require_standard, context, standard_id)
-    deleted = await asyncio.to_thread(standards_service.delete_standard, context.host, standard_id)
+    await _require_standard(context, standard_id)
+    deleted = await standards_service.delete_standard(context.host, standard_id)
     return {"deleted": bool(deleted), "id": standard_id}
 
 
@@ -1501,8 +1490,8 @@ async def batch_delete_standards(request: Any, context: Any) -> dict[str, Any]:
     results = []
     for ident in ids:
         try:
-            standards_service.require_standard_access(context, ident)
-            deleted = await asyncio.to_thread(standards_service.delete_standard, context.host, ident)
+            await standards_service.require_standard_access(context, ident)
+            deleted = await standards_service.delete_standard(context.host, ident)
             results.append({"id": ident, "success": bool(deleted), "error_code": "" if deleted else "not_found",
                             "message": "" if deleted else "Document not found."})
         except ProviderError as exc:

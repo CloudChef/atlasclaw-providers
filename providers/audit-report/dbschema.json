@@ -1,0 +1,554 @@
+{
+  "format_version": 1,
+  "schema_version": 2,
+  "provider_type": "audit-report",
+  "models": "db/models.py",
+  "resources": [
+    {
+      "name": "documents",
+      "table": "documents",
+      "scope": "owner",
+      "owner_field": "owner_id",
+      "tenant_field": "tenant_id",
+      "operations": {
+        "read": "@provider_user",
+        "create": "@provider_user",
+        "update": "@provider_user",
+        "delete": "@provider_user"
+      },
+      "sortable": [
+        "created_at",
+        "updated_at",
+        "id",
+        "status"
+      ],
+      "filters": [
+        "eq",
+        "in",
+        "contains",
+        "is_null",
+        "any_of"
+      ]
+    },
+    {
+      "name": "attachments",
+      "table": "attachments",
+      "scope": "owner",
+      "owner_field": "owner_id",
+      "parent": {
+        "resource": "documents",
+        "field": "document_id"
+      },
+      "operations": {
+        "read": "@provider_user",
+        "create": "@provider_user",
+        "update": "@provider_user",
+        "delete": "@provider_user"
+      },
+      "sortable": [
+        "created_at",
+        "id"
+      ],
+      "filters": [
+        "eq",
+        "in"
+      ]
+    },
+    {
+      "name": "material_drafts",
+      "table": "material_drafts",
+      "scope": "owner",
+      "owner_field": "owner_id",
+      "parent": {
+        "resource": "documents",
+        "field": "document_id"
+      },
+      "operations": {
+        "read": "@provider_user",
+        "create": "@provider_user",
+        "update": "@provider_user",
+        "delete": "@provider_user"
+      },
+      "sortable": [
+        "created_at",
+        "updated_at",
+        "id"
+      ],
+      "filters": [
+        "eq",
+        "in"
+      ]
+    },
+    {
+      "name": "material_draft_items",
+      "table": "material_draft_items",
+      "scope": "owner",
+      "parent": {
+        "resource": "material_drafts",
+        "field": "draft_id"
+      },
+      "operations": {
+        "read": "@provider_user",
+        "create": "@provider_user",
+        "update": "@provider_user",
+        "delete": "@provider_user"
+      },
+      "sortable": [
+        "draft_id",
+        "standard_id"
+      ],
+      "filters": [
+        "eq",
+        "in"
+      ]
+    },
+    {
+      "name": "library_documents",
+      "table": "library_documents",
+      "scope": "shared",
+      "shared_acl": {
+        "role_field": "role_id",
+        "manager_operation": "library.manage",
+        "parent_field": "id",
+        "grant_resource": "library_document_roles",
+        "all_roles_value": "*",
+        "grant_parent_field": "document_id"
+      },
+      "operations": {
+        "read": "@provider_user",
+        "create": "library.manage",
+        "update": "library.manage",
+        "delete": "library.manage"
+      },
+      "sortable": [
+        "created_at",
+        "updated_at",
+        "id",
+        "file_name"
+      ],
+      "filters": [
+        "eq",
+        "in",
+        "contains",
+        "is_null"
+      ],
+      "namespace_alias": "audit-report-shared-library",
+      "management_operations": ["library.access.manage", "library.tags.manage"],
+      "management_fields": ["id", "file_name", "created_at", "deleted_at"],
+      "association_filters": {
+        "assigned_role": {
+          "parent_field": "document_id",
+          "related_field": "role_id",
+          "mode": "in",
+          "resource": "library_document_roles"
+        },
+        "tag_ids": {
+          "parent_field": "document_id",
+          "related_field": "tag_id",
+          "mode": "in",
+          "resource": "library_document_tags"
+        },
+        "untagged": {
+          "parent_field": "document_id",
+          "mode": "not_exists",
+          "resource": "library_document_tags"
+        },
+        "unassigned_role": {
+          "mode": "not_exists",
+          "resource": "library_document_roles",
+          "related_field": "role_id",
+          "parent_field": "document_id"
+        }
+      }
+    },
+    {
+      "name": "library_tags",
+      "table": "library_tags",
+      "scope": "shared",
+      "operations": {
+        "read": "@provider_user",
+        "create": "library.tags.manage",
+        "update": "library.tags.manage",
+        "delete": "library.tags.manage"
+      },
+      "sortable": [
+        "name",
+        "id"
+      ],
+      "filters": [
+        "eq",
+        "in"
+      ],
+      "namespace_alias": "audit-report-shared-library",
+      "parent": {
+        "via_resource": "library_document_tags",
+        "via_parent_field": "document_id",
+        "resource": "library_documents",
+        "via_child_field": "tag_id"
+      },
+      "manager_operations": [
+        "library.tags.manage"
+      ],
+      "management_operations": ["library.tags.manage", "library.access.manage", "library.manage"],
+      "management_fields": ["id", "name", "normalized_name"],
+      "management_delete_operations": ["library.tags.manage"],
+      "read_manager_operations": [
+        "library.manage",
+        "library.tags.manage"
+      ]
+    },
+    {
+      "name": "library_document_tags",
+      "table": "library_document_tags",
+      "scope": "shared",
+      "parent": {
+        "resource": "library_documents",
+        "field": "document_id"
+      },
+      "operations": {
+        "read": "@provider_user",
+        "create": "library.manage",
+        "update": "library.manage",
+        "delete": "library.manage"
+      },
+      "sortable": [
+        "document_id",
+        "tag_id"
+      ],
+      "filters": [
+        "eq",
+        "in"
+      ],
+      "namespace_alias": "audit-report-shared-library",
+      "manager_operations": [
+        "library.tags.manage"
+      ],
+      "management_operations": ["library.tags.manage", "library.access.manage", "library.manage"],
+      "management_fields": ["document_id", "tag_id"],
+      "management_delete_operations": ["library.tags.manage"]
+    },
+    {
+      "name": "library_document_roles",
+      "table": "library_document_roles",
+      "scope": "shared",
+      "parent": {
+        "resource": "library_documents",
+        "field": "document_id"
+      },
+      "operations": {
+        "read": "library.access.manage",
+        "create": "library.access.manage",
+        "update": "library.access.manage",
+        "delete": "library.access.manage"
+      },
+      "sortable": [
+        "document_id",
+        "role_id"
+      ],
+      "filters": [
+        "eq",
+        "in"
+      ],
+      "namespace_alias": "audit-report-shared-library",
+      "manager_operations": ["library.access.manage"],
+      "read_manager_operations": ["library.access.manage"],
+      "management_operations": ["library.access.manage"],
+      "management_fields": ["document_id", "role_scope", "role_id", "granted_by", "granted_at"],
+      "management_delete_operations": ["library.access.manage"]
+    },
+    {
+      "name": "library_changes",
+      "table": "library_changes",
+      "scope": "shared",
+      "operations": {
+        "read": "library.access.manage",
+        "create": "library.manage",
+        "update": "library.manage",
+        "delete": "library.manage"
+      },
+      "sortable": [
+        "created_at",
+        "id"
+      ],
+      "filters": [
+        "eq",
+        "in"
+      ],
+      "namespace_alias": "audit-report-shared-library",
+      "manager_operation": "library.access.manage"
+    }
+  ],
+  "legacy_mappings": [
+    {
+      "table": "audit_documents",
+      "resource": "documents",
+      "target": "documents",
+      "key": [
+        "id"
+      ],
+      "identity_fields": [
+        "user_id"
+      ],
+      "column_map": {
+        "id": "id",
+        "file_name": "file_name",
+        "file_path": "file_path",
+        "extension": "extension",
+        "size": "size",
+        "sha256": "sha256",
+        "pages": "pages",
+        "report_no": "report_no",
+        "status": "status",
+        "run_id": "run_id",
+        "progress": "progress",
+        "progress_text": "progress_text",
+        "findings_total": "findings_total",
+        "findings_review": "findings_review",
+        "grade_summary": "grade_summary",
+        "report_path": "report_path",
+        "report_name": "report_name",
+        "report_format": "report_format",
+        "report_generated_at": "report_generated_at",
+        "desensitized_path": "desensitized_path",
+        "desensitized_name": "desensitized_name",
+        "material_configured": "material_configured",
+        "standard_ids": "standard_ids",
+        "attachment_ids": "attachment_ids",
+        "snapshot_attempt_id": "snapshot_attempt_id",
+        "error_code": "error_code",
+        "error_message": "error_message",
+        "created_at": "created_at",
+        "updated_at": "updated_at",
+        "user_id": "owner_id",
+        "tenant_id": "tenant_id"
+      },
+      "ignore_columns": []
+    },
+    {
+      "table": "audit_attachments",
+      "resource": "attachments",
+      "target": "attachments",
+      "key": [
+        "id"
+      ],
+      "identity_fields": [
+        "user_id"
+      ],
+      "column_map": {
+        "id": "id",
+        "document_id": "document_id",
+        "file_name": "file_name",
+        "file_path": "file_path",
+        "extension": "extension",
+        "size": "size",
+        "sha256": "sha256",
+        "created_at": "created_at",
+        "user_id": "owner_id"
+      },
+      "ignore_columns": []
+    },
+    {
+      "table": "audit_material_drafts",
+      "resource": "material_drafts",
+      "target": "material_drafts",
+      "key": [
+        "id"
+      ],
+      "identity_fields": [
+        "user_id"
+      ],
+      "column_map": {
+        "id": "id",
+        "document_id": "document_id",
+        "revision": "revision",
+        "created_at": "created_at",
+        "updated_at": "updated_at",
+        "user_id": "owner_id"
+      },
+      "ignore_columns": []
+    },
+    {
+      "table": "audit_material_draft_items",
+      "resource": "material_draft_items",
+      "target": "material_draft_items",
+      "key": [
+        "draft_id",
+        "standard_id"
+      ],
+      "column_map": {
+        "draft_id": "draft_id",
+        "standard_id": "standard_id"
+      },
+      "ignore_columns": []
+    },
+    {
+      "table": "library_documents",
+      "resource": "library_documents",
+      "target": "library_documents",
+      "key": [
+        "scope",
+        "id"
+      ],
+      "target_key_fields": [
+        "id"
+      ],
+      "identity_fields": [
+        "uploaded_by"
+      ],
+      "payload_fields": {
+        "uploaded_by": "uploaded_by_display"
+      },
+      "column_map": {
+        "id": "id",
+        "file_name": "file_name",
+        "file_path": "file_path",
+        "extension": "extension",
+        "size": "size",
+        "sha256": "sha256",
+        "uploaded_by": "uploaded_by",
+        "created_at": "created_at",
+        "updated_at": "updated_at",
+        "read_status": "read_status",
+        "read_error": "read_error",
+        "pack": "pack",
+        "payload": "payload",
+        "deleted_at": "deleted_at"
+      },
+      "ignore_columns": [
+        "scope"
+      ],
+      "history_policy": {
+        "field": "deleted_at",
+        "kind": "tombstone"
+      }
+    },
+    {
+      "table": "library_tags",
+      "resource": "library_tags",
+      "target": "library_tags",
+      "key": [
+        "scope",
+        "id"
+      ],
+      "target_key_fields": [
+        "id"
+      ],
+      "identity_fields": [
+        "created_by"
+      ],
+      "column_map": {
+        "id": "id",
+        "name": "name",
+        "normalized_name": "normalized_name",
+        "created_by": "created_by",
+        "created_at": "created_at",
+        "updated_at": "updated_at"
+      },
+      "ignore_columns": [
+        "scope"
+      ]
+    },
+    {
+      "table": "library_document_tags",
+      "resource": "library_document_tags",
+      "target": "library_document_tags",
+      "key": [
+        "scope",
+        "document_id",
+        "tag_id"
+      ],
+      "target_key_fields": [
+        "document_id",
+        "tag_id"
+      ],
+      "column_map": {
+        "document_id": "document_id",
+        "tag_id": "tag_id"
+      },
+      "ignore_columns": [
+        "scope"
+      ]
+    },
+    {
+      "table": "library_document_roles",
+      "resource": "library_document_roles",
+      "target": "library_document_roles",
+      "key": [
+        "scope",
+        "document_id",
+        "role_scope",
+        "role_id"
+      ],
+      "target_key_fields": [
+        "document_id",
+        "role_scope",
+        "role_id"
+      ],
+      "identity_fields": [
+        "granted_by"
+      ],
+      "column_map": {
+        "document_id": "document_id",
+        "role_scope": "role_scope",
+        "role_id": "role_id",
+        "granted_by": "granted_by",
+        "granted_at": "granted_at"
+      },
+      "ignore_columns": [
+        "scope"
+      ],
+      "history_policy": {
+        "parent_resource": "library_documents",
+        "kind": "parent_tombstone",
+        "tombstone_field": "deleted_at",
+        "parent_key": "id",
+        "parent_field": "document_id"
+      }
+    },
+    {
+      "table": "library_changes",
+      "resource": "library_changes",
+      "target": "library_changes",
+      "key": [
+        "id"
+      ],
+      "target_key_fields": [
+        "id"
+      ],
+      "identity_fields": [
+        "actor_id"
+      ],
+      "column_map": {
+        "id": "id",
+        "actor_id": "actor_id",
+        "action": "action",
+        "affected_ids": "affected_ids",
+        "created_at": "created_at"
+      },
+      "ignore_columns": [],
+      "history_policy": {
+        "kind": "immutable_history"
+      }
+    }
+  ],
+  "migrations": [{"from_version": 1, "to_version": 2, "operations": []}],
+  "ignored_tables": {
+    "audit_standards": "Obsolete legacy table; expected to be empty",
+    "schema_migrations": "Provider schema migration bookkeeping is replaced by the core migration ledger",
+    "roles": "Legacy role data is handled by core role migration",
+    "users": "Legacy identity data is handled by core identity migration"
+  },
+  "legacy_sources": [
+    {
+      "namespace_alias": "audit-report-shared-library",
+      "file": "library.db",
+      "config_key": "standards_dir",
+      "host_root": "shared_data_dir"
+    },
+    {
+      "glob": "**/audit.db",
+      "config_key": "reports_dir",
+      "host_root": "provider_data_dir"
+    }
+  ]
+}

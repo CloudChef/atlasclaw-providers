@@ -17,6 +17,8 @@ from types import SimpleNamespace
 from urllib.parse import unquote
 
 import pytest
+pytest_plugins = ("core_db_test_support",)
+USES_CORE_DB_TEST_SUPPORT = True
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "api"))
@@ -27,10 +29,37 @@ import batch_audit  # noqa: E402
 import standards_service  # noqa: E402
 from errors import ProviderError  # noqa: E402
 from report_no import extract_report_no  # noqa: E402
-from store import DocumentStore  # noqa: E402
+from core_db_test_support import LazyCoreDB, TestDocumentStore as DocumentStore  # noqa: E402
+from store import HostDocumentRepository  # noqa: E402
 
 
-def _create_audit_rule(host: SimpleNamespace, standard_id: str = "test-audit-rules") -> str:
+@pytest.fixture(autouse=True)
+def bind_core_db_to_handler_contexts(monkeypatch: pytest.MonkeyPatch):
+    original = handlers._store
+
+    def core_store(context):
+        host = context.host
+        if getattr(host, "db", None) is None:
+            user_id = str(getattr(context, "user_id", None) or getattr(getattr(host, "user", None), "user_id", None) or "alice")
+            host.user = getattr(host, "user", None) or SimpleNamespace(user_id=user_id, tenant_id="tenant-a", is_admin=True)
+            context.user_id = user_id
+            context.effective_role_ids = getattr(context, "effective_role_ids", ())
+            context.allowed_operations = getattr(context, "allowed_operations", ("@provider_user", "library.manage", "library.tags.manage", "library.access.manage"))
+            context.is_admin = getattr(context, "is_admin", True)
+            host.db = LazyCoreDB(context)
+        return original(context)
+
+    monkeypatch.setattr(handlers, "_store", core_store)
+
+
+async def _create_audit_rule(host: SimpleNamespace, standard_id: str = "test-audit-rules") -> str:
+    if getattr(host, "db", None) is None:
+        user = getattr(host, "user", None) or SimpleNamespace(user_id="alice", tenant_id="tenant-a", is_admin=True)
+        host.user = user
+        context = SimpleNamespace(host=host, user_id=str(user.user_id), effective_role_ids=(),
+            allowed_operations=("@provider_user", "library.manage", "library.tags.manage", "library.access.manage"),
+            is_admin=True, provider_instance="default")
+        host.db = LazyCoreDB(context)
     host.config = dict(getattr(host, "config", {}) or {})
     host.config.setdefault("standards_dir", str(Path(host.data_dir) / "shared"))
     user = getattr(host, "user", None)
@@ -42,7 +71,7 @@ def _create_audit_rule(host: SimpleNamespace, standard_id: str = "test-audit-rul
     source.parent.mkdir(parents=True, exist_ok=True)
     content = "1. 检查记录。".encode("utf-8")
     source.write_bytes(content)
-    standards_service.create_standard(
+    await standards_service.create_standard(
         host, standard_id=standard_id, file_name="审核规范.md", file_path=source,
         extension=".md", size=len(content), sha256=hashlib.sha256(content).hexdigest(),
         pages=None, uploader="alice", material_type="audit_rules",
@@ -92,7 +121,7 @@ async def test_configured_report_storage_upload_and_download_are_user_scoped(tmp
     uploaded = await handlers.upload_document(Request(), context)
     stored_path = reports / "tenant-a" / "alice" / "documents" / uploaded["id"] / "original.pdf"
     assert stored_path.read_bytes() == b"%PDF-test"
-    assert (reports / "tenant-a" / "alice" / "audit.db").is_file()
+    assert not (reports / "tenant-a" / "alice" / "audit.db").exists()
 
     context.path_params = {"document_id": uploaded["id"]}
     response = await handlers.download_document(Request(), context)
@@ -121,12 +150,12 @@ async def test_configured_report_storage_places_audit_attempts_under_user_root(t
     store = DocumentStore(reports / "tenant-a" / "alice")
     source = tmp_path / "source.pdf"
     source.write_bytes(b"%PDF-source")
-    document = store.create({
+    document = await store.create({
         "id": "doc-1", "user_id": "alice", "file_name": "source.pdf",
         "file_path": str(source), "extension": ".pdf", "sha256": "",
     })
     context = SimpleNamespace(host=host, run_text=lambda **_kwargs: None, run_visual=_unused_visual)
-    rule_id = _create_audit_rule(host)
+    rule_id = await _create_audit_rule(host)
     started = asyncio.Event()
     observed: list[Path] = []
 
@@ -156,13 +185,13 @@ async def test_explicit_retry_passes_only_same_document_visual_cache_after_froze
     store = DocumentStore(user_root)
     source = tmp_path / "source.pdf"
     source.write_bytes(b"%PDF-source")
-    document = store.create({
+    document = await store.create({
         "id": "doc-retry", "user_id": "alice", "status": "failed", "file_name": source.name,
         "file_path": str(source), "extension": ".pdf", "sha256": "", "snapshot_attempt_id": "old",
     })
-    rule_id = _create_audit_rule(host)
+    rule_id = await _create_audit_rule(host)
     old_attempt = user_root / "documents" / "doc-retry" / "runs" / "old"
-    standards_service.snapshot_audit_library(
+    await standards_service.snapshot_audit_library(
         host, old_attempt / "library", standard_ids=[rule_id], prepare_materials=False,
     )
     (old_attempt / "visual").mkdir()
@@ -196,12 +225,12 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
         config={"reports_dir": str(reports)},
         user=SimpleNamespace(user_id="alice", tenant_id="tenant-a"),
     )
-    rule_id = _create_audit_rule(host)
+    rule_id = await _create_audit_rule(host)
     store = DocumentStore(user_root)
     source = user_root / "documents" / "doc-2" / "original.pdf"
     source.parent.mkdir(parents=True)
     source.write_bytes(b"%PDF-source")
-    document = store.create({
+    document = await store.create({
         "id": "doc-2", "user_id": "alice", "file_name": "source.pdf",
         "file_path": str(source), "extension": ".pdf", "sha256": "",
     })
@@ -266,13 +295,13 @@ async def test_configured_report_storage_runs_pipeline_and_publishes_external_pa
         visual_cache_identity=visual_cache_identity,
     )
     attempt = user_root / "documents" / "doc-2" / "runs" / "attempt"
-    standards_service.snapshot_audit_library(
+    await standards_service.snapshot_audit_library(
         host, attempt / "library", standard_ids=[rule_id], prepare_materials=False,
     )
 
     await audit_service._run_document_audit(context, store, document, attempt)
 
-    updated = store.get("doc-2", "alice")
+    updated = await store.get("doc-2", "alice")
     assert updated["status"] == "completed"
     assert Path(updated["report_path"]) == attempt / "audit-report.docx"
     assert updated["report_format"] == "docx"
@@ -300,13 +329,13 @@ async def test_incomplete_skill_run_cannot_publish_report_but_keeps_prepared_pdf
     legacy_prepared = doc_dir / "prepared" / "desensitized.pdf"
     legacy_prepared.parent.mkdir(parents=True)
     legacy_prepared.write_bytes(b"legacy-v3-prepared")
-    document = store.create({"id": "doc", "user_id": "alice", "status": "running", "file_name": "large.pdf",
+    document = await store.create({"id": "doc", "user_id": "alice", "status": "running", "file_name": "large.pdf",
                              "file_path": str(original), "extension": ".pdf", "sha256": ""})
     async def unused_text(**_kwargs) -> str:
         return ""
 
     host = SimpleNamespace(data_dir=tmp_path, agent=object(), run_text=unused_text, run_visual=_unused_visual)
-    rule_id = _create_audit_rule(host)
+    rule_id = await _create_audit_rule(host)
     prepare_outputs: list[Path] = []
 
     def prepare(source_path: str, output_dir: Path) -> dict:
@@ -330,12 +359,12 @@ async def test_incomplete_skill_run_cannot_publish_report_but_keeps_prepared_pdf
     monkeypatch.setattr(run_document_audit, "audit_prepared", incomplete)
     for attempt_id in ("attempt-1", "attempt-2"):
         attempt = tmp_path / "runs" / attempt_id
-        standards_service.snapshot_audit_library(
+        await standards_service.snapshot_audit_library(
             context.host, attempt / "library", standard_ids=[rule_id], prepare_materials=False,
         )
         await audit_service._run_document_audit(host, store, document, attempt)
 
-    result = store.get(document["id"], "alice")
+    result = await store.get(document["id"], "alice")
     assert result["status"] == "failed"
     assert result["error_code"] == "run_failed"
     assert result["desensitized_path"] == str(prepared)
@@ -360,7 +389,7 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
     prepared = doc_dir / f"prepared-v{audit_preparation.PREPARATION_VERSION}" / "desensitized.pdf"
     prepared.parent.mkdir(parents=True)
     prepared.write_bytes(b"%PDF synthetic")
-    document = store.create({
+    document = await store.create({
         "id": "doc", "user_id": "alice", "status": "running", "file_name": "source.pdf",
         "file_path": str(original), "extension": ".pdf", "sha256": "",
     })
@@ -372,7 +401,7 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
             raise AssertionError("scripted text calls must not use the Host capability selector")
 
     host = SimpleNamespace(data_dir=tmp_path, agent=Agent())
-    rule_id = _create_audit_rule(host)
+    rule_id = await _create_audit_rule(host)
 
     async def run_text(**kwargs) -> str:
         text_calls.append(kwargs)
@@ -435,7 +464,7 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
 
     monkeypatch.setattr(run_document_audit, "audit_prepared", call_submit)
     attempt = doc_dir / "runs" / "attempt-2"
-    standards_service.snapshot_audit_library(
+    await standards_service.snapshot_audit_library(
         host, attempt / "library", standard_ids=[rule_id], prepare_materials=False,
     )
     await audit_service._run_document_audit(context, store, document, attempt)
@@ -451,7 +480,7 @@ async def test_skill_pipeline_uses_core_model_bridges_without_host_selector(
     assert cross_progress == [(82, "跨项目核查（1/2）")]
     assert stage_progress[1][0] is None
     assert not (doc_dir / "runs" / "attempt-2" / "runtime-model.json").exists()
-    result = store.get(document["id"], "alice")
+    result = await store.get(document["id"], "alice")
     assert result["status"] == "failed"
 
 
@@ -463,12 +492,12 @@ async def test_start_document_audit_without_model_bridges_still_claims_a_report_
     source = tmp_path / "source.pdf"
     source.write_bytes(b"%PDF synthetic")
     store = DocumentStore(tmp_path)
-    document = store.create({
+    document = await store.create({
         "id": "doc", "user_id": "alice", "status": "uploaded", "file_name": source.name,
         "file_path": str(source), "extension": ".pdf", "sha256": "",
     })
     context = SimpleNamespace(host=SimpleNamespace(data_dir=tmp_path))
-    rule_id = _create_audit_rule(context.host)
+    rule_id = await _create_audit_rule(context.host)
     started = asyncio.Event()
 
     async def record_run(*_args, **_kwargs) -> None:
@@ -477,7 +506,7 @@ async def test_start_document_audit_without_model_bridges_still_claims_a_report_
     monkeypatch.setattr(audit_service, "_run_document_audit", record_run)
     await audit_service.start_document_audit(context, store, document, standard_ids=[rule_id])
     await asyncio.wait_for(started.wait(), timeout=1)
-    assert store.get(document["id"], "alice")["status"] == "running"
+    assert (await store.get(document["id"], "alice"))["status"] == "running"
 
 
 @pytest.mark.asyncio
@@ -488,12 +517,12 @@ async def test_different_documents_for_same_user_run_independently(tmp_path: Pat
     context = SimpleNamespace(
         host=SimpleNamespace(data_dir=tmp_path), run_text=lambda **_kwargs: None, run_visual=_unused_visual,
     )
-    rule_id = _create_audit_rule(context.host)
+    rule_id = await _create_audit_rule(context.host)
     documents = []
     for document_id in ("doc-a", "doc-b"):
         source = tmp_path / f"{document_id}.pdf"
         source.write_bytes(b"%PDF-1.4 synthetic")
-        documents.append(store.create({
+        documents.append(await store.create({
             "id": document_id, "user_id": "alice", "status": "uploaded",
             "file_name": source.name, "file_path": str(source), "extension": ".pdf", "sha256": "",
         }))
@@ -507,7 +536,7 @@ async def test_different_documents_for_same_user_run_independently(tmp_path: Pat
         started[document_id].set()
         try:
             await releases[document_id].wait()
-            await asyncio.to_thread(run_store.update, document_id, status="completed")
+            await run_store.update(document_id, status="completed")
         finally:
             finished[document_id].set()
 
@@ -523,8 +552,8 @@ async def test_different_documents_for_same_user_run_independently(tmp_path: Pat
 
         releases["doc-a"].set()
         await asyncio.wait_for(finished["doc-a"].wait(), timeout=2)
-        assert store.get("doc-a", "alice")["status"] == "completed"
-        assert store.get("doc-b", "alice")["status"] == "running"
+        assert (await store.get("doc-a", "alice"))["status"] == "completed"
+        assert (await store.get("doc-b", "alice"))["status"] == "running"
         with pytest.raises(ProviderError) as exc:
             await audit_service.start_document_audit(context, store, documents[1])
         assert exc.value.code == "audit_already_running"
@@ -533,8 +562,8 @@ async def test_different_documents_for_same_user_run_independently(tmp_path: Pat
         releases["doc-b"].set()
         await asyncio.gather(*(event.wait() for event in finished.values()))
 
-    assert (store.db_path.resolve(), "doc-a") not in audit_service._TASKS
-    assert (store.db_path.resolve(), "doc-b") not in audit_service._TASKS
+    assert (store.task_scope, "doc-a") not in audit_service._TASKS
+    assert (store.task_scope, "doc-b") not in audit_service._TASKS
 
 
 @pytest.mark.asyncio
@@ -547,16 +576,16 @@ async def test_reconcile_only_fails_observed_orphan_not_other_active_document(
     context = SimpleNamespace(
         host=SimpleNamespace(data_dir=tmp_path), run_text=lambda **_kwargs: None, run_visual=_unused_visual,
     )
-    rule_id = _create_audit_rule(context.host)
+    rule_id = await _create_audit_rule(context.host)
     active_source = tmp_path / "active.pdf"
     orphan_source = tmp_path / "orphan.pdf"
     active_source.write_bytes(b"%PDF-1.4 active")
     orphan_source.write_bytes(b"%PDF-1.4 orphan")
-    active = store.create({
+    active = await store.create({
         "id": "active", "user_id": "alice", "status": "uploaded", "file_name": active_source.name,
         "file_path": str(active_source), "extension": ".pdf", "sha256": "",
     })
-    orphan = store.create({
+    orphan = await store.create({
         "id": "orphan", "user_id": "alice", "status": "running", "file_name": orphan_source.name,
         "file_path": str(orphan_source), "extension": ".pdf", "sha256": "",
     })
@@ -576,8 +605,8 @@ async def test_reconcile_only_fails_observed_orphan_not_other_active_document(
 
         assert reconciled["status"] == "failed"
         assert reconciled["error_code"] == "host_restarted"
-        assert store.get("active", "alice")["status"] == "running"
-        active_task = audit_service._TASKS[(store.db_path.resolve(), "active")][1]
+        assert (await store.get("active", "alice"))["status"] == "running"
+        active_task = audit_service._TASKS[(store.task_scope, "active")][1]
         assert not active_task.done()
     finally:
         release.set()
@@ -603,16 +632,16 @@ async def test_start_does_not_recover_other_documents_until_they_are_observed(tm
     source.write_bytes(b"%PDF-1.4")
     store = DocumentStore(tmp_path)
     fields = {"user_id": "alice", "file_name": source.name, "file_path": str(source), "extension": ".pdf", "sha256": ""}
-    old = store.create({**fields, "status": "running", "run_id": ""})
-    new = store.create(fields)
+    old = await store.create({**fields, "status": "running", "run_id": ""})
+    new = await store.create(fields)
     async def unused_text(**_kwargs) -> str:
         return ""
 
     context = SimpleNamespace(user_id="alice", provider_type="audit-report", provider_instance="default",
                               path_params={"document_id": new["id"]}, host=SimpleNamespace(data_dir=tmp_path, agent=object()),
                               run_text=unused_text, run_visual=_unused_visual)
-    rule_id = _create_audit_rule(context.host)
-    store.set_material_selection(new["id"], "alice", [rule_id], [])
+    rule_id = await _create_audit_rule(context.host)
+    await store.set_material_selection(new["id"], "alice", [rule_id], [])
     release = asyncio.Event()
 
     async def run(*args):
@@ -622,10 +651,10 @@ async def test_start_does_not_recover_other_documents_until_they_are_observed(tm
     try:
         result = await handlers.start_audit(None, context)
         assert result["status"] == "running"
-        assert store.get(old["id"], "alice")["status"] == "running"
+        assert (await store.get(old["id"], "alice"))["status"] == "running"
         recovered = await audit_service.reconcile_document(store, old)
         assert recovered["error_code"] == "host_restarted"
-        assert store.get(new["id"], "alice")["status"] == "running"
+        assert (await store.get(new["id"], "alice"))["status"] == "running"
         progress = await handlers.get_document(None, context)
         assert progress["status"] == "running"
         with pytest.raises(ProviderError) as exc:
@@ -658,7 +687,8 @@ def test_upload_validation_rejects_bad_inputs_without_provider_size_cap(tmp_path
     assert not hasattr(handlers, "MAX_DOCUMENT_BYTES")
 
 
-def test_document_response_and_actions(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_document_response_and_actions(tmp_path: Path) -> None:
     report = tmp_path / "documents" / "doc-1" / "runs" / "attempt" / "audit-report.pdf"
     desensitized = tmp_path / "documents" / "doc-1" / "prepared" / "脱敏.pdf"
     report.parent.mkdir(parents=True)
@@ -687,7 +717,7 @@ def test_document_response_and_actions(tmp_path: Path) -> None:
         "updated_at": "2026-11-24T10:35:00Z",
     }
 
-    payload = handlers._document_response(context, document)
+    payload = await handlers._document_response(context, document)
 
     assert payload["status"] == "completed"
     assert payload["audit_rule_counts"] == {"PASS": 12, "FAIL": 2, "REVIEW": 3, "NA": 1}
@@ -700,7 +730,7 @@ def test_document_response_and_actions(tmp_path: Path) -> None:
     assert payload["urls"]["report_preview"].endswith("/report?preview=html")
     document["report_path"] = str(tmp_path / "missing.pdf")
     document["desensitized_path"] = str(tmp_path / "missing-desensitized.pdf")
-    unavailable = handlers._document_response(context, document)
+    unavailable = await handlers._document_response(context, document)
     assert unavailable["report_available"] is False
     assert unavailable["desensitized_available"] is False
     assert unavailable["audit_rule_counts"] is None
@@ -1118,7 +1148,8 @@ def test_merge_marks_missing_rule_as_review() -> None:
     assert batch_audit.summarize(results)["findings_review"] == 1
 
 
-def test_document_results_reads_verification_json(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_document_results_reads_verification_json(tmp_path: Path) -> None:
     document = {
         "id": "doc-1",
         "user_id": "alice",
@@ -1133,10 +1164,10 @@ def test_document_results_reads_verification_json(tmp_path: Path) -> None:
         "status": "completed",
         "report_path": str(tmp_path / "documents" / "doc-1" / "report.html"),
     }
-    from store import DocumentStore  # noqa: E402
+    from core_db_test_support import TestDocumentStore as DocumentStore  # noqa: E402
 
     store = DocumentStore(tmp_path)
-    store.create(document)
+    await store.create(document)
     doc_dir = tmp_path / "documents" / "doc-1"
     doc_dir.mkdir(parents=True, exist_ok=True)
     (doc_dir / "verification.json").write_text(json.dumps({
@@ -1153,7 +1184,7 @@ def test_document_results_reads_verification_json(tmp_path: Path) -> None:
         host=SimpleNamespace(data_dir=str(tmp_path)),
     )
 
-    payload = asyncio.run(handlers.document_results(None, context))
+    payload = await handlers.document_results(None, context)
 
     assert payload["verdict"] == "不通过"
     assert payload["counts"] == {"PASS": 1, "FAIL": 1, "REVIEW": 1, "NA": 0}
@@ -1174,8 +1205,8 @@ async def test_word_report_and_desensitized_preview_have_separate_utf8_responses
     generated_at = "2026-12-01T08:30:00+00:00"
     (report.parent / "audit-report.html").write_text("<html>same audit</html>", encoding="utf-8")
     desensitized.write_bytes(b"%PDF prepared")
-    store = DocumentStore(tmp_path)
-    store.create({"id": "doc-1", "user_id": "alice", "file_name": "原件.pdf",
+    store = DocumentStore(tmp_path, provider_instance="tenant-a")
+    await store.create({"id": "doc-1", "user_id": "alice", "file_name": "原件.pdf",
                   "file_path": str(tmp_path / "original.pdf"), "extension": ".pdf", "sha256": "",
                   "status": "running", "report_path": str(report), "report_name": report.name,
                   "report_format": "docx", "report_generated_at": generated_at,
@@ -1215,7 +1246,7 @@ async def test_report_download_name_uses_source_stem_and_report_mtime(
 
     Document().save(report)
     report.with_suffix(".html").write_text("<html />", encoding="utf-8")
-    DocumentStore(tmp_path).create({
+    await DocumentStore(tmp_path).create({
         "id": "doc-1", "user_id": "alice", "file_name": source_name,
         "file_path": str(tmp_path / "original"), "extension": Path(source_name).suffix,
         "sha256": "", "status": "completed", "report_path": str(report),
@@ -1241,7 +1272,7 @@ async def test_report_download_name_replaces_windows_illegal_and_control_charact
     from docx import Document
 
     Document().save(report)
-    DocumentStore(tmp_path).create({
+    await DocumentStore(tmp_path).create({
         "id": "doc-1", "user_id": "alice", "file_name": 'bad<>:"/\\|?*\x01name.final.pdf',
         "file_path": str(tmp_path / "original"), "extension": ".pdf", "sha256": "",
         "status": "completed", "report_path": str(report), "report_name": "old.docx",
@@ -1261,7 +1292,7 @@ async def test_legacy_html_report_stays_html_and_missing_prepared_pdf_is_404(tmp
     report = tmp_path / "documents" / "doc-1" / "report.html"
     report.parent.mkdir(parents=True)
     report.write_text("<html>legacy</html>", encoding="utf-8")
-    DocumentStore(tmp_path).create({"id": "doc-1", "user_id": "alice", "file_name": "x.pdf",
+    await DocumentStore(tmp_path).create({"id": "doc-1", "user_id": "alice", "file_name": "x.pdf",
         "file_path": str(tmp_path / "original.pdf"), "extension": ".pdf", "sha256": "", "status": "completed",
         "report_path": str(report), "report_name": "report.html"})
     context = SimpleNamespace(user_id="alice", provider_type="audit-report", provider_instance="default",
@@ -1282,7 +1313,7 @@ async def test_pdf_preview_is_404_when_missing_and_rejects_outside_provider_path
     report.parent.mkdir(parents=True)
     report.write_bytes(b"%PDF")
     store = DocumentStore(tmp_path)
-    store.create({"id": "doc-1", "user_id": "alice", "file_name": "x.pdf",
+    await store.create({"id": "doc-1", "user_id": "alice", "file_name": "x.pdf",
                   "file_path": str(tmp_path / "original.pdf"), "extension": ".pdf", "sha256": "",
                   "status": "completed", "report_path": str(report), "report_name": "audit-report.pdf"})
     context = SimpleNamespace(user_id="alice", path_params={"document_id": "doc-1"},
@@ -1293,7 +1324,7 @@ async def test_pdf_preview_is_404_when_missing_and_rejects_outside_provider_path
 
     outside_report = tmp_path.parent / "outside-report.pdf"
     outside_report.write_bytes(b"%PDF")
-    store.create({"id": "doc-outside", "user_id": "alice", "file_name": "outside.pdf",
+    await store.create({"id": "doc-outside", "user_id": "alice", "file_name": "outside.pdf",
                   "file_path": str(tmp_path / "original.pdf"), "extension": ".pdf", "sha256": "",
                   "status": "completed", "report_path": str(outside_report), "report_name": "outside.pdf"})
     context.path_params["document_id"] = "doc-outside"
@@ -1321,7 +1352,7 @@ async def test_other_user_cannot_download_audit_artifacts(
     report.write_bytes(b"%PDF alice report")
     preview.write_text("<html>alice preview</html>", encoding="utf-8")
     desensitized.write_bytes(b"%PDF alice redacted")
-    DocumentStore(tmp_path).create({
+    await DocumentStore(tmp_path).create({
         "id": "alice-doc", "user_id": "alice", "file_name": "report.pdf",
         "file_path": str(tmp_path / "documents" / "alice-doc" / "original.pdf"),
         "extension": ".pdf", "sha256": "", "status": "completed",
@@ -1345,7 +1376,7 @@ async def test_results_are_contained_and_pdf_without_llm_verdict_is_pending(tmp_
     verification = report.parent / "verification.json"
     verification.write_text(json.dumps({"counts": {}, "results": []}), encoding="utf-8")
     store = DocumentStore(tmp_path)
-    store.create({"id": "doc-pdf", "user_id": "alice", "file_name": "x.pdf",
+    await store.create({"id": "doc-pdf", "user_id": "alice", "file_name": "x.pdf",
         "file_path": str(tmp_path / "source.pdf"), "extension": ".pdf", "sha256": "", "status": "completed",
         "report_path": str(report), "report_name": "audit-report.pdf"})
     context = SimpleNamespace(user_id="alice", path_params={"document_id": "doc-pdf"},
@@ -1356,7 +1387,7 @@ async def test_results_are_contained_and_pdf_without_llm_verdict_is_pending(tmp_
 
     outside = tmp_path.parent / "outside.html"
     outside.write_text("legacy", encoding="utf-8")
-    store.create({"id": "doc-outside", "user_id": "alice", "file_name": "x.pdf",
+    await store.create({"id": "doc-outside", "user_id": "alice", "file_name": "x.pdf",
         "file_path": str(tmp_path / "source.pdf"), "extension": ".pdf", "sha256": "", "status": "completed",
         "report_path": str(outside), "report_name": "outside.html"})
     context.path_params["document_id"] = "doc-outside"
@@ -1394,7 +1425,7 @@ async def test_document_results_refreshes_from_published_markdown_and_keeps_r20_
         "verdict": "通过", "results": [{"rule": "R20", "verdict": "PASS"}], "findings": [],
     }), encoding="utf-8")
     store = DocumentStore(tmp_path)
-    store.create({
+    await store.create({
         "id": "doc-r20", "user_id": "alice", "file_name": "source.pdf",
         "file_path": str(tmp_path / "source.pdf"), "extension": ".pdf", "sha256": "",
         "status": "completed", "report_path": str(report), "report_name": report.name,
@@ -1429,8 +1460,9 @@ def test_build_verification_includes_evidence_image() -> None:
     assert verification["results"][0]["image"] == "evidence/F-01_R02.png"
 
 
-def test_document_evidence_rejects_path_traversal(tmp_path: Path) -> None:
-    from store import DocumentStore  # noqa: E402
+@pytest.mark.asyncio
+async def test_document_evidence_rejects_path_traversal(tmp_path: Path) -> None:
+    from core_db_test_support import TestDocumentStore as DocumentStore  # noqa: E402
 
     document = {
         "id": "doc-1",
@@ -1443,7 +1475,7 @@ def test_document_evidence_rejects_path_traversal(tmp_path: Path) -> None:
         "sha256": "a" * 64,
         "status": "completed",
     }
-    DocumentStore(tmp_path).create(document)
+    await DocumentStore(tmp_path).create(document)
     context = SimpleNamespace(
         user_id="alice",
         path_params={"document_id": "doc-1", "evidence_name": "../original.pdf"},
@@ -1451,7 +1483,7 @@ def test_document_evidence_rejects_path_traversal(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ProviderError) as exc:
-        asyncio.run(handlers.document_evidence(None, context))
+        await handlers.document_evidence(None, context)
 
     assert exc.value.code == "evidence_not_found"
 
@@ -1769,13 +1801,13 @@ async def test_results_refresh_stale_index_from_saved_llm_report_without_reaudit
     verification_path.write_text(json.dumps({"verdict": "不通过", "results": [{"rule": "R15", "verdict": "REVIEW"}],
                                             "findings": [{"id": "F-001-001"}, {"id": "F-002-001"}]}), encoding="utf-8")
     store = DocumentStore(tmp_path)
-    store.create({"id": "doc", "user_id": "alice", "file_name": "x.pdf", "file_path": str(tmp_path / "source.pdf"),
+    await store.create({"id": "doc", "user_id": "alice", "file_name": "x.pdf", "file_path": str(tmp_path / "source.pdf"),
                   "extension": ".pdf", "sha256": "", "status": "completed", "report_path": str(report),
                   "findings_total": 2, "grade_summary": {"B": 2}})
     context = SimpleNamespace(user_id="alice", path_params={"document_id": "doc"}, host=SimpleNamespace(data_dir=tmp_path))
     result = await handlers.document_results(None, context)
     assert [finding["id"] for finding in result["findings"]] == ["F-001-001"]
-    assert store.get("doc", "alice")["findings_total"] == 1
+    assert (await store.get("doc", "alice"))["findings_total"] == 1
     assert json.loads(verification_path.read_text(encoding="utf-8"))["duplicate_findings"][0]["id"] == "F-002-001"
     assert report.read_bytes() == b"%PDF unchanged service output"
 
@@ -1793,26 +1825,26 @@ async def test_results_retry_repairs_db_summary_when_verification_json_is_alread
     verification_path.write_text(json.dumps({"verdict": "不通过", "results": [{"rule": "R15", "verdict": "PASS"}],
                                             "findings": []}), encoding="utf-8")
     store = DocumentStore(tmp_path)
-    store.create({"id": "doc", "user_id": "alice", "file_name": "x.pdf", "file_path": str(tmp_path / "source.pdf"),
+    await store.create({"id": "doc", "user_id": "alice", "file_name": "x.pdf", "file_path": str(tmp_path / "source.pdf"),
                   "extension": ".pdf", "sha256": "", "status": "completed", "report_path": str(report),
                   "findings_total": 0, "grade_summary": {}})
     context = SimpleNamespace(user_id="alice", path_params={"document_id": "doc"}, host=SimpleNamespace(data_dir=tmp_path))
-    original_update = DocumentStore.update
+    original_update = HostDocumentRepository.update
     failed = False
 
-    def fail_once(*args, **kwargs):
+    async def fail_once(repository, *args, **kwargs):
         nonlocal failed
         if not failed:
             failed = True
             raise OSError("temporary database busy")
-        return original_update(*args, **kwargs)
+        return await original_update(repository, *args, **kwargs)
 
-    monkeypatch.setattr(DocumentStore, "update", fail_once)
+    monkeypatch.setattr(HostDocumentRepository, "update", fail_once)
     with pytest.raises(OSError, match="database busy"):
         await handlers.document_results(None, context)
     assert json.loads(verification_path.read_text(encoding="utf-8"))["findings"][0]["id"] == "F-001-001"
 
     await handlers.document_results(None, context)
 
-    assert store.get("doc", "alice")["findings_total"] == 1
-    assert store.get("doc", "alice")["grade_summary"] == {"B": 1, "A": 0, "C": 0}
+    assert (await store.get("doc", "alice"))["findings_total"] == 1
+    assert (await store.get("doc", "alice"))["grade_summary"] == {"B": 1, "A": 0, "C": 0}

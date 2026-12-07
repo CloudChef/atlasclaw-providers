@@ -30,10 +30,10 @@ import evidence as evidence_module
 import standards_service
 from storage import report_data_dir
 from errors import ProviderError
-from store import DocumentStore
+from store import HostDocumentRepository
 
 logger = logging.getLogger(__name__)
-_TASKS: dict[tuple[Path, str], tuple[str, asyncio.Task]] = {}
+_TASKS: dict[tuple[str, str], tuple[str, asyncio.Task]] = {}
 
 BATCH_ATTEMPTS = 3
 AUDIT_SKILL_ID = "audit-report:audit-report"
@@ -81,9 +81,9 @@ def _rebase_snapshot_tree(copied_library: Path, source_library: Path) -> None:
         manifest.write_text(json.dumps(rebase(payload), ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def is_document_audit_active(store: DocumentStore, document_id: str) -> bool:
+def is_document_audit_active(store: HostDocumentRepository, document_id: str) -> bool:
     """Return whether a document is reserved, preparing, or running an audit."""
-    active = _TASKS.get((store.db_path.resolve(), str(document_id)))
+    active = _TASKS.get((store.task_scope, str(document_id)))
     return active is not None and not active[1].done()
 
 
@@ -106,7 +106,7 @@ def _require_model_bridges(context: Any) -> None:
 
 
 async def start_document_audit(
-    context: Any, store: DocumentStore, document: dict[str, Any], *,
+    context: Any, store: HostDocumentRepository, document: dict[str, Any], *,
     standard_ids: list[str] | None = None, attachment_ids: list[str] | None = None,
     retry_snapshot_id: str = "", draft_id: str = "", draft_revision: int | None = None,
 ) -> None:
@@ -115,7 +115,7 @@ async def start_document_audit(
     file_path = Path(str(document.get("file_path") or ""))
     if not file_path.is_file():
         raise ProviderError("Original report file is missing", status_code=404, code="file_not_found")
-    key = (store.db_path.resolve(), str(document["id"]))
+    key = (store.task_scope, str(document["id"]))
     active = _TASKS.get(key)
     if active is not None and not active[1].done():
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
@@ -125,7 +125,7 @@ async def start_document_audit(
     reservation = asyncio.current_task()
     _TASKS[key] = (str(document["id"]), reservation)
     previous_status = str(document.get("status") or "pending")
-    reserved = await asyncio.to_thread(store.reserve_audit, document["id"], str(document.get("user_id") or ""))
+    reserved = await store.reserve_audit(document["id"], str(document.get("user_id") or ""))
     if not reserved:
         _TASKS.pop(key, None)
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
@@ -138,8 +138,7 @@ async def start_document_audit(
     retry_visual_cache_dir: Path | None = None
     try:
         if draft_id:
-            current = await asyncio.to_thread(store.material_draft, document["id"],
-                str(document.get("user_id") or ""), draft_id)
+            current = await store.material_draft(document["id"], str(document.get("user_id") or ""), draft_id)
             if current is None or int(current["revision"]) != int(draft_revision if draft_revision is not None else -1):
                 raise ProviderError("Material draft changed; reload and confirm the selection.",
                                     status_code=409, code="draft_revision_conflict")
@@ -168,7 +167,7 @@ async def start_document_audit(
             frozen_manifest = json.loads(
                 (previous_library / "audit-library-snapshot.json").read_text(encoding="utf-8"),
             )
-            await asyncio.to_thread(standards_service.validate_frozen_rule_access, context, frozen_manifest)
+            await standards_service.validate_frozen_rule_access(context, frozen_manifest)
             frozen_materials = frozen_manifest.get("materials", [])
             selected_standards = list(dict.fromkeys(
                 str(item["standard_id"]) for item in frozen_materials
@@ -178,7 +177,7 @@ async def start_document_audit(
                 str(item["attachment_id"]) for item in frozen_materials
                 if isinstance(item, dict) and item.get("attachment_id")
             ))
-            if any(not standards_service.standard_authorized_for_retry(context, ident) for ident in selected_standards):
+            if not all([await standards_service.standard_authorized_for_retry(context, ident) for ident in selected_standards]):
                 raise ProviderError(
                     "Shared material access changed since this audit; confirm the selected materials again.",
                     status_code=409, code="selection_revoked",
@@ -186,16 +185,14 @@ async def start_document_audit(
             await _thread_to_completion(shutil.copytree, previous_library, library_dir)
             _rebase_snapshot_tree(library_dir, previous_library)
         else:
-            if any(not standards_service.standard_accessible(context, ident) for ident in selected_standards):
+            if not all([await standards_service.standard_accessible(context, ident) for ident in selected_standards]):
                 raise ProviderError(
                     "One or more selected shared materials are no longer available; confirm the selection.",
                     status_code=409, code="selection_revoked",
                 )
             attachments = []
             for attachment_id in selected_attachments:
-                record = await asyncio.to_thread(
-                    store.get_attachment, document["id"], attachment_id, str(document.get("user_id") or ""),
-                )
+                record = await store.get_attachment(document["id"], attachment_id, str(document.get("user_id") or ""))
                 if record is None:
                     raise ProviderError(
                         f"Selected report attachment is missing: {attachment_id}",
@@ -212,8 +209,7 @@ async def start_document_audit(
                     ) from exc
                 attachments.append(record)
             try:
-                await _thread_to_completion(
-                    standards_service.snapshot_audit_library, host, library_dir,
+                await standards_service.snapshot_audit_library(host, library_dir,
                     standard_ids=selected_standards, attachment_records=attachments,
                     prepare_materials=False, access_context=context,
                 )
@@ -224,7 +220,7 @@ async def start_document_audit(
                     status_code=409, code="selected_material_unavailable",
                 ) from exc
         still_allowed = standards_service.standard_authorized_for_retry if retry_snapshot_id else standards_service.standard_accessible
-        if any(not still_allowed(context, ident) for ident in selected_standards):
+        if not all([await still_allowed(context, ident) for ident in selected_standards]):
             raise ProviderError(
                 "Shared material access changed while inputs were being frozen; confirm the selection again.",
                 status_code=409, code="selection_revoked",
@@ -232,7 +228,7 @@ async def start_document_audit(
         frozen_manifest = await asyncio.to_thread(
             standards_service.read_json, library_dir / "audit-library-snapshot.json",
         )
-        await asyncio.to_thread(standards_service.validate_frozen_rule_access, context, frozen_manifest)
+        await standards_service.validate_frozen_rule_access(context, frozen_manifest)
         if retry_snapshot_id:
             # Only an explicit retry may reference the same document's prior visual attempt.
             retry_visual_cache_dir = (previous_attempt / "visual").resolve()
@@ -242,14 +238,11 @@ async def start_document_audit(
                 raise ProviderError("Visual retry inputs are outside document storage.", status_code=409,
                                     code="snapshot_not_found") from exc
         if not retry_snapshot_id:
-            await asyncio.to_thread(
-                store.set_material_selection, document["id"], str(document.get("user_id") or ""),
-                selected_standards, selected_attachments,
-            )
-        await asyncio.to_thread(store.update, document["id"], snapshot_attempt_id=attempt_id)
+            await store.set_material_selection(document["id"], str(document.get("user_id") or ""), selected_standards, selected_attachments, reserved=True)
+        await store.update(document["id"], snapshot_attempt_id=attempt_id)
     except BaseException:
         await asyncio.to_thread(shutil.rmtree, attempt_dir, True)
-        await asyncio.to_thread(store.update, document["id"], status=previous_status,
+        await store.update(document["id"], status=previous_status,
                                 progress=int(document.get("progress") or 0),
                                 progress_text=str(document.get("progress_text") or ""))
         if _TASKS.get(key) == (str(document["id"]), reservation):
@@ -271,9 +264,8 @@ async def start_document_audit(
                 _TASKS.pop(key, None)
 
     async def prepare() -> None:
-        await asyncio.to_thread(store.fail_interrupted, document["user_id"], document)
-        await asyncio.to_thread(
-            store.update, document["id"], status="running", progress=2,
+        await store.fail_interrupted(document["user_id"], document)
+        await store.update(document["id"], status="running", progress=2,
             progress_text="正在准备审核", run_id="", error_code="", error_message="",
             report_path="", report_name="", report_format="", report_generated_at=None,
             desensitized_path="", desensitized_name="",
@@ -291,10 +283,10 @@ async def start_document_audit(
 
 
 async def start_report_regeneration(
-    context: Any, store: DocumentStore, document: dict[str, Any],
+    context: Any, store: HostDocumentRepository, document: dict[str, Any],
 ) -> None:
     """Queue local-only Word regeneration from the user's saved audit output."""
-    key = (store.db_path.resolve(), str(document["id"]))
+    key = (store.task_scope, str(document["id"]))
     active = _TASKS.get(key)
     if (active is not None and not active[1].done()) or document.get("status") == "running":
         raise ProviderError(
@@ -326,7 +318,7 @@ async def start_report_regeneration(
         raise ProviderError("The prepared report is unavailable for local delivery.",
                             status_code=409, code="report_not_regenerable")
 
-    reserved = await asyncio.to_thread(store.reserve_audit, document["id"], str(document.get("user_id") or ""))
+    reserved = await store.reserve_audit(document["id"], str(document.get("user_id") or ""))
     if not reserved:
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
 
@@ -335,8 +327,7 @@ async def start_report_regeneration(
 
     async def run() -> None:
         try:
-            await asyncio.to_thread(
-                store.update, document["id"], status="running", progress=96,
+            await store.update(document["id"], status="running", progress=96,
                 progress_text="正在从已保存的审核结果重新生成 Word",
             )
             await _run_saved_report_regeneration(
@@ -344,8 +335,7 @@ async def start_report_regeneration(
             )
         except Exception as exc:  # noqa: BLE001 - keep the prior downloadable report on local render failure
             logger.exception("Saved report regeneration failed for %s", document["id"])
-            await asyncio.to_thread(
-                store.update, document["id"], status=previous_status, progress=100,
+            await store.update(document["id"], status=previous_status, progress=100,
                 progress_text="Word 重新生成失败，原报告仍可下载",
                 error_code="report_regeneration_failed", error_message=str(exc)[:500],
             )
@@ -359,7 +349,7 @@ async def start_report_regeneration(
 
 
 async def _run_saved_report_regeneration(
-    context: Any, store: DocumentStore, document: dict[str, Any],
+    context: Any, store: HostDocumentRepository, document: dict[str, Any],
     source_attempt: Path, new_attempt: Path, prepared_pdf: Path,
 ) -> None:
     """Copy an owned attempt and regenerate its report without invoking model bridges."""
@@ -417,8 +407,7 @@ async def _run_saved_report_regeneration(
                             status_code=500, code="report_path_invalid") from exc
     if delivery.get("report_format") != "docx" or report_path.suffix.lower() != ".docx" or not report_path.is_file() or report_path.stat().st_size == 0:
         raise RuntimeError("Local report regeneration did not produce a downloadable Word document")
-    await asyncio.to_thread(
-        store.update, document["id"], status="completed", progress=100,
+    await store.update(document["id"], status="completed", progress=100,
         progress_text=("报告已生成，部分结果待复核"
                        if verification.get("completion_status") == "needs_review" else "报告已重新生成"),
         findings_total=summary["findings_total"], findings_review=summary["findings_review"],
@@ -428,20 +417,20 @@ async def _run_saved_report_regeneration(
     )
 
 
-async def reconcile_document(store: DocumentStore, document: dict[str, Any]) -> dict[str, Any]:
+async def reconcile_document(store: HostDocumentRepository, document: dict[str, Any]) -> dict[str, Any]:
     """Recover a document whose owning pipeline is no longer running."""
     if document.get("status") != "running":
         return document
-    key = (store.db_path.resolve(), str(document.get("id") or ""))
+    key = (store.task_scope, str(document.get("id") or ""))
     active = _TASKS.get(key)
     if active is not None and active[0] == document["id"] and not active[1].done():
         return document
-    await asyncio.to_thread(store.fail_interrupted, document["user_id"], document)
-    return await asyncio.to_thread(store.get, document["id"], document["user_id"]) or document
+    await store.fail_interrupted(document["user_id"], document)
+    return await store.get(document["id"], document["user_id"]) or document
 
 
 async def _run_document_audit(
-    context: Any, store: DocumentStore, document: dict[str, Any], attempt_dir: Path | None = None,
+    context: Any, store: HostDocumentRepository, document: dict[str, Any], attempt_dir: Path | None = None,
     *, visual_cache_dir: Path | None = None,
 ) -> None:
     """Prepare a private snapshot, run the skill LLM workflow, and persist its PDF."""
@@ -470,8 +459,7 @@ async def _run_document_audit(
             raise ProviderError("Prepared PDF is outside provider storage", status_code=500, code="prepared_path_invalid") from exc
         if not prepared_pdf.is_file():
             raise ProviderError("Desensitized PDF was not created", status_code=500, code="desensitize_failed")
-        await asyncio.to_thread(
-            store.update, document_id, desensitized_path=str(prepared_pdf),
+        await store.update(document_id, desensitized_path=str(prepared_pdf),
             desensitized_name=f"{Path(str(document.get('file_name') or 'report')).stem}_脱敏.pdf",
             progress=10, progress_text="脱敏 PDF 已就绪，正在读取共享资料",
         )
@@ -503,8 +491,7 @@ async def _run_document_audit(
             }
         else:
             # Direct/internal callers must provide an explicit authorized rule selection.
-            snapshot = await asyncio.to_thread(
-                standards_service.snapshot_audit_library, host, library_dir,
+            snapshot = await standards_service.snapshot_audit_library(host, library_dir,
                 standard_ids=[], attachment_records=[],
             )
         material_paths = [Path(path) for path in snapshot["material_paths"]]
@@ -641,9 +628,7 @@ async def _run_document_audit(
         (attempt_dir / "verification.json").write_text(
             json.dumps(verification, ensure_ascii=False, indent=2), encoding="utf-8",
         )
-        await asyncio.to_thread(
-            store.update,
-            document_id,
+        await store.update(document_id,
             status="completed",
             progress=100,
             progress_text=("报告已生成，部分结果待复核"
@@ -660,9 +645,7 @@ async def _run_document_audit(
         )
     except ProviderError as exc:
         logger.warning("Audit failed for %s: %s", document_id, exc.detail)
-        await asyncio.to_thread(
-            store.update,
-            document_id,
+        await store.update(document_id,
             status="failed",
             progress=100,
             progress_text="审核失败",
@@ -671,9 +654,7 @@ async def _run_document_audit(
         )
     except Exception as exc:  # noqa: BLE001 - pipeline failures become document state
         logger.exception("Audit pipeline failed for %s", document_id)
-        await asyncio.to_thread(
-            store.update,
-            document_id,
+        await store.update(document_id,
             status="failed",
             progress=100,
             progress_text="审核失败",
@@ -1060,7 +1041,7 @@ def _llm_report_metadata(
 
 async def _run_batch(
     host: Any,
-    store: DocumentStore,
+    store: HostDocumentRepository,
     document_id: str,
     rules: list[batch_audit.Rule],
     chunk: batch_audit.TextChunk,
@@ -1091,7 +1072,7 @@ async def _run_batch(
             prompt=prompt,
             metadata={"document_id": document_id, "rules": ",".join(rule.rule_id for rule in pending)},
         )
-        await asyncio.to_thread(store.update, document_id, run_id=handle.run_id)
+        await store.update(document_id, run_id=handle.run_id)
         snapshot = await handle.wait()
         if snapshot.get("status") != "succeeded":
             error = snapshot.get("error") or {}
@@ -1185,8 +1166,8 @@ def _skill_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "skills" / "audit-report"
 
 
-async def _progress(store: DocumentStore, document_id: str, progress: int | None, text: str) -> None:
+async def _progress(store: HostDocumentRepository, document_id: str, progress: int | None, text: str) -> None:
     fields: dict[str, Any] = {"progress_text": str(text or "")[:200]}
     if progress is not None:
         fields["progress"] = int(progress)
-    await asyncio.to_thread(store.update, document_id, **fields)
+    await store.update(document_id, **fields)
