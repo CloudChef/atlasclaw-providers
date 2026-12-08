@@ -9,6 +9,14 @@ from typing import Any
 
 _PAGE_MARKER = re.compile(r"(?m)^#{2,3} Page (\d+)\s*$")
 _EXCEL_POSITION = re.compile(r"^\[([^!]+)!([A-Z]+\d+):([A-Z]+\d+)\]")
+_EXCEL_CELL_VALUE = re.compile(r"[A-Z]+\d+=([^|\r\n]+)")
+_EXCEL_IDENTIFIER = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:[A-Za-z]{2,8}[-/][A-Za-z0-9][A-Za-z0-9./-]{1,28}"
+    r"|(?:GB|ISO|IEC|ASTM|DIN|SAE|QC|JB|HG|QB|SY|GJB|EN|JIS|VW|GMW|Q/)[A-Za-z0-9./ -]{2,28})"
+    r"(?![A-Za-z0-9])"
+)
+_PURE_DATE_TOKEN = re.compile(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$")
 
 
 def _digest(text: str) -> str:
@@ -31,6 +39,7 @@ class EvidenceStore:
     def __init__(self, materials: list[dict[str, Any]], report_text: str, page_count: int):
         self._records: dict[str, dict[str, Any]] = {}
         self._retrieved_lines: dict[str, set[int]] = {}
+        self._excel_code_index: dict[str, dict[str, str]] = {}
         supplied_refs = [str(item.get("reference_id") or "") for item in materials]
         if "REPORT" in supplied_refs:
             raise ValueError("REPORT is reserved for report_text")
@@ -447,6 +456,94 @@ class EvidenceStore:
             if pages:
                 location["pages"] = pages
         return location
+
+    def _get_excel_code_index(self, ref: str) -> dict[str, str]:
+        """Lazily index exact identifier codes from structured Excel cells for one material."""
+        cached = self._excel_code_index.get(ref)
+        if cached is not None:
+            return cached
+        record = self._records.get(ref)
+        if not record or record.get("read_error") or not record.get("excel_rows"):
+            self._excel_code_index[ref] = {}
+            return {}
+        code_map: dict[str, str] = {}
+        for line in record["lines"]:
+            if not _EXCEL_POSITION.match(line):
+                continue
+            for cell_match in _EXCEL_CELL_VALUE.finditer(line):
+                cell_val = cell_match.group(1).strip()
+                if not cell_val or len(cell_val) < 5:
+                    continue
+                for token_match in _EXCEL_IDENTIFIER.finditer(cell_val):
+                    raw_token = token_match.group(0).strip(" .-/")
+                    if len(raw_token) < 5 or _PURE_DATE_TOKEN.match(raw_token):
+                        continue
+                    if not (any(ch.isalpha() for ch in raw_token) and any(ch.isdigit() for ch in raw_token)):
+                        continue
+                    norm = _normalize(raw_token)
+                    if len(norm) >= 5 and norm not in code_map:
+                        code_map[norm] = raw_token
+        self._excel_code_index[ref] = code_map
+        return code_map
+
+    def prefetch_excel_matches(
+        self,
+        text: str,
+        reference_ids: list[str] | None = None,
+        *,
+        max_terms_per_source: int = 24,
+        max_result_chars: int = 16000,
+    ) -> list[dict[str, Any]]:
+        """Deterministically resolve exact Excel standard/ledger codes appearing in `text`.
+
+        Performs pure literal identifier matching against already-authorized Excel rows
+        without making any audit judgment, so project review can avoid an initial
+        search-only LLM roundtrip for codes explicitly printed on its pages.
+        """
+        norm_text = _normalize(str(text or ""))
+        if not norm_text:
+            return []
+        compact_text = re.sub(r"\s+", "", norm_text)
+        refs = (
+            list(reference_ids)
+            if reference_ids is not None
+            else [
+                ref for ref, rec in self._records.items()
+                if ref != "REPORT" and rec.get("kind") in {"standard", "ledger"}
+            ]
+        )
+        prefetched: list[dict[str, Any]] = []
+        for ref in refs:
+            code_map = self._get_excel_code_index(ref)
+            if not code_map:
+                continue
+            # Match longer identifiers first and deduplicate substrings so specific
+            # edition codes take priority over shorter prefixes. Also match
+            # whitespace-insensitive standard/equipment codes (len >= 6) so minor
+            # spacing typos like "Q/JLY J7110335D" still prefetch "Q/JLYJ7110335D".
+            matched_terms: list[str] = []
+            matched_norms: list[str] = []
+            for norm_code, raw_code in sorted(code_map.items(), key=lambda pair: len(pair[0]), reverse=True):
+                compact_code = re.sub(r"\s+", "", norm_code)
+                if norm_code not in norm_text and not (len(compact_code) >= 6 and compact_code in compact_text):
+                    continue
+                if any(norm_code in existing or compact_code in re.sub(r"\s+", "", existing) for existing in matched_norms):
+                    continue
+                matched_norms.append(norm_code)
+                matched_terms.append(raw_code)
+                if len(matched_terms) >= max_terms_per_source:
+                    break
+            if not matched_terms:
+                continue
+            req = {"reference_id": ref, "operation": "search", "terms": matched_terms}
+            response = self.resolve(req)
+            if response.get("status") != "ok":
+                continue
+            content = str(response.get("content") or "")
+            if not content or len(content) > max_result_chars:
+                continue
+            prefetched.append({**response, "request": req})
+        return prefetched
 
     def snapshot(self) -> dict[str, Any]:
         """Describe retrieved and still-unretrieved lines/pages without implying review."""

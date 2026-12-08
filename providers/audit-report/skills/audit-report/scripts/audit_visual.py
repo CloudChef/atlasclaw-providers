@@ -65,17 +65,60 @@ def _visual_writer_lock(output_dir: Path):
         handle.close()
 
 
+def _split_material_sections(transcription: str, identifiers: list[str]) -> dict[str, str]:
+    """Split a multi-image transcription by `## <identifier>` headings."""
+    if not identifiers:
+        return {}
+    if len(identifiers) == 1:
+        ident = identifiers[0]
+        cleaned = re.sub(rf"(?m)^##\s+{re.escape(ident)}\s*\r?\n?", "", transcription, count=1).strip()
+        return {ident: cleaned or transcription.strip()}
+    positions: list[tuple[int, int, str]] = []
+    for ident in identifiers:
+        match = re.search(rf"(?m)^##[ \t]+{re.escape(ident)}[ \t]*$", transcription)
+        if match:
+            positions.append((match.start(), match.end(), ident))
+    if len(positions) != len(identifiers):
+        return {}
+    positions.sort(key=lambda item: item[0])
+    result: dict[str, str] = {}
+    for idx, (_start, body_start, ident) in enumerate(positions):
+        body_end = positions[idx + 1][0] if idx + 1 < len(positions) else len(transcription)
+        result[ident] = transcription[body_start:body_end].strip()
+    return result
+
+
+async def _resolve_material_cache_identity(visual_cache_identity: Any) -> str | None:
+    if visual_cache_identity is None:
+        return None
+    if isinstance(visual_cache_identity, str):
+        return visual_cache_identity.strip() or None
+    if callable(visual_cache_identity):
+        try:
+            value = visual_cache_identity()
+            if asyncio.iscoroutine(value):
+                value = await value
+            return value.strip() if isinstance(value, str) and value.strip() else None
+        except Exception:
+            return None
+    return None
+
+
 async def transcribe_material_images(
     images: list[dict[str, Any]],
     submit_visual: VisualSubmit,
     output_dir: Path,
     *,
     rules_dir: Path | None = None,
+    visual_cache_dir: Path | None = None,
+    visual_cache_identity: Any = None,
 ) -> str:
     """Send original embedded material images to the existing vision bridge.
 
-    The response is retained as grounded source transcription for the text audit;
-    this stage does not validate or decide business rules.
+    Supports SHA-256 disk caching (when `visual_cache_dir` is provided) and
+    within-batch image deduplication so identical logos/headers across shared
+    Excel workbooks are transcribed at most once while preserving every source
+    identifier and sheet/cell anchor.
     """
     if not images:
         return ""
@@ -110,20 +153,20 @@ async def transcribe_material_images(
                 )
             data = await asyncio.to_thread(source.read_bytes)
             identifier = str(item.get("identifier") or f"{item.get('sheet', '')}!{item.get('cell', '')}".strip("!"))
+            img_sha = hashlib.sha256(data).hexdigest()
             payload.append({
                 "data": data,
                 "media_type": str(item.get("media_type") or "image/png"),
                 "identifier": identifier,
+                "sha256": img_sha,
+                "raw_item": item,
                 "source": {key: item.get(key) for key in ("sheet", "cell", "row", "column", "sha256")
                            if item.get(key) is not None},
             })
             image_records[index].update(
-                source=payload[-1]["source"], sha256=hashlib.sha256(data).hexdigest(),
+                source=payload[-1]["source"], sha256=img_sha,
                 bytes=len(data), status="prepared",
             )
-        preparation_code = "material_image_prompt_build_failed"
-        from audit_project_prompts import build_material_image_prompt
-        prompt = build_material_image_prompt(images)
     except asyncio.CancelledError:
         diagnostics = {"category": "cancelled", "type": "CancelledError", "causes": []}
         attempt.update(status="cancelled", diagnostics=diagnostics)
@@ -148,11 +191,77 @@ async def transcribe_material_images(
         manifest.update(status="failed", diagnostics=diagnostics)
         _save_json(manifest_path, manifest)
         raise
+
+    # Resolve SHA-256 disk cache + within-batch deduplication
+    cache_root: Path | None = None
+    cache_identity = await _resolve_material_cache_identity(visual_cache_identity)
+    if visual_cache_dir is not None:
+        cache_root = Path(visual_cache_dir) / "material-images"
+    cached_bodies: dict[str, str] = {}
+    unique_misses: list[dict[str, Any]] = []
+    seen_miss_shas: set[str] = set()
+    cache_hits = 0
+
+    for entry in payload:
+        img_sha = entry["sha256"]
+        if img_sha in cached_bodies:
+            cache_hits += 1
+            continue
+        if cache_root is not None:
+            ck = hashlib.sha256(f"v1|{cache_identity or 'default'}|{img_sha}".encode("utf-8")).hexdigest()
+            cfile = cache_root / f"{ck}.json"
+            if cfile.is_file():
+                try:
+                    cdata = json.loads(cfile.read_text(encoding="utf-8"))
+                    if isinstance(cdata, dict) and isinstance(cdata.get("body"), str) and cdata["body"].strip():
+                        cached_bodies[img_sha] = cdata["body"].strip()
+                        cache_hits += 1
+                        continue
+                except (OSError, json.JSONDecodeError):
+                    pass
+        if img_sha not in seen_miss_shas:
+            seen_miss_shas.add(img_sha)
+            unique_misses.append(entry)
+
+    # Pure cache hit path: zero vision LLM requests needed!
+    if not unique_misses and all(entry["sha256"] in cached_bodies for entry in payload):
+        sections = [
+            f"## {entry['identifier']}\n{cached_bodies[entry['sha256']]}"
+            for entry in payload
+        ]
+        transcription = "\n\n".join(sections)
+        raw_bytes = transcription.encode("utf-8")
+        raw_path.write_bytes(raw_bytes)
+        final_path.write_bytes(raw_bytes)
+        for record in image_records:
+            record["status"] = "cached"
+        attempt.update(
+            status="complete", cache_hit=True, cache_hits=cache_hits,
+            response_file=final_path.name,
+            raw_response_file=raw_path.name,
+            raw_response_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        )
+        manifest.update(
+            status="complete", cache_hit=True, cache_hits=cache_hits,
+            response_file=final_path.name,
+            response_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        )
+        _save_json(manifest_path, manifest)
+        return transcription
+
+    # Submit ONLY deduplicated uncached representative images
+    submit_items = [entry["raw_item"] for entry in unique_misses]
+    submit_payload = [
+        {key: entry[key] for key in ("data", "media_type", "identifier", "source")}
+        for entry in unique_misses
+    ]
     try:
+        from audit_project_prompts import build_material_image_prompt
+        prompt = build_material_image_prompt(submit_items)
         for record in image_records:
             record["status"] = "submitted"
         _save_json(manifest_path, manifest)
-        transcription = await submit_visual(prompt, payload)
+        raw_transcription = await submit_visual(prompt, submit_payload)
     except asyncio.CancelledError:
         attempt.update(status="cancelled", diagnostics={
             "category": "cancelled", "type": "CancelledError", "causes": [],
@@ -166,29 +275,29 @@ async def transcribe_material_images(
         _save_json(manifest_path, manifest)
         raise
 
-    if isinstance(transcription, str):
-        raw_bytes = transcription.encode("utf-8")
+    if isinstance(raw_transcription, str):
+        raw_bytes = raw_transcription.encode("utf-8")
         raw_path.write_bytes(raw_bytes)
         attempt.update(
             raw_response_file=raw_path.name,
             raw_response_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         )
     else:
-        attempt["raw_response_type"] = type(transcription).__name__[:80]
+        attempt["raw_response_type"] = type(raw_transcription).__name__[:80]
     validation_category = "agent_validation"
     validation_code = "invalid_material_transcription"
     try:
-        if not isinstance(transcription, str) or not transcription.strip():
+        if not isinstance(raw_transcription, str) or not raw_transcription.strip():
             validation_category = "empty_text"
             validation_code = "empty_material_transcription"
             raise ValueError("Embedded material image transcription is empty")
-        expected_identifiers = [str(item["identifier"] or "") for item in payload]
+        expected_identifiers = [str(item["identifier"] or "") for item in submit_payload]
         if any(not identifier for identifier in expected_identifiers):
             validation_category = "missing_identifiers"
             validation_code = "missing_source_identifiers"
             raise ValueError("Embedded material images are missing source identifiers")
         missing_identifiers = [identifier for identifier in expected_identifiers
-                               if identifier and identifier not in transcription]
+                               if identifier and identifier not in raw_transcription]
         if missing_identifiers:
             validation_category = "missing_identifiers"
             validation_code = "transcription_omitted_identifiers"
@@ -201,11 +310,44 @@ async def transcribe_material_images(
         _save_json(manifest_path, manifest)
         raise
 
-    final_path.write_bytes(raw_bytes)
-    attempt.update(status="complete", response_file=final_path.name)
+    # Persist per-image cache entries and expand deduped/cached bodies back to all identifiers
+    parsed_sections = _split_material_sections(raw_transcription, expected_identifiers)
+    for entry in unique_misses:
+        body = parsed_sections.get(entry["identifier"])
+        if body:
+            cached_bodies[entry["sha256"]] = body
+            if cache_root is not None:
+                try:
+                    cache_root.mkdir(parents=True, exist_ok=True)
+                    ck = hashlib.sha256(
+                        f"v1|{cache_identity or 'default'}|{entry['sha256']}".encode("utf-8")
+                    ).hexdigest()
+                    _save_json(cache_root / f"{ck}.json", {
+                        "version": 1, "sha256": entry["sha256"],
+                        "identity": cache_identity or "default", "body": body,
+                    })
+                except OSError:
+                    pass
+
+    if len(unique_misses) < len(payload) and all(entry["sha256"] in cached_bodies for entry in payload):
+        transcription = "\n\n".join(
+            f"## {entry['identifier']}\n{cached_bodies[entry['sha256']]}"
+            for entry in payload
+        )
+        final_bytes = transcription.encode("utf-8")
+    else:
+        transcription = raw_transcription
+        final_bytes = raw_bytes
+
+    final_path.write_bytes(final_bytes)
+    attempt.update(
+        status="complete", response_file=final_path.name,
+        cache_hits=cache_hits, deduped_count=len(payload) - len(unique_misses),
+    )
     manifest.update(
         status="complete", response_file=final_path.name,
-        response_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        cache_hits=cache_hits, deduped_count=len(payload) - len(unique_misses),
+        response_sha256=hashlib.sha256(final_bytes).hexdigest(),
     )
     _save_json(manifest_path, manifest)
     return transcription
@@ -213,7 +355,7 @@ async def transcribe_material_images(
 
 def _save_json(path: Path, value: Any) -> None:
     temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     temporary.replace(path)
 
 
@@ -868,8 +1010,9 @@ async def _inspect_report_impl(
                     raise _VisualPreparationError(
                         "visual_prompt_build_failed", "Visual prompt construction failed",
                     ) from exc
-                group["prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-                group["input_prompt_sha256"] = group["prompt_sha256"]
+                prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                group["prompt_sha256"] = prompt_sha256
+                group["input_prompt_sha256"] = prompt_sha256
                 group["prompt_characters"] = len(prompt)
                 group["images"] = [
                     {"page": image["page"], "identifier": image["identifier"],
@@ -878,7 +1021,6 @@ async def _inspect_report_impl(
                      "bytes": len(image["data"])}
                     for image in images
                 ]
-                prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
                 current_identity: str | None = None
                 if visual_cache_identity is not None:
                     identity_value = visual_cache_identity()

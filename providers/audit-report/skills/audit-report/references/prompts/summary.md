@@ -3,15 +3,6 @@
 
 ---
 
-# 源报告实际页数
-{{PAGE_COUNT}}
-
----
-
-{{RUNTIME_TIMESTAMP}}
-
----
-
 # 完整规则 JSON 与说明
 {{RULES}}
 
@@ -23,6 +14,15 @@
 
 # 完整报告模板
 {{REPORT_TEMPLATE}}
+
+---
+
+# 源报告实际页数
+{{PAGE_COUNT}}
+
+---
+
+{{RUNTIME_TIMESTAMP}}
 
 ---
 

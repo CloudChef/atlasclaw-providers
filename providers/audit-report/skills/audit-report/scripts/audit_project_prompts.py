@@ -71,7 +71,7 @@ def _exposure_map_text(exposure_map: dict[str, Any] | None) -> str:
             if unique_positions:
                 locator["source_position"] = unique_positions
         ranges.append(locator)
-    return json.dumps(ranges, ensure_ascii=False, indent=2)
+    return json.dumps(ranges, ensure_ascii=False, separators=(", ", ": "))
 
 
 def _rule_source_document_ids(ruleset: Any) -> set[str]:
@@ -349,7 +349,7 @@ def build_project_prompt(
         FRONTMATTER=frontmatter,
         PROJECT_TEXT=project_text, TEXT_EVIDENCE=text_evidence_contract,
         PROJECT_CONTRACT=project_contract, MATERIALS_CONTRACT=materials_contract,
-        MATERIAL_CATALOG=json.dumps(prompt_catalog, ensure_ascii=False, indent=2),
+        MATERIAL_CATALOG=json.dumps(prompt_catalog, ensure_ascii=False, separators=(", ", ": ")),
         AUDIT_CONTRACT=_audit_contract(exposure_map, prompt_catalog))
 
 
@@ -361,7 +361,7 @@ def build_evidence_continuation_prompt(
     return render_prompt_template(
         "evidence-continuation.md",
         BASE_PROMPT=base_prompt,
-        EVIDENCE=json.dumps(responses, ensure_ascii=False, indent=2),
+        EVIDENCE=json.dumps(responses, ensure_ascii=False, separators=(", ", ": ")),
         EXPOSURE_MAP=_exposure_map_text(exposure_map),
     )
 
@@ -507,7 +507,7 @@ def build_visual_prompt(
             "rules": visual_rules,
         },
         ensure_ascii=False,
-        indent=2,
+        separators=(", ", ": "),
     )
     contract = (REFERENCE_DIR / ("dynamic-visual-review.md" if dynamic else "audit-visual-review.md")).read_text(encoding="utf-8")
     return render_prompt_template(
@@ -595,11 +595,15 @@ def build_summary_prompt(
         RULES=rules, RULE_CHECKLIST=_rule_checklist(active_rules), REPORT_TEMPLATE=template,
         REVIEWS="\n\n---\n\n".join(review_sections) if review_sections else render_prompt_template("no-reviews.md"),
         CROSS_REVIEW=cross_review or "（未提供独立跨项目核查结果。）",
-        COVERAGE=json.dumps(coverage or {}, ensure_ascii=False, indent=2),
+        COVERAGE=json.dumps(coverage or {}, ensure_ascii=False, separators=(", ", ": ")),
         TEXT_EVIDENCE=text_evidence_contract, SUMMARY_CONTRACT=summary_contract,
         MATERIALS_CONTRACT=materials_contract,
-        MATERIAL_MANIFEST=json.dumps(material_catalog or _current_material_manifest(materials), ensure_ascii=False, indent=2),
-        FINDING_INDEX=json.dumps(accepted_finding_index, ensure_ascii=False, indent=2),
+        MATERIAL_MANIFEST=json.dumps(
+            material_catalog or _current_material_manifest(materials),
+            ensure_ascii=False,
+            separators=(", ", ": "),
+        ),
+        FINDING_INDEX=json.dumps(accepted_finding_index, ensure_ascii=False, separators=(", ", ": ")),
         SUMMARY_PROVENANCE_CATALOG=json.dumps(
             summary_provenance_catalog or [], ensure_ascii=False, separators=(",", ":"),
         ),

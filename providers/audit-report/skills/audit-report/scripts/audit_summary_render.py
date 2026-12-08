@@ -1,0 +1,660 @@
+# -*- coding: utf-8 -*-
+"""Deterministic summary Markdown + provenance renderer from compact LLM decision JSON.
+
+Instead of asking the summary LLM to hand-transcribe a 15,000–25,000 character full
+audit report (46+ rule table rows + copied finding contexts + provenance IDs), the
+LLM outputs a compact `summary_decision` JSON block (~1,500–3,000 tokens). This module:
+1. Parses and validates the decision JSON.
+2. Extracts upstream candidate finding cards (exact quotes, page numbers, regions) so
+   confirmed/review details retain pixel-accurate evidence anchors.
+3. Automatically inherits and unions verified upstream `evidence_id` entries from
+   accepted stage contracts so valid findings are never downgraded due to hand-copying
+   omissions.
+4. Deterministically renders canonical Markdown + `summary_provenance` fully compatible
+   with `_check_global`, `validate_summary_provenance`, `audit_delivery`, HTML and DOCX.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from finding_ids import FINDING_ID_PATTERN
+
+
+_DECISION_BLOCK = re.compile(r"```summary_decision\s*\n(.*?)\n```", re.DOTALL)
+_HEADING_FID = re.compile(rf"(?m)^(#{{3,6}})\s+.*?\b({FINDING_ID_PATTERN})\b.*$")
+_SOURCE_REF_TOKEN = re.compile(r"(?<![A-Za-z0-9_])(REPORT|M\d{2,})(?![A-Za-z0-9_])")
+
+_OUTCOME_LABELS = {
+    "PASS": "通过",
+    "通过": "通过",
+    "FAIL": "不通过",
+    "不通过": "不通过",
+    "REVIEW": "待复核",
+    "待复核": "待复核",
+    "NA": "不适用",
+    "N/A": "不适用",
+    "不适用": "不适用",
+}
+_DISPOSITION_LABELS = {
+    "confirmed": "成立",
+    "成立": "成立",
+    "review": "待复核",
+    "pending": "待复核",
+    "待复核": "待复核",
+    "withdrawn": "撤回",
+    "撤回": "撤回",
+}
+
+
+def has_summary_decision_block(raw: str) -> bool:
+    """Return True if the model output contains a closed `summary_decision` JSON block."""
+    return bool(_DECISION_BLOCK.search(str(raw or "")))
+
+
+def parse_summary_decision(raw: str) -> dict[str, Any]:
+    """Extract and parse a single `summary_decision` JSON block from model output."""
+    matches = list(_DECISION_BLOCK.finditer(str(raw or "")))
+    if len(matches) != 1:
+        raise ValueError("summary_decision: expected exactly one closed summary_decision JSON block")
+    try:
+        parsed = json.loads(matches[0].group(1))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"summary_decision: invalid JSON at line {exc.lineno}, column {exc.colno}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("summary_decision: root must be a JSON object")
+    if parsed.get("schema_version") not in (None, 1):
+        raise ValueError("summary_decision: schema_version must be 1")
+    return parsed
+
+
+def _clean_cell(text: Any) -> str:
+    value = str(text or "").strip()
+    if not value:
+        return "—"
+    return re.sub(r"\s*\r?\n\s*", " ", value).replace("|", "&#124;")
+
+
+def _extract_field(body: str, names: tuple[str, ...]) -> str:
+    for name in names:
+        pattern = re.compile(
+            rf"(?m)^-\s*\*\*{re.escape(name)}\*\*[：:]\s*(.+?)(?=\n-\s*\*\*|\n###|\n##|\Z)",
+            re.DOTALL,
+        )
+        match = pattern.search(body)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def extract_upstream_finding_cards(
+    reviews: list[dict[str, Any]],
+    cross_review: str = "",
+) -> dict[str, dict[str, str]]:
+    """Parse existing upstream Markdown finding cards keyed by candidate finding ID."""
+    cards: dict[str, dict[str, str]] = {}
+    sources = [str(item.get("markdown") or "") for item in reviews]
+    if cross_review:
+        sources.append(str(cross_review))
+    for markdown in sources:
+        matches = list(_HEADING_FID.finditer(markdown))
+        for index, match in enumerate(matches):
+            fid = match.group(2)
+            heading_line = match.group(0).strip()
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(markdown)
+            # Stop at next higher-level section heading if earlier
+            sec_stop = re.search(r"(?m)^##\s+", markdown[match.end():end])
+            if sec_stop:
+                end = match.end() + sec_stop.start()
+            body = markdown[match.end():end].strip()
+            rule_match = re.search(r"(?<![A-Za-z0-9_])([A-Z]\d{2,})(?![A-Za-z0-9_])", heading_line)
+            rule_field = _extract_field(body, ("规则号",))
+            rule_id = ""
+            if rule_field:
+                rm = re.search(r"(?<![A-Za-z0-9_])([A-Z]\d{2,})(?![A-Za-z0-9_])", rule_field)
+                rule_id = rm.group(1) if rm else ""
+            if not rule_id and rule_match:
+                rule_id = rule_match.group(1)
+            title_clean = re.sub(r"^#{3,6}\s+", "", heading_line)
+            title_clean = re.sub(rf"\b{re.escape(fid)}\b", "", title_clean).strip()
+            title_clean = re.sub(r"^\[[ABC]\]\s*", "", title_clean).strip()
+            cards[fid] = {
+                "candidate_id": fid,
+                "title": title_clean,
+                "rule_id": rule_id,
+                "pages": _extract_field(body, ("页码",)),
+                "evidence_type": _extract_field(body, ("证据类型",)),
+                "location": _extract_field(body, ("位置",)),
+                "context": _extract_field(body, ("原文上下文",)),
+                "comparison_basis": _extract_field(body, ("对照依据",)),
+                "evidence_region": _extract_field(body, ("证据区域",)),
+                "control_region": _extract_field(body, ("对照证据区域",)),
+                "description": _extract_field(body, ("不规范说明", "判定依据")),
+                "impact": _extract_field(body, ("影响",)),
+                "remediation": _extract_field(body, ("整改建议",)),
+            }
+    return cards
+
+
+def inherit_valid_evidence_ids(
+    rule_id: str,
+    explicit_ids: list[str] | None,
+    evidence_catalog: dict[str, dict[str, Any]],
+    *,
+    referenced_sources: set[str] | None = None,
+    prefer_summary_scope: bool = False,
+) -> list[str]:
+    """Validate and union LLM-cited evidence IDs with verified catalog IDs for `rule_id`.
+
+    Only IDs already verified inside `evidence_catalog` and permitted for `rule_id`
+    are ever returned; no unverified evidence is ever fabricated.
+    """
+    valid: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ev_id: str) -> None:
+        if ev_id in seen:
+            return
+        entry = evidence_catalog.get(ev_id)
+        if not entry:
+            return
+        allowed_rules = entry.get("rule_ids") or []
+        if rule_id and allowed_rules and rule_id not in allowed_rules:
+            return
+        seen.add(ev_id)
+        valid.append(ev_id)
+
+    for ev_id in explicit_ids or []:
+        if isinstance(ev_id, str):
+            _add(ev_id.strip())
+
+    # Deterministically bind verified catalog entries for any source (REPORT, M01, M02, ...)
+    # referenced in the finding/rule text or when the LLM omitted valid inherited IDs.
+    covered_sources = {
+        str(evidence_catalog[ev_id].get("reference_id") or "")
+        for ev_id in valid
+        if ev_id in evidence_catalog
+    }
+    wanted_sources = set(referenced_sources or ())
+    if not valid:
+        # Inherit all verified catalog entries matching this rule_id.
+        for ev_id, entry in evidence_catalog.items():
+            allowed_rules = entry.get("rule_ids") or []
+            if rule_id and rule_id not in allowed_rules:
+                continue
+            if prefer_summary_scope and entry.get("scope") == "summary":
+                _add(ev_id)
+        if not valid:
+            for ev_id, entry in evidence_catalog.items():
+                allowed_rules = entry.get("rule_ids") or []
+                if rule_id and rule_id not in allowed_rules:
+                    continue
+                _add(ev_id)
+    else:
+        for src in sorted(wanted_sources - covered_sources):
+            for ev_id, entry in evidence_catalog.items():
+                if entry.get("reference_id") != src:
+                    continue
+                allowed_rules = entry.get("rule_ids") or []
+                if rule_id and rule_id not in allowed_rules:
+                    continue
+                _add(ev_id)
+        if prefer_summary_scope and not any(
+            evidence_catalog.get(ev_id, {}).get("scope") == "summary" for ev_id in valid
+        ):
+            for ev_id, entry in evidence_catalog.items():
+                if entry.get("scope") != "summary":
+                    continue
+                allowed_rules = entry.get("rule_ids") or []
+                if rule_id and rule_id not in allowed_rules:
+                    continue
+                _add(ev_id)
+    return valid
+
+
+def _format_pages(pages: Any, fallback: str = "") -> str:
+    if isinstance(pages, list) and pages:
+        nums = [str(p).strip() for p in pages if str(p).strip()]
+        if nums:
+            return f"第 {'、'.join(nums)} 页"
+    if isinstance(pages, str) and pages.strip():
+        return pages.strip()
+    return fallback or "—"
+
+
+def _format_context(ctx: Any, fallback: str = "") -> str:
+    if isinstance(ctx, dict):
+        lines = []
+        if ctx.get("before"):
+            lines.append(f"  - 前文：「{str(ctx['before']).strip()}」")
+        if ctx.get("issue"):
+            lines.append(f"  - 问题处：「{str(ctx['issue']).strip()}」")
+        if ctx.get("after"):
+            lines.append(f"  - 后文：「{str(ctx['after']).strip()}」")
+        if lines:
+            return "\n" + "\n".join(lines)
+    if isinstance(ctx, str) and ctx.strip():
+        return ctx.strip()
+    if fallback:
+        return ("\n" + fallback) if fallback.startswith("-") else fallback
+    return "无"
+
+
+def render_summary_from_decision(
+    decision: dict[str, Any],
+    *,
+    active_rules: Any,
+    rule_severities: dict[str, str],
+    reviews: list[dict[str, Any]],
+    cross_review: str,
+    evidence_catalog: dict[str, dict[str, Any]],
+    expected_candidate_ids: set[str],
+    upstream_pending_rules: set[str] | None = None,
+    upstream_pending_findings: set[str] | None = None,
+    required_scopes_by_rule: dict[str, list[dict[str, Any]]] | None = None,
+    report_meta: dict[str, Any] | None = None,
+) -> str:
+    """Deterministically render full `audit.md` + `summary_provenance` from `decision` JSON."""
+    upstream_cards = extract_upstream_finding_cards(reviews, cross_review)
+    rules_map: dict[str, dict[str, Any]] = getattr(active_rules, "rules", {}) or {}
+    ordered_rule_ids: list[str] = list(getattr(active_rules, "ids", []) or rules_map.keys())
+    pending_rules = set(upstream_pending_rules or ())
+    pending_findings = set(upstream_pending_findings or ())
+
+    # 1. Normalize findings (candidate_dispositions + new_global_findings)
+    table_rows: list[dict[str, Any]] = []
+    detail_cards: list[dict[str, Any]] = []
+    provenance_findings: dict[str, dict[str, Any]] = {}
+    seen_candidates: set[str] = set()
+    used_final_ids: set[str] = set()
+    seq_by_rule: dict[str, int] = {}
+
+    def _next_final_id(rule_id: str, preferred: str | None) -> str:
+        if isinstance(preferred, str) and re.fullmatch(FINDING_ID_PATTERN, preferred.strip()):
+            cand = preferred.strip()
+            if cand not in used_final_ids:
+                used_final_ids.add(cand)
+                return cand
+        prefix = f"F-{rule_id}" if rule_id else "F-G-000"
+        while True:
+            seq_by_rule[prefix] = seq_by_rule.get(prefix, 0) + 1
+            cand = f"{prefix}-{seq_by_rule[prefix]:04d}"
+            if cand not in used_final_ids:
+                used_final_ids.add(cand)
+                return cand
+
+    raw_candidates = decision.get("candidate_dispositions")
+    if not isinstance(raw_candidates, list):
+        raw_candidates = []
+    for item in raw_candidates:
+        if not isinstance(item, dict):
+            continue
+        cand_id = str(item.get("candidate_id") or "").strip()
+        if cand_id:
+            seen_candidates.add(cand_id)
+        card = upstream_cards.get(cand_id, {})
+        rule_id = str(item.get("rule_id") or card.get("rule_id") or "").strip()
+        if rule_id not in rules_map and ordered_rule_ids:
+            rule_id = ordered_rule_ids[0]
+        disp = _DISPOSITION_LABELS.get(str(item.get("disposition") or "review").strip().lower(),
+                                       _DISPOSITION_LABELS.get(str(item.get("disposition") or "").strip(), "待复核"))
+        merged_into = str(item.get("merged_into") or "").strip() or None
+        if disp == "撤回":
+            final_id = (
+                cand_id if cand_id and re.fullmatch(FINDING_ID_PATTERN, cand_id) and cand_id not in used_final_ids
+                else merged_into or _next_final_id(rule_id, item.get("final_id"))
+            )
+            used_final_ids.add(final_id)
+        else:
+            # Preserve valid upstream candidate_id as the pre-publication final_id so
+            # extract_final_finding_dispositions & validate_summary_provenance match 1:1
+            # before normalize_published_finding_ids assigns canonical F-Rxx-0001 IDs.
+            preferred_id = (
+                cand_id if cand_id and re.fullmatch(FINDING_ID_PATTERN, cand_id)
+                else item.get("final_id")
+            )
+            final_id = _next_final_id(rule_id, preferred_id)
+        sev = str(item.get("severity") or rule_severities.get(rule_id) or "B").strip().upper()
+        if sev not in {"A", "B", "C"}:
+            sev = rule_severities.get(rule_id, "B")
+        summary_text = str(item.get("summary") or card.get("title") or f"{rule_id} 核查发现").strip()
+        comparison = str(item.get("comparison_basis") or card.get("comparison_basis") or "—").strip()
+        rationale = str(item.get("rationale") or card.get("description") or "依据项目核查证据综合判定。").strip()
+        pages_text = _format_pages(item.get("pages"), card.get("pages", ""))
+        location = str(item.get("location") or card.get("location") or "—").strip()
+        cited_sources = set(_SOURCE_REF_TOKEN.findall(f"{summary_text} {comparison} {rationale}"))
+        ev_ids = inherit_valid_evidence_ids(
+            rule_id,
+            item.get("evidence_ids") if isinstance(item.get("evidence_ids"), list) else [],
+            evidence_catalog,
+            referenced_sources=cited_sources,
+            prefer_summary_scope=(cand_id in pending_findings or final_id in pending_findings),
+        )
+        row = {
+            "candidate_id": cand_id or "—",
+            "final_id": final_id,
+            "rule_id": rule_id,
+            "disposition": disp,
+            "severity": sev if disp == "成立" else "—",
+            "pages": pages_text,
+            "location": location,
+            "summary": summary_text,
+            "comparison_basis": comparison,
+            "rationale": rationale,
+            "rule_source": "内置" if getattr(active_rules, "selection_mode", "builtin") == "builtin" else "授权规范",
+            "evidence_ids": ev_ids,
+        }
+        table_rows.append(row)
+        if disp in {"成立", "待复核"} and final_id not in {c["final_id"] for c in detail_cards}:
+            detail_cards.append({
+                **row,
+                "evidence_type": str(item.get("evidence_type") or card.get("evidence_type") or "文字").strip(),
+                "context": _format_context(item.get("context"), card.get("context", "")),
+                "evidence_region": str(item.get("evidence_region") or card.get("evidence_region") or "无").strip(),
+                "control_region": str(item.get("control_region") or card.get("control_region") or "无").strip(),
+                "description": str(item.get("description") or rationale).strip(),
+                "impact": str(item.get("impact") or card.get("impact") or "影响检测报告合规性与可追溯性。").strip(),
+                "remediation": str(item.get("remediation") or card.get("remediation") or "核对原始记录并按规范整改。").strip(),
+            })
+        provenance_findings[final_id] = {
+            "finding_id": final_id,
+            "rule_id": rule_id,
+            "disposition": disp,
+            "reason": rationale,
+            "evidence_ids": ev_ids,
+        }
+
+    # Ensure every upstream candidate_id is accounted for (never dropped silently)
+    for missing_cand in sorted(expected_candidate_ids - seen_candidates):
+        card = upstream_cards.get(missing_cand, {})
+        rule_id = card.get("rule_id") or (ordered_rule_ids[0] if ordered_rule_ids else "R01")
+        if rule_id not in rules_map and ordered_rule_ids:
+            rule_id = ordered_rule_ids[0]
+        final_id = _next_final_id(rule_id, missing_cand)
+        rationale = "上游候选在全局裁决中未明确处置，暂保留待复核。"
+        ev_ids = inherit_valid_evidence_ids(rule_id, [], evidence_catalog)
+        row = {
+            "candidate_id": missing_cand,
+            "final_id": final_id,
+            "rule_id": rule_id,
+            "disposition": "待复核",
+            "severity": "—",
+            "pages": card.get("pages") or "—",
+            "location": card.get("location") or "—",
+            "summary": card.get("title") or f"{rule_id} 待复核候选",
+            "comparison_basis": card.get("comparison_basis") or "—",
+            "rationale": rationale,
+            "rule_source": "内置" if getattr(active_rules, "selection_mode", "builtin") == "builtin" else "授权规范",
+            "evidence_ids": ev_ids,
+        }
+        table_rows.append(row)
+        detail_cards.append({
+            **row,
+            "evidence_type": card.get("evidence_type") or "文字",
+            "context": _format_context(None, card.get("context", "")),
+            "evidence_region": card.get("evidence_region") or "无",
+            "control_region": card.get("control_region") or "无",
+            "description": rationale,
+            "impact": card.get("impact") or "需人工复核确认影响。",
+            "remediation": card.get("remediation") or "请核对原始报告与参考资料。",
+        })
+        for fid_key in {missing_cand, final_id}:
+            provenance_findings.setdefault(fid_key, {
+                "finding_id": fid_key, "rule_id": rule_id,
+                "disposition": "待复核", "reason": rationale, "evidence_ids": ev_ids,
+            })
+
+    # New global findings
+    raw_new = decision.get("new_global_findings")
+    if not isinstance(raw_new, list):
+        raw_new = []
+    for item in raw_new:
+        if not isinstance(item, dict):
+            continue
+        rule_id = str(item.get("rule_id") or "").strip()
+        if rule_id not in rules_map:
+            continue
+        disp = _DISPOSITION_LABELS.get(str(item.get("disposition") or "confirmed").strip().lower(),
+                                       _DISPOSITION_LABELS.get(str(item.get("disposition") or "").strip(), "成立"))
+        final_id = _next_final_id(rule_id, item.get("final_id"))
+        sev = str(item.get("severity") or rule_severities.get(rule_id) or "B").strip().upper()
+        if sev not in {"A", "B", "C"}:
+            sev = rule_severities.get(rule_id, "B")
+        summary_text = str(item.get("summary") or f"{rule_id} 全局核查发现").strip()
+        comparison = str(item.get("comparison_basis") or "—").strip()
+        rationale = str(item.get("rationale") or item.get("description") or "全局跨页核查确认。").strip()
+        cited_sources = set(_SOURCE_REF_TOKEN.findall(f"{summary_text} {comparison} {rationale}"))
+        ev_ids = inherit_valid_evidence_ids(
+            rule_id,
+            item.get("evidence_ids") if isinstance(item.get("evidence_ids"), list) else [],
+            evidence_catalog,
+            referenced_sources=cited_sources,
+            prefer_summary_scope=True,
+        )
+        row = {
+            "candidate_id": "—",
+            "final_id": final_id,
+            "rule_id": rule_id,
+            "disposition": disp,
+            "severity": sev if disp == "成立" else "—",
+            "pages": _format_pages(item.get("pages")),
+            "location": str(item.get("location") or "—").strip(),
+            "summary": summary_text,
+            "comparison_basis": comparison,
+            "rationale": rationale,
+            "rule_source": "内置" if getattr(active_rules, "selection_mode", "builtin") == "builtin" else "授权规范",
+            "evidence_ids": ev_ids,
+        }
+        table_rows.append(row)
+        if disp in {"成立", "待复核"}:
+            detail_cards.append({
+                **row,
+                "evidence_type": str(item.get("evidence_type") or "文字").strip(),
+                "context": _format_context(item.get("context")),
+                "evidence_region": str(item.get("evidence_region") or "无").strip(),
+                "control_region": str(item.get("control_region") or "无").strip(),
+                "description": str(item.get("description") or rationale).strip(),
+                "impact": str(item.get("impact") or "影响检测报告合规性与一致性。").strip(),
+                "remediation": str(item.get("remediation") or "核对并更正相关内容。").strip(),
+            })
+        provenance_findings[final_id] = {
+            "finding_id": final_id, "rule_id": rule_id,
+            "disposition": disp, "reason": rationale, "evidence_ids": ev_ids,
+        }
+
+    # 2. Normalize rule verdicts (100% coverage of active_rules.ids)
+    raw_rules = decision.get("rule_verdicts")
+    verdict_by_rule: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_rules, list):
+        for item in raw_rules:
+            if isinstance(item, dict) and isinstance(item.get("rule_id"), str):
+                verdict_by_rule[item["rule_id"].strip()] = item
+
+    rendered_rule_rows: list[str] = []
+    review_items: list[str] = []
+    provenance_rules: list[dict[str, Any]] = []
+    review_rule_count = 0
+
+    for rule_id in ordered_rule_ids:
+        meta = rules_map.get(rule_id, {})
+        module = _clean_cell(meta.get("module") or meta.get("category") or "通用")
+        title = _clean_cell(meta.get("title") or meta.get("item") or rule_id)
+        sev = _clean_cell(rule_severities.get(rule_id) or meta.get("severity") or "B")
+        item = verdict_by_rule.get(rule_id, {})
+        raw_outcome = str(item.get("outcome") or "REVIEW").strip()
+        outcome = _OUTCOME_LABELS.get(raw_outcome.upper(), _OUTCOME_LABELS.get(raw_outcome, "待复核"))
+        reason = str(item.get("reason") or "").strip() or (
+            "本规则尚未给出明确结论，暂列待复核。" if outcome == "待复核" else f"已按 {rule_id} 核查完毕。"
+        )
+        cited_sources = set(_SOURCE_REF_TOKEN.findall(reason))
+        ev_ids = inherit_valid_evidence_ids(
+            rule_id,
+            item.get("evidence_ids") if isinstance(item.get("evidence_ids"), list) else [],
+            evidence_catalog,
+            referenced_sources=cited_sources,
+            prefer_summary_scope=(rule_id in pending_rules),
+        )
+        # Never emit a PASS/FAIL without validated evidence (or PASS over an unresolved
+        # upstream gap without fresh summary evidence) — safely preserve REVIEW upfront
+        # so summary provenance validates cleanly on Attempt 1 without empty-evidence loops.
+        has_fresh_summary_ev = any(
+            evidence_catalog.get(eid, {}).get("scope") == "summary" for eid in ev_ids
+        )
+        if outcome in {"通过", "不通过"} and not ev_ids:
+            outcome = "待复核"
+            reason = f"{reason}（原拟结论缺少已校验来源证据ID，暂列待复核。）"
+        elif outcome == "通过" and rule_id in pending_rules and not has_fresh_summary_ev:
+            outcome = "待复核"
+            reason = f"{reason}（上游阶段存在未完成核对范围且本轮未新取证，暂列待复核。）"
+        if outcome == "待复核":
+            review_rule_count += 1
+            review_items.append(f"{len(review_items) + 1}. **{rule_id} {title}**：{reason}")
+        ev_suffix = f" 证据：{', '.join(ev_ids[:6])}。" if ev_ids else ""
+        rendered_rule_rows.append(
+            f"| {rule_id} | {module} | {title} | {sev} | {outcome} | {_clean_cell(reason + ev_suffix)} |"
+        )
+        prov_entry: dict[str, Any] = {
+            "rule_id": rule_id,
+            "outcome": outcome,
+            "reason": reason,
+            "evidence_ids": ev_ids,
+        }
+        # Attach resolved_scopes when passing a previously required scope
+        req_scopes = (required_scopes_by_rule or {}).get(rule_id, [])
+        if outcome == "通过" and req_scopes:
+            declared_scopes = item.get("resolved_scopes")
+            if isinstance(declared_scopes, list) and declared_scopes:
+                prov_entry["resolved_scopes"] = [
+                    {
+                        "scope_id": str(sc) if isinstance(sc, str) else str(sc.get("scope_id") or ""),
+                        "evidence_ids": ev_ids,
+                    }
+                    for sc in declared_scopes
+                    if (isinstance(sc, str) and sc.strip()) or (isinstance(sc, dict) and sc.get("scope_id"))
+                ]
+        provenance_rules.append(prov_entry)
+
+    # 3. Compute exact grade summary & overall verdict
+    confirmed_rows = [r for r in table_rows if r["disposition"] == "成立"]
+    review_finding_rows = [r for r in table_rows if r["disposition"] == "待复核"]
+    withdrawn_rows = [r for r in table_rows if r["disposition"] == "撤回"]
+    by_grade = {g: [r["final_id"] for r in confirmed_rows if r["severity"] == g] for g in ("A", "B", "C")}
+    if confirmed_rows:
+        overall = "不通过"
+    elif review_finding_rows or review_rule_count > 0:
+        overall = "待复核"
+    else:
+        overall = str(decision.get("overall_verdict") or "通过").strip()
+        if overall not in {"通过", "不通过", "待复核"}:
+            overall = "通过"
+
+    exec_summary = str(decision.get("executive_summary") or "").strip()
+    if not exec_summary:
+        exec_summary = (
+            f"经核实成立的问题 {len(confirmed_rows)} 项；待复核问题 {len(review_finding_rows)} 项、"
+            f"待复核规则 {review_rule_count} 条；撤回 {len(withdrawn_rows)} 项。总评：{overall}。"
+        )
+
+    meta_info = report_meta or {}
+    file_name = str(meta_info.get("file_name") or "report").strip()
+    report_no = str(meta_info.get("report_no") or decision.get("report_no") or "—").strip()
+
+    # 4. Assemble canonical Markdown
+    parts: list[str] = [
+        "# 检测报告审核报告",
+        "",
+        "## 1. 审核对象",
+        "",
+        "| 项目 | 内容 |",
+        "| --- | --- |",
+        f"| 文件名 | `{file_name}` |",
+        f"| 报告编号 | `{report_no}` |",
+        "",
+        "## 1. 审核结论",
+        "",
+        f"**总评：{overall}**",
+        "",
+        "| 等级 | 数量 | 问题编号 |",
+        "| --- | --- | --- |",
+        f"| A · 严重 | {len(by_grade['A'])} | {', '.join(by_grade['A']) or '—'} |",
+        f"| B · 主要 | {len(by_grade['B'])} | {', '.join(by_grade['B']) or '—'} |",
+        f"| C · 次要 | {len(by_grade['C'])} | {', '.join(by_grade['C']) or '—'} |",
+        "",
+        exec_summary,
+        "",
+        "## 2. 已确认问题",
+        "",
+        "**问题总表**",
+        "",
+        "| 原候选编号 | 最终问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 位置 | 问题摘要 | 对照依据 | 理由/依据 | 规则来源 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    if table_rows:
+        for row in table_rows:
+            parts.append(
+                f"| {_clean_cell(row['candidate_id'])} | {_clean_cell(row['final_id'])} | {row['rule_id']} | "
+                f"{row['disposition']} | {row['severity']} | {_clean_cell(row['pages'])} | "
+                f"{_clean_cell(row['location'])} | {_clean_cell(row['summary'])} | "
+                f"{_clean_cell(row['comparison_basis'])} | {_clean_cell(row['rationale'])} | {row['rule_source']} |"
+            )
+    else:
+        parts.append("| — | — | — | 无 | — | — | — | 无已确认问题 | — | — | — |")
+
+    if detail_cards:
+        parts.extend(["", "**问题详情**", ""])
+        for card in detail_cards:
+            if card["disposition"] == "成立":
+                parts.append(f"### {card['final_id']} [{card['severity']}] {card['summary']}（{card['rule_id']}）")
+            else:
+                parts.append(f"### {card['final_id']} {card['summary']}（{card['rule_id']}）")
+                parts.append("")
+                parts.append(f"- **审核状态**：待复核。原因：{card['rationale']}")
+            parts.extend([
+                "",
+                f"- **规则号**：`{card['rule_id']}`",
+                f"- **规则来源**：{card['rule_source']}",
+                f"- **等级**：`{card['severity']}`",
+                f"- **页码**：{card['pages']}",
+                f"- **证据类型**：`{card['evidence_type']}`",
+                f"- **位置**：{card['location']}",
+                f"- **原文上下文**：{card['context']}",
+                f"- **对照依据**：{card['comparison_basis']}",
+                f"- **证据区域**：{card['evidence_region']}",
+                f"- **对照证据区域**：{card['control_region']}",
+                f"- **不规范说明**：{card['description']}",
+                f"- **影响**：{card['impact']}",
+                f"- **整改建议**：{card['remediation']}",
+                "",
+            ])
+
+    parts.extend(["## 3. 待复核检查", ""])
+    if review_items:
+        parts.append("以下规则因证据不足或存在待确认事项需进一步核实（仅列真正待复核项，不含已通过/不适用项）：")
+        parts.append("")
+        parts.extend(review_items)
+    else:
+        parts.append("无待复核规则。")
+
+    parts.extend([
+        "",
+        "## 4. 审核规则检查结果（全部已启用规则）",
+        "",
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |",
+        "| --- | --- | --- | --- | --- | --- |",
+        *rendered_rule_rows,
+        "",
+    ])
+
+    summary_provenance = {
+        "schema_version": 1,
+        "rules": provenance_rules,
+        "findings": list(provenance_findings.values()),
+    }
+    parts.extend([
+        "```summary_provenance",
+        json.dumps(summary_provenance, ensure_ascii=False, separators=(",", ":")),
+        "```",
+        "",
+    ])
+    return "\n".join(parts)

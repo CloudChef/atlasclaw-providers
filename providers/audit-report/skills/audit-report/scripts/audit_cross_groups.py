@@ -475,6 +475,116 @@ def _integer_list(value: Any, scope: str, errors: list[str]) -> list[int]:
     return value
 
 
+def build_single_project_fast_group_plan(
+    project_ids: list[str],
+    facts: list[dict[str, Any]],
+    rule_ids: list[str],
+    unassigned_pages: list[int],
+    unavailable_project_scopes: list[dict[str, Any]] | None = None,
+    *,
+    max_rules_per_group: int = 12,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Build and validate a deterministic balanced parallel plan for short single-project reports.
+
+    Avoids spending 1–2 LLM roundtrips on `cross-group-plan` when there is at most one
+    project and <= 12 pages. Splits larger rule sets (>12 rules) evenly into parallel
+    groups (e.g. 4 groups of ~12 rules for a 46-rule pack) so cross-review finishes in
+    ~1/4 the wall-clock time without risking omitted rows from one oversized prompt.
+    """
+    unavailable = unavailable_project_scopes or []
+    fact_ids_by_rule: dict[str, list[str]] = {rid: [] for rid in rule_ids}
+    for fact in facts:
+        pid = str(fact.get("project_id") or "")
+        fid = str(fact.get("id") or "")
+        if not pid or not fid:
+            continue
+        fkey = _fact_key(pid, fid)
+        for rid in fact.get("rule_ids") or []:
+            if rid in fact_ids_by_rule:
+                fact_ids_by_rule[rid].append(fkey)
+
+    scopes: list[dict[str, Any]] = []
+    scope_by_rule: dict[str, str] = {}
+    dispositions: list[dict[str, Any]] = []
+    for idx, rid in enumerate(rule_ids, 1):
+        rel_facts = list(dict.fromkeys(fact_ids_by_rule.get(rid, [])))
+        if rel_facts or unassigned_pages:
+            sid = f"S{idx}"
+            scopes.append({
+                "id": sid,
+                "rule_id": rid,
+                "fact_ids": rel_facts,
+                "project_ids": list(project_ids) if rel_facts else [],
+                "unassigned_pages": list(unassigned_pages),
+                "reason": "单项目短报告直通均衡分组：覆盖未归属页与单项目关联事实。",
+            })
+            scope_by_rule[rid] = sid
+            dispositions.append({
+                "rule_id": rid,
+                "disposition": "cross",
+                "reason": "单项目短报告直通分组核查未归属页及全局规则。",
+            })
+        else:
+            dispositions.append({
+                "rule_id": rid,
+                "disposition": "no_cross_relationship",
+                "reason": "单项目短报告无未归属页与跨项目事实关系。",
+            })
+
+    groups: list[dict[str, Any]] = []
+    active_rule_ids = [rid for rid in rule_ids if rid in scope_by_rule]
+    if active_rule_ids or unassigned_pages:
+        pool = list(rule_ids)
+        chunk_size = max(1, int(max_rules_per_group))
+        if len(pool) <= chunk_size:
+            chunks = [pool]
+        else:
+            # Distribute evenly across ceil(len / chunk_size) groups (4 groups for 46 rules)
+            group_count = (len(pool) + chunk_size - 1) // chunk_size
+            base, rem = divmod(len(pool), group_count)
+            chunks = []
+            offset = 0
+            for gi in range(group_count):
+                sz = base + (1 if gi < rem else 0)
+                chunks.append(pool[offset:offset + sz])
+                offset += sz
+        for gi, chunk in enumerate(chunks, 1):
+            g_scope_ids = [scope_by_rule[rid] for rid in chunk if rid in scope_by_rule]
+            g_facts = list(dict.fromkeys(
+                fkey for rid in chunk for fkey in fact_ids_by_rule.get(rid, [])
+            ))
+            groups.append({
+                "id": f"G{gi}",
+                "rule_ids": chunk,
+                "scope_ids": g_scope_ids,
+                "fact_ids": g_facts,
+                "project_ids": list(project_ids) if g_facts else [],
+                "unassigned_pages": list(unassigned_pages),
+            })
+
+    ack = [
+        {
+            "project_id": str(item.get("project_id") or ""),
+            "scope_id": str(item.get("scope_id") or f"project:{item.get('project_id')}"),
+            "rule_ids": list(item.get("rule_ids") or []),
+            "reason": "上游单项目未完成，直通分组已记录该不可用范围。",
+        }
+        for item in unavailable
+        if isinstance(item, dict) and item.get("project_id")
+    ]
+    raw_plan = {
+        "schema_version": 2,
+        "rule_dispositions": dispositions,
+        "comparison_scopes": scopes,
+        "excluded_fact_rules": [],
+        "groups": groups,
+        "unavailable_project_acknowledgements": ack,
+    }
+    return parse_and_validate_group_plan(
+        raw_plan, project_ids, facts, rule_ids, unassigned_pages, unavailable,
+    )
+
+
 def _fact_key(project_id: str, fact_id: str) -> str:
     """Encode components so the ``::`` separator cannot collide with source IDs."""
     escape = lambda part: part.replace("%", "%25").replace(":", "%3A")

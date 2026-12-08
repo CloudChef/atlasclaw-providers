@@ -23,8 +23,56 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from render_report import load_template
+from render_report import load_template, render_markdown_file
 from finding_ids import FINDING_ID_PATTERN
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_capture_command(
+    command: list[str],
+    *,
+    open_doc: pymupdf.Document | None,
+    page_number: int,
+    out_path: Path,
+    search: str | None = None,
+    highlight_rect: tuple[float, float, float, float] | None = None,
+    full: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run evidence capture in-process unless `subprocess.run` has been patched."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN or open_doc is None:
+        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    from capture_evidence import capture_evidence_in_process
+
+    try:
+        rect_obj = pymupdf.Rect(*highlight_rect) if highlight_rect is not None else None
+        message = capture_evidence_in_process(
+            open_doc,
+            page_number=page_number,
+            out_path=out_path,
+            search=search,
+            highlight_rect=rect_obj,
+            full=full,
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=message + "\n", stderr="")
+    except Exception as exc:  # noqa: BLE001 - mirror CLI error exit code/stderr
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr=str(exc) + "\n")
+
+
+def _run_render_html_command(
+    render_script: Path,
+    html_source: Path,
+    html_temp: Path,
+) -> subprocess.CompletedProcess[str]:
+    """Render report HTML in-process unless `subprocess.run` has been patched."""
+    command = [sys.executable, str(render_script), str(html_source), "--out", str(html_temp)]
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        output = render_markdown_file(html_source, html_temp)
+        return subprocess.CompletedProcess(command, 0, stdout=f"[OK] {output}\n", stderr="")
+    except Exception as exc:  # noqa: BLE001 - mirror CLI error exit code/stderr
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr=str(exc) + "\n")
 
 
 FINDING_RE = re.compile(rf"^###\s+({FINDING_ID_PATTERN})\b.*$", re.M)
@@ -837,168 +885,180 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                     page_bounds = {
                         number: tuple(source_doc[number - 1].rect) for number in needed_pages
                     }
-                seen_pages: set[int] = set()
-                for first, last in page_intervals:
-                    if last < first:
-                        capture_errors.append(f"页码范围 {first}-{last} 无效")
-                        continue
-                    if first < 1:
-                        capture_errors.append(f"页码 {first} 超出脱敏 PDF 页数范围")
-                    if last > page_count:
-                        capture_errors.append(f"页码 {last} 超出脱敏 PDF 页数范围")
-                    valid_first, valid_last = max(first, 1), min(last, page_count)
-                    for number in range(valid_first, valid_last + 1):
-                        if number not in seen_pages:
-                            requested_pages.append(number)
-                            seen_pages.add(number)
-                has_comparison_reference = re.search(r"(?m)^\s*-\s+\*\*对照依据\*\*[：:]", block)
-                if (evidence_type is None and not evidence_area_present and len(seen_pages) == 1
-                        and CONTINUATION_RE.search(block) and not has_comparison_reference):
-                    current_page = requested_pages[0]
-                    if current_page > 1:
-                        requested_pages.insert(0, current_page - 1)
-                        captures_context_page = current_page - 1
+                    seen_pages: set[int] = set()
+                    for first, last in page_intervals:
+                        if last < first:
+                            capture_errors.append(f"页码范围 {first}-{last} 无效")
+                            continue
+                        if first < 1:
+                            capture_errors.append(f"页码 {first} 超出脱敏 PDF 页数范围")
+                        if last > page_count:
+                            capture_errors.append(f"页码 {last} 超出脱敏 PDF 页数范围")
+                        valid_first, valid_last = max(first, 1), min(last, page_count)
+                        for number in range(valid_first, valid_last + 1):
+                            if number not in seen_pages:
+                                requested_pages.append(number)
+                                seen_pages.add(number)
+                    has_comparison_reference = re.search(r"(?m)^\s*-\s+\*\*对照依据\*\*[：:]", block)
+                    if (evidence_type is None and not evidence_area_present and len(seen_pages) == 1
+                            and CONTINUATION_RE.search(block) and not has_comparison_reference):
+                        current_page = requested_pages[0]
+                        if current_page > 1:
+                            requested_pages.insert(0, current_page - 1)
+                            captures_context_page = current_page - 1
+                        else:
+                            captures_context_page = None
                     else:
                         captures_context_page = None
-                else:
-                    captures_context_page = None
-                if not requested_pages and not capture_errors:
-                    capture_errors.append("页码列表中没有有效页面")
-                for number in requested_pages:
-                    page_image = evidence_dir / f"{finding_id}-p{number}.png"
-                    rect_bounds = page_bounds.get(number)
-                    expected_rect = None
-                    if evidence_type == "图像" and normalized_area and len(requested_pages) == 1 and rect_bounds:
-                        x0, y0, x1, y1 = rect_bounds
-                        expected_rect = (
-                            x0 + normalized_area[0] * (x1 - x0),
-                            y0 + normalized_area[1] * (y1 - y0),
-                            x0 + normalized_area[2] * (x1 - x0),
-                            y0 + normalized_area[3] * (y1 - y0),
-                        )
-                        capture_mode = "evidence-region"
-                        command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
-                                   "--page", str(number), "--highlight-rect",
-                                   ",".join(f"{coordinate:.2f}" for coordinate in expected_rect),
-                                   "--out", str(page_image)]
-                        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                                                errors="replace")
-                    elif text_search_allowed and quote:
-                        capture_mode = "quote"
-                        command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
-                                   "--page", str(number), "--search", quote, "--out", str(page_image)]
-                        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                                                errors="replace")
-                    else:
-                        capture_mode = "full-page fallback"
-                        command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
-                                   "--page", str(number), "--full", "--out", str(page_image)]
-                        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                                                errors="replace")
-                    if (capture_mode == "quote" and result.returncode != 0
-                            and "Search text not found" in (result.stderr + result.stdout)):
-                        # Context can begin with explanatory prose while its
-                        # following blockquote contains the searchable source.
-                        source_context = "\n".join(_context_source_lines(block))
-                        if source_context:
-                            capture_mode = "source-context"
-                            command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
-                                       "--page", str(number), "--search", source_context, "--out", str(page_image)]
-                            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                                                    errors="replace")
-                    if (capture_mode in {"quote", "source-context"} and result.returncode != 0
-                            and "Search text not found" in (result.stderr + result.stdout)):
-                        capture_mode = "full-page fallback"
-                        command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
-                                   "--page", str(number), "--full", "--out", str(page_image)]
-                        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                                                errors="replace")
-                    if result.returncode != 0 or not page_image.is_file():
-                        page_image.unlink(missing_ok=True)
-                        message = (result.stderr or result.stdout or "截图脚本未生成图片").strip().splitlines()[-1]
-                        capture_errors.append(f"第 {number} 页：{message}")
-                    else:
-                        captures.append({
-                            "page": number,
-                            "image": str(page_image),
-                            "reference": f"evidence/{page_image.name}",
-                            "capture_mode": capture_mode,
-                            "context_page": number == captures_context_page,
-                            "annotation_verified": _sidecar_annotation_is_valid(
-                                page_image, number,
-                                "highlight_rect" if capture_mode == "evidence-region" else "search",
-                                expected_rect if capture_mode == "evidence-region" else None,
-                            ) if capture_mode in {"evidence-region", "quote"} else False,
-                        })
-                if is_r32:
-                    if evidence_type == "文字" and page in page_bounds:
-                        issue_capture_areas = [
-                            area
-                            for capture in captures
-                            if capture.get("page") == page and capture.get("annotation_verified")
-                            for area in _sidecar_normalized_annotation_areas(
-                                Path(capture["image"]), page_bounds[page],
+                    if not requested_pages and not capture_errors:
+                        capture_errors.append("页码列表中没有有效页面")
+                    for number in requested_pages:
+                        page_image = evidence_dir / f"{finding_id}-p{number}.png"
+                        rect_bounds = page_bounds.get(number)
+                        expected_rect = None
+                        if evidence_type == "图像" and normalized_area and len(requested_pages) == 1 and rect_bounds:
+                            x0, y0, x1, y1 = rect_bounds
+                            expected_rect = (
+                                x0 + normalized_area[0] * (x1 - x0),
+                                y0 + normalized_area[1] * (y1 - y0),
+                                x0 + normalized_area[2] * (x1 - x0),
+                                y0 + normalized_area[3] * (y1 - y0),
                             )
-                        ]
-                    if evidence_type == "文字":
-                        distinct_regions = [
-                            (comparison_page, comparison_area)
-                            for comparison_page, comparison_area in comparison_regions
-                            if (comparison_page != page or comparison_area is None
-                                or not any(_areas_match_as_same_region(comparison_area, issue_area)
-                                           for issue_area in issue_capture_areas))
-                        ]
-                        if distinct_regions:
-                            comparison_regions = distinct_regions
-
-                    for comparison_index, (comparison_page, comparison_area) in enumerate(
-                        comparison_regions, start=1,
-                    ):
-                        if comparison_page is None or comparison_area is None:
-                            comparison_errors.append(f"对照区域 {comparison_index} 缺少有效页码或坐标")
-                            continue
-                        if comparison_page < 1 or comparison_page > page_count:
-                            comparison_errors.append(f"对照页 {comparison_page} 超出脱敏 PDF 页数范围")
-                            continue
-                        if comparison_page == page and comparison_area == normalized_area:
-                            comparison_errors.append(f"对照区域 {comparison_index} 与问题区域相同")
-                            continue
-                        bounds = page_bounds.get(comparison_page)
-                        if not bounds:
-                            comparison_errors.append(f"对照页 {comparison_page} 无法读取页面尺寸")
-                            continue
-                        x0, y0, x1, y1 = bounds
-                        expected_rect = (
-                            x0 + comparison_area[0] * (x1 - x0),
-                            y0 + comparison_area[1] * (y1 - y0),
-                            x0 + comparison_area[2] * (x1 - x0),
-                            y0 + comparison_area[3] * (y1 - y0),
-                        )
-                        comparison_image = evidence_dir / (
-                            f"{finding_id}-compare{comparison_index}-p{comparison_page}.png"
-                        )
-                        command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
-                                   "--page", str(comparison_page), "--highlight-rect",
-                                   ",".join(f"{coordinate:.2f}" for coordinate in expected_rect),
-                                   "--out", str(comparison_image)]
-                        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                                                errors="replace")
-                        if result.returncode != 0 or not comparison_image.is_file():
-                            comparison_image.unlink(missing_ok=True)
-                            comparison_image.with_suffix(comparison_image.suffix + ".json").unlink(missing_ok=True)
+                            capture_mode = "evidence-region"
+                            command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                       "--page", str(number), "--highlight-rect",
+                                       ",".join(f"{coordinate:.2f}" for coordinate in expected_rect),
+                                       "--out", str(page_image)]
+                            result = _run_capture_command(
+                                command, open_doc=source_doc, page_number=number,
+                                out_path=page_image, highlight_rect=expected_rect,
+                            )
+                        elif text_search_allowed and quote:
+                            capture_mode = "quote"
+                            command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                       "--page", str(number), "--search", quote, "--out", str(page_image)]
+                            result = _run_capture_command(
+                                command, open_doc=source_doc, page_number=number,
+                                out_path=page_image, search=quote,
+                            )
+                        else:
+                            capture_mode = "full-page fallback"
+                            command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                       "--page", str(number), "--full", "--out", str(page_image)]
+                            result = _run_capture_command(
+                                command, open_doc=source_doc, page_number=number,
+                                out_path=page_image, full=True,
+                            )
+                        if (capture_mode == "quote" and result.returncode != 0
+                                and "Search text not found" in (result.stderr + result.stdout)):
+                            # Context can begin with explanatory prose while its
+                            # following blockquote contains the searchable source.
+                            source_context = "\n".join(_context_source_lines(block))
+                            if source_context:
+                                capture_mode = "source-context"
+                                command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                           "--page", str(number), "--search", source_context, "--out", str(page_image)]
+                                result = _run_capture_command(
+                                    command, open_doc=source_doc, page_number=number,
+                                    out_path=page_image, search=source_context,
+                                )
+                        if (capture_mode in {"quote", "source-context"} and result.returncode != 0
+                                and "Search text not found" in (result.stderr + result.stdout)):
+                            capture_mode = "full-page fallback"
+                            command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                       "--page", str(number), "--full", "--out", str(page_image)]
+                            result = _run_capture_command(
+                                command, open_doc=source_doc, page_number=number,
+                                out_path=page_image, full=True,
+                            )
+                        if result.returncode != 0 or not page_image.is_file():
+                            page_image.unlink(missing_ok=True)
                             message = (result.stderr or result.stdout or "截图脚本未生成图片").strip().splitlines()[-1]
-                            comparison_errors.append(f"第 {comparison_page} 页：{message}")
-                            continue
-                        comparison_images.append({
-                            "page": comparison_page,
-                            "region": list(comparison_area),
-                            "image": str(comparison_image),
-                            "reference": f"evidence/{comparison_image.name}",
-                            "capture_mode": "evidence-region",
-                            "annotation_verified": _sidecar_annotation_is_valid(
-                                comparison_image, comparison_page, "highlight_rect", expected_rect,
-                            ),
-                        })
+                            capture_errors.append(f"第 {number} 页：{message}")
+                        else:
+                            captures.append({
+                                "page": number,
+                                "image": str(page_image),
+                                "reference": f"evidence/{page_image.name}",
+                                "capture_mode": capture_mode,
+                                "context_page": number == captures_context_page,
+                                "annotation_verified": _sidecar_annotation_is_valid(
+                                    page_image, number,
+                                    "highlight_rect" if capture_mode == "evidence-region" else "search",
+                                    expected_rect if capture_mode == "evidence-region" else None,
+                                ) if capture_mode in {"evidence-region", "quote"} else False,
+                            })
+                    if is_r32:
+                        if evidence_type == "文字" and page in page_bounds:
+                            issue_capture_areas = [
+                                area
+                                for capture in captures
+                                if capture.get("page") == page and capture.get("annotation_verified")
+                                for area in _sidecar_normalized_annotation_areas(
+                                    Path(capture["image"]), page_bounds[page],
+                                )
+                            ]
+                        if evidence_type == "文字":
+                            distinct_regions = [
+                                (comparison_page, comparison_area)
+                                for comparison_page, comparison_area in comparison_regions
+                                if (comparison_page != page or comparison_area is None
+                                    or not any(_areas_match_as_same_region(comparison_area, issue_area)
+                                               for issue_area in issue_capture_areas))
+                            ]
+                            if distinct_regions:
+                                comparison_regions = distinct_regions
+
+                        for comparison_index, (comparison_page, comparison_area) in enumerate(
+                            comparison_regions, start=1,
+                        ):
+                            if comparison_page is None or comparison_area is None:
+                                comparison_errors.append(f"对照区域 {comparison_index} 缺少有效页码或坐标")
+                                continue
+                            if comparison_page < 1 or comparison_page > page_count:
+                                comparison_errors.append(f"对照页 {comparison_page} 超出脱敏 PDF 页数范围")
+                                continue
+                            if comparison_page == page and comparison_area == normalized_area:
+                                comparison_errors.append(f"对照区域 {comparison_index} 与问题区域相同")
+                                continue
+                            bounds = page_bounds.get(comparison_page)
+                            if not bounds:
+                                comparison_errors.append(f"对照页 {comparison_page} 无法读取页面尺寸")
+                                continue
+                            x0, y0, x1, y1 = bounds
+                            expected_rect = (
+                                x0 + comparison_area[0] * (x1 - x0),
+                                y0 + comparison_area[1] * (y1 - y0),
+                                x0 + comparison_area[2] * (x1 - x0),
+                                y0 + comparison_area[3] * (y1 - y0),
+                            )
+                            comparison_image = evidence_dir / (
+                                f"{finding_id}-compare{comparison_index}-p{comparison_page}.png"
+                            )
+                            command = [sys.executable, str(SCRIPT_DIR / "capture_evidence.py"), str(source_pdf),
+                                       "--page", str(comparison_page), "--highlight-rect",
+                                       ",".join(f"{coordinate:.2f}" for coordinate in expected_rect),
+                                       "--out", str(comparison_image)]
+                            result = _run_capture_command(
+                                command, open_doc=source_doc, page_number=comparison_page,
+                                out_path=comparison_image, highlight_rect=expected_rect,
+                            )
+                            if result.returncode != 0 or not comparison_image.is_file():
+                                comparison_image.unlink(missing_ok=True)
+                                comparison_image.with_suffix(comparison_image.suffix + ".json").unlink(missing_ok=True)
+                                message = (result.stderr or result.stdout or "截图脚本未生成图片").strip().splitlines()[-1]
+                                comparison_errors.append(f"第 {comparison_page} 页：{message}")
+                                continue
+                            comparison_images.append({
+                                "page": comparison_page,
+                                "region": list(comparison_area),
+                                "image": str(comparison_image),
+                                "reference": f"evidence/{comparison_image.name}",
+                                "capture_mode": "evidence-region",
+                                "annotation_verified": _sidecar_annotation_is_valid(
+                                    comparison_image, comparison_page, "highlight_rect", expected_rect,
+                                ),
+                            })
             except OSError as exc:
                 capture_errors.append(f"无法启动截图脚本：{exc}")
         if captures:
@@ -1100,9 +1160,7 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
     pdf_success = False
     html_success = False
     try:
-        render_result = subprocess.run(
-            [sys.executable, str(render_script), str(html_source), "--out", str(html_temp)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        render_result = _run_render_html_command(render_script, html_source, html_temp)
     except OSError as exc:
         errors.append(f"HTML 渲染失败：无法启动渲染脚本：{exc}")
     if render_result is not None and render_result.returncode == 0 and html_temp.is_file():

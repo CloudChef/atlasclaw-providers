@@ -204,8 +204,29 @@ def _safe_request_error(message: str, usage: dict[str, Any] | None = None) -> Ru
     return error
 
 
+def _apply_cli_reasoning_effort(
+    payload: dict[str, Any],
+    model: dict[str, Any],
+    reasoning_effort: str | None,
+) -> None:
+    if not reasoning_effort:
+        return
+    effort = reasoning_effort.strip().lower()
+    base_url = str(model.get("base_url") or "").lower()
+    provider = str(model.get("provider") or "").lower()
+    if provider == "openrouter" or "openrouter.ai" in base_url:
+        payload["reasoning"] = {"enabled": False} if effort == "none" else {"effort": effort}
+    elif provider == "deepseek" and effort in {"none", "minimal"}:
+        payload["thinking"] = {"type": "disabled"}
+
+
 async def request_markdown(
-    model: dict[str, Any], prompt: str, max_tokens: int | None = None,
+    model: dict[str, Any],
+    prompt: str,
+    max_tokens: int | None = None,
+    *,
+    reasoning_effort: str | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> tuple[str, dict]:
     """Call the configured model API once and collect its Markdown response.
 
@@ -219,12 +240,15 @@ async def request_markdown(
     effective_max_tokens = _effective_max_tokens(model, max_tokens)
     if effective_max_tokens is not None:
         payload["max_tokens"] = effective_max_tokens
+    _apply_cli_reasoning_effort(payload, model, reasoning_effort)
     chunks: list[str] = []
     usage: dict = {}
     finish = None
-    async with httpx.AsyncClient(timeout=None) as client:
-        async with client.stream("POST", model["base_url"].rstrip("/") + "/chat/completions",
-                                 headers={"Authorization": "Bearer " + model["api_key"]}, json=payload) as response:
+
+    async def _do_stream(http_client: httpx.AsyncClient) -> None:
+        nonlocal usage, finish
+        async with http_client.stream("POST", model["base_url"].rstrip("/") + "/chat/completions",
+                                      headers={"Authorization": "Bearer " + model["api_key"]}, json=payload) as response:
             if response.status_code != 200:
                 raise _safe_request_error(f"Model API rejected audit request (HTTP {response.status_code})", usage)
             async for line in response.aiter_lines():
@@ -247,6 +271,12 @@ async def request_markdown(
                         chunks.append(text)
                     if choice.get("finish_reason") is not None:
                         finish = choice["finish_reason"]
+
+    if client is not None:
+        await _do_stream(client)
+    else:
+        async with httpx.AsyncClient(timeout=None) as owned_client:
+            await _do_stream(owned_client)
     text = "".join(chunks)
     if finish != "stop" or not text.strip():
         raise _safe_request_error(
@@ -257,8 +287,15 @@ async def request_markdown(
 
 
 async def request_visual(
-    model: dict[str, Any], prompt: str, images: list[dict[str, Any]], max_tokens: int | None = None,
-) -> str:
+    model: dict[str, Any],
+    prompt: str,
+    images: list[dict[str, Any]],
+    max_tokens: int | None = None,
+    *,
+    reasoning_effort: str | None = None,
+    client: httpx.AsyncClient | None = None,
+    return_usage: bool = False,
+) -> Any:
     """Call the configured image-capable model with prepared page images."""
     content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
     for image in images:
@@ -277,13 +314,21 @@ async def request_visual(
     effective_max_tokens = _effective_max_tokens(model, max_tokens)
     if effective_max_tokens is not None:
         payload["max_tokens"] = effective_max_tokens
+    _apply_cli_reasoning_effort(payload, model, reasoning_effort)
     try:
-        async with httpx.AsyncClient(timeout=None) as client:
+        if client is not None:
             response = await client.post(
                 model["base_url"].rstrip("/") + "/chat/completions",
                 headers={"Authorization": "Bearer " + model["api_key"]},
                 json=payload,
             )
+        else:
+            async with httpx.AsyncClient(timeout=None) as owned_client:
+                response = await owned_client.post(
+                    model["base_url"].rstrip("/") + "/chat/completions",
+                    headers={"Authorization": "Bearer " + model["api_key"]},
+                    json=payload,
+                )
     except httpx.HTTPError as exc:
         raise _safe_request_error(f"Visual model API transport failed ({type(exc).__name__})") from None
     if response.status_code != 200:
@@ -301,13 +346,15 @@ async def request_visual(
     message = choice.get("message")
     text = message.get("content") if isinstance(message, dict) else None
     finish_reason = choice.get("finish_reason")
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     if finish_reason != "stop" or not isinstance(text, str) or not text.strip():
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         raise _safe_request_error(
             f"Visual model response is incomplete (finish_reason={finish_reason or 'missing'}, "
             f"has_content={bool(isinstance(text, str) and text.strip())})",
             usage,
         )
+    if return_usage:
+        return text, usage
     return text
 
 
@@ -1434,7 +1481,7 @@ def _apply_material_manifest(materials: list[dict[str, Any]],
             continue
         entry = entries[matches[item_index]]
         item = {**item}
-        for key in ("reference_id", "source", "attachment_id", "standard_id"):
+        for key in ("reference_id", "source", "attachment_id", "standard_id", "preprocessed_index"):
             if entry.get(key) is not None:
                 item[key] = entry[key]
         material_type = entry.get("material_type")
@@ -1670,7 +1717,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         partial_failure_type = type(exc).__name__
     materials = []
     failed_materials: list[str] = []
-    for file in material_paths:
+
+    async def _load_one_material(file: Path) -> tuple[Path, dict[str, Any] | None, Exception | None]:
         try:
             sheet_filter = None
             if material_sheet_filters:
@@ -1680,11 +1728,18 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             item = await asyncio.to_thread(
                 _read_material_for_audit, read_material, file, output_dir, sheet_filter,
             )
+            return file, item, None
+        except Exception as exc:  # noqa: BLE001 - one unreadable reference must not block delivery
+            return file, None, exc
+
+    loaded_materials = await asyncio.gather(*(_load_one_material(file) for file in material_paths))
+    for file, item, exc in loaded_materials:
+        if exc is None and item is not None:
             item = _annotate_embedded_image_identity(
                 item, Path(file), material_manifest, _next_material_reference_id(materials),
             )
             materials.append(item)
-        except Exception as exc:  # noqa: BLE001 - one unreadable reference must not block delivery
+        else:
             filename = Path(file).name
             incomplete_reasons.append(f"reference_material_unavailable:{filename}")
             failed_materials.append(filename)
@@ -1729,6 +1784,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         transcription_task = asyncio.create_task(audit_visual.transcribe_material_images(
             embedded_material_images, submit_visual, output_dir / "material-visual",
             rules_dir=rules_dir,
+            visual_cache_dir=visual_cache_dir,
+            visual_cache_identity=visual_cache_identity,
         ))
         inspection_task = asyncio.create_task(audit_visual.inspect_report(
             visual_pdf, text, submit_visual_with_source_context, output_dir / "visual",
@@ -1760,6 +1817,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                     transcription = await audit_visual.transcribe_material_images(
                         embedded_material_images, submit_visual, output_dir / "material-visual",
                         rules_dir=rules_dir,
+                        visual_cache_dir=visual_cache_dir,
+                        visual_cache_identity=visual_cache_identity,
                     )
                 else:
                     transcription_result = parallel_results[0]
@@ -2204,14 +2263,23 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
 
 
 async def run_cli(args: argparse.Namespace) -> None:
+    import time as _time
+    import audit_workflow
+
+    cli_started = _time.perf_counter()
     output = args.out.resolve()
     print("Preparing report locally before model submission.", flush=True)
+    prep_started = _time.perf_counter()
     prepared = await asyncio.to_thread(prepare_report, args.report, output)
     visual = None
     if not getattr(args, "no_visual", False):
         visual = await asyncio.to_thread(prepare_visual_pdf, args.report, output)
         print(f"Prepared {visual['page_count']} visual pages from the original document.", flush=True)
+    prep_seconds = round(_time.perf_counter() - prep_started, 3)
     model = configured_model(args.core_config, args.model_token_id)
+    if getattr(args, "model", None):
+        model = dict(model)
+        model["model"] = args.model
     max_tokens = _effective_max_tokens(model, args.max_output_tokens)
     visual_model = dict(model)
     if getattr(args, "visual_model", None):
@@ -2219,71 +2287,142 @@ async def run_cli(args: argparse.Namespace) -> None:
 
     usage_records: list[dict[str, Any]] = []
 
+    def _stage_reasoning_effort(stage: str) -> str | None:
+        normalized = str(stage or "").strip().lower()
+        if (
+            normalized == "index"
+            or normalized.startswith("index-")
+            or normalized.endswith(":contract-repair")
+            or normalized.endswith(":provenance-repair")
+        ):
+            return "low"
+        return None
+
     def save_usage() -> None:
         (output / "model-usage.json").write_text(json.dumps(
-            {"model": model["model"], "visual_model": visual_model["model"], "requests": usage_records},
+            {
+                "model": model["model"],
+                "visual_model": visual_model["model"],
+                "prep_seconds": prep_seconds,
+                "elapsed_seconds": round(_time.perf_counter() - cli_started, 3),
+                "requests": usage_records,
+            },
             ensure_ascii=False, indent=2
         ), encoding="utf-8")
 
+    shared_client = httpx.AsyncClient(
+        timeout=None,
+        limits=httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0),
+    )
+
     async def request(stage: str, prompt: str) -> str:
-        print(f"Submitting {stage} audit request to configured model {model['model']}.", flush=True)
+        effort = _stage_reasoning_effort(stage)
+        print(f"Submitting {stage} audit request to configured model {model['model']} (effort={effort or 'default'}).", flush=True)
+        req_started = _time.perf_counter()
         try:
-            text, usage = await request_markdown(model, prompt, max_tokens)
+            text, usage = await request_markdown(
+                model, prompt, max_tokens, reasoning_effort=effort, client=shared_client,
+            )
         except Exception as exc:
-            usage_records.append({"stage": stage, "usage": getattr(exc, "usage", {})})
+            usage_records.append({
+                "stage": stage,
+                "model": model["model"],
+                "reasoning_effort": effort,
+                "duration_seconds": round(_time.perf_counter() - req_started, 3),
+                "prompt_characters": len(prompt),
+                "status": "failed",
+                "usage": getattr(exc, "usage", {}),
+            })
             save_usage()
             if isinstance(exc, httpx.HTTPError):
                 raise RuntimeError(f"Model API transport failed ({type(exc).__name__})") from None
             raise
-        usage_records.append({"stage": stage, "usage": usage})
+        usage_records.append({
+            "stage": stage,
+            "model": model["model"],
+            "reasoning_effort": effort,
+            "duration_seconds": round(_time.perf_counter() - req_started, 3),
+            "prompt_characters": len(prompt),
+            "response_characters": len(text),
+            "status": "completed",
+            "usage": usage,
+        })
         save_usage()
-        print(f"{stage} model response received.", flush=True)
+        print(f"{stage} model response received ({round(_time.perf_counter() - req_started, 1)}s).", flush=True)
         return text
 
     async def submit(prompt: str) -> str:
-        stage_markers = {
-            "index": "本次任务：识别报告项目目录",
-            "project-review": "本次任务：一个项目的完整审核",
-            "cross-review": "本次任务：独立跨项目核查",
-            "summary": "本次任务：全局审核与汇总",
-        }
-        matches = [(prompt.find(marker), stage) for stage, marker in stage_markers.items()
-                   if prompt.find(marker) >= 0]
-        stage = min(matches)[1] if matches else "text"
+        stage = audit_workflow.CURRENT_AUDIT_STAGE.get()
+        if not stage:
+            stage_markers = {
+                "index": "本次任务：识别报告项目目录",
+                "project-review": "本次任务：一个项目的完整审核",
+                "cross-review": "本次任务：独立跨项目核查",
+                "summary": "本次任务：全局审核与汇总",
+            }
+            matches = [(prompt.find(marker), name) for name, marker in stage_markers.items()
+                       if prompt.find(marker) >= 0]
+            stage = min(matches)[1] if matches else "text"
         return await request(stage, prompt)
 
     async def progress(event: dict) -> None:
         print(f"{event['stage']} {event['completed']}/{event['total']}: {event['message']}", flush=True)
 
     async def submit_visual(prompt: str, images: list[dict[str, Any]]) -> str:
-        print(f"Submitting visual audit request to {visual_model['model']}.", flush=True)
+        print(f"Submitting visual audit request to {visual_model['model']} (effort=low, images={len(images)}).", flush=True)
+        req_started = _time.perf_counter()
         try:
-            text = await request_visual(visual_model, prompt, images, max_tokens)
+            text, usage = await request_visual(
+                visual_model, prompt, images, max_tokens,
+                reasoning_effort="low", client=shared_client, return_usage=True,
+            )
         except Exception as exc:
-            usage_records.append({"stage": "visual", "usage": getattr(exc, "usage", {})})
+            usage_records.append({
+                "stage": "visual",
+                "model": visual_model["model"],
+                "reasoning_effort": "low",
+                "duration_seconds": round(_time.perf_counter() - req_started, 3),
+                "image_count": len(images),
+                "status": "failed",
+                "usage": getattr(exc, "usage", {}),
+            })
             save_usage()
             if isinstance(exc, httpx.HTTPError):
                 raise RuntimeError(f"Visual model API transport failed ({type(exc).__name__})") from None
             raise
-        usage_records.append({"stage": "visual", "usage": {}})
+        usage_records.append({
+            "stage": "visual",
+            "model": visual_model["model"],
+            "reasoning_effort": "low",
+            "duration_seconds": round(_time.perf_counter() - req_started, 3),
+            "image_count": len(images),
+            "response_characters": len(text),
+            "status": "completed",
+            "usage": usage,
+        })
         save_usage()
-        print("visual model response received.", flush=True)
+        print(f"visual model response received ({round(_time.perf_counter() - req_started, 1)}s).", flush=True)
         return text
 
-    await audit_prepared(
-        Path(prepared["pdf"]), args.materials, output, submit,
-        on_progress=progress,
-        visual_pdf=Path(visual["pdf"]) if visual else None,
-        submit_visual=submit_visual if visual else None,
-        visual_dpi=getattr(args, "visual_dpi", 144),
-        rules_dir=getattr(args, "rules_dir", None),
-        source_metadata={key: prepared.get(key) for key in (
-            "source_format", "conversion_renderer", "pagination_matches_source",
-            "pagination_basis", "source_page_count", "prepared_page_count",
-            "has_automatic_numbering", "has_page_number_fields",
-        )},
-    )
-    print("Completed: " + str(output / "audit-report.docx"), flush=True)
+    try:
+        await audit_prepared(
+            Path(prepared["pdf"]), args.materials, output, submit,
+            on_progress=progress,
+            visual_pdf=Path(visual["pdf"]) if visual else None,
+            submit_visual=submit_visual if visual else None,
+            visual_dpi=getattr(args, "visual_dpi", 144),
+            visual_cache_dir=getattr(args, "visual_cache_dir", None),
+            rules_dir=getattr(args, "rules_dir", None),
+            source_metadata={key: prepared.get(key) for key in (
+                "source_format", "conversion_renderer", "pagination_matches_source",
+                "pagination_basis", "source_page_count", "prepared_page_count",
+                "has_automatic_numbering", "has_page_number_fields",
+            )},
+        )
+    finally:
+        await shared_client.aclose()
+        save_usage()
+    print(f"Completed in {round(_time.perf_counter() - cli_started, 1)}s: " + str(output / "audit-report.docx"), flush=True)
 
 
 def main() -> int:
@@ -2293,7 +2432,9 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--core-config", type=Path, required=True)
     parser.add_argument("--model-token-id")
+    parser.add_argument("--model", help="Optional text model override (reuses base_url/api_key from token config)")
     parser.add_argument("--visual-model", help="Optional model override for page-image review")
+    parser.add_argument("--visual-cache-dir", type=Path, help="Optional disk cache directory for visual & material image reviews")
     parser.add_argument("--visual-dpi", type=int, default=144, help="Page render DPI for visual review")
     parser.add_argument("--no-visual", action="store_true", help="Disable page-image visual review")
     parser.add_argument("--max-output-tokens", type=int)
