@@ -1068,7 +1068,11 @@ def test_catalog_request_and_resource_resolvers_return_selected_display_fields(m
                 "status": "RUNNING",
                 "componentType": "resource.iaas.machine.instance.vsphere",
                 "resourceType": "cloudchef.vsphere.nodes.Server",
+                "osType": "LINUX",
+                "osDescription": "RedHat 9",
+                "softwares": "nginx 1.24.0, mysql 8.0.35",
                 "credential": "secret",
+                "exts": {"customProperty": {"version": "8.0.35", "has_cve": True, "password": "hidden"}},
             }
         )
 
@@ -1082,7 +1086,11 @@ def test_catalog_request_and_resource_resolvers_return_selected_display_fields(m
         reader=_Reader(resource_get),
     )
     assert resource_result["success"] is True
-    assert "credential" not in resource_result["object"]["attributes"]
+    attrs = resource_result["object"]["attributes"]
+    assert attrs["os_type"] == "LINUX" and attrs["os_description"] == "RedHat 9"
+    assert attrs["softwares"] == ["nginx 1.24.0", "mysql 8.0.35"]
+    assert attrs["version"] == "8.0.35" and attrs["has_cve"] is True
+    assert "credential" not in attrs and "password" not in attrs
     assert [action["action_id"] for action in resource_result["object_actions"]] == [
         "open_detail",
         "analyze",

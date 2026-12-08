@@ -102,6 +102,9 @@ try:
     from _alarm_object_actions import build_alert_object_actions  # noqa: E402
     from _cost_object_actions import build_cost_object_actions  # noqa: E402
     from smartcmp_provider.domain.cost import is_cost_category  # noqa: E402
+    from smartcmp_provider.domain.resource_normalization import (  # noqa: E402
+        build_flat_resource_properties,
+    )
     from smartcmp_provider.operations.security_compliance import (  # noqa: E402
         is_security_category,
     )
@@ -118,6 +121,56 @@ finally:
 
 
 _APPLICATION_TYPE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_RESOURCE_ATTRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("component_type", ("componentType",)),
+    ("resource_type", ("resourceType",)),
+    ("category", ("category", "componentCategoryId")),
+    ("os_type", ("osType", "os_type")),
+    ("os_description", ("osDescription", "os_description", "guestOsFullName")),
+    ("image_name", ("imageName", "image_name")),
+    ("version", ("version",)),
+    ("engine", ("engine", "dbEngine")),
+    ("engine_version", ("engineVersion", "engine_version")),
+    ("architecture", ("os_architecture", "architecture")),
+    ("support_plan", ("os_support_plan", "support_plan")),
+    ("support_status", ("support_status", "supportStatus")),
+    ("support_end_date", ("support_end_date", "supportEndDate")),
+    ("cve_risk_level", ("cve_risk_level", "cveRiskLevel")),
+    ("hostname", ("hostName", "hostname", "external_hostname")),
+    ("cpu", ("cpu",)),
+    ("memory_gb", ("memoryInGb", "memory")),
+    ("disk_total_size_gb", ("totalStorageInGb", "disk_total_size")),
+    ("business_group_name", ("businessGroupName",)),
+    ("project_name", ("groupName", "projectName")),
+    ("deployment_name", ("deploymentName",)),
+)
+
+
+def _project_resource_attributes(resource: dict[str, Any]) -> dict[str, Any]:
+    """Project safe, read-only resource attributes for host page context."""
+    flat = build_flat_resource_properties({"resource": resource})
+    attrs: dict[str, Any] = {}
+    for target, keys in _RESOURCE_ATTRS:
+        for key in keys:
+            val = flat.get(key)
+            if not isinstance(val, bool) and text(val):
+                attrs[target] = text(val)[:512]
+                break
+
+    raw_sw = resource.get("softwares") or flat.get("softwares")
+    if isinstance(raw_sw, str):
+        sw = [s.strip()[:256] for s in re.split(r"[,;\n]+", raw_sw) if s.strip()]
+    elif isinstance(raw_sw, list):
+        sw = [text(s)[:256] for s in raw_sw if not isinstance(s, bool) and text(s)]
+    else:
+        sw = []
+    if sw:
+        attrs["softwares"] = list(dict.fromkeys(sw))[:50]
+
+    has_cve = flat.get("has_cve") if "has_cve" in flat else flat.get("hasCve")
+    if isinstance(has_cve, bool):
+        attrs["has_cve"] = has_cve
+    return attrs
 _APPROVAL_TYPE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _SECURITY_POLICY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
 _OBJECT_PARAMETER_NAMES: dict[str, frozenset[str]] = {
@@ -683,11 +736,7 @@ async def _resolve_resource(
         object_id=resource_id,
         name=text(resource.get("name")) or resource_id,
         state=text(resource.get("status") or resource.get("state")).lower(),
-        attributes={
-            "component_type": text(resource.get("componentType")),
-            "resource_type": text(resource.get("resourceType")),
-            "category": text(resource.get("category")),
-        },
+        attributes=_project_resource_attributes(resource),
         object_actions=build_resource_object_actions(
             reader.ui_base_url,
             resource_id,

@@ -30,7 +30,7 @@ avoid_when:
 tool_review_name: ops_advisory_version_review
 tool_review_entrypoint: scripts/handler.py:review
 tool_review_description: Review vendor support status, end-of-support dates, and (when check_cve is true) High/Critical advisories for OS or software versions. Checks the cluster-shared cache first and only analyzes misses; set cache_only to true to read cache only.
-tool_review_result_mode: tool_only_ok
+tool_review_result_mode: llm
 tool_review_read_only: true
 tool_review_parameters:
   type: object
@@ -71,6 +71,8 @@ tool_review_parameters:
 # OS and Software Version Review
 
 Invoke `ops_advisory_version_review` with the version inventory in `items`. Preserve exact package versions along with any known distribution, edition, channel, architecture, or support plan; use consistent product names. Pass only public release identities—never include hostnames, customer names, credentials, or private subscription identifiers.
+
+Read target OS and software versions only from the user's message, tool outputs, or the current page object's context attributes. If the version is missing or too coarse (for example, `CentOS` or `Linux` without a version number) and no lookup tool is available, do not guess—ask the user for the exact version.
 
 External systems call the same pipeline via `POST /api/providers/ops-advisory/default/version-reviews` using the identical request and response schema.
 

@@ -39,7 +39,7 @@ def test_manifest_and_skill_registration():
     registry = SkillRegistry()
     assert registry.load_from_directory(str(PROVIDER_ROOT / "skills"), provider="ops-advisory") == 1
     meta, handler = registry._skills["ops_advisory_version_review"]
-    assert meta.provider_type == "ops-advisory" and meta.result_mode == "tool_only_ok"
+    assert meta.provider_type == "ops-advisory" and meta.result_mode == "llm"
     assert set(meta.parameters_schema["properties"]) == {"items", "check_cve", "cache_only"}
     assert "provider_context" not in inspect.signature(handler).parameters
 
