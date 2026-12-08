@@ -1,0 +1,560 @@
+# -*- coding: utf-8 -*-
+"""Comprehensive tests covering SPEC v1.1 P0, P1, and P2 optimizations."""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pymupdf
+import pytest
+
+PROVIDER_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = PROVIDER_ROOT / "skills" / "audit-report" / "scripts"
+API_DIR = PROVIDER_ROOT / "api"
+for p in (SCRIPTS_DIR, API_DIR, PROVIDER_ROOT):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import audit_cross_groups
+import audit_index
+import audit_operators
+import audit_preparation
+import audit_summary_provenance
+import audit_summary_render
+import audit_visual
+import audit_workflow
+import rule_analyzer
+import standards_service
+
+
+def _dummy_ruleset():
+    rules = {
+        "R04": {"id": "R04", "module": "样品编号", "title": "样品编号与报告编号相关性", "severity": "B"},
+        "R07": {"id": "R07", "module": "检测标准", "title": "检测标准与标准库一致性", "severity": "B"},
+        "R09": {"id": "R09", "module": "时间逻辑", "title": "日期笔误检查", "severity": "B"},
+        "R18": {"id": "R18", "module": "目录信息", "title": "章节号验证", "severity": "B"},
+    }
+    return SimpleNamespace(ids=list(rules.keys()), rules=rules, selection_mode="builtin")
+
+
+def test_p0_1_structured_summary_renderer_inherits_evidence_and_passes_provenance() -> None:
+    ruleset = _dummy_ruleset()
+    upstream_review = {
+        "project_id": "3.1",
+        "project_index": 1,
+        "markdown": (
+            "## 项目 3.1 燃烧特性\n\n"
+            "### 项目问题\n\n"
+            "### F-001-001 [B] 检测标准号多空格（R07）\n"
+            "- **规则号**：`R07`\n"
+            "- **页码**：第 5 页\n"
+            "- **证据类型**：文字\n"
+            "- **位置**：3.1.1 检测标准\n"
+            "- **原文上下文**：`3.1.1 检测标准：Q/JLY J7110335D-2025_5.1`\n"
+            "- **对照依据**：标准库 M01 行 459 为 Q/JLYJ7110335D-2025\n"
+        ),
+    }
+    catalog = {
+        "EV-rep0000000000001": {
+            "evidence_id": "EV-rep0000000000001", "source_stage": "project-review:3.1",
+            "scope": "rule", "source_id": "R07", "rule_ids": ["R07"],
+            "reference_id": "REPORT", "line_start": 136, "line_end": 188,
+        },
+        "EV-m010000000000002": {
+            "evidence_id": "EV-m010000000000002", "source_stage": "project-review:3.1",
+            "scope": "material", "source_id": "M01", "rule_ids": ["R07"],
+            "reference_id": "M01", "line_start": 459, "line_end": 459,
+        },
+        "EV-rep0000000000003": {
+            "evidence_id": "EV-rep0000000000003", "source_stage": "project-review:3.1",
+            "scope": "rule", "source_id": "R09", "rule_ids": ["R09"],
+            "reference_id": "REPORT", "line_start": 1, "line_end": 33,
+        },
+        "EV-rep0000000000004": {
+            "evidence_id": "EV-rep0000000000004", "source_stage": "cross-group-001",
+            "scope": "rule", "source_id": "R18", "rule_ids": ["R18"],
+            "reference_id": "REPORT", "line_start": 34, "line_end": 104,
+        },
+    }
+    # Deliberately omit M01 evidence_id from LLM decision JSON to prove deterministic inheritance!
+    raw_llm = (
+        "```summary_decision\n"
+        + json.dumps({
+            "schema_version": 1,
+            "report_no": "GDTSQ2602143A01C",
+            "overall_verdict": "不通过",
+            "candidate_dispositions": [{
+                "candidate_id": "F-001-001",
+                "final_id": "F-R07-0001",
+                "rule_id": "R07",
+                "disposition": "confirmed",
+                "severity": "B",
+                "summary": "检测标准号多空格",
+                "comparison_basis": "M01 行 459 为 Q/JLYJ7110335D",
+                "rationale": "报告标准号与 M01 登记不一致",
+                "evidence_ids": ["EV-rep0000000000001"],
+            }],
+            "new_global_findings": [],
+            "rule_verdicts": [
+                {"rule_id": "R04", "outcome": "REVIEW", "reason": "需复核前7位语义", "evidence_ids": []},
+                {"rule_id": "R07", "outcome": "FAIL", "reason": "与 M01 行 459 不一致", "evidence_ids": ["EV-rep0000000000001"]},
+                {"rule_id": "R09", "outcome": "PASS", "reason": "日期核查通过", "evidence_ids": ["EV-rep0000000000003"]},
+                {"rule_id": "R18", "outcome": "NA", "reason": "无章节问题", "evidence_ids": []},
+            ],
+        }, ensure_ascii=False)
+        + "\n```"
+    )
+    assert audit_summary_render.has_summary_decision_block(raw_llm)
+    decision = audit_summary_render.parse_summary_decision(raw_llm)
+    rendered = audit_summary_render.render_summary_from_decision(
+        decision,
+        active_rules=ruleset,
+        rule_severities={k: v["severity"] for k, v in ruleset.rules.items()},
+        reviews=[upstream_review],
+        cross_review="",
+        evidence_catalog=catalog,
+        expected_candidate_ids={"F-001-001"},
+        report_meta={"file_name": "sample.pdf", "report_no": "GDTSQ2602143A01C"},
+    )
+    # Section 3 only includes truly REVIEW rules (R04), not PASS (R09) or NA (R18)
+    sec3 = rendered.split("## 3. 待复核检查", 1)[1].split("## 4.", 1)[0]
+    assert "R04" in sec3
+    assert "R09" not in sec3
+    assert "R18" not in sec3
+
+    # Provenance must validate cleanly AND inherit M01 evidence_id automatically!
+    checked = audit_workflow._check_global(
+        rendered, ruleset.ids, {k: v["severity"] for k, v in ruleset.rules.items()},
+        project_finding_ids={"F-001-001"}, ruleset=ruleset,
+    )
+    rule_responses = audit_workflow._extract_rule_responses(checked, ruleset, full_report=True)
+    dispositions = audit_summary_provenance.extract_final_finding_dispositions(checked)
+    expected_fids = {"F-001-001"}
+    _clean, _pr, _pf, prov_errors = audit_summary_provenance.validate_summary_provenance(
+        checked, ruleset.ids, expected_fids, rule_responses, dispositions, catalog,
+        available_source_ids={"REPORT", "M01"},
+    )
+    assert prov_errors == []
+
+
+def test_p0_2_safe_normalization_and_incremental_repair_prompt() -> None:
+    raw = (
+        "## 项目 3.1 燃烧特性\n\n正文内容...\n\n"
+        "```audit_contract\n"
+        '{"schema_version":1,"rules":[],"materials":[{"reference_id":"M03","status":"not_applicable","rule_ids":null,"evidence":null,"reason":"logo"}],"facts":null}\n'
+        "```"
+    )
+    normalized = audit_workflow._normalize_contract_json_safe(raw, "audit_contract")
+    block = normalized.split("```audit_contract\n", 1)[1].split("\n```", 1)[0]
+    parsed = json.loads(block)
+    assert parsed["materials"][0]["evidence"] == []
+    assert parsed["materials"][0]["rule_ids"] == []
+    assert parsed["facts"] == []
+
+    repair_prompt = audit_workflow._build_incremental_json_repair_prompt(
+        "audit_contract", ["material:M03: evidence must be a list"], raw, {"sources": []},
+    )
+    assert repair_prompt is not None
+    assert "禁止重写 Markdown 正文" in repair_prompt
+    assert "正文内容..." not in repair_prompt
+
+
+def test_p0_3_material_image_cache_and_dedup(tmp_path: Path) -> None:
+    img_bytes = b"\x89PNG\r\n\x1a\nfake-logo-bytes-12345"
+    img1 = tmp_path / "logo1.png"
+    img2 = tmp_path / "logo2.png"
+    img1.write_bytes(img_bytes)
+    img2.write_bytes(img_bytes)
+    cache_dir = tmp_path / "visual-cache"
+
+    calls: list[int] = []
+
+    async def fake_submit(prompt: str, payload: list[dict]) -> str:
+        calls.append(len(payload))
+        return "\n\n".join(
+            f"## {item['identifier']}\nCorporate Logo: GDTS" for item in payload
+        )
+
+    images = [
+        {"path": str(img1), "identifier": "M01:std.xlsx:Sheet1!B1:img1.png", "sheet": "Sheet1", "cell": "B1"},
+        {"path": str(img2), "identifier": "M02:led.xlsx:Sheet1!B1:img1.png", "sheet": "Sheet1", "cell": "B1"},
+    ]
+    out1 = asyncio.run(audit_visual.transcribe_material_images(
+        images, fake_submit, tmp_path / "run1",
+        visual_cache_dir=cache_dir, visual_cache_identity="qwen3.6-plus:low",
+    ))
+    # Deduplicated within batch: only 1 image sent to vision model, both identifiers preserved!
+    assert calls == [1]
+    assert "M01:std.xlsx:Sheet1!B1:img1.png" in out1
+    assert "M02:led.xlsx:Sheet1!B1:img1.png" in out1
+
+    # Second run hits disk cache: ZERO calls to vision model!
+    out2 = asyncio.run(audit_visual.transcribe_material_images(
+        images, fake_submit, tmp_path / "run2",
+        visual_cache_dir=cache_dir, visual_cache_identity="qwen3.6-plus:low",
+    ))
+    assert calls == [1]
+    assert out2 == out1
+
+
+def test_p1_1a_operators_and_dynamic_rule_analyzer() -> None:
+    report_text = (
+        "## Page 1\n报告编号 GDTSQ2602143A01C\n生产日期 2026-04-20\n来样日期 2026-05-11\n检测日期 2026-05-12\n页码：第1页，共3页\n"
+        "## Page 2\n目 录\n1. 来样照片 ...... 3\n2. 测试样品信息 ...... 3\n页码：第2页，共3页\n"
+        "## Page 3\n1.\n来样照片\n2.\n测试样品信息\n3.1.1 检测标准：Q/JLY J7110335D-2025_5.1\n"
+        "3.1.3 检测环境：温度: 23.2 ℃ 相对湿度: 53 %RH\n3.1.5 检测日期：2025-05-12\n"
+        "样品编号 2603143A-01001\nDTS-SM-121 风速仪 AR-866A 2026-06-05\n页码：第3页，共3页\n"
+    )
+    materials = [
+        {
+            "reference_id": "M01", "kind": "standard", "filename": "std.xlsx",
+            "content": "[标准查新表!A384:D384] A384=377 | B384=Q/JLYJ7110335D | C384=2025 | D384=2022\n",
+        },
+        {
+            "reference_id": "M02", "kind": "ledger", "filename": "led.xlsx",
+            "content": "[计量设备SM!A92:E92] A92=DTS-SM-121 | B92=热线式风速仪 | C92=AR-866A | D92=2026/06/05停用\n",
+        },
+    ]
+    facts, md = audit_operators.run_active_operators(report_text, 3, materials)
+    ops = facts["operators"]
+    assert ops["page_continuity_check"]["anomalies"] == []
+    assert ops["toc_and_section_check"]["section_skips"] == []
+    assert ops["report_id_consistency"]["consistent"] is True
+    assert len(ops["id_relation_compare"]["mismatches"]) == 1
+    assert ops["date_chain_check"]["conflicts"] and ops["date_chain_check"]["inversions"]
+    assert ops["excel_standard_lookup"]["matches"][0]["library_code"] == "Q/JLYJ7110335D"
+    assert "报告标准号含额外空格" in ops["excel_standard_lookup"]["matches"][0]["char_diffs"]
+    assert "停用" in ops["excel_ledger_lookup"]["matches"][0]["status_flags"]
+    assert ops["env_format_and_numeric_check"]["temperatures"][0]["decimals"] == 1
+    assert "本地确定性预检客观事实" in md
+
+    # Dynamic arbitrary non-builtin rules validation & fallback
+    custom_rules = [
+        {"id": "C01", "title": "自定义日期顺序核查", "requirement": "生产日期不得晚于检测日期"},
+        {"id": "C02", "title": "自定义照片合规", "requirement": "核对照片中样品摆放是否规范"},
+        {"id": "C03", "title": "自定义表述风格", "requirement": "整体表述应严谨专业"},
+    ]
+    plan = rule_analyzer.validate_rule_execution_plan(
+        {
+            "rules": [
+                {"rule_id": "C01", "audit_track": "code_direct", "operators": [{"name": "date_chain_check"}], "confidence": 0.96},
+                {"rule_id": "C02", "audit_track": "code_precheck_llm_review", "operators": [{"name": "unknown_op"}], "confidence": 0.99},
+                {"rule_id": "C03", "audit_track": "code_precheck_llm_review", "operators": [{"name": "date_chain_check"}], "confidence": 0.50},
+            ]
+        },
+        custom_rules,
+    )
+    by_id = {r["rule_id"]: r for r in plan["rules"]}
+    # Without admin approval, code_direct is downgraded to code_precheck_llm_review
+    assert by_id["C01"]["audit_track"] == "code_precheck_llm_review"
+    assert by_id["C01"]["admin_approved_direct"] is False
+    # Unknown operator falls back to visual/semantic
+    assert by_id["C02"]["audit_track"] == "llm_visual"
+    # Low confidence (<0.85) falls back to llm_semantic
+    assert by_id["C03"]["audit_track"] == "llm_semantic"
+
+
+def test_p1_1b_preprocessed_library_cache_and_sha_invalidation(tmp_path: Path) -> None:
+    record_dir = tmp_path / "std-1"
+    record_dir.mkdir()
+    mat = {
+        "sha256": "abc123",
+        "kind": "standard",
+        "filename": "std.xlsx",
+        "content": "[标准查新表!A1:C1] A1=1 | B1=Q/JLYJ7110335D | C1=2025\n",
+        "source_position": [{"sheet": "标准查新表", "row": 1}],
+    }
+    res = standards_service._write_preprocessed_artifact(record_dir, "test_standard", "abc123", material=mat)
+    assert res["standard_index"]["indexed_codes"] == 1
+    assert standards_service._load_valid_preprocessed_material(record_dir, "abc123") is not None
+    # SHA-256 mismatch invalidates cache cleanly
+    assert standards_service._load_valid_preprocessed_material(record_dir, "different-sha") is None
+
+
+def test_p1_2_index_skeleton_toc_verification_and_fallback() -> None:
+    # Verified TOC
+    good_pages = {
+        1: "## Page 1\n检测报告封面",
+        2: "## Page 2\n目 录\n1. 来样照片 ...... 3\n3.1 检测项目：燃烧特性 ...... 4",
+        3: "## Page 3\n1. 来样照片\n" + ("表格数据行\n" * 60),
+        4: "## Page 4\n3.1 检测项目：燃烧特性\n检测结果\n" + ("样品数据\n" * 60),
+    }
+    toc = audit_index.detect_toc_pages(good_pages, 4)
+    assert toc == [2]
+    skel, _ = audit_index.build_index_skeleton(good_pages, 4, toc_pages=toc)
+    full_len = sum(len(v) for v in good_pages.values())
+    assert len(skel) < 0.65 * full_len
+
+    # Broken TOC pointing to wrong page is rejected by anchor cross-check
+    bad_pages = dict(good_pages)
+    bad_pages[2] = "## Page 2\n目 录\n1. 不存在的标题 ...... 3\n3.1 另一个错误标题 ...... 4"
+    assert audit_index.detect_toc_pages(bad_pages, 4) == []
+
+    # Verification catches unanchored project and triggers fallback
+    ok, _ = audit_index.verify_skeleton_index_result(
+        {"projects": [{"id": "3.1", "title": "燃烧特性", "page_start": 4, "page_end": 4}]}, good_pages, 4,
+    )
+    assert ok is True
+    ok_bad, reason = audit_index.verify_skeleton_index_result(
+        {"projects": [{"id": "9.9", "title": "完全不存在", "page_start": 1, "page_end": 1}]}, good_pages, 4,
+    )
+    assert ok_bad is False and "not anchored" in reason
+
+
+def test_p1_3_single_project_fast_plan_and_in_process_report_text(tmp_path: Path) -> None:
+    plan, errors = audit_cross_groups.build_single_project_fast_group_plan(
+        project_ids=["3.1"],
+        facts=[],
+        rule_ids=["R01", "R02", "R03"],
+        unassigned_pages=[1, 2, 3, 4, 7],
+    )
+    assert errors == []
+    assert plan is not None
+    assert len(plan["groups"]) == 1
+    assert plan["groups"][0]["unassigned_pages"] == [1, 2, 3, 4, 7]
+
+    pdf_path = tmp_path / "mini.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page()
+    p1.insert_text((72, 72), "Page one header GDTSQ2602143A01C")
+    p2 = doc.new_page()
+    p2.insert_text((72, 72), "Page two body text")
+    doc.save(pdf_path)
+    doc.close()
+
+    text, count = audit_preparation.report_text(pdf_path)
+    assert count == 2
+    assert "GDTSQ2602143A01C" in text
+    assert "## Page 2" in text
+
+
+def test_p2_admin_gate_and_telemetry_reader(tmp_path: Path) -> None:
+    # Admin approval allows code_direct ONLY on operator-backed rules, never on pure LLM rules
+    custom_rules = [
+        {"id": "C01", "title": "日期顺序", "requirement": "生产日期不得晚于检测日期"},
+        {"id": "C02", "title": "语义风格", "requirement": "表述专业严谨"},
+    ]
+    baseline = rule_analyzer.analyze_rules_heuristic_baseline(custom_rules)
+    approved = rule_analyzer.validate_rule_execution_plan(
+        {
+            "rules": [
+                {**r, "admin_approved_direct": True} for r in baseline["rules"]
+            ]
+        },
+        custom_rules,
+        allow_direct_ids={"C01", "C02"},
+    )
+    by_id = {r["rule_id"]: r for r in approved["rules"]}
+    assert by_id["C01"]["audit_track"] == "code_direct"
+    assert by_id["C01"]["admin_approved_direct"] is True
+    assert by_id["C02"]["audit_track"] == "llm_semantic"
+    assert by_id["C02"]["admin_approved_direct"] is False
+
+    # Telemetry reader aggregates workflow.json + model-usage.json
+    import handlers
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "workflow.json").write_text(json.dumps({
+        "precheck": {"status": "complete", "active_operators": ["date_chain_check"]},
+        "index": {"mode": "skeleton"},
+        "cross_group_plan": {"mode": "single_project_fast_path"},
+        "requests": [{"duration_seconds": 12.5}, {"duration_seconds": 30.0}],
+    }), encoding="utf-8")
+    (run_dir / "model-usage.json").write_text(json.dumps({
+        "elapsed_seconds": 45.2,
+        "requests": [{
+            "usage": {
+                "prompt_tokens": 10000,
+                "completion_tokens": 2000,
+                "cost": 0.0123,
+                "prompt_tokens_details": {"cached_tokens": 5000},
+                "completion_tokens_details": {"reasoning_tokens": 300},
+            }
+        }],
+    }), encoding="utf-8")
+    ctx = SimpleNamespace(host=SimpleNamespace(data_dir=tmp_path), user_id="u1")
+    # Monkeypatch owned-file helpers via local wrapper test
+    orig_exists, orig_read = handlers._owned_file_exists, handlers._read_owned_file
+    try:
+        handlers._owned_file_exists = lambda _c, p: Path(p).is_file()
+        handlers._read_owned_file = lambda _c, p: (Path(p).read_bytes(), Path(p))
+        tel = handlers._read_audit_telemetry(ctx, run_dir)
+    finally:
+        handlers._owned_file_exists, handlers._read_owned_file = orig_exists, orig_read
+    assert tel is not None
+    assert tel["index_mode"] == "skeleton"
+    assert tel["cross_plan_mode"] == "single_project_fast_path"
+    assert tel["total_tokens"] == 12000
+    assert tel["cache_hit_ratio"] == 0.5
+    assert tel["cost_usd"] == 0.0123
+
+
+def test_splice_accepts_json_fence_and_5col_table_and_4way_fast_plan() -> None:
+    spliced = audit_workflow._splice_only_fenced_block(
+        '```json\n{"schema_version":1,"rules":[],"findings":[]}\n```',
+        "# 主报告",
+        "summary_provenance",
+    )
+    assert "```summary_provenance\n" in spliced
+    assert "# 主报告" in spliced
+
+    # 5-column header-declared table is normalized cleanly without project_rule_malformed
+    ruleset = _dummy_ruleset()
+    md_5col = (
+        "## 项目 3.1\n### 核查依据\n"
+        "| 规则号 | 检查项 | 阶段 | 结果 | 依据/限制 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| R04 | 编号 | 项目 | 通过 | 前7位一致 |\n"
+        "| R07 | 标准 | 项目 | 不适用 | 无标准 |\n"
+        "| R09 | 日期 | 项目 | 通过 | 日期一致 |\n"
+        "| R18 | 章节 | 全局 | 不适用 | 汇总处理 |\n"
+    )
+    norm, warns = audit_workflow.normalize_project_rule_table(md_5col, ruleset)
+    assert warns == []
+    assert "| R04 | 通过 | 前7位一致 |" in norm
+
+    # 46 rules split into 4 balanced parallel groups (12, 12, 11, 11) with 0 validation errors
+    all_46 = [f"R{i:02d}" for i in range(1, 47)]
+    plan, errs = audit_cross_groups.build_single_project_fast_group_plan(
+        project_ids=["3.1"], facts=[], rule_ids=all_46, unassigned_pages=[1, 2, 3, 4, 7],
+    )
+    assert errs == []
+    assert plan is not None
+    assert len(plan["groups"]) == 4
+    assert sorted(len(g["rule_ids"]) for g in plan["groups"]) == [11, 11, 12, 12]
+
+
+def test_canonicalize_combined_report_demotes_appendix_with_final_id_header() -> None:
+    combined = (
+        "# 审核报告\n\n"
+        "## 2. 确认问题\n\n"
+        "### F-R04-0001 报告编号不一致\n正文详情。\n\n"
+        "| 候选编号 | 最终问题编号 | 规则 | 复核结果 | 说明 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| F-001-001 | F-R04-0001 | R04 | 成立 | 确认 |\n\n"
+        "# 附录：分项目审核原文\n\n"
+        "### F-R04-0001 报告编号不一致\n附录详情。\n"
+    )
+    out = audit_workflow.canonicalize_combined_report(combined)
+    headings = [m.group(1) for m in audit_workflow.FINDING.finditer(out)]
+    assert headings == ["F-R04-0001"]
+    assert "**分项问题复核：F-R04-0001 报告编号不一致**" in out
+
+
+def test_p0_1_rendered_summary_parses_in_audit_service_and_presentation(tmp_path: Path) -> None:
+    import audit_service
+    import render_report
+
+    ruleset = _dummy_ruleset()
+    upstream_review = {
+        "id": "3.1",
+        "markdown": (
+            "## 项目 3.1\n\n"
+            "### F-001-001 [B] 检测标准号多空格（R07）\n\n"
+            "- **规则号**：`R07`\n"
+            "- **等级**：`B`\n"
+            "- **页码**：第 5 页\n"
+            "- **位置**：检测依据栏\n"
+            "- **原文上下文**：\n"
+            "  - 问题处：「Q/JLY J7110335D-2025_5.1」\n"
+            "- **对照依据**：M01 行 459 为 Q/JLYJ7110335D\n"
+            "- **不规范说明**：标准编号多空格\n"
+        ),
+    }
+    catalog = {
+        "EV-rep0000000000001": {
+            "evidence_id": "EV-rep0000000000001", "source_stage": "project-review:3.1",
+            "scope": "rule", "source_id": "R07", "rule_ids": ["R07"],
+            "reference_id": "REPORT", "line_start": 10, "line_end": 20,
+        },
+        "EV-m010000000000002": {
+            "evidence_id": "EV-m010000000000002", "source_stage": "project-review:3.1",
+            "scope": "material", "source_id": "M01", "rule_ids": ["R07"],
+            "reference_id": "M01", "line_start": 459, "line_end": 459,
+        },
+        "EV-rep0000000000003": {
+            "evidence_id": "EV-rep0000000000003", "source_stage": "project-review:3.1",
+            "scope": "rule", "source_id": "R09", "rule_ids": ["R09"],
+            "reference_id": "REPORT", "line_start": 1, "line_end": 9,
+        },
+    }
+    decision = {
+        "schema_version": 1,
+        "report_no": "GDTSQ2602143A01C",
+        "overall_verdict": "不通过",
+        "candidate_dispositions": [{
+            "candidate_id": "F-001-001",
+            "final_id": "F-001-001",
+            "rule_id": "R07",
+            "disposition": "confirmed",
+            "severity": "B",
+            "pages": [5],
+            "summary": "检测标准号多空格",
+            "comparison_basis": "M01 行 459 为 Q/JLYJ7110335D",
+            "rationale": "报告标准号与 M01 登记不一致",
+            "evidence_ids": ["EV-rep0000000000001", "EV-m010000000000002"],
+        }],
+        "new_global_findings": [],
+        "rule_verdicts": [
+            {"rule_id": "R04", "outcome": "REVIEW", "reason": "需人工核对", "evidence_ids": []},
+            {"rule_id": "R07", "outcome": "FAIL", "reason": "与 M01 行 459 不一致", "evidence_ids": ["EV-rep0000000000001"]},
+            {"rule_id": "R09", "outcome": "PASS", "reason": "日期核查通过", "evidence_ids": ["EV-rep0000000000003"]},
+            {"rule_id": "R18", "outcome": "NA", "reason": "无章节问题", "evidence_ids": []},
+        ],
+    }
+    rendered = audit_summary_render.render_summary_from_decision(
+        decision,
+        active_rules=ruleset,
+        rule_severities={k: v["severity"] for k, v in ruleset.rules.items()},
+        reviews=[upstream_review],
+        cross_review="",
+        evidence_catalog=catalog,
+        expected_candidate_ids={"F-001-001"},
+        report_meta={"file_name": "sample.pdf", "report_no": "GDTSQ2602143A01C"},
+    )
+    assert rendered.count("## 1.") == 1
+    assert "## 4. 检查覆盖表（全部已启用规则）" in rendered
+
+    combined = (
+        rendered.split("```summary_provenance", 1)[0].rstrip()
+        + "\n\n# 附录：分项目审核原文\n\n"
+        + upstream_review["markdown"]
+    )
+    combined = audit_workflow.canonicalize_combined_report_after_id_mapping(combined)
+    # 1. audit_service metadata parser must recognize all rules and confirmed findings with 0 warnings
+    verification, summary = audit_service._llm_report_metadata(
+        combined, ruleset.ids, allow_incomplete=True,
+    )
+    assert verification["warnings"] == []
+    assert summary["findings_total"] == 1
+    assert summary["findings_review"] == 1
+    assert summary["grade_summary"] == {"A": 0, "B": 1, "C": 0}
+    assert verification["counts"] == {"PASS": 1, "FAIL": 1, "REVIEW": 1, "NA": 1}
+    assert verification["findings"][0]["id"] == "F-R07-0001"
+    assert verification["findings"][0]["severity"] == "B"
+
+    # 2. Reader-facing evidence publication gate, markdown & HTML must keep the authoritative table & details
+    import evidence_publication
+    published = evidence_publication.apply_evidence_publication_gate(
+        combined,
+        [{"id": "F-R07-0001", "page": 5, "image": "evidence/F-R07-0001.png"}],
+    )
+    assert "模型未给出该问题最终处置结论" not in published
+    prepared = render_report.prepare_publication_markdown(published)
+    assert "模型未给出该问题最终处置结论" not in prepared
+    assert "原候选编号" not in prepared
+    assert "F-R07-0001" in prepared
+    assert "检测标准号多空格" in prepared
+    assert "成立" in prepared
+    assert "审核规则检查结果" in prepared
+    html_out = render_report.build_html("审核报告", render_report.markdown_to_html(prepared, tmp_path), "")
+    assert "模型未给出该问题最终处置结论" not in html_out
+    assert "F-R07-0001" in html_out
+    assert "检测标准号多空格" in html_out
+
+
+
+

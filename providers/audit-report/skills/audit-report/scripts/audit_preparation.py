@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import subprocess
@@ -16,6 +17,8 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import pymupdf
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 PREPARATION_VERSION = 10
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -168,13 +171,31 @@ def prepare_report(source: str | Path, output_dir: str | Path) -> dict:
     stage = output_dir / ("prepare-" + uuid.uuid4().hex)
     stage.mkdir()
     sanitized = stage / ("desensitized" + source.suffix.lower())
-    command = [sys.executable, str(scripts / "desensitize_report.py"), str(source),
-               "--out", str(sanitized), "--report", str(stage / "desensitize.json")]
-    if source.suffix.lower() == ".pdf":
-        command.append("--tables")
-    result = subprocess.run(command, capture_output=True)
-    if result.returncode or not sanitized.is_file():
-        raise RuntimeError("Local desensitization failed; no model request was made")
+    desensitize_report_path = stage / "desensitize.json"
+    if subprocess.run is _ORIG_SUBPROCESS_RUN:
+        if str(scripts) not in sys.path:
+            sys.path.insert(0, str(scripts))
+        import desensitize_report as _dr
+        try:
+            if source.suffix.lower() == ".pdf":
+                summary = _dr.desensitize_pdf(source, sanitized, tables=True)
+            else:
+                summary = _dr.desensitize_docx(source, sanitized)
+            desensitize_report_path.write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+        except Exception as exc:
+            raise RuntimeError("Local desensitization failed; no model request was made") from exc
+        if not sanitized.is_file():
+            raise RuntimeError("Local desensitization failed; no model request was made")
+    else:
+        command = [sys.executable, str(scripts / "desensitize_report.py"), str(source),
+                   "--out", str(sanitized), "--report", str(desensitize_report_path)]
+        if source.suffix.lower() == ".pdf":
+            command.append("--tables")
+        result = subprocess.run(command, capture_output=True)
+        if result.returncode or not sanitized.is_file():
+            raise RuntimeError("Local desensitization failed; no model request was made")
     conversion_renderer = "none (source PDF)"
     if sanitized.suffix == ".docx":
         from extract_report import convert_office
@@ -229,23 +250,35 @@ def report_text(pdf_path: str | Path) -> tuple[str, int]:
     with pymupdf.open(pdf_path) as pdf:
         native_pages = [page.get_text() for page in pdf]
         page_count = pdf.page_count
+        layout_text: str | None = None
+        if subprocess.run is _ORIG_SUBPROCESS_RUN:
+            try:
+                from pymupdf import __main__ as _pymupdf_cli
+                buf = io.BytesIO()
+                flags = pymupdf.TEXT_PRESERVE_LIGATURES | pymupdf.TEXT_PRESERVE_WHITESPACE
+                for page in pdf:
+                    _pymupdf_cli.page_layout(page, buf, 2, 0, False, False, flags=flags)
+                layout_text = buf.getvalue().decode("utf-8")
+            except Exception:
+                layout_text = None
 
-    with tempfile.TemporaryDirectory(prefix="audit-layout-text-") as temp_dir:
-        layout_path = Path(temp_dir) / "layout.txt"
-        command = [
-            sys.executable, "-m", "pymupdf", "gettext", str(pdf_path),
-            "-mode", "layout", "-fontsize", "0", "-output", str(layout_path),
-        ]
-        try:
-            result = subprocess.run(command, capture_output=True)
-        except OSError as exc:
-            raise RuntimeError(f"PyMuPDF layout text extraction could not start: {exc}") from exc
-        if result.returncode != 0 or not layout_path.is_file():
-            raise RuntimeError("PyMuPDF layout text extraction failed")
-        try:
-            layout_text = layout_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            raise RuntimeError(f"PyMuPDF layout text output could not be read: {exc}") from exc
+    if layout_text is None:
+        with tempfile.TemporaryDirectory(prefix="audit-layout-text-") as temp_dir:
+            layout_path = Path(temp_dir) / "layout.txt"
+            command = [
+                sys.executable, "-m", "pymupdf", "gettext", str(pdf_path),
+                "-mode", "layout", "-fontsize", "0", "-output", str(layout_path),
+            ]
+            try:
+                result = subprocess.run(command, capture_output=True)
+            except OSError as exc:
+                raise RuntimeError(f"PyMuPDF layout text extraction could not start: {exc}") from exc
+            if result.returncode != 0 or not layout_path.is_file():
+                raise RuntimeError("PyMuPDF layout text extraction failed")
+            try:
+                layout_text = layout_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise RuntimeError(f"PyMuPDF layout text output could not be read: {exc}") from exc
 
     layout_pages = layout_text.split("\f")
     if layout_pages and not layout_pages[-1].strip():

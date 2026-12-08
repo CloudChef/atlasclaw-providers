@@ -274,6 +274,27 @@
       "response": "json"
     },
     {
+      "id": "standards.execution_plan_get",
+      "method": "GET",
+      "path": "standards/{standard_id}/execution-plan",
+      "module": "api/handlers.py",
+      "handler": "get_standard_execution_plan",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "standards.execution_plan_update",
+      "method": "PATCH",
+      "path": "standards/{standard_id}/execution-plan",
+      "module": "api/handlers.py",
+      "handler": "update_standard_execution_plan",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.manage",
+      "response": "json"
+    },
+    {
       "id": "library.access",
       "method": "GET",
       "path": "library/access",

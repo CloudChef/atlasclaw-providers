@@ -433,6 +433,30 @@ def build_html(title: str, body: str, footer: str) -> str:
     )
 
 
+def render_markdown_file(
+    source: str | Path,
+    out: str | Path | None = None,
+    *,
+    title: str | None = None,
+    delivery: bool = False,
+) -> Path:
+    """Render an audit-report Markdown file directly to standalone HTML in-process."""
+    source_path = Path(source)
+    if not source_path.is_file():
+        raise FileNotFoundError(f"File not found: {source_path}")
+    markdown = source_path.read_text(encoding="utf-8")
+    if delivery:
+        markdown = strip_sections(markdown, ["补充观察", "审核记录"], strip_rule_tables=True)
+        markdown = renumber_h2(markdown)
+    body = markdown_to_html(markdown, source_path.parent)
+    resolved_title = title or source_path.stem
+    footer = publication_footer(f"{datetime.now():%Y-%m-%d %H:%M}")
+    output = Path(out) if out else source_path.with_suffix(".html")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(build_html(resolved_title, body, footer), encoding="utf-8")
+    return output
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -447,19 +471,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    source = Path(args.source)
-    if not source.is_file():
-        raise SystemExit(f"File not found: {source}")
-    markdown = source.read_text(encoding="utf-8")
-    if args.delivery:
-        markdown = strip_sections(markdown, ["补充观察", "审核记录"], strip_rule_tables=True)
-        markdown = renumber_h2(markdown)
-    body = markdown_to_html(markdown, source.parent)
-    title = args.title or source.stem
-    footer = publication_footer(f"{datetime.now():%Y-%m-%d %H:%M}")
-    output = Path(args.out) if args.out else source.with_suffix(".html")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(build_html(title, body, footer), encoding="utf-8")
+    try:
+        output = render_markdown_file(
+            args.source, args.out, title=args.title, delivery=args.delivery,
+        )
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from None
     print(f"[OK] {output}")
     return 0
 

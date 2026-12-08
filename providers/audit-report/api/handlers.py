@@ -883,6 +883,64 @@ async def download_report_file(request: Any, context: Any) -> Response:
     })
 
 
+def _read_audit_telemetry(context: Any, run_dir: Path | None) -> dict[str, Any] | None:
+    """Aggregate execution timings, precheck summary, and token/cost telemetry for a run."""
+    if run_dir is None:
+        return None
+    telemetry: dict[str, Any] = {}
+    wf_path = run_dir / "workflow.json"
+    if _owned_file_exists(context, str(wf_path)):
+        try:
+            wf_data, _ = _read_owned_file(context, str(wf_path))
+            wf = json.loads(wf_data.decode("utf-8"))
+            if isinstance(wf, dict):
+                if isinstance(wf.get("precheck"), dict):
+                    telemetry["precheck"] = wf["precheck"]
+                if isinstance(wf.get("index"), dict):
+                    telemetry["index_mode"] = wf["index"].get("mode") or "full"
+                    if wf["index"].get("fallback_reason"):
+                        telemetry["index_fallback_reason"] = wf["index"]["fallback_reason"]
+                if isinstance(wf.get("cross_group_plan"), dict):
+                    telemetry["cross_plan_mode"] = wf["cross_group_plan"].get("mode") or "llm"
+                reqs = wf.get("requests") if isinstance(wf.get("requests"), list) else []
+                telemetry["llm_request_count"] = len(reqs)
+                telemetry["llm_cumulative_seconds"] = round(
+                    sum(float(r.get("duration_seconds") or 0.0) for r in reqs if isinstance(r, dict)), 2,
+                )
+        except Exception:
+            pass
+    usage_path = run_dir / "model-usage.json"
+    if _owned_file_exists(context, str(usage_path)):
+        try:
+            usage_data, _ = _read_owned_file(context, str(usage_path))
+            usage = json.loads(usage_data.decode("utf-8"))
+            if isinstance(usage, dict):
+                prompt_t = cached_t = comp_t = reason_t = 0
+                cost_usd = 0.0
+                for req in usage.get("requests") or []:
+                    u = req.get("usage") if isinstance(req, dict) else None
+                    if not isinstance(u, dict):
+                        continue
+                    prompt_t += int(u.get("prompt_tokens") or 0)
+                    cached_t += int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+                    comp_t += int(u.get("completion_tokens") or 0)
+                    reason_t += int((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+                    cost_usd += float(u.get("cost") or 0.0)
+                telemetry.update({
+                    "elapsed_seconds": usage.get("elapsed_seconds"),
+                    "prompt_tokens": prompt_t,
+                    "cached_tokens": cached_t,
+                    "cache_hit_ratio": round(cached_t / prompt_t, 4) if prompt_t else 0.0,
+                    "completion_tokens": comp_t,
+                    "reasoning_tokens": reason_t,
+                    "total_tokens": prompt_t + comp_t,
+                    "cost_usd": round(cost_usd, 5),
+                })
+        except Exception:
+            pass
+    return telemetry or None
+
+
 async def document_results(request: Any, context: Any) -> dict[str, Any]:
     """Return the per-rule verdicts for one completed document."""
     store = _store(context)
@@ -986,6 +1044,9 @@ async def document_results(request: Any, context: Any) -> dict[str, Any]:
     for key in ("completion_status", "warnings", "completeness"):
         if key in payload:
             response[key] = payload[key]
+    telemetry = _read_audit_telemetry(context, report_path.parent if report_path is not None else None)
+    if telemetry:
+        response["telemetry"] = telemetry
     if "completion_status" not in response:
         response["completion_status"] = "needs_review"
         existing_warnings = payload.get("warnings")
@@ -1113,8 +1174,29 @@ def _standard_response(context: Any, standard: dict[str, Any]) -> dict[str, Any]
 
 
 def _schedule_prepare(context: Any, standard_id: str) -> None:
-    """Read an uploaded shared reference without interpreting or compiling it."""
-    task = asyncio.create_task(standards_service.prepare_standard(context.host, standard_id))
+    """Read an uploaded shared reference and persist preprocessed indexes/rule capability plans."""
+    runner = getattr(context, "run_text", None)
+    submit_text = None
+    if callable(runner):
+        import inspect as _inspect
+        try:
+            params = set(_inspect.signature(runner).parameters)
+        except (TypeError, ValueError):
+            params = set()
+
+        async def _compile_submit(prompt: str) -> str:
+            kwargs: dict[str, Any] = {"prompt": prompt, "skill_id": "audit-report"}
+            if "reasoning_effort" in params:
+                kwargs["reasoning_effort"] = "low"
+            if "stream" in params:
+                kwargs["stream"] = True
+            return str(await runner(**kwargs) or "")
+
+        submit_text = _compile_submit
+
+    task = asyncio.create_task(
+        standards_service.prepare_standard(context.host, standard_id, submit_text=submit_text)
+    )
     _STANDARD_TASKS.add(task)
     task.add_done_callback(_STANDARD_TASKS.discard)
 
@@ -1428,6 +1510,41 @@ async def list_standard_rule_sheets(request: Any, context: Any) -> dict[str, Any
     from selected_rules import list_rule_sheets
     return {"items": await asyncio.to_thread(list_rule_sheets, path),
             "selected": standard.get("rule_sheets")}
+
+
+async def get_standard_execution_plan(request: Any, context: Any) -> dict[str, Any]:
+    """Return the dynamic rule capability analysis plan for an audit_rules standard."""
+    standard_id = str(context.path_params.get("standard_id") or "").strip()
+    standard = await _require_standard(context, standard_id)
+    if standards_service.material_type(standard) != "audit_rules":
+        raise ProviderError("Execution plan is only available for audit_rules standards.",
+                            status_code=400, code="not_audit_rules")
+    plan = await standards_service.get_rule_execution_plan(context.host, standard_id)
+    if plan is None:
+        raise ProviderError("Execution plan could not be loaded.", status_code=404, code="plan_not_found")
+    can_manage = standards_service.can_operation(context, "library.manage")
+    return {"standard_id": standard_id, "can_manage": can_manage, "plan": plan}
+
+
+async def update_standard_execution_plan(request: Any, context: Any) -> dict[str, Any]:
+    """Admin-gated update of which operator-backed rules are approved for `code_direct`."""
+    standards_service._require_operation(context, "library.manage")
+    standard_id = str(context.path_params.get("standard_id") or "").strip()
+    standard = await _require_standard(context, standard_id)
+    if standards_service.material_type(standard) != "audit_rules":
+        raise ProviderError("Execution plan is only available for audit_rules standards.",
+                            status_code=400, code="not_audit_rules")
+    body = await _json_body(request)
+    direct_ids = body.get("direct_rule_ids")
+    if not isinstance(direct_ids, list) or not all(isinstance(item, str) for item in direct_ids):
+        raise ProviderError("direct_rule_ids must be a list of rule ID strings.",
+                            status_code=400, code="invalid_direct_rule_ids")
+    plan = await standards_service.update_rule_execution_plan_approvals(
+        context.host, standard_id, direct_ids,
+    )
+    if plan is None:
+        raise ProviderError("Execution plan could not be updated.", status_code=404, code="plan_not_found")
+    return {"standard_id": standard_id, "can_manage": True, "plan": plan}
 
 
 async def refresh_standard(request: Any, context: Any) -> dict[str, Any]:

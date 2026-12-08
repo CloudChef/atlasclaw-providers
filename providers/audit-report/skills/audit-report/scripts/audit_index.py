@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,153 @@ from typing import Any, Awaitable, Callable
 
 Submit = Callable[[str], Awaitable[str]]
 Progress = Callable[[dict[str, Any]], Any]
+
+
+_SKELETON_TOC_LINE_RE = re.compile(
+    r"^\s*((?:\d+(?:\.\d+)*)\.?\s*[^\r\n.·…]{2,80}?)\s*(?:[.·…]{2,}|\s{3,})\s*(\d{1,4})\s*$"
+)
+_SKELETON_HEADING_RE = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)*\s*[.、\s]+\S|.*(?:检测项目|试验项目|测试项目|结论汇总|来样照片|测试样品|检测报告声明|Test\s*Item))"
+)
+_RESULT_TABLE_MARKER_RE = re.compile(r"检测结果|样品编号|评判要求|Test\s*Result")
+
+
+def detect_toc_pages(page_map: dict[int, str], page_count: int) -> list[int]:
+    """Identify verified TOC pages in pages 1..5 using 3 deterministic signals.
+
+    A page qualifies only when:
+    1. Normalized text contains a TOC header (目录 / CONTENTS / TABLEOFCONTENTS).
+    2. At least 2 entries match `<title> <dots/spaces> <page>` with non-decreasing
+       valid page numbers in `1..page_count`.
+    3. 100% of extracted candidate entries match a title keyword on physical page `p`
+       (or adjacent `p±1`), guarding against broken/stale TOC page numbers.
+    """
+    toc_pages: list[int] = []
+    for pno in range(1, min(6, page_count + 1)):
+        raw = str(page_map.get(pno) or "")
+        compact = re.sub(r"\s+", "", raw).upper()
+        if not any(tok in compact for tok in ("目录", "CONTENTS", "TABLEOFCONTENTS")):
+            continue
+        entries: list[tuple[str, int]] = []
+        for line in raw.splitlines():
+            m = _SKELETON_TOC_LINE_RE.match(line)
+            if not m:
+                continue
+            target = int(m.group(2))
+            if 1 <= target <= page_count:
+                entries.append((m.group(1).strip(), target))
+        if len(entries) < 2:
+            continue
+        # Non-decreasing target pages
+        if any(b < a for (_t1, a), (_t2, b) in zip(entries, entries[1:])):
+            continue
+        # Cross-verify 100% of TOC entries against physical target pages (p or p±1)
+        all_anchored = True
+        for title, target in entries:
+            core = re.sub(r"^\d+(?:\.\d+)*[.、\s]*", "", title)
+            core = re.sub(r"[\s:：]+", "", core).strip()
+            frag = core[:5]
+            if not frag:
+                continue
+            window = "".join(
+                re.sub(r"[\s:：]+", "", str(page_map.get(adj) or ""))
+                for adj in (target - 1, target, target + 1)
+                if 1 <= adj <= page_count
+            )
+            if frag not in window:
+                all_anchored = False
+                break
+        if all_anchored:
+            toc_pages.append(pno)
+    return toc_pages
+
+
+def build_index_skeleton(
+    page_map: dict[int, str],
+    page_count: int,
+    *,
+    toc_pages: list[int] | None = None,
+    head_lines: int = 12,
+) -> tuple[str, list[int]]:
+    """Build a compact skeleton view (full TOC pages + per-page top & heading lines)."""
+    verified_toc = list(toc_pages) if toc_pages is not None else detect_toc_pages(page_map, page_count)
+    toc_set = set(verified_toc)
+    rendered_pages: list[str] = []
+    for pno in range(1, page_count + 1):
+        raw = str(page_map.get(pno) or "")
+        if pno in toc_set:
+            rendered_pages.append(raw)
+            continue
+        lines = raw.splitlines()
+        kept: list[str] = []
+        non_empty_seen = 0
+        for line in lines:
+            if line.startswith("## Page "):
+                kept.append(line)
+                continue
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if non_empty_seen < head_lines:
+                kept.append(line)
+                non_empty_seen += 1
+            elif _SKELETON_HEADING_RE.match(stripped):
+                kept.append(line)
+        rendered_pages.append("\n".join(kept))
+    return "\n\n".join(rendered_pages), verified_toc
+
+
+def verify_skeleton_index_result(
+    index_obj: dict[str, Any],
+    page_map: dict[int, str],
+    page_count: int,
+) -> tuple[bool, str]:
+    """Deterministically verify a skeleton-derived project index against full page text."""
+    projects = index_obj.get("projects")
+    if not isinstance(projects, list):
+        return False, "projects field is missing or not a list"
+    if not projects:
+        # Verify no obvious result-table pages were missed when 0 projects returned
+        result_pages = [
+            pno for pno in range(1, page_count + 1)
+            if _RESULT_TABLE_MARKER_RE.search(str(page_map.get(pno) or ""))
+        ]
+        if len(result_pages) >= 2:
+            return False, f"0 projects returned despite result-table markers on pages {result_pages[:5]}"
+        return True, ""
+
+    covered: set[int] = set()
+    for proj in projects:
+        ps = proj.get("page_start")
+        pe = proj.get("page_end")
+        if type(ps) is not int or type(pe) is not int or not (1 <= ps <= pe <= page_count):
+            return False, f"invalid page range {ps}..{pe} for project {proj.get('id')}"
+        covered.update(range(ps, pe + 1))
+        pid = str(proj.get("id") or "").strip()
+        title = str(proj.get("title") or "").strip()
+        page_blob = re.sub(
+            r"\s+", "",
+            str(page_map.get(ps) or "") + str(page_map.get(min(page_count, ps + 1)) or ""),
+        )
+        title_clean = re.sub(r"\s+", "", title)
+        pid_clean = re.sub(r"\s+", "", pid)
+        anchored = (
+            (len(pid_clean) >= 2 and pid_clean in page_blob)
+            or (len(title_clean) >= 2 and title_clean[:4] in page_blob)
+        )
+        if not anchored:
+            return False, f"project {pid} ({title}) not anchored on page {ps}"
+
+    # Check for contiguous runs of >3 unassigned pages containing result tables
+    run = 0
+    for pno in range(1, page_count + 1):
+        if pno not in covered and _RESULT_TABLE_MARKER_RE.search(str(page_map.get(pno) or "")):
+            run += 1
+            if run > 3:
+                return False, f"contiguous unassigned result-table pages ending at page {pno}"
+        else:
+            run = 0
+    return True, ""
 
 
 def ruleset_snapshot_sha256(ruleset: Any) -> str:
@@ -277,7 +425,11 @@ async def build_index_artifact(
             request_record["sequence"] = request_sequence
             audit_workflow._save_json(manifest_path, manifest)
             try:
-                raw = await submit(prompt)
+                stage_token = audit_workflow.CURRENT_AUDIT_STAGE.set(stage)
+                try:
+                    raw = await submit(prompt)
+                finally:
+                    audit_workflow.CURRENT_AUDIT_STAGE.reset(stage_token)
                 if not isinstance(raw, str):
                     raise TypeError("submit callback must return a string")
                 response_sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -327,7 +479,48 @@ async def build_index_artifact(
         manifest["index"]["status"] = "running"
         audit_workflow._save_json(manifest_path, manifest)
         index: dict[str, Any] | None = None
-        if page_count <= 32:
+        skeleton_text, verified_toc_pages = build_index_skeleton(page_map, page_count)
+        use_skeleton = (
+            len(report_text) >= 4000
+            and len(skeleton_text) < int(0.65 * len(report_text))
+            and (page_count <= 32 or (bool(verified_toc_pages) and len(skeleton_text) <= 32000))
+        )
+        if use_skeleton:
+            index_builder, _, _ = audit_workflow._load_builders()
+            skel_prompt = index_builder(
+                skeleton_text, page_count, ruleset=active_rules,
+                **({"rules_dir": rules_dir} if rules_dir is not None else {}),
+            )
+            entry = {"response_file": "index-skeleton-raw.txt", "status": "pending", "mode": "skeleton"}
+            manifest["index"]["attempts"].append(entry)
+            manifest["index"]["skeleton_toc_pages"] = verified_toc_pages
+            manifest["index"]["skeleton_compression_ratio"] = round(len(skeleton_text) / max(1, len(report_text)), 3)
+            audit_workflow._save_json(manifest_path, manifest)
+            try:
+                raw_skel = await send("index", skel_prompt, index_dir / "index-skeleton-raw.txt",
+                                      list(range(1, page_count + 1)), [])
+                cand_index = audit_workflow._parse_index(raw_skel, page_count)
+                ok, reason = verify_skeleton_index_result(cand_index, page_map, page_count)
+                if ok:
+                    index = cand_index
+                    entry["status"] = "complete"
+                    manifest["index"]["status"] = "complete"
+                    manifest["index"]["mode"] = "skeleton"
+                else:
+                    entry.update(status="fallback", fallback_reason=reason)
+                    manifest["index"]["fallback_reason"] = reason
+                    audit_workflow._save_json(manifest_path, manifest)
+            except asyncio.CancelledError:
+                entry["status"] = "cancelled"
+                manifest["index"]["status"] = "cancelled"
+                audit_workflow._save_json(manifest_path, manifest)
+                raise
+            except ValueError as exc:
+                entry.update(status="fallback", fallback_reason=str(exc))
+                manifest["index"]["fallback_reason"] = str(exc)
+                audit_workflow._save_json(manifest_path, manifest)
+
+        if index is None and page_count <= 32:
             index_builder, _, _ = audit_workflow._load_builders()
             base_prompt = index_builder(
                 report_text, page_count, ruleset=active_rules,
@@ -370,7 +563,7 @@ async def build_index_artifact(
                         manifest["index"]["status"] = "failed"
                         raise
                     audit_workflow._save_json(manifest_path, manifest)
-        else:
+        elif index is None:
             chunk_builder, merge_builder = audit_workflow._load_chunk_index_builders()
             index = await audit_workflow._run_chunked_index(
                 page_map, page_count, chunk_builder, merge_builder,

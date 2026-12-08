@@ -445,10 +445,38 @@ async def _run_document_audit(
         scripts_dir = skill_dir / "scripts"
         if str(scripts_dir) not in sys.path:
             sys.path.insert(0, str(scripts_dir))
+        import inspect as _inspect
         import audit_preparation
+        import audit_workflow
         import run_document_audit
         prepared_dir = doc_dir / f"prepared-v{audit_preparation.PREPARATION_VERSION}"
         text_system_prompt = (skill_dir / "references" / "audit-system.md").read_text(encoding="utf-8")
+
+        def _stage_reasoning_effort(stage: str) -> str | None:
+            """Apply low reasoning only to purely structural/repair stages; keep full reasoning for audit judgments."""
+            normalized = str(stage or "").strip().lower()
+            if (
+                normalized == "index"
+                or normalized.startswith("index-")
+                or normalized.endswith(":contract-repair")
+                or normalized.endswith(":provenance-repair")
+            ):
+                return "low"
+            return None
+
+        def _explicit_param_names(callable_obj: Any) -> set[str]:
+            try:
+                sig = _inspect.signature(callable_obj)
+            except (TypeError, ValueError):
+                return set()
+            return {
+                name
+                for name, param in sig.parameters.items()
+                if param.kind in (
+                    _inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    _inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
 
         await _progress(store, document_id, 4, "正在脱敏并准备报告")
         prepared = await asyncio.to_thread(audit_preparation.prepare_report, document["file_path"], prepared_dir)
@@ -506,11 +534,19 @@ async def _run_document_audit(
                     status_code=503,
                     code="text_model_unavailable",
                 )
-            answer = await runner(
-                prompt=prompt,
-                system_prompt=text_system_prompt,
-                skill_id=AUDIT_SKILL_ID,
-            )
+            runner_params = _explicit_param_names(runner)
+            call_kwargs: dict[str, Any] = {
+                "prompt": prompt,
+                "system_prompt": text_system_prompt,
+                "skill_id": AUDIT_SKILL_ID,
+            }
+            if "stream" in runner_params:
+                call_kwargs["stream"] = True
+            if "reasoning_effort" in runner_params:
+                stage_effort = _stage_reasoning_effort(audit_workflow.CURRENT_AUDIT_STAGE.get())
+                if stage_effort is not None:
+                    call_kwargs["reasoning_effort"] = stage_effort
+            answer = await runner(**call_kwargs)
             answer = str(answer or "")
             if not answer.strip():
                 raise ProviderError(
@@ -528,13 +564,19 @@ async def _run_document_audit(
                     status_code=503,
                     code="visual_model_unavailable",
                 )
-            answer = await runner(
-                prompt=prompt,
-                system_prompt=text_system_prompt,
-                timeout_seconds=None,
-                skill_id=AUDIT_SKILL_ID,
-                images=images,
-            )
+            runner_params = _explicit_param_names(runner)
+            call_kwargs: dict[str, Any] = {
+                "prompt": prompt,
+                "system_prompt": text_system_prompt,
+                "timeout_seconds": None,
+                "skill_id": AUDIT_SKILL_ID,
+                "images": images,
+            }
+            if "stream" in runner_params:
+                call_kwargs["stream"] = True
+            if "reasoning_effort" in runner_params:
+                call_kwargs["reasoning_effort"] = "low"
+            answer = await runner(**call_kwargs)
             if not isinstance(answer, str) or not answer.strip():
                 raise ProviderError(
                     "Visual model bridge returned an empty response",
@@ -548,7 +590,11 @@ async def _run_document_audit(
         if callable(identity_runner):
             async def visual_identity_callback() -> str | None:
                 try:
-                    identity = identity_runner(skill_id=AUDIT_SKILL_ID)
+                    identity_params = _explicit_param_names(identity_runner)
+                    identity_kwargs: dict[str, Any] = {"skill_id": AUDIT_SKILL_ID}
+                    if "reasoning_effort" in identity_params:
+                        identity_kwargs["reasoning_effort"] = "low"
+                    identity = identity_runner(**identity_kwargs)
                     if asyncio.iscoroutine(identity):
                         identity = await identity
                     return identity if isinstance(identity, str) and identity else None

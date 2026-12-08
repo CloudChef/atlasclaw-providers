@@ -5,15 +5,30 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+import copy
 import hashlib
 import json
 import re
 import sys
 import mimetypes
 import tempfile
+import threading
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
+
+_PARSED_MATERIAL_CACHE_LOCK = threading.Lock()
+_PARSED_MATERIAL_CACHE_MAX = 64
+_PARSED_MATERIAL_CACHE: OrderedDict[tuple[str, tuple[str, ...] | None], dict[str, Any]] = OrderedDict()
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def classify_material(filename: str) -> str:
@@ -300,19 +315,75 @@ def read_material(
     Raises an OSError or ValueError with filename context when the file cannot be read.
     """
     source = Path(path)
+    normalized_sheets = tuple(sorted(set(rule_sheets))) if rule_sheets is not None else None
+    out_path = Path(output_dir) if output_dir else None
     try:
         if not source.is_file():
             raise FileNotFoundError("file does not exist")
-        if source.suffix.lower() in (".xlsx", ".xlsm"):
-            content, positions, excel_header_kind, embedded_images = _read_excel(
-                source, Path(output_dir) if output_dir else None,
-                set(rule_sheets) if rule_sheets is not None else None,
-            )
+        digest = _file_sha256(source)
+        cache_key = (digest, normalized_sheets)
+        cached_entry: dict[str, Any] | None = None
+        with _PARSED_MATERIAL_CACHE_LOCK:
+            found = _PARSED_MATERIAL_CACHE.get(cache_key)
+            if found is not None:
+                _PARSED_MATERIAL_CACHE.move_to_end(cache_key)
+                cached_entry = found
+        if cached_entry is not None:
+            content = cached_entry["content"]
+            positions = copy.deepcopy(cached_entry["positions"])
+            excel_header_kind = cached_entry["excel_header_kind"]
+            embedded_images: list[dict[str, Any]] = []
+            if cached_entry["embedded_blobs"]:
+                if out_path is not None:
+                    out_path.mkdir(parents=True, exist_ok=True)
+                for image_index, (meta, blob) in enumerate(cached_entry["embedded_blobs"], start=1):
+                    record = dict(meta)
+                    if out_path is not None and blob is not None:
+                        img_digest = record["sha256"]
+                        extension = record.get("extension") or "png"
+                        target = out_path / f"{img_digest[:16]}-{image_index}.{extension}"
+                        if not target.is_file():
+                            target.write_bytes(blob)
+                        record["path"] = str(target)
+                    record.pop("extension", None)
+                    embedded_images.append(record)
         else:
-            content, positions = _read_document(source, Path(output_dir) if output_dir else None)
-            excel_header_kind = "supplement"
-            embedded_images = []
-        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            if source.suffix.lower() in (".xlsx", ".xlsm"):
+                content, positions, excel_header_kind, embedded_images = _read_excel(
+                    source, out_path,
+                    set(normalized_sheets) if normalized_sheets is not None else None,
+                )
+            else:
+                content, positions = _read_document(source, out_path)
+                excel_header_kind = "supplement"
+                embedded_images = []
+            # Cache parsed content and any extracted image bytes keyed by content SHA-256.
+            embedded_blobs: list[tuple[dict[str, Any], bytes | None]] = []
+            can_cache = True
+            for img in embedded_images:
+                img_path = Path(str(img.get("path") or "")) if img.get("path") else None
+                if img_path is not None and img_path.is_file():
+                    blob = img_path.read_bytes()
+                    meta = {k: v for k, v in img.items() if k != "path"}
+                    meta["extension"] = img_path.suffix.lstrip(".") or "png"
+                    embedded_blobs.append((meta, blob))
+                elif img.get("path") is None:
+                    meta = dict(img)
+                    embedded_blobs.append((meta, None))
+                else:
+                    can_cache = False
+                    break
+            if can_cache and (out_path is not None or not embedded_images):
+                with _PARSED_MATERIAL_CACHE_LOCK:
+                    _PARSED_MATERIAL_CACHE[cache_key] = {
+                        "content": content,
+                        "positions": copy.deepcopy(positions),
+                        "excel_header_kind": excel_header_kind,
+                        "embedded_blobs": embedded_blobs,
+                    }
+                    _PARSED_MATERIAL_CACHE.move_to_end(cache_key)
+                    while len(_PARSED_MATERIAL_CACHE) > _PARSED_MATERIAL_CACHE_MAX:
+                        _PARSED_MATERIAL_CACHE.popitem(last=False)
     except Exception as exc:
         raise ValueError(f"Failed to read material {source.name}: {exc}") from exc
     kind = classify_material(source.name)

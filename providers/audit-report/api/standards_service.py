@@ -723,11 +723,157 @@ async def _update_read_state(host: Any, standard_id: str, expected_category: str
     raise ProviderError("Document changed repeatedly; retry the read.", status_code=409,
                         code="library_update_conflict")
 
-async def prepare_standard(host: Any, standard_id: str) -> dict[str, Any] | None:
-    """Read one shared source file locally and track its independent read state.
+def _preprocessed_dir(record_dir: Path) -> Path:
+    return record_dir / "preprocessed"
 
-    This does not compile or activate rules; legacy compile fields are retained.
-    """
+
+def _write_preprocessed_artifact(
+    record_dir: Path,
+    category: str,
+    sha256: str,
+    *,
+    rules: list[dict[str, Any]] | None = None,
+    rule_sheets: list[str] | None = None,
+    material: dict[str, Any] | None = None,
+    existing_direct_ids: set[str] | None = None,
+    plan_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist preprocessed shared-library artifacts keyed by file SHA-256."""
+    prep_dir = _preprocessed_dir(record_dir)
+    prep_dir.mkdir(parents=True, exist_ok=True)
+    scripts = skill_root() / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    if category == "audit_rules" and rules is not None:
+        from rule_analyzer import analyze_rules_heuristic_baseline, validate_rule_execution_plan
+        plan = (
+            validate_rule_execution_plan(plan_override, rules, allow_direct_ids=existing_direct_ids)
+            if plan_override is not None
+            else validate_rule_execution_plan(
+                analyze_rules_heuristic_baseline(rules), rules, allow_direct_ids=existing_direct_ids,
+            )
+        )
+        plan["sha256"] = sha256
+        plan["rule_sheets"] = rule_sheets
+        write_json(prep_dir / "rule_execution_plan.json", plan)
+        return {"execution_plan": plan}
+    if material is not None:
+        from audit_operators import build_ledger_index, build_standard_index
+        write_json(prep_dir / "extracted_material.json", {
+            "sha256": sha256,
+            "kind": MATERIAL_TYPES.get(category, material.get("kind") or "materials"),
+            "content": material.get("content", ""),
+            "source_position": material.get("source_position", []),
+        })
+        if MATERIAL_TYPES.get(category) == "standard":
+            idx = build_standard_index(material)
+            write_json(prep_dir / "standard_index.json", idx)
+            return {"standard_index": idx}
+        if MATERIAL_TYPES.get(category) == "ledger":
+            idx = build_ledger_index(material)
+            write_json(prep_dir / "ledger_index.json", idx)
+            return {"ledger_index": idx}
+    return {}
+
+
+def _load_valid_preprocessed_material(record_dir: Path, expected_sha: str) -> dict[str, Any] | None:
+    path = _preprocessed_dir(record_dir) / "extracted_material.json"
+    if not path.is_file():
+        return None
+    try:
+        data = read_json(path)
+    except Exception:
+        return None
+    if str(data.get("sha256") or "").lower() != expected_sha.lower():
+        return None
+    if not isinstance(data.get("content"), str) or not isinstance(data.get("source_position"), list):
+        return None
+    return data
+
+
+def _load_valid_execution_plan(record_dir: Path, expected_sha: str, rule_sheets: Any = None) -> dict[str, Any] | None:
+    path = _preprocessed_dir(record_dir) / "rule_execution_plan.json"
+    if not path.is_file():
+        return None
+    try:
+        data = read_json(path)
+    except Exception:
+        return None
+    if str(data.get("sha256") or "").lower() != expected_sha.lower():
+        return None
+    if (data.get("rule_sheets") or None) != (rule_sheets or None):
+        return None
+    return data if isinstance(data.get("rules"), list) else None
+
+
+async def get_rule_execution_plan(host: Any, standard_id: str) -> dict[str, Any] | None:
+    """Return the preprocessed dynamic capability analysis plan for an audit_rules standard."""
+    record = await get_standard(host, standard_id)
+    if record is None or material_type(record) != "audit_rules":
+        return None
+    record_dir = standard_dir(host, standard_id)
+    expected_sha = str(record.get("sha256") or "").strip().lower()
+    cached = await asyncio.to_thread(_load_valid_execution_plan, record_dir, expected_sha, record.get("rule_sheets"))
+    if cached is not None:
+        return cached
+    # Lazy build if not yet preprocessed
+    source = _contained_file(Path(str(record.get("file_path") or "")), record_dir)
+    scripts = skill_root() / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    from selected_rules import read_rule_document
+    rules = await asyncio.to_thread(
+        read_rule_document, source, document_id=standard_id,
+        file_name=record["file_name"], rule_sheets=record.get("rule_sheets"),
+    )
+    sha = expected_sha or await asyncio.to_thread(_sha256, source)
+    built = await asyncio.to_thread(
+        _write_preprocessed_artifact, record_dir, "audit_rules", sha,
+        rules=rules, rule_sheets=record.get("rule_sheets"),
+    )
+    return built.get("execution_plan")
+
+
+async def update_rule_execution_plan_approvals(
+    host: Any, standard_id: str, direct_rule_ids: list[str],
+) -> dict[str, Any] | None:
+    """Admin-only update of which operator-backed rules are approved for `code_direct`."""
+    plan = await get_rule_execution_plan(host, standard_id)
+    if plan is None:
+        return None
+    record = await get_standard(host, standard_id)
+    if record is None:
+        return None
+    approved = {str(rid).strip() for rid in direct_rule_ids if str(rid).strip()}
+    for item in plan.get("rules", []):
+        if not isinstance(item, dict):
+            continue
+        rid = str(item.get("rule_id") or "")
+        has_ops = bool(item.get("operators"))
+        if rid in approved and has_ops:
+            item["admin_approved_direct"] = True
+            item["audit_track"] = "code_direct"
+        else:
+            item["admin_approved_direct"] = False
+            if item.get("audit_track") == "code_direct":
+                item["audit_track"] = "code_precheck_llm_review" if has_ops else "llm_semantic"
+    rules_list = plan.get("rules", [])
+    plan["summary"] = {
+        "total_rules": len(rules_list),
+        "code_precheck_llm_review": sum(1 for r in rules_list if r.get("audit_track") == "code_precheck_llm_review"),
+        "code_direct": sum(1 for r in rules_list if r.get("audit_track") == "code_direct"),
+        "llm_semantic": sum(1 for r in rules_list if r.get("audit_track") == "llm_semantic"),
+        "llm_visual": sum(1 for r in rules_list if r.get("audit_track") == "llm_visual"),
+    }
+    record_dir = standard_dir(host, standard_id)
+    await asyncio.to_thread(write_json, _preprocessed_dir(record_dir) / "rule_execution_plan.json", plan)
+    return plan
+
+
+async def prepare_standard(
+    host: Any, standard_id: str, *, submit_text: Any = None,
+) -> dict[str, Any] | None:
+    """Read one shared source file locally, persist preprocessed indexes/plans, and track state."""
     record = await get_standard(host, standard_id)
     if record is None:
         return None
@@ -756,11 +902,32 @@ async def prepare_standard(host: Any, standard_id: str) -> dict[str, Any] | None
             rules = await asyncio.to_thread(read_rule_document, source,
                                             document_id=standard_id, file_name=record["file_name"],
                                             rule_sheets=record.get("rule_sheets"))
-            material = {"sha256": await asyncio.to_thread(_sha256, source), "content": json.dumps(rules, ensure_ascii=False),
+            sha = await asyncio.to_thread(_sha256, source)
+            material = {"sha256": sha, "content": json.dumps(rules, ensure_ascii=False),
                         "source_position": [item["source_position"] for item in rules]}
+            existing_plan = await asyncio.to_thread(
+                _load_valid_execution_plan, record_dir, sha, record.get("rule_sheets"),
+            )
+            existing_direct = {
+                str(r.get("rule_id")) for r in (existing_plan or {}).get("rules", [])
+                if isinstance(r, dict) and r.get("admin_approved_direct")
+            }
+            plan_override = None
+            if submit_text is not None:
+                from rule_analyzer import analyze_rules_with_llm
+                plan_override = await analyze_rules_with_llm(rules, submit_text, allow_direct_ids=existing_direct)
+            await asyncio.to_thread(
+                _write_preprocessed_artifact, record_dir, category, sha,
+                rules=rules, rule_sheets=record.get("rule_sheets"),
+                existing_direct_ids=existing_direct, plan_override=plan_override,
+            )
         else:
             from audit_materials import read_material
             material = await asyncio.to_thread(read_material, source)
+            await asyncio.to_thread(
+                _write_preprocessed_artifact, record_dir, category, material["sha256"],
+                material=material,
+            )
         expected = str(record.get("sha256") or "").strip().lower()
         if expected and material["sha256"] != expected:
             raise ValueError("source SHA-256 differs from the uploaded record")
@@ -1027,10 +1194,35 @@ def _snapshot_selected_rules(destination: Path, documents: list[dict[str, Any]])
     pack = build_selected_rule_pack(documents)
     pack_path = destination / "selected" / "pack.json"
     write_json(pack_path, pack)
+    from rule_analyzer import analyze_rules_heuristic_baseline, validate_rule_execution_plan
+    merged_plan_rules: list[dict[str, Any]] = []
+    approved_direct_ids: set[str] = set()
+    for doc_entry in documents:
+        plan_path = doc_entry.get("execution_plan_path")
+        if plan_path and Path(plan_path).is_file():
+            try:
+                loaded_plan = read_json(Path(plan_path))
+                for item in loaded_plan.get("rules", []):
+                    if isinstance(item, dict):
+                        merged_plan_rules.append(item)
+                        if item.get("admin_approved_direct") and item.get("rule_id"):
+                            approved_direct_ids.add(str(item["rule_id"]))
+            except Exception:
+                pass
+    if merged_plan_rules:
+        execution_plan = validate_rule_execution_plan(
+            {"rules": merged_plan_rules}, pack["rules"], allow_direct_ids=approved_direct_ids,
+        )
+    else:
+        execution_plan = analyze_rules_heuristic_baseline(pack["rules"])
+    plan_file = destination / "selected" / "execution_plan.json"
+    write_json(plan_file, execution_plan)
     write_json(destination / "config.json", {"version": 1, "selection_mode": "authorized_documents",
                "builtin": None, "packs": ["selected/pack.json"], "allow_overrides": False})
     return {"rules_dir": str(destination), "selection_mode": "authorized_documents",
             "rule_ids": [item["id"] for item in pack["rules"]],
+            "execution_plan_file": str(plan_file),
+            "execution_plan_summary": execution_plan.get("summary", {}),
             "sources": [{"document_id": item["document_id"], "file_name": item["file_name"],
                          "sha256": _sha256(Path(item["path"])),
                          "rule_sheets": item.get("rule_sheets")} for item in documents],
@@ -1116,15 +1308,40 @@ async def snapshot_audit_library(
             if category == "audit_rules":
                 if recorded_hash and await _snapshot_thread(_sha256, target) != recorded_hash:
                     raise ValueError(f"selected audit rule document changed: {standard_id}")
-                rule_documents.append({"document_id": standard_id, "file_name": original_name, "path": target,
-                                       "rule_sheets": record.get("rule_sheets")})
+                cached_plan_path = _preprocessed_dir(record_root) / "rule_execution_plan.json"
+                valid_plan = await _snapshot_thread(
+                    _load_valid_execution_plan, record_root, copied_hash, record.get("rule_sheets"),
+                )
+                rule_documents.append({
+                    "document_id": standard_id, "file_name": original_name, "path": target,
+                    "rule_sheets": record.get("rule_sheets"),
+                    "execution_plan_path": str(cached_plan_path) if valid_plan is not None else None,
+                })
+            # Freeze preprocessed index files if available and SHA-256 matches
+            prep_index_file = None
+            for idx_name in ("standard_index.json", "ledger_index.json"):
+                candidate_idx = _preprocessed_dir(record_root) / idx_name
+                if await _snapshot_thread(candidate_idx.is_file):
+                    try:
+                        idx_payload = await _snapshot_thread(read_json, candidate_idx)
+                        if str(idx_payload.get("sha256") or "").lower() == copied_hash.lower():
+                            frozen_idx_dir = destination / "preprocessed" / id_dir_name
+                            frozen_idx_dir.mkdir(parents=True, exist_ok=True)
+                            frozen_idx = frozen_idx_dir / idx_name
+                            await _snapshot_thread(_link_or_copy, candidate_idx, frozen_idx)
+                            prep_index_file = str(frozen_idx)
+                            break
+                    except Exception:
+                        pass
             if not prepare_materials:
                 material_paths.append(target)
                 manifest_items.append({
                     "reference_id": reference_id, "standard_id": standard_id,
                     "source": "shared_standard", "filename": original_name,
                     "kind": MATERIAL_TYPES[category], "material_type": category,
-                    "sha256": copied_hash, **(await _tag_snapshot(host, standard_id)),
+                    "sha256": copied_hash,
+                    **({"preprocessed_index": prep_index_file} if prep_index_file else {}),
+                    **(await _tag_snapshot(host, standard_id)),
                 })
                 continue
             scripts = skill_root() / "scripts"
@@ -1142,8 +1359,10 @@ async def snapshot_audit_library(
                     "source_position": [item["source_position"] for item in parsed_rules],
                 }
             else:
-                from audit_materials import read_material
-                extracted = await _snapshot_thread(read_material, target, destination / "extract" / id_dir_name)
+                extracted = await _snapshot_thread(_load_valid_preprocessed_material, record_root, copied_hash)
+                if extracted is None:
+                    from audit_materials import read_material
+                    extracted = await _snapshot_thread(read_material, target, destination / "extract" / id_dir_name)
             if extracted["sha256"] != copied_hash:
                 raise ValueError(f"snapshot material {standard_id} hash changed during reading")
             material = {

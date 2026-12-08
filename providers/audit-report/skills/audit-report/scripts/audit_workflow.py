@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import inspect
 import json
+import os
 import re
 import time
 from collections import defaultdict
@@ -36,6 +38,11 @@ from audit_summary_provenance import (
     summary_validation_notice,
     validate_summary_provenance,
 )
+from audit_summary_render import (
+    has_summary_decision_block,
+    parse_summary_decision,
+    render_summary_from_decision,
+)
 from finding_ids import FINDING_ID_PATTERN, _explicit_candidate_mappings, normalize_published_finding_ids
 from review_reason import ensure_specific_review_reason, normalize_review_detail_reasons
 from rule_tables import clean_cell, find_rule_tables
@@ -44,6 +51,128 @@ normalize_review_reasons = normalize_review_detail_reasons
 
 Submit = Callable[[str], Awaitable[str]]
 Progress = Callable[[dict[str, Any]], Awaitable[None]]
+CURRENT_AUDIT_STAGE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "audit_report_stage", default="",
+)
+_CONTRACT_ONLY_REPAIR_HINT = (
+    "\n\n[FAST REPAIR OPTION] The Markdown body in your previous response already passed structural validation. "
+    "If your audit conclusions did not change, you may return ONLY the single corrected ```audit_contract``` "
+    "fenced JSON block without rewriting the Markdown body (or return the complete Markdown + ```audit_contract``` "
+    "if any conclusion changed)."
+)
+_PROVENANCE_ONLY_REPAIR_HINT = (
+    "\n\n[FAST REPAIR OPTION] The main Markdown report in your previous response already passed structural validation. "
+    "If your final conclusions and findings did not change, you may return ONLY the single corrected "
+    "```summary_provenance``` fenced JSON block without rewriting the full report (or return the complete report + "
+    "```summary_provenance``` if any conclusion changed)."
+)
+
+
+def _splice_only_fenced_block(raw: str, previous_markdown: str | None, fence_name: str) -> str:
+    """Splice a repaired contract/provenance JSON block onto already-validated Markdown.
+
+    Accepts exact ```` ```<fence_name> ```` blocks as well as ```` ```json ```` / plain
+    ```` ``` ```` / bare JSON objects (with ``schema_version``) when no Markdown body
+    surrounds them, normalizing the output fence to ```` ```<fence_name> ````.
+    """
+    if not previous_markdown or not isinstance(raw, str):
+        return raw
+    exact_pattern = re.compile(rf"```{re.escape(fence_name)}\s*\n(.*?)\n```", re.DOTALL)
+    matches = list(exact_pattern.finditer(raw))
+    if len(matches) == 1 and not exact_pattern.sub("", raw).strip():
+        return previous_markdown.rstrip() + "\n\n" + matches[0].group(0)
+    generic_pattern = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
+    g_matches = list(generic_pattern.finditer(raw))
+    if len(g_matches) == 1 and not generic_pattern.sub("", raw).strip():
+        body = g_matches[0].group(1).strip()
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and "schema_version" in parsed:
+            return previous_markdown.rstrip() + f"\n\n```{fence_name}\n{body}\n```"
+    stripped = raw.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and "schema_version" in parsed:
+            return previous_markdown.rstrip() + f"\n\n```{fence_name}\n{stripped}\n```"
+    return raw
+
+
+def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") -> str:
+    """Apply whitelist-only structural type normalization to a fenced JSON contract.
+
+    Never alters semantic verdicts, rule IDs, material statuses, or cited line ranges;
+    only normalizes mechanical type typos (such as `evidence: null` on a
+    `not_applicable` material) to avoid unnecessary 200s+ LLM repair roundtrips.
+    """
+    if not isinstance(raw, str):
+        return raw
+    pattern = re.compile(rf"(```{re.escape(fence_name)}\s*\n)(.*?)(\n```)", re.DOTALL)
+    matches = list(pattern.finditer(raw))
+    if len(matches) != 1:
+        return raw
+    match = matches[0]
+    try:
+        parsed = json.loads(match.group(2))
+    except json.JSONDecodeError:
+        return raw
+    if not isinstance(parsed, dict):
+        return raw
+    changed = False
+    if fence_name == "audit_contract":
+        if parsed.get("facts") is None and "facts" in parsed:
+            parsed["facts"] = []
+            changed = True
+        for item in parsed.get("materials") if isinstance(parsed.get("materials"), list) else []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") in {"not_applicable", "unreadable"}:
+                if item.get("evidence") in (None, ""):
+                    item["evidence"] = []
+                    changed = True
+                if item.get("rule_ids") in (None, ""):
+                    item["rule_ids"] = []
+                    changed = True
+    elif fence_name == "summary_provenance":
+        for section, status_key, optional_values in (
+            ("rules", "outcome", {"待复核", "不适用", "REVIEW", "NA", "review", "na"}),
+            ("findings", "disposition", {"待复核", "撤回", "review", "withdrawn"}),
+        ):
+            for item in parsed.get(section) if isinstance(parsed.get(section), list) else []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get(status_key) in optional_values and item.get("evidence_ids") in (None, ""):
+                    item["evidence_ids"] = []
+                    changed = True
+    if not changed:
+        return raw
+    replaced = match.group(1) + json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + match.group(3)
+    return raw[:match.start()] + replaced + raw[match.end():]
+
+
+def _build_incremental_json_repair_prompt(
+    fence_name: str,
+    errors: list[str] | str,
+    previous_raw: str,
+    exposure_payload: Any,
+) -> str | None:
+    """Build a compact JSON-only repair prompt that never invites full Markdown rewrites."""
+    pattern = re.compile(rf"```{re.escape(fence_name)}\s*\n(.*?)\n```", re.DOTALL)
+    matches = list(pattern.finditer(str(previous_raw or "")))
+    if len(matches) != 1:
+        return None
+    err_text = "\n".join(f"- {e}" for e in errors) if isinstance(errors, list) else str(errors)
+    return render_prompt_template(
+        "contract-json-repair.md",
+        FENCE_NAME=fence_name,
+        ERRORS=err_text,
+        PREVIOUS_JSON=matches[0].group(1).strip(),
+        EXPOSURE_MAP=json.dumps(exposure_payload, ensure_ascii=False, separators=(",", ":")),
+    )
 PAGE_MARKER = re.compile(r"(?m)^## Page (\d+)\s*$")
 FINDING = re.compile(rf"(?m)^###\s+({FINDING_ID_PATTERN})\b.*$")
 FINDING_HEADING = re.compile(rf"(?m)^(#{{1,6}})[ \t]+(?=.*\b{FINDING_ID_PATTERN}\b).*$")
@@ -471,7 +600,7 @@ def _load_chunk_index_builders() -> tuple[Callable, Callable]:
 def _save_json(path: Path, value: Any) -> None:
     """Atomically persist JSON-safe technical state."""
     temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temp.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     temp.replace(path)
 
 
@@ -516,7 +645,13 @@ def _record_related_upstream_failures(
     return failures
 
 
-def _contract_coverage_summary(provenance: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+def _contract_coverage_summary(
+    provenance: dict[str, Any],
+    evidence: dict[str, Any],
+    *,
+    include_facts: bool = True,
+    include_materials: bool = True,
+) -> dict[str, Any]:
     """Keep only contract status and compact evidence accounting for summary input."""
     snapshot = evidence.get("snapshot", {})
     resolutions = snapshot.get("resolutions", [])
@@ -524,18 +659,21 @@ def _contract_coverage_summary(provenance: dict[str, Any], evidence: dict[str, A
     for item in resolutions:
         status = str(item.get("status") or "unknown")
         status_counts[status] = status_counts.get(status, 0) + 1
-    return {
+    summary = {
         "status": provenance.get("status", "missing"),
         "contract_file": provenance.get("contract_file"),
         "affected_rule_ids": provenance.get("affected_rule_ids", []),
         "affected_finding_ids": provenance.get("affected_finding_ids", []),
         "pending_reason": _contract_pending_reason(provenance.get("contract_errors", []))
         if provenance.get("contract_errors") else None,
-        "material_dispositions": provenance.get("material_dispositions", []),
-        "facts": provenance.get("facts", []),
         "exposed_range_count": len(snapshot.get("exposed_ranges", [])),
         "resolution_status_counts": status_counts,
     }
+    if include_materials:
+        summary["material_dispositions"] = provenance.get("material_dispositions", [])
+    if include_facts:
+        summary["facts"] = provenance.get("facts", [])
+    return summary
 
 
 def _contract_indices(contract: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -565,29 +703,118 @@ def _contract_indices(contract: dict[str, Any] | None) -> tuple[list[dict[str, A
 def _summary_coverage(coverage: dict[str, Any], records: list[dict[str, Any]],
                       cross_review: dict[str, Any]) -> dict[str, Any]:
     """Build a compact summary prompt view while full provenance remains persisted."""
-    result = dict(coverage)
-    result["stage_provenance"] = {
-        stage_id: _contract_coverage_summary(
-            provenance,
-            {"snapshot": provenance.get("snapshot", {})},
+    raw_pages = coverage.get("pages") if isinstance(coverage.get("pages"), list) else []
+    covered_pages = [
+        int(item["page"]) for item in raw_pages
+        if isinstance(item, dict) and isinstance(item.get("page"), int)
+        and (item.get("submitted_to_project") or item.get("submitted_to_cross"))
+    ]
+    uncovered_pages = [
+        int(item["page"]) for item in raw_pages
+        if isinstance(item, dict) and isinstance(item.get("page"), int)
+        and not (item.get("submitted_to_project") or item.get("submitted_to_cross"))
+    ]
+    failed_request_pages = [
+        int(item["page"]) for item in raw_pages
+        if isinstance(item, dict) and isinstance(item.get("page"), int)
+        and any(
+            isinstance(req, dict) and req.get("status") not in {"received", "complete"}
+            for req in [*(item.get("project_requests") or []), *(item.get("cross_requests") or [])]
         )
-        for stage_id, provenance in coverage.get("stage_provenance", {}).items()
-    }
-    result["project_provenance"] = {
-        str(record["id"]): {
-            **{key: record.get("provenance", {}).get(key) for key in (
-                "status", "contract_file", "affected_rule_ids", "affected_finding_ids",
-                "material_dispositions", "facts",
-            )},
-            "pending_reason": _contract_pending_reason(
-                record.get("provenance", {}).get("contract_errors", []),
-            ) if record.get("provenance", {}).get("contract_errors") else None,
+    ]
+    compact_projects = []
+    for record in records:
+        rule_responses = record.get("rule_responses") if isinstance(record.get("rule_responses"), dict) else {}
+        non_ok_rules = {
+            rule_id: {"status": resp.get("status"), "result": resp.get("result")}
+            for rule_id, resp in rule_responses.items()
+            if isinstance(resp, dict)
+            and (resp.get("status") != "responded" or resp.get("result") in {"待复核", "不通过"})
         }
-        for record in records
+        compact_projects.append({
+            "id": str(record.get("id") or ""),
+            "status": record.get("status"),
+            "page_start": record.get("page_start"),
+            "page_end": record.get("page_end"),
+            "issue_ids": record.get("issue_ids", []),
+            "rule_warnings": record.get("rule_warnings", []),
+            "flagged_or_pending_rules": non_ok_rules,
+        })
+    raw_cross_rules = coverage.get("cross_rules") if isinstance(coverage.get("cross_rules"), dict) else {}
+    flagged_cross_rules = {
+        rule_id: {
+            "status": item.get("status"),
+            "result": item.get("result"),
+            **({"basis": item.get("basis")} if item.get("status") != "responded" or item.get("result") == "待复核" else {}),
+        }
+        for rule_id, item in raw_cross_rules.items()
+        if isinstance(item, dict)
+        and (item.get("status") != "responded" or item.get("result") in {"待复核", "不通过"})
+    }
+    raw_plan = coverage.get("cross_group_plan") if isinstance(coverage.get("cross_group_plan"), dict) else {}
+    compact_plan = {
+        key: raw_plan[key]
+        for key in (
+            "status", "group_count", "fact_count", "unresolved_fact_count",
+            "unresolved_facts", "unassigned_page_count",
+            "unavailable_project_scopes", "unavailable_project_acknowledgements",
+        )
+        if key in raw_plan
+    }
+    raw_index = coverage.get("index") if isinstance(coverage.get("index"), dict) else {}
+    compact_index = {
+        key: raw_index[key] for key in ("status", "error_type", "error_code", "reason")
+        if key in raw_index
     }
     provenance = cross_review.get("provenance", {})
-    result["cross_review_provenance"] = {
-        **_contract_coverage_summary(provenance, coverage.get("stage_provenance", {}).get("cross-review", {})),
+    result: dict[str, Any] = {
+        "page_count": coverage.get("page_count", len(raw_pages)),
+        "pages_summary": {
+            "covered_page_ranges": _compressed_integer_ranges(covered_pages),
+            "uncovered_pages": _compressed_integer_ranges(uncovered_pages),
+            "failed_request_pages": _compressed_integer_ranges(failed_request_pages),
+        },
+        "index": compact_index,
+        "projects": compact_projects,
+        "cross_rules_summary": {
+            "total": len(raw_cross_rules),
+            "flagged_or_pending": flagged_cross_rules,
+        },
+        "cross_review_pages": coverage.get("cross_review_pages", []),
+        "cross_group_plan": compact_plan,
+        "unavailable_project_scopes": coverage.get("unavailable_project_scopes", []),
+        "evidence_retrieval": coverage.get("evidence_retrieval", {}),
+        "stage_provenance": {
+            stage_id: _contract_coverage_summary(
+                stage_prov,
+                {"snapshot": stage_prov.get("snapshot", {})},
+                include_facts=False,
+                include_materials=False,
+            )
+            for stage_id, stage_prov in coverage.get("stage_provenance", {}).items()
+            if isinstance(stage_prov, dict)
+        },
+        "project_provenance": {
+            str(record["id"]): {
+                **{key: record.get("provenance", {}).get(key) for key in (
+                    "status", "contract_file", "affected_rule_ids", "affected_finding_ids",
+                    "material_dispositions",
+                )},
+                "pending_reason": _contract_pending_reason(
+                    record.get("provenance", {}).get("contract_errors", []),
+                ) if record.get("provenance", {}).get("contract_errors") else None,
+            }
+            for record in records
+        },
+        "cross_review_provenance": {
+            **_contract_coverage_summary(
+                provenance,
+                coverage.get("stage_provenance", {}).get("cross-review", {}),
+                include_facts=False,
+                include_materials=False,
+            ),
+            "unresolved_facts": provenance.get("unresolved_facts", []),
+        },
     }
     return result
 
@@ -1322,7 +1549,8 @@ def _check_finding_heading_levels(markdown: str) -> None:
 
 def _check_project(markdown: str, project_index: int, materials: list[dict[str, Any]],
                    rule_severities: dict[str, str] | None = None, *,
-                   selected_rules: bool = False) -> list[str]:
+                   selected_rules: bool = False,
+                   contract_materials: set[str] | None = None) -> list[str]:
     """Check required section content, source mentions, and ID namespace only."""
     _check_finding_heading_levels(markdown)
     if not re.search(r"(?m)^##[ \t]*项目(?:[ \t]*.*)$", markdown):
@@ -1344,6 +1572,8 @@ def _check_project(markdown: str, project_index: int, materials: list[dict[str, 
     for material in materials:
         reference_id = material["reference_id"]
         filename = material["filename"]
+        if contract_materials and reference_id in contract_materials:
+            continue
         identified = re.search(rf"(?<![A-Za-z0-9_]){re.escape(reference_id)}(?![A-Za-z0-9_])", markdown)
         if not identified and filename not in markdown:
             raise ValueError(f"Project response must identify material {reference_id} or filename {filename}")
@@ -1380,11 +1610,41 @@ def normalize_project_rule_table(markdown: str, ruleset: Any,
     rows: dict[str, list[tuple[str, list[str], bool]]] = {}
     rule_ids = set(ruleset.rules)
     rule_indices: list[int] = []
+    # Support explicitly header-declared multi-column tables (e.g. | 规则号 | 检查项 | 阶段 | 结果 | 依据/限制 |)
+    # while keeping headerless extra-column rows strictly marked malformed.
+    header_col_map: tuple[int, int, int, int] | None = None
+    for line in body.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        hcells = [c.strip().strip("`* ") for c in line.strip().strip("|").split("|")]
+        if len(hcells) >= 3 and "规则号" in hcells and "结果" in hcells:
+            basis_idx = next((i for i, c in enumerate(hcells) if "依据" in c or "限制" in c or "说明" in c), None)
+            if basis_idx is not None:
+                id_idx = hcells.index("规则号")
+                res_idx = hcells.index("结果")
+                if len({id_idx, res_idx, basis_idx}) == 3:
+                    header_col_map = (len(hcells), id_idx, res_idx, basis_idx)
+                    break
     for index, line in enumerate(body.splitlines()):
         if not line.lstrip().startswith("|"):
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if len(cells) < 2:
+            continue
+        if header_col_map is not None and len(cells) == header_col_map[0] and len(cells) > 3:
+            _expected_len, id_idx, res_idx, basis_idx = header_col_map
+            id_cell = cells[id_idx]
+            all_ids = set(re.findall(
+                r"(?<![A-Za-z0-9_])[A-Z]\d{2,}(?![A-Za-z0-9_])", id_cell
+            ))
+            found_ids = all_ids & rule_ids
+            if not found_ids:
+                continue
+            projected = [cells[id_idx], cells[res_idx], cells[basis_idx]]
+            projected_line = "| " + " | ".join(projected) + " |"
+            rule_indices.append(index)
+            for rule_id in found_ids:
+                rows.setdefault(rule_id, []).append((projected_line, projected, len(all_ids) == 1))
             continue
         all_ids = set(re.findall(
             r"(?<![A-Za-z0-9_])[A-Z]\d{2,}(?![A-Za-z0-9_])", cells[0]
@@ -1765,7 +2025,11 @@ def canonicalize_combined_report(markdown: str) -> str:
         cells = [cell.strip().strip("`* ") for cell in line.strip().strip("|").split("|")]
         if "复核结果" in cells:
             in_table = True
-            id_col = next((cells.index(label) for label in ("序号/FID", "FID", "问题编号", "问题ID", "候选编号") if label in cells), None)
+            id_col = next(
+                (cells.index(label) for label in ("最终问题编号", "最终FID", "序号/FID", "FID", "问题编号", "问题ID", "候选编号")
+                 if label in cells),
+                None,
+            )
             decision_col = next((cells.index(cell) for cell in cells if re.fullmatch(r"复核结果(?:[（(][^）)]*[）)])?", cell)), None)
             continue
         if in_table and id_col is not None and decision_col is not None and max(id_col, decision_col) < len(cells):
@@ -1991,6 +2255,11 @@ def _materials_for_project(
                 sections.append(f"### Page {page}\n{parts[index + 1].strip()}")
         if sections:
             selected.append({**item, "content": header + "\n\n" + "\n\n".join(sections)})
+        elif len(parts) == 1 and content.strip():
+            # When visual review failed or was skipped without per-page headings,
+            # eagerly expose the compact status notice so every project stage sees
+            # the visual unavailability without an extra evidence roundtrip.
+            selected.append({**item, "content": content.strip()})
     return selected
 
 
@@ -2023,6 +2292,8 @@ def _materials_for_group(
                         if int(parts[index]) in pages]
             if sections:
                 selected.append({**item, "content": header + "\n\n" + "\n\n".join(sections)})
+            elif len(parts) == 1 and content.strip():
+                selected.append({**item, "content": content.strip()})
             continue
 
         lines = content.splitlines()
@@ -2191,6 +2462,7 @@ async def execute_audit(
         stage: str, prompt: str, response_path: Path, source_pages: list[int],
         source_materials: list[str], *, scope_id: str | None = None,
         project_id: str | None = None,
+        stage_hint: str | None = None,
     ) -> str:
         prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         retryable_error_codes = {"text_model_incomplete", "text_model_empty"}
@@ -2214,9 +2486,12 @@ async def execute_audit(
             request_sequence = len(manifest["requests"])
             request_record["sequence"] = request_sequence
             _save_json(manifest_path, manifest)
-            persist_coverage()
             try:
-                raw = await submit(prompt)
+                stage_token = CURRENT_AUDIT_STAGE.set(stage_hint or stage)
+                try:
+                    raw = await submit(prompt)
+                finally:
+                    CURRENT_AUDIT_STAGE.reset(stage_token)
                 if not isinstance(raw, str):
                     raise TypeError("submit callback must return a string")
                 response_sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -2268,6 +2543,7 @@ async def execute_audit(
         source_pages: list[int], source_materials: list[str], evidence_store: Any,
         stage_evidence: Any, summary_catalog_state: dict[str, dict[str, Any]] | None = None,
         project_id: str | None = None,
+        stage_hint: str | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         """Run one LLM task with an unbounded request/resolve/continue evidence loop."""
         collected: list[dict[str, Any]] = []
@@ -2281,7 +2557,8 @@ async def execute_audit(
             raw_path = output_dir / f"{response_stem}-round-{round_index:03d}-raw.md"
             raw = await send(stage if round_index == 0 else f"{stage}:evidence-{round_index:03d}",
                              prompt, raw_path, sorted(request_source_pages), source_materials,
-                             scope_id=stage_evidence.stage_id, project_id=project_id)
+                             scope_id=stage_evidence.stage_id, project_id=project_id,
+                             stage_hint=stage_hint if round_index == 0 else None)
             requests = _parse_evidence_requests(raw)
             if requests is None:
                 canonical_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2415,6 +2692,79 @@ async def execute_audit(
         manifest["projects"] = records
         _save_json(manifest_path, manifest)
         persist_coverage()
+
+        # P1-1b: Dynamic precheck execution using active rules' execution plan & preprocessed indices
+        precheck_started = time.perf_counter()
+        active_execution_plan: dict[str, Any] = {}
+        precheck_facts_payload: dict[str, Any] = {}
+        precheck_facts_markdown = ""
+        try:
+            from audit_operators import run_active_operators
+            from rule_analyzer import analyze_rules_heuristic_baseline
+
+            plan_candidate = (Path(rules_dir) / "selected" / "execution_plan.json") if rules_dir else None
+            if plan_candidate is not None and plan_candidate.is_file():
+                active_execution_plan = json.loads(plan_candidate.read_text(encoding="utf-8"))
+            else:
+                active_execution_plan = analyze_rules_heuristic_baseline(list(active_rules.rules.values()))
+            std_indices: dict[str, dict[str, Any]] = {}
+            led_indices: dict[str, dict[str, Any]] = {}
+            for mat in llm_materials:
+                idx_path_str = mat.get("preprocessed_index")
+                if isinstance(idx_path_str, str) and Path(idx_path_str).is_file():
+                    try:
+                        loaded_idx = json.loads(Path(idx_path_str).read_text(encoding="utf-8"))
+                        if loaded_idx.get("kind") == "standard":
+                            std_indices[mat["reference_id"]] = loaded_idx
+                        elif loaded_idx.get("kind") == "ledger":
+                            led_indices[mat["reference_id"]] = loaded_idx
+                    except Exception:
+                        pass
+            precheck_facts_payload, precheck_facts_markdown = run_active_operators(
+                report_text,
+                page_count,
+                llm_materials,
+                active_operators=active_execution_plan.get("active_operators") or None,
+                standard_indices=std_indices or None,
+                ledger_indices=led_indices or None,
+            )
+            _save_json(output_dir / "precheck-facts.json", precheck_facts_payload)
+            (output_dir / "precheck-facts.md").write_text(precheck_facts_markdown, encoding="utf-8")
+            manifest["precheck"] = {
+                "status": "complete",
+                "duration_seconds": round(time.perf_counter() - precheck_started, 3),
+                "active_operators": list((precheck_facts_payload.get("operators") or {}).keys()),
+                "execution_plan_summary": active_execution_plan.get("summary", {}),
+                "reused_preprocessed_indices": len(std_indices) + len(led_indices),
+            }
+        except Exception as _precheck_exc:
+            manifest["precheck"] = {"status": "skipped", "error": type(_precheck_exc).__name__}
+
+        precheck_prompt_block = (
+            "\n\n---\n\n# 本地确定性预检客观事实（供复核参考，最终规则判定仍以原文及授权资料为准）\n"
+            + precheck_facts_markdown
+            if precheck_facts_markdown.strip()
+            else ""
+        )
+        admin_direct_rules: dict[str, dict[str, Any]] = {
+            str(item.get("rule_id")): item
+            for item in active_execution_plan.get("rules", [])
+            if isinstance(item, dict) and item.get("audit_track") == "code_direct" and item.get("admin_approved_direct")
+        }
+        if admin_direct_rules:
+            manifest["precheck"]["admin_direct_rule_ids"] = sorted(admin_direct_rules)
+            direct_note_lines = [
+                "\n\n## 管理员已审批启用确定性直判的规则（可直接采信上述客观预检结论，无需重复推理）"
+            ]
+            for rid, rinfo in sorted(admin_direct_rules.items()):
+                ops = [op["name"] for op in rinfo.get("operators", []) if isinstance(op, dict) and op.get("name")]
+                summaries = [
+                    str((precheck_facts_payload.get("operators") or {}).get(op, {}).get("summary") or "")
+                    for op in ops
+                ]
+                direct_note_lines.append(f"- `{rid}`（算子 {', '.join(ops)}）：{'；'.join(s for s in summaries if s)}")
+            precheck_prompt_block += "\n".join(direct_note_lines) + "\n"
+
         completed = 0
 
         async def review_one(project_index: int, project: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
@@ -2445,6 +2795,12 @@ async def execute_audit(
                 except KeyError:
                     # A transformed or non-canonical body cannot authorize source citations.
                     continue
+            prefetched_evidence = evidence_store.prefetch_excel_matches(
+                selected_text,
+                [item["reference_id"] for item in llm_materials if item.get("kind") in {"standard", "ledger"}],
+            )
+            for prefetched_item in prefetched_evidence:
+                stage_evidence.record_resolution(prefetched_item)
             record["source_materials"] = [item["reference_id"] for item in validation_materials]
             prompt = project_builder(
                 project, selected_text, frontmatter, eager_project_materials, project_index,
@@ -2453,23 +2809,42 @@ async def execute_audit(
                 exposure_map=stage_evidence.catalog(),
                 **({"rules_dir": rules_dir} if rules_dir is not None else {}),
             )
+            if precheck_prompt_block and getattr(project_builder, "__module__", "") == "audit_project_prompts":
+                prompt += precheck_prompt_block
             last_error: ValueError | None = None
             previous_raw: str | None = None
+            previous_valid_markdown: str | None = None
             normalized: str | None = None
-            prior_evidence: list[dict[str, Any]] = []
+            prior_evidence: list[dict[str, Any]] = list(prefetched_evidence)
             contract_attempts: list[dict[str, Any]] = []
             try:
                 for attempt in range(2):
                     name = f"{project_index:03d}-raw.md" if attempt == 0 else f"{project_index:03d}-retry-raw.md"
                     entry = {"response_file": f"projects/{name}", "status": "pending"}
                     record["attempts"].append(entry)
-                    request_prompt = prompt if attempt == 0 else _format_retry_prompt(
-                        prompt, last_error or "格式不符合要求", previous_raw or "", "project-review"
-                    )
-                    if prior_evidence:
-                        request_prompt = build_evidence_continuation_prompt(
-                            request_prompt, _model_evidence(prior_evidence), stage_evidence.catalog(),
+                    contract_only_retry = bool(attempt == 1 and previous_valid_markdown)
+                    incremental_prompt = (
+                        _build_incremental_json_repair_prompt(
+                            "audit_contract",
+                            str(last_error or "格式不符合要求"),
+                            previous_raw or "",
+                            stage_evidence.catalog(),
                         )
+                        if (contract_only_retry and getattr(project_builder, "__module__", "") == "audit_project_prompts")
+                        else None
+                    )
+                    if incremental_prompt is not None:
+                        request_prompt = incremental_prompt
+                    else:
+                        request_prompt = prompt if attempt == 0 else _format_retry_prompt(
+                            prompt, last_error or "格式不符合要求", previous_raw or "", "project-review"
+                        )
+                        if contract_only_retry:
+                            request_prompt += _CONTRACT_ONLY_REPAIR_HINT
+                        if prior_evidence:
+                            request_prompt = build_evidence_continuation_prompt(
+                                request_prompt, _model_evidence(prior_evidence), stage_evidence.catalog(),
+                            )
                     await _emit(on_progress, "project-review", 0, 1,
                                 f"审核检测项目 {project['id']}（第{attempt + 1}次）")
                     raw, evidence_rounds = await run_evidence_stage(
@@ -2479,7 +2854,12 @@ async def execute_audit(
                         sorted(set(range(1, first_project_page)) | set(project_pages)),
                         [item["reference_id"] for item in validation_materials], evidence_store,
                         stage_evidence, project_id=str(project["id"]),
+                        stage_hint=f"project-review:{project['id']}:contract-repair" if contract_only_retry else None,
                     )
+                    if contract_only_retry:
+                        raw = _splice_only_fenced_block(raw, previous_valid_markdown, "audit_contract")
+                        (project_dir / name).write_bytes(raw.encode("utf-8"))
+                    raw = _normalize_contract_json_safe(raw, "audit_contract")
                     prior_evidence.extend(evidence_rounds)
                     entry["status"] = "received"
                     try:
@@ -2500,9 +2880,20 @@ async def execute_audit(
                             normalized, active_rules, validation_materials,
                         )
                         normalized = normalize_review_reasons(normalized)
+                        declared_contract_materials: set[str] = set()
+                        if isinstance(parsed_contract, dict) and isinstance(parsed_contract.get("materials"), list):
+                            for item in parsed_contract["materials"]:
+                                if (
+                                    isinstance(item, dict)
+                                    and isinstance(item.get("reference_id"), str)
+                                    and item.get("status") in {"used", "not_applicable", "unreadable"}
+                                    and str(item.get("reason") or "").strip()
+                                ):
+                                    declared_contract_materials.add(item["reference_id"])
                         identifiers = _check_project(
                             normalized, project_index, validation_materials, rule_severities,
                             selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
+                            contract_materials=declared_contract_materials or None,
                         )
                         contract_file = None
                         if parsed_contract is not None:
@@ -2518,6 +2909,7 @@ async def execute_audit(
                             entry.update(status="invalid_contract", contract_errors=contract_errors)
                             last_error = ValueError("Audit contract validation failed: " + "; ".join(contract_errors))
                             previous_raw = raw
+                            previous_valid_markdown = clean_raw
                             record["provenance"] = {
                                 "status": "repair_pending", "contract_file": contract_file,
                                 "contract_errors": contract_errors, "attempts": contract_attempts,
@@ -2632,9 +3024,19 @@ async def execute_audit(
                 completed += 1
                 await _emit(on_progress, "projects", completed, len(projects), f"项目 {project['id']} 技术处理结束")
 
+        try:
+            max_concurrency = max(1, int(os.environ.get("AUDIT_MAX_CONCURRENCY", "12")))
+        except ValueError:
+            max_concurrency = 12
+        stage_semaphore = asyncio.Semaphore(max_concurrency)
+
+        async def _run_project_bounded(i: int, project: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+            async with stage_semaphore:
+                return await review_one(i, project, record)
+
         await _emit(on_progress, "projects", 0, len(projects), "开始处理项目")
         project_tasks = [
-            asyncio.create_task(review_one(i, project, record))
+            asyncio.create_task(_run_project_bounded(i, project, record))
             for i, (project, record) in enumerate(zip(projects, records), 1)
         ]
         try:
@@ -2699,7 +3101,11 @@ async def execute_audit(
             raise cancellations[0]
         reviews = [result for result in results if isinstance(result, dict)]
 
-        from audit_cross_groups import _fact_key, parse_and_validate_group_plan
+        from audit_cross_groups import (
+            _fact_key,
+            build_single_project_fast_group_plan,
+            parse_and_validate_group_plan,
+        )
 
         project_pages_owned = {
             page for project in projects
@@ -2800,55 +3206,79 @@ async def execute_audit(
         plan_errors: list[str] = []
         planner_request_failed = False
         prior_plan_raw = ""
-        for attempt in range(2):
-            prompt = planner_prompt
-            if attempt:
-                prompt += "\n\n" + render_prompt_template(
-                    "cross-group-plan-retry.md",
-                    ERRORS=json.dumps(plan_errors, ensure_ascii=False, separators=(",", ":")),
-                    PREVIOUS_PLAN=prior_plan_raw,
-                )
-            request_started = time.perf_counter()
-            response_file = f"cross-group-plan-attempt-{attempt + 1:02d}.txt"
-            entry = {"attempt": attempt + 1, "response_file": response_file, "status": "running"}
-            manifest["cross_group_plan"]["attempts"].append(entry)
-            try:
-                prior_plan_raw = await send(
-                    "cross-group-plan", prompt, output_dir / response_file, unassigned_pages, [],
-                )
-            except asyncio.CancelledError:
-                entry.update(status="cancelled", duration_seconds=round(
-                    time.perf_counter() - request_started, 3,
-                ))
-                manifest["cross_group_plan"].update(status="cancelled", errors=[])
-                _save_json(manifest_path, manifest)
-                persist_coverage()
-                raise
-            except Exception as exc:
-                planner_request_failed = True
-                details = [type(exc).__name__]
-                for field, attribute in (("code", "code"), ("http_status", "status_code")):
-                    value = getattr(exc, attribute, None)
-                    if isinstance(value, (str, int)) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(value)):
-                        details.append(f"{field}={value}")
-                diagnostic = f"Planner request failed ({'; '.join(details)})"
-                entry.update(status="failed", error_type=type(exc).__name__, error=diagnostic,
-                             duration_seconds=round(time.perf_counter() - request_started, 3))
-                plan_errors = [diagnostic]
-                group_plan = None
-                break
-            entry["duration_seconds"] = round(time.perf_counter() - request_started, 3)
-            entry["response_sha256"] = hashlib.sha256(prior_plan_raw.encode("utf-8")).hexdigest()
-            group_plan, plan_errors = parse_and_validate_group_plan(
-                prior_plan_raw, [str(item["id"]) for item in projects],
+        fast_path_enabled = os.environ.get("AUDIT_SINGLE_PROJECT_FAST_PATH", "1").strip().lower() not in {"0", "false", "no"}
+        has_report_attachments = any(m.get("source") == "report_attachment" for m in validation_materials)
+        use_single_project_fast_path = (
+            fast_path_enabled
+            and getattr(project_builder, "__module__", "") == "audit_project_prompts"
+            and len(projects) <= 1
+            and page_count <= 12
+            and not has_report_attachments
+        )
+        if use_single_project_fast_path:
+            group_plan, plan_errors = build_single_project_fast_group_plan(
+                [str(item["id"]) for item in projects],
                 planner_facts, rule_ids, unassigned_pages,
                 manifest.get("unavailable_project_scopes", []),
             )
-            if not plan_errors:
-                entry["status"] = "complete"
-                break
-            entry.update(status="invalid_format", errors=plan_errors)
-            _save_json(manifest_path, manifest)
+            if not plan_errors and group_plan is not None:
+                manifest["cross_group_plan"]["mode"] = "single_project_fast_path"
+                manifest["cross_group_plan"]["attempts"].append({
+                    "attempt": 1, "response_file": None, "status": "complete",
+                    "mode": "single_project_fast_path", "duration_seconds": 0.0,
+                })
+            else:
+                use_single_project_fast_path = False
+        if not use_single_project_fast_path:
+            for attempt in range(2):
+                prompt = planner_prompt
+                if attempt:
+                    prompt += "\n\n" + render_prompt_template(
+                        "cross-group-plan-retry.md",
+                        ERRORS=json.dumps(plan_errors, ensure_ascii=False, separators=(",", ":")),
+                        PREVIOUS_PLAN=prior_plan_raw,
+                    )
+                request_started = time.perf_counter()
+                response_file = f"cross-group-plan-attempt-{attempt + 1:02d}.txt"
+                entry = {"attempt": attempt + 1, "response_file": response_file, "status": "running"}
+                manifest["cross_group_plan"]["attempts"].append(entry)
+                try:
+                    prior_plan_raw = await send(
+                        "cross-group-plan", prompt, output_dir / response_file, unassigned_pages, [],
+                    )
+                except asyncio.CancelledError:
+                    entry.update(status="cancelled", duration_seconds=round(
+                        time.perf_counter() - request_started, 3,
+                    ))
+                    manifest["cross_group_plan"].update(status="cancelled", errors=[])
+                    _save_json(manifest_path, manifest)
+                    persist_coverage()
+                    raise
+                except Exception as exc:
+                    planner_request_failed = True
+                    details = [type(exc).__name__]
+                    for field, attribute in (("code", "code"), ("http_status", "status_code")):
+                        value = getattr(exc, attribute, None)
+                        if isinstance(value, (str, int)) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(value)):
+                            details.append(f"{field}={value}")
+                    diagnostic = f"Planner request failed ({'; '.join(details)})"
+                    entry.update(status="failed", error_type=type(exc).__name__, error=diagnostic,
+                                 duration_seconds=round(time.perf_counter() - request_started, 3))
+                    plan_errors = [diagnostic]
+                    group_plan = None
+                    break
+                entry["duration_seconds"] = round(time.perf_counter() - request_started, 3)
+                entry["response_sha256"] = hashlib.sha256(prior_plan_raw.encode("utf-8")).hexdigest()
+                group_plan, plan_errors = parse_and_validate_group_plan(
+                    prior_plan_raw, [str(item["id"]) for item in projects],
+                    planner_facts, rule_ids, unassigned_pages,
+                    manifest.get("unavailable_project_scopes", []),
+                )
+                if not plan_errors:
+                    entry["status"] = "complete"
+                    break
+                entry.update(status="invalid_format", errors=plan_errors)
+                _save_json(manifest_path, manifest)
         plan_duration = round(time.perf_counter() - plan_started, 3)
         plan_valid = group_plan is not None and not plan_errors
         manifest["cross_group_plan"].update(
@@ -2896,7 +3326,6 @@ async def execute_audit(
                 }
                 manifest["cross_review"]["groups"].append(group_record)
                 _save_json(manifest_path, manifest)
-                persist_coverage()
                 stage_evidence = StageEvidence(stage_id, evidence_store)
                 group_comparison_scopes = [
                     comparison_scope_index[scope_id] for scope_id in group["scope_ids"]
@@ -3004,11 +3433,14 @@ async def execute_audit(
                     ],
                     comparison_scopes=group_comparison_scopes,
                 )
+                if precheck_prompt_block:
+                    base_prompt += precheck_prompt_block
                 group_attempts = []
                 group_errors: list[str] = []
                 group_contract = None
                 candidate = None
                 raw = ""
+                previous_valid_group_markdown: str | None = None
                 evidence_history: list[dict[str, Any]] = []
                 for attempt in range(2):
                     name = (f"cross-groups/{group_index:03d}-raw.md" if attempt == 0
@@ -3017,16 +3449,37 @@ async def execute_audit(
                     group_attempts.append(entry)
                     group_record.update(status="running", attempts=group_attempts)
                     _save_json(manifest_path, manifest)
-                    prompt = base_prompt if attempt == 0 else _format_retry_prompt(
-                        base_prompt, ValueError("Audit contract validation failed: " + "; ".join(group_errors)),
-                        raw, stage_id,
+                    contract_only_retry = bool(attempt == 1 and previous_valid_group_markdown)
+                    incremental_prompt = (
+                        _build_incremental_json_repair_prompt(
+                            "audit_contract",
+                            group_errors,
+                            raw,
+                            stage_evidence.catalog(),
+                        )
+                        if (contract_only_retry and getattr(project_builder, "__module__", "") == "audit_project_prompts")
+                        else None
                     )
+                    if incremental_prompt is not None:
+                        prompt = incremental_prompt
+                    else:
+                        prompt = base_prompt if attempt == 0 else _format_retry_prompt(
+                            base_prompt, ValueError("Audit contract validation failed: " + "; ".join(group_errors)),
+                            raw, stage_id,
+                        )
+                        if contract_only_retry:
+                            prompt += _CONTRACT_ONLY_REPAIR_HINT
                     raw, evidence_rounds = await run_evidence_stage(
                         stage_id, prompt, f"{stage_id}-attempt-{attempt + 1}", output_dir / name,
                         sorted(page_scope | fact_report_pages),
                         [item["reference_id"] for item in validation_materials],
                         evidence_store, stage_evidence,
+                        stage_hint=f"{stage_id}:contract-repair" if contract_only_retry else None,
                     )
+                    if contract_only_retry:
+                        raw = _splice_only_fenced_block(raw, previous_valid_group_markdown, "audit_contract")
+                        (output_dir / name).write_bytes(raw.encode("utf-8"))
+                    raw = _normalize_contract_json_safe(raw, "audit_contract")
                     evidence_history.extend(evidence_rounds)
                     clean, group_contract, group_errors = stage_evidence.validate_contract(
                         raw, group["rule_ids"], material_ids,
@@ -3043,6 +3496,10 @@ async def execute_audit(
                             coverage_errors.append(f"rule:{rule_id}: missing Markdown coverage row")
                         elif response.get("status") != "responded":
                             coverage_errors.append(f"rule:{rule_id}: missing or duplicate Markdown coverage row")
+                    if not coverage_errors:
+                        previous_valid_group_markdown = clean
+                    else:
+                        previous_valid_group_markdown = None
                     group_errors = list(dict.fromkeys(group_errors + coverage_errors))
                     group_record.update(
                         evidence_file=_save_stage_evidence(
@@ -3101,8 +3558,12 @@ async def execute_audit(
                     return result
                 raise ValueError(f"Cross-group response failed validation for {group['id']}")
 
+            async def _run_group_bounded(index: int, group: dict[str, Any]) -> dict[str, Any]:
+                async with stage_semaphore:
+                    return await review_group(index, group)
+
             await _emit(on_progress, "cross-review", 0, len(group_plan["groups"]), "按分组核查跨项目关系")
-            group_tasks = [asyncio.create_task(review_group(index, group))
+            group_tasks = [asyncio.create_task(_run_group_bounded(index, group))
                            for index, group in enumerate(group_plan["groups"])]
             try:
                 group_results_raw = await asyncio.gather(*group_tasks, return_exceptions=True)
@@ -3417,6 +3878,11 @@ async def execute_audit(
             summary_scope_catalog=summary_required_scopes,
             **({"rules_dir": rules_dir} if rules_dir is not None else {}),
         )
+        summary_render_mode = os.environ.get("AUDIT_SUMMARY_RENDER_MODE", "structured_json").strip().lower()
+        if summary_render_mode == "structured_json" and getattr(summary_builder, "__module__", "") == "audit_project_prompts":
+            if precheck_prompt_block:
+                summary_prompt += precheck_prompt_block
+            summary_prompt += "\n\n" + render_prompt_template("summary-decision-instruction.md")
         if not projects:
             summary_prompt += "\n\n" + render_prompt_template("no-projects.md", REASON=str(index["no_projects_reason"]))
         summary_error: Exception | None = None
@@ -3445,26 +3911,89 @@ async def execute_audit(
             entry = {"response_file": name, "status": "pending"}
             manifest["summary"]["attempts"].append(entry)
             _save_json(manifest_path, manifest)
-            prompt = summary_prompt if summary_attempt_index == 0 else _format_retry_prompt(
-                summary_prompt, summary_error or "格式不符合要求", previous_summary_raw or "", "summary"
+            provenance_only_retry = bool(
+                summary_attempt_index > 0
+                and validated_summary_fallback is not None
+                and isinstance(summary_error, ValueError)
+                and str(summary_error).startswith("Summary provenance validation failed:")
             )
-            if summary_evidence_history:
-                prompt = build_evidence_continuation_prompt(
-                    prompt, _model_evidence(summary_evidence_history), summary_evidence_stage.catalog(),
+            incremental_prov_prompt = (
+                _build_incremental_json_repair_prompt(
+                    "summary_provenance",
+                    str(summary_error or "来源校验未通过"),
+                    previous_summary_raw or "",
+                    prompt_catalog(summary_catalog_state),
                 )
-                prompt = append_prompt_catalog(prompt, summary_catalog_state)
+                if (provenance_only_retry and getattr(summary_builder, "__module__", "") == "audit_project_prompts")
+                else None
+            )
+            if incremental_prov_prompt is not None:
+                prompt = incremental_prov_prompt
+            else:
+                prompt = summary_prompt if summary_attempt_index == 0 else _format_retry_prompt(
+                    summary_prompt, summary_error or "格式不符合要求", previous_summary_raw or "", "summary"
+                )
+                if provenance_only_retry:
+                    prompt += _PROVENANCE_ONLY_REPAIR_HINT
+                if summary_evidence_history:
+                    prompt = build_evidence_continuation_prompt(
+                        prompt, _model_evidence(summary_evidence_history), summary_evidence_stage.catalog(),
+                    )
+                    prompt = append_prompt_catalog(prompt, summary_catalog_state)
             try:
                 raw, summary_evidence = await run_evidence_stage(
                     "summary", prompt, name.removesuffix(".md"), output_dir / name,
                     [], [item["reference_id"] for item in validation_materials], evidence_store,
                     summary_evidence_stage,
                     summary_catalog_state,
+                    stage_hint="summary:provenance-repair" if provenance_only_retry else None,
                 )
+                if provenance_only_retry and validated_summary_fallback is not None:
+                    raw = _splice_only_fenced_block(
+                        raw, validated_summary_fallback.get("markdown"), "summary_provenance",
+                    )
+                    (output_dir / name).write_bytes(raw.encode("utf-8"))
+                raw = _normalize_contract_json_safe(raw, "summary_provenance")
                 summary_evidence_history.extend(summary_evidence)
                 summary_catalog_state.update(extend_summary_catalog(
                     summary_catalog_state, "summary", summary_evidence,
                     evidence_store, rule_ids,
                 ))
+                if has_summary_decision_block(raw):
+                    decision_obj = parse_summary_decision(raw)
+                    _save_json(output_dir / "summary-decision.json", decision_obj)
+                    upstream_candidate_ids = (
+                        {match.group(1) for review in reviews for match in FINDING.finditer(review["markdown"])}
+                        | set(cross_ids)
+                    )
+                    _upstream_pending_rules = {
+                        rule_id for item in [*(record.get("provenance", {}) for record in records),
+                                             manifest["cross_review"].get("provenance", {})]
+                        for rule_id in item.get("affected_rule_ids", [])
+                    } | {
+                        rule_id for rule_id in rule_ids
+                        if manifest["cross_review"].get("rule_responses", {}).get(rule_id, {}).get("status") != "responded"
+                    }
+                    _upstream_pending_findings = {
+                        finding_id for item in [*(record.get("provenance", {}) for record in records),
+                                                manifest["cross_review"].get("provenance", {})]
+                        for finding_id in item.get("affected_finding_ids", [])
+                    }
+                    raw = render_summary_from_decision(
+                        decision_obj,
+                        active_rules=active_rules,
+                        rule_severities=rule_severities,
+                        reviews=reviews,
+                        cross_review=cross_markdown,
+                        evidence_catalog=summary_catalog_state,
+                        expected_candidate_ids=upstream_candidate_ids,
+                        upstream_pending_rules=_upstream_pending_rules,
+                        upstream_pending_findings=_upstream_pending_findings,
+                        required_scopes_by_rule=summary_required_scopes,
+                        report_meta={"file_name": str(report_file_name or "report")}
+                        if "report_file_name" in locals() else None,
+                    )
+                    (output_dir / name).write_bytes(raw.encode("utf-8"))
             except asyncio.CancelledError:
                 entry["status"] = "cancelled"
                 manifest["summary"]["status"] = "cancelled"

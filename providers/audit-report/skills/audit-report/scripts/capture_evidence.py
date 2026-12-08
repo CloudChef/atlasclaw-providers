@@ -445,6 +445,117 @@ def _matching_line_bounds(page: pymupdf.Page, hits: list[pymupdf.Rect]) -> list[
     return bounds
 
 
+def capture_evidence_in_process(
+    doc: pymupdf.Document,
+    *,
+    page_number: int,
+    out_path: str | Path,
+    search: str | None = None,
+    rect: pymupdf.Rect | None = None,
+    highlight_rect: pymupdf.Rect | None = None,
+    full: bool = False,
+    dpi: int = 160,
+    margin: float = 28.0,
+    above: float = 60.0,
+    below: float = 32.0,
+    border: bool = False,
+) -> str:
+    """Capture one evidence crop directly from an already-open PyMuPDF document."""
+    if not 1 <= page_number <= doc.page_count:
+        raise ValueError(f"Page {page_number} out of range 1..{doc.page_count}")
+    page = doc[page_number - 1]
+    source_hits = find_quote(page, search) if search else []
+    hits = [pymupdf.Rect(hit) * page.rotation_matrix for hit in source_hits]
+    if search and not hits:
+        raise ValueError(f"Search text not found on page {page_number}: {search!r}")
+    if highlight_rect is not None:
+        _validate_highlight_rect(highlight_rect, page)
+
+    if full:
+        clip = page.rect
+    elif rect is not None:
+        clip = rect
+        hits = [hit for hit in hits if clip.intersects(hit)]
+        if search and not hits:
+            raise ValueError(f"Search text not found inside rectangle on page {page_number}: {search!r}")
+        if highlight_rect is not None and not clip.contains(highlight_rect):
+            raise ValueError("highlight rectangle must be fully inside the explicit clip rectangle")
+    elif highlight_rect is not None:
+        region = pymupdf.Rect(highlight_rect)
+        if hits:
+            for hit in hits:
+                region |= hit
+        clip = pymupdf.Rect(
+            max(page.rect.x0, region.x0 - margin),
+            max(page.rect.y0, region.y0 - above),
+            min(page.rect.x1, region.x1 + margin),
+            min(page.rect.y1, region.y1 + below),
+        )
+    elif search:
+        hit = pymupdf.Rect(hits[0])
+        for fragment in hits[1:]:
+            hit |= fragment
+        line_bounds = [bound * page.rotation_matrix for bound in _matching_line_bounds(page, source_hits)]
+        for line_bound in line_bounds:
+            hit.x0 = min(hit.x0, line_bound.x0)
+            hit.x1 = max(hit.x1, line_bound.x1)
+        clip = pymupdf.Rect(
+            max(page.rect.x0, hit.x0 - margin),
+            max(page.rect.y0, hit.y0 - above),
+            min(page.rect.x1, hit.x1 + margin),
+            min(page.rect.y1, hit.y1 + below),
+        )
+    else:
+        raise ValueError("Provide --search, --rect, or --full")
+
+    pixmap = page.get_pixmap(clip=clip, dpi=dpi, alpha=False)
+    output = Path(out_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    annotated_rects = list(hits)
+    if highlight_rect is not None:
+        annotated_rects.append(highlight_rect)
+    if annotated_rects or border:
+        from PIL import Image, ImageDraw
+
+        image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
+        if annotated_rects:
+            draw = ImageDraw.Draw(image, "RGBA")
+            scale = dpi / 72
+            for match in annotated_rects:
+                box = [round((match.x0 - clip.x0) * scale), round((match.y0 - clip.y0) * scale),
+                       round((match.x1 - clip.x0) * scale), round((match.y1 - clip.y0) * scale)]
+                draw.rectangle(box, fill=(220, 38, 38, 45), outline=(185, 28, 28, 235), width=3)
+        if border:
+            draw = ImageDraw.Draw(image)
+            width, height = image.size
+            draw.rectangle([2, 2, width - 3, height - 3], outline=(180, 35, 24), width=4)
+        image.save(output)
+    else:
+        pixmap.save(str(output))
+
+    if search and highlight_rect is not None:
+        annotation_mode = "search+highlight_rect"
+    elif search:
+        annotation_mode = "search"
+    elif highlight_rect is not None:
+        annotation_mode = "highlight_rect"
+    else:
+        annotation_mode = "none"
+    meta = {
+        "page": page_number,
+        "clip": [round(clip.x0, 2), round(clip.y0, 2), round(clip.x1, 2), round(clip.y1, 2)],
+        "search": search,
+        "search_complete": search_complete(page, search),
+        "dpi": dpi,
+        "annotation_mode": annotation_mode,
+        "annotated_rects": [_rect_values(item) for item in annotated_rects],
+    }
+    output.with_suffix(output.suffix + ".json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return f"[OK] {output} page={page_number} clip=({clip.x0:.0f},{clip.y0:.0f},{clip.x1:.0f},{clip.y1:.0f})"
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -467,111 +578,28 @@ def main() -> int:
     pdf_path = Path(args.pdf)
     if not pdf_path.is_file():
         raise SystemExit(f"File not found: {pdf_path}")
-    doc = pymupdf.open(pdf_path)
-    if not 1 <= args.page <= doc.page_count:
-        raise SystemExit(f"Page {args.page} out of range 1..{doc.page_count}")
-    page = doc[args.page - 1]
-    source_hits = find_quote(page, args.search) if args.search else []
-    hits = [pymupdf.Rect(hit) * page.rotation_matrix for hit in source_hits]
-    if args.search and not hits:
-        raise SystemExit(f"Search text not found on page {args.page}: {args.search!r}")
-    if args.highlight_rect is not None:
+    with pymupdf.open(pdf_path) as doc:
         try:
-            _validate_highlight_rect(args.highlight_rect, page)
+            message = capture_evidence_in_process(
+                doc,
+                page_number=args.page,
+                out_path=args.out,
+                search=args.search,
+                rect=args.rect,
+                highlight_rect=args.highlight_rect,
+                full=args.full,
+                dpi=args.dpi,
+                margin=args.margin,
+                above=args.above,
+                below=args.below,
+                border=args.border,
+            )
         except ValueError as error:
-            parser.error(str(error))
-
-    if args.full:
-        clip = page.rect
-    elif args.rect is not None:
-        clip = args.rect
-        hits = [hit for hit in hits if clip.intersects(hit)]
-        if args.search and not hits:
-            raise SystemExit(f"Search text not found inside rectangle on page {args.page}: {args.search!r}")
-        if args.highlight_rect is not None and not clip.contains(args.highlight_rect):
-            parser.error("highlight rectangle must be fully inside the explicit clip rectangle")
-    elif args.highlight_rect is not None:
-        region = pymupdf.Rect(args.highlight_rect)
-        if hits:
-            for hit in hits:
-                region |= hit
-        clip = pymupdf.Rect(
-            max(page.rect.x0, region.x0 - args.margin),
-            max(page.rect.y0, region.y0 - args.above),
-            min(page.rect.x1, region.x1 + args.margin),
-            min(page.rect.y1, region.y1 + args.below),
-        )
-    elif args.search:
-        # Keep separate wrapped-line boxes so a multi-line quote does not select
-        # the empty space between its first and last line. Expand horizontally
-        # to the complete source text lines so short model/ID matches retain
-        # their surrounding field context in the rendered crop.
-        hit = pymupdf.Rect(hits[0])
-        for fragment in hits[1:]:
-            hit |= fragment
-        line_bounds = [bound * page.rotation_matrix for bound in _matching_line_bounds(page, source_hits)]
-        for line_bound in line_bounds:
-            hit.x0 = min(hit.x0, line_bound.x0)
-            hit.x1 = max(hit.x1, line_bound.x1)
-        clip = pymupdf.Rect(
-            max(page.rect.x0, hit.x0 - args.margin),
-            max(page.rect.y0, hit.y0 - args.above),
-            min(page.rect.x1, hit.x1 + args.margin),
-            min(page.rect.y1, hit.y1 + args.below),
-        )
-    else:
-        raise SystemExit("Provide --search, --rect, or --full")
-
-    pixmap = page.get_pixmap(clip=clip, dpi=args.dpi, alpha=False)
-    output = Path(args.out)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    pixmap.save(str(output))
-    annotated_rects = list(hits)
-    if args.highlight_rect is not None:
-        annotated_rects.append(args.highlight_rect)
-    if annotated_rects:
-        from PIL import Image, ImageDraw
-
-        image = Image.open(output).convert("RGB")
-        draw = ImageDraw.Draw(image, "RGBA")
-        scale = args.dpi / 72
-        for match in annotated_rects:
-            box = [round((match.x0 - clip.x0) * scale), round((match.y0 - clip.y0) * scale),
-                   round((match.x1 - clip.x0) * scale), round((match.y1 - clip.y0) * scale)]
-            draw.rectangle(box, fill=(220, 38, 38, 45), outline=(185, 28, 28, 235), width=3)
-        image.save(output)
-
-    if args.search and args.highlight_rect is not None:
-        annotation_mode = "search+highlight_rect"
-    elif args.search:
-        annotation_mode = "search"
-    elif args.highlight_rect is not None:
-        annotation_mode = "highlight_rect"
-    else:
-        annotation_mode = "none"
-    meta = {
-        "page": args.page,
-        "clip": [round(clip.x0, 2), round(clip.y0, 2), round(clip.x1, 2), round(clip.y1, 2)],
-        "search": args.search,
-        "search_complete": search_complete(page, args.search),
-        "dpi": args.dpi,
-        "annotation_mode": annotation_mode,
-        "annotated_rects": [_rect_values(rect) for rect in annotated_rects],
-    }
-    output.with_suffix(output.suffix + ".json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-
-    if args.border:
-        from PIL import Image, ImageDraw
-
-        image = Image.open(output).convert("RGB")
-        draw = ImageDraw.Draw(image)
-        width, height = image.size
-        draw.rectangle([2, 2, width - 3, height - 3], outline=(180, 35, 24), width=4)
-        image.save(output)
-
-    print(f"[OK] {output} page={args.page} clip=({clip.x0:.0f},{clip.y0:.0f},{clip.x1:.0f},{clip.y1:.0f})")
+            detail = str(error)
+            if detail.startswith("highlight rectangle"):
+                parser.error(detail)
+            raise SystemExit(detail) from None
+    print(message)
     return 0
 
 

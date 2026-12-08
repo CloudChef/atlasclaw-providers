@@ -1476,7 +1476,53 @@ function renderTagUpdateRuleSheetChoices(worksheet) {
   const container = els.managementBody.querySelector('#libraryRuleSheetsContainer');
   if (!container || worksheet.dialogVersion !== state.managementDialogVersion) return;
   const options = worksheet.items.map(item => `<option value="${escapeHtml(item.name)}"${worksheet.selected.includes(String(item.name)) ? ' selected' : ''}>${escapeHtml(item.name)}${item.recognizable ? '' : ' ⚠'}</option>`).join('');
-  container.innerHTML = `<label>${escapeHtml(t('ruleWorksheets'))}<select id="libraryRuleSheets" multiple${worksheet.items.length ? '' : ' disabled'}>${options}</select></label>${worksheet.items.length ? '' : `<p class="muted" role="alert">${escapeHtml(t('ruleSheetsRequired'))}</p>`}`;
+  container.innerHTML = `<label>${escapeHtml(t('ruleWorksheets'))}<select id="libraryRuleSheets" multiple${worksheet.items.length ? '' : ' disabled'}>${options}</select></label>${worksheet.items.length ? '' : `<p class="muted" role="alert">${escapeHtml(t('ruleSheetsRequired'))}</p>`}<div id="libraryExecutionPlanBox" class="muted" style="margin-top:8px;"></div>`;
+  loadStandardExecutionPlan(worksheet);
+}
+
+async function loadStandardExecutionPlan(worksheet) {
+  const box = els.managementBody.querySelector('#libraryExecutionPlanBox');
+  if (!box || !worksheet?.id) return;
+  try {
+    const resp = await api(`/standards/${encodeURIComponent(worksheet.id)}/execution-plan`);
+    if (worksheet.dialogVersion !== state.managementDialogVersion) return;
+    const plan = resp?.plan;
+    if (!plan || !Array.isArray(plan.rules)) return;
+    const s = plan.summary || {};
+    const opRules = plan.rules.filter(r => Array.isArray(r.operators) && r.operators.length > 0);
+    const itemsHtml = opRules.map(r => {
+      const checked = r.admin_approved_direct ? ' checked' : '';
+      const disabled = resp.can_manage ? '' : ' disabled';
+      const ops = r.operators.map(o => o.name).join(', ');
+      return `<label style="display:block;font-size:12px;margin:2px 0;"><input type="checkbox" data-direct-rule="${escapeHtml(r.rule_id)}"${checked}${disabled}> <code>${escapeHtml(r.rule_id)}</code> ${escapeHtml(r.title || '')} <span class="muted">(${escapeHtml(ops)} · ${escapeHtml(r.audit_track)})</span></label>`;
+    }).join('');
+    box.innerHTML = `
+      <div style="border-top:1px solid var(--border,#ddd);padding-top:6px;">
+        <strong>动态规则能力分析</strong>：共 ${s.total_rules || plan.rules.length} 条（预检+LLM复核 ${s.code_precheck_llm_review || 0} / 已审批直判 ${s.code_direct || 0} / 纯语义 ${s.llm_semantic || 0} / 视觉 ${s.llm_visual || 0}）
+        ${opRules.length ? `<div style="max-height:140px;overflow:auto;margin-top:4px;">${itemsHtml}</div>` : ''}
+        ${resp.can_manage && opRules.length ? `<button type="button" class="action" id="saveDirectRulesBtn" style="margin-top:4px;">保存管理员直判审批</button>` : ''}
+      </div>
+    `;
+    const saveBtn = box.querySelector('#saveDirectRulesBtn');
+    if (saveBtn) {
+      saveBtn.addEventListener('click', async () => {
+        const directIds = [...box.querySelectorAll('input[data-direct-rule]:checked')].map(el => el.getAttribute('data-direct-rule'));
+        saveBtn.disabled = true;
+        try {
+          await api(`/standards/${encodeURIComponent(worksheet.id)}/execution-plan`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ direct_rule_ids: directIds }),
+          });
+          await loadStandardExecutionPlan(worksheet);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+    }
+  } catch (_err) {
+    // Non-fatal: capability view is optional
+  }
 }
 
 function handleTagUpdateWorksheetChange(event) {
@@ -2042,8 +2088,27 @@ function renderResults(payload) {
     na: counts.NA || 0,
   });
   const isPass = payload.verdict === '通过' && !incomplete;
+  const tel = payload.telemetry;
+  let telemetryBar = '';
+  if (tel && typeof tel === 'object') {
+    const pieces = [];
+    if (typeof tel.elapsed_seconds === 'number') pieces.push(`耗时 ${tel.elapsed_seconds.toFixed(1)}s`);
+    else if (typeof tel.llm_cumulative_seconds === 'number') pieces.push(`模型累计 ${tel.llm_cumulative_seconds.toFixed(1)}s`);
+    if (typeof tel.total_tokens === 'number' && tel.total_tokens > 0) {
+      const pct = typeof tel.cache_hit_ratio === 'number' ? `（缓存 ${(tel.cache_hit_ratio * 100).toFixed(1)}%）` : '';
+      pieces.push(`Tokens ${tel.total_tokens.toLocaleString()}${pct}`);
+    }
+    if (typeof tel.cost_usd === 'number' && tel.cost_usd > 0) pieces.push(`费用 $${tel.cost_usd.toFixed(4)}`);
+    if (tel.precheck?.active_operators?.length) pieces.push(`预检算子 ${tel.precheck.active_operators.length} 项`);
+    if (tel.index_mode) pieces.push(`索引:${tel.index_mode}`);
+    if (tel.cross_plan_mode) pieces.push(`跨项目:${tel.cross_plan_mode}`);
+    if (pieces.length) {
+      telemetryBar = `<p class="muted result-telemetry" style="font-size:12px;margin:4px 0 8px;">性能观测：${escapeHtml(pieces.join(' · '))}</p>`;
+    }
+  }
   return `
     <p class="result-overview ${isPass ? 'ok' : 'bad'}">${escapeHtml(overview)}</p>
+    ${telemetryBar}
     ${incomplete ? `<p class="result-incomplete-note">${escapeHtml(t('incompleteNoFindings'))}</p>` : ''}
     <table class="result-table">
       <thead>
