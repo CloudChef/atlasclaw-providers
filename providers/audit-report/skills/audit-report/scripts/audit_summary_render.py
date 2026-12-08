@@ -535,10 +535,23 @@ def render_summary_from_decision(
                 ]
         provenance_rules.append(prov_entry)
 
-    # 3. Compute exact grade summary & overall verdict
-    confirmed_rows = [r for r in table_rows if r["disposition"] == "成立"]
-    review_finding_rows = [r for r in table_rows if r["disposition"] == "待复核"]
-    withdrawn_rows = [r for r in table_rows if r["disposition"] == "撤回"]
+    # Deduplicate authoritative final rows by final_id (prefer 成立 > 待复核 > 撤回)
+    _disp_rank = {"成立": 0, "待复核": 1, "撤回": 2}
+    authoritative_by_id: dict[str, dict[str, Any]] = {}
+    authoritative_order: list[str] = []
+    for row in table_rows:
+        fid = row["final_id"]
+        if fid not in authoritative_by_id:
+            authoritative_by_id[fid] = row
+            authoritative_order.append(fid)
+        elif _disp_rank.get(row["disposition"], 9) < _disp_rank.get(authoritative_by_id[fid]["disposition"], 9):
+            authoritative_by_id[fid] = row
+    authoritative_rows = [authoritative_by_id[fid] for fid in authoritative_order]
+
+    # 3. Compute exact grade summary & overall verdict (from deduplicated authoritative rows)
+    confirmed_rows = [r for r in authoritative_rows if r["disposition"] == "成立"]
+    review_finding_rows = [r for r in authoritative_rows if r["disposition"] == "待复核"]
+    withdrawn_rows = [r for r in authoritative_rows if r["disposition"] == "撤回"]
     by_grade = {g: [r["final_id"] for r in confirmed_rows if r["severity"] == g] for g in ("A", "B", "C")}
     if confirmed_rows:
         overall = "不通过"
@@ -560,16 +573,12 @@ def render_summary_from_decision(
     file_name = str(meta_info.get("file_name") or "report").strip()
     report_no = str(meta_info.get("report_no") or decision.get("report_no") or "—").strip()
 
-    # 4. Assemble canonical Markdown
+    # 4. Assemble canonical Markdown aligned with references/report-template.md,
+    #    audit_service._llm_report_metadata, and report_presentation.
     parts: list[str] = [
         "# 检测报告审核报告",
         "",
-        "## 1. 审核对象",
-        "",
-        "| 项目 | 内容 |",
-        "| --- | --- |",
-        f"| 文件名 | `{file_name}` |",
-        f"| 报告编号 | `{report_no}` |",
+        f"文件名：`{file_name}`　报告编号：`{report_no}`",
         "",
         "## 1. 审核结论",
         "",
@@ -585,21 +594,39 @@ def render_summary_from_decision(
         "",
         "## 2. 已确认问题",
         "",
+    ]
+    # Keep internal candidate->final ID mapping in its own table so finding_ids /
+    # audit_workflow retain traceability while report_presentation strips it cleanly
+    # and audit_service recognizes the authoritative **问题总表** below.
+    mapping_rows = [r for r in table_rows if r["candidate_id"] not in {"", "—"}]
+    if mapping_rows:
+        parts.extend([
+            "| 原候选编号 | 最终问题编号 | 处置 | 规则号 | 说明 |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for row in mapping_rows:
+            parts.append(
+                f"| {_clean_cell(row['candidate_id'])} | {_clean_cell(row['final_id'])} | "
+                f"{row['disposition']} | {row['rule_id']} | {_clean_cell(row['rationale'])} |"
+            )
+        parts.append("")
+
+    parts.extend([
         "**问题总表**",
         "",
-        "| 原候选编号 | 最终问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 位置 | 问题摘要 | 对照依据 | 理由/依据 | 规则来源 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-    ]
-    if table_rows:
-        for row in table_rows:
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 位置 | 问题摘要 | 对照依据 | 理由/依据 | 规则来源 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ])
+    if authoritative_rows:
+        for row in authoritative_rows:
             parts.append(
-                f"| {_clean_cell(row['candidate_id'])} | {_clean_cell(row['final_id'])} | {row['rule_id']} | "
+                f"| {_clean_cell(row['final_id'])} | {row['rule_id']} | "
                 f"{row['disposition']} | {row['severity']} | {_clean_cell(row['pages'])} | "
                 f"{_clean_cell(row['location'])} | {_clean_cell(row['summary'])} | "
                 f"{_clean_cell(row['comparison_basis'])} | {_clean_cell(row['rationale'])} | {row['rule_source']} |"
             )
     else:
-        parts.append("| — | — | — | 无 | — | — | — | 无已确认问题 | — | — | — |")
+        parts.append("| — | — | 无 | — | — | — | 无已确认问题 | — | — | — |")
 
     if detail_cards:
         parts.extend(["", "**问题详情**", ""])
@@ -638,7 +665,7 @@ def render_summary_from_decision(
 
     parts.extend([
         "",
-        "## 4. 审核规则检查结果（全部已启用规则）",
+        "## 4. 检查覆盖表（全部已启用规则）",
         "",
         "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |",
         "| --- | --- | --- | --- | --- | --- |",

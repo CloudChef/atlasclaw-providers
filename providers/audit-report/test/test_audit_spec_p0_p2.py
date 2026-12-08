@@ -444,4 +444,117 @@ def test_canonicalize_combined_report_demotes_appendix_with_final_id_header() ->
     assert "**分项问题复核：F-R04-0001 报告编号不一致**" in out
 
 
+def test_p0_1_rendered_summary_parses_in_audit_service_and_presentation(tmp_path: Path) -> None:
+    import audit_service
+    import render_report
+
+    ruleset = _dummy_ruleset()
+    upstream_review = {
+        "id": "3.1",
+        "markdown": (
+            "## 项目 3.1\n\n"
+            "### F-001-001 [B] 检测标准号多空格（R07）\n\n"
+            "- **规则号**：`R07`\n"
+            "- **等级**：`B`\n"
+            "- **页码**：第 5 页\n"
+            "- **位置**：检测依据栏\n"
+            "- **原文上下文**：\n"
+            "  - 问题处：「Q/JLY J7110335D-2025_5.1」\n"
+            "- **对照依据**：M01 行 459 为 Q/JLYJ7110335D\n"
+            "- **不规范说明**：标准编号多空格\n"
+        ),
+    }
+    catalog = {
+        "EV-rep0000000000001": {
+            "evidence_id": "EV-rep0000000000001", "source_stage": "project-review:3.1",
+            "scope": "rule", "source_id": "R07", "rule_ids": ["R07"],
+            "reference_id": "REPORT", "line_start": 10, "line_end": 20,
+        },
+        "EV-m010000000000002": {
+            "evidence_id": "EV-m010000000000002", "source_stage": "project-review:3.1",
+            "scope": "material", "source_id": "M01", "rule_ids": ["R07"],
+            "reference_id": "M01", "line_start": 459, "line_end": 459,
+        },
+        "EV-rep0000000000003": {
+            "evidence_id": "EV-rep0000000000003", "source_stage": "project-review:3.1",
+            "scope": "rule", "source_id": "R09", "rule_ids": ["R09"],
+            "reference_id": "REPORT", "line_start": 1, "line_end": 9,
+        },
+    }
+    decision = {
+        "schema_version": 1,
+        "report_no": "GDTSQ2602143A01C",
+        "overall_verdict": "不通过",
+        "candidate_dispositions": [{
+            "candidate_id": "F-001-001",
+            "final_id": "F-001-001",
+            "rule_id": "R07",
+            "disposition": "confirmed",
+            "severity": "B",
+            "pages": [5],
+            "summary": "检测标准号多空格",
+            "comparison_basis": "M01 行 459 为 Q/JLYJ7110335D",
+            "rationale": "报告标准号与 M01 登记不一致",
+            "evidence_ids": ["EV-rep0000000000001", "EV-m010000000000002"],
+        }],
+        "new_global_findings": [],
+        "rule_verdicts": [
+            {"rule_id": "R04", "outcome": "REVIEW", "reason": "需人工核对", "evidence_ids": []},
+            {"rule_id": "R07", "outcome": "FAIL", "reason": "与 M01 行 459 不一致", "evidence_ids": ["EV-rep0000000000001"]},
+            {"rule_id": "R09", "outcome": "PASS", "reason": "日期核查通过", "evidence_ids": ["EV-rep0000000000003"]},
+            {"rule_id": "R18", "outcome": "NA", "reason": "无章节问题", "evidence_ids": []},
+        ],
+    }
+    rendered = audit_summary_render.render_summary_from_decision(
+        decision,
+        active_rules=ruleset,
+        rule_severities={k: v["severity"] for k, v in ruleset.rules.items()},
+        reviews=[upstream_review],
+        cross_review="",
+        evidence_catalog=catalog,
+        expected_candidate_ids={"F-001-001"},
+        report_meta={"file_name": "sample.pdf", "report_no": "GDTSQ2602143A01C"},
+    )
+    assert rendered.count("## 1.") == 1
+    assert "## 4. 检查覆盖表（全部已启用规则）" in rendered
+
+    combined = (
+        rendered.split("```summary_provenance", 1)[0].rstrip()
+        + "\n\n# 附录：分项目审核原文\n\n"
+        + upstream_review["markdown"]
+    )
+    combined = audit_workflow.canonicalize_combined_report_after_id_mapping(combined)
+    # 1. audit_service metadata parser must recognize all rules and confirmed findings with 0 warnings
+    verification, summary = audit_service._llm_report_metadata(
+        combined, ruleset.ids, allow_incomplete=True,
+    )
+    assert verification["warnings"] == []
+    assert summary["findings_total"] == 1
+    assert summary["findings_review"] == 1
+    assert summary["grade_summary"] == {"A": 0, "B": 1, "C": 0}
+    assert verification["counts"] == {"PASS": 1, "FAIL": 1, "REVIEW": 1, "NA": 1}
+    assert verification["findings"][0]["id"] == "F-R07-0001"
+    assert verification["findings"][0]["severity"] == "B"
+
+    # 2. Reader-facing evidence publication gate, markdown & HTML must keep the authoritative table & details
+    import evidence_publication
+    published = evidence_publication.apply_evidence_publication_gate(
+        combined,
+        [{"id": "F-R07-0001", "page": 5, "image": "evidence/F-R07-0001.png"}],
+    )
+    assert "模型未给出该问题最终处置结论" not in published
+    prepared = render_report.prepare_publication_markdown(published)
+    assert "模型未给出该问题最终处置结论" not in prepared
+    assert "原候选编号" not in prepared
+    assert "F-R07-0001" in prepared
+    assert "检测标准号多空格" in prepared
+    assert "成立" in prepared
+    assert "审核规则检查结果" in prepared
+    html_out = render_report.build_html("审核报告", render_report.markdown_to_html(prepared, tmp_path), "")
+    assert "模型未给出该问题最终处置结论" not in html_out
+    assert "F-R07-0001" in html_out
+    assert "检测标准号多空格" in html_out
+
+
+
 
