@@ -26,6 +26,7 @@ This repository contains reusable provider packages and reference implementation
 | Provider | Purpose | Status |
 | --- | --- | --- |
 | [`SmartCMP-Provider`](providers/SmartCMP-Provider/README.md) | Context-aware cloud requests, approvals, resource analysis and operations, monitoring, compliance, and FinOps workflows | Reference implementation |
+| [`ops-advisory`](providers/ops-advisory/README.md) | Extension-only advisory provider for OS and software support lifecycles and High/Critical CVE reviews, exposed as both a chat Skill and a cached HTTP JSON API | Reference implementation |
 | [`jira`](providers/jira/README.md) | Jira issue operations and provider wiring patterns | Working example |
 | [`Weaver-Ecology`](providers/Weaver-Ecology/README.md) | Weaver Ecology OA workflow provider manifest and SSO configuration schema | Manifest scaffold |
 
@@ -33,7 +34,8 @@ If you are new to the model, start with:
 
 1. [`providers/SmartCMP-Provider/README.md`](providers/SmartCMP-Provider/README.md)
 2. [`providers/SmartCMP-Provider/PROVIDER.md`](providers/SmartCMP-Provider/PROVIDER.md)
-3. [`providers/jira/skills/jira-issue/SKILL.md`](providers/jira/skills/jira-issue/SKILL.md)
+3. [`providers/ops-advisory/README.md`](providers/ops-advisory/README.md)
+4. [`providers/jira/skills/jira-issue/SKILL.md`](providers/jira/skills/jira-issue/SKILL.md)
 
 ## Provider Package Structure
 
@@ -43,7 +45,10 @@ AtlasClaw providers follow a simple package layout:
 providers/<provider-name>/
 ├── PROVIDER.md              # LLM-facing provider contract
 ├── provider.schema.json     # Runtime/API/UI manifest
+├── runtime-api.json         # Optional HTTP API route manifest
 ├── README.md                # Human-facing package docs
+├── api/                     # Optional HTTP route handlers
+├── src/                     # Optional shared domain library for Skills and HTTP API
 ├── assets/                  # Optional icons/images
 ├── assistant_context/       # Optional context-aware embed routes and resolver
 │   ├── routes.json          # Enterprise System path → page object → existing Skill
@@ -60,8 +65,15 @@ providers/<provider-name>/
 ### File Responsibilities
 
 - `provider.schema.json`: machine-readable manifest for runtime/API/UI and
-  code-analysis agents. It owns catalog display metadata, config fields,
-  auth modes, defaults, aliases, sensitive flags, and optional icon paths.
+  code-analysis agents. It owns catalog display metadata (including
+  `catalog.extension_only`), config fields, auth modes, defaults, aliases,
+  sensitive flags, `extensions` declarations (HTTP API manifest and cache
+  namespaces), operation permissions, and optional icon paths.
+- `runtime-api.json` and `api/`: optional manifest and Python handlers that
+  expose synchronous HTTP routes under `/api/providers/<provider_type>/<instance>/...`
+  backed by the same AtlasClaw host runtime context as provider Skill tools.
+- `src/`: optional shared domain code reused by both chat Skill entrypoints and
+  HTTP route handlers so caching, normalization, and validation stay identical.
 - `PROVIDER.md`: natural-language provider contract for LLM context and
   provider usage rules. Runtime must never parse schema from `PROVIDER.md`
   body tables.
@@ -370,6 +382,20 @@ For the architecture rationale behind those boundaries, see:
 - [`providers/SmartCMP-Provider/README.md`](providers/SmartCMP-Provider/README.md)
 - [`providers/SmartCMP-Provider/PROVIDER.md`](providers/SmartCMP-Provider/PROVIDER.md)
 
+## Ops Advisory as an Extension-Only Provider Reference
+
+`ops-advisory` demonstrates the extension-only provider pattern (`catalog.extension_only: true`) for capabilities that do not connect to an external enterprise instance and instead run with an implicit `default` instance:
+
+- **Single shared review pipeline**: the `version-review` domain serves both chat (`ops_advisory_version_review` Skill tool) and external automation (`POST /api/providers/ops-advisory/default/version-reviews`) with identical normalization, validation, and permission checks (`version-review.run`).
+- **Cluster-shared caching & grounded research**: uses AtlasClaw Host API 1.1 (`host.cache` backed by `extension_cache_entries` and `run_grounded_text`) so cache hits and `cache_only: true` requests return structured support-lifecycle and High/Critical CVE results without model calls.
+- **Zero instance configuration**: requires no external credentials or `service_providers` instance setup beyond a bound web-search-capable model.
+
+For details, see:
+
+- [`providers/ops-advisory/README.md`](providers/ops-advisory/README.md)
+- [`providers/ops-advisory/PROVIDER.md`](providers/ops-advisory/PROVIDER.md)
+- [`providers/ops-advisory/skills/version-review/DESIGN.md`](providers/ops-advisory/skills/version-review/DESIGN.md)
+
 ## Recommended Skill Layers
 
 The SmartCMP provider suggests a practical three-layer skill model that works well for most non-trivial providers.
@@ -454,6 +480,7 @@ This gives the agent both direct data access and reusable business operations, w
 atlasclaw-providers/
 ├── providers/
 │   ├── SmartCMP-Provider/
+│   ├── ops-advisory/
 │   └── jira/
 ├── docs/
 │   └── images/
@@ -463,4 +490,6 @@ atlasclaw-providers/
 ## Related Documentation
 
 - [`providers/SmartCMP-Provider/README.md`](providers/SmartCMP-Provider/README.md): SmartCMP package overview
+- [`providers/ops-advisory/README.md`](providers/ops-advisory/README.md): Ops Advisory extension-only provider overview and HTTP API example
+- [`providers/ops-advisory/PROVIDER.md`](providers/ops-advisory/PROVIDER.md): Ops Advisory provider contract and capability summary
 - [`providers/jira/README.md`](providers/jira/README.md): Jira provider example
