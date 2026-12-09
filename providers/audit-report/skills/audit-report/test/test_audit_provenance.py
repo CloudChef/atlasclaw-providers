@@ -545,3 +545,44 @@ def _contract_data(
     if facts_reason is not None:
         data["facts_reason"] = facts_reason
     return data
+
+
+def test_material_no_match_alias_and_omitted_evidence_require_valid_trace():
+    store = EvidenceStore([{"reference_id": "M02", "content": "source text"}], "", 0)
+    untraced = StageEvidence("project-A", store)
+    data = _contract_data(rule_evidence=[], material_status="no_match", material_evidence=[], facts=[], facts_reason="No facts.")
+    del data["materials"][0]["evidence"]
+    _, _, untraced_errors = untraced.validate_contract(_markdown(data), ["R1"], ["M02"], {"R1": "REVIEW"})
+    assert any("unavailable requires recorded exposure" in err for err in untraced_errors)
+    assert not any("evidence must be a list" in err for err in untraced_errors)
+    assert not any("invalid status" in err for err in untraced_errors)
+
+    traced = StageEvidence("project-A", store)
+    traced.record_resolution(store.resolve({"reference_id": "M02", "operation": "search", "terms": ["absent"]}))
+    _, _, traced_errors = traced.validate_contract(_markdown(data), ["R1"], ["M02"], {"R1": "REVIEW"})
+    assert not traced_errors
+
+    used_missing_ev = _contract_data(rule_evidence=[], material_status="used", facts=[], facts_reason="No facts.")
+    del used_missing_ev["materials"][0]["evidence"]
+    _, _, used_errors = traced.validate_contract(_markdown(used_missing_ev), ["R1"], ["M02"], {"R1": "REVIEW"})
+    assert any("material:M02: evidence must be a list" in err for err in used_errors)
+
+
+def test_review_rule_may_cite_exposed_unavailable_material_but_pass_cannot():
+    store = EvidenceStore([{"reference_id": "M06", "content": "visual review incomplete"}], "", 0)
+    stage = StageEvidence("project-A", store)
+    stage.expose("M06", 1, 1, "read")
+    data = {
+        "schema_version": 1,
+        "rules": [{"rule_id": "R1", "evidence": [_citation("M06", 1, 1)], "reason": "Visual stage failed."}],
+        "materials": [{"reference_id": "M06", "status": "unavailable", "rule_ids": ["R1"],
+                       "reason": "Visual placeholder only.", "evidence": [_citation("M06", 1, 1)]}],
+        "facts": [],
+        "facts_reason": "No visual facts produced.",
+    }
+    _, _, review_errors = stage.validate_contract(_markdown(data), ["R1"], ["M06"], {"R1": "REVIEW"})
+    assert not review_errors
+
+    _, _, pass_errors = stage.validate_contract(_markdown(data), ["R1"], ["M06"], {"R1": "PASS"})
+    assert any("material:M06: evidence is used by a rule/fact but disposition is not used" in err for err in pass_errors)
+

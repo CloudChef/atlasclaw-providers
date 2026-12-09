@@ -2353,6 +2353,7 @@ function renderProgressPayload(payload) {
             <div>
               <div class="progress-stage-name">${escapeHtml(st.label || st.key)}</div>
               ${st.detail ? `<div class="progress-stage-detail">${escapeHtml(st.detail)}</div>` : ''}
+              ${st.error_hint ? `<div class="progress-stage-error">${escapeHtml(st.error_hint)}</div>` : ''}
             </div>
           </div>
           <div class="progress-stage-meta">
