@@ -654,6 +654,69 @@ def test_document_progress_payload_running_completed_failed_and_no_path_leak(tmp
         handlers._owned_file_exists, handlers._read_owned_file = orig_exists, orig_read
 
 
+def test_progress_stage_error_hints_and_visual_preflight(tmp_path):
+    """Failed visual stages emit sanitized ModelBindingError hints and start preflight blocks missing vision models."""
+    import asyncio
+    import importlib
+    from types import SimpleNamespace
+    import pytest
+
+    api_parent = str(Path(__file__).resolve().parents[1])
+    if api_parent not in sys.path:
+        sys.path.insert(0, api_parent)
+    handlers = importlib.import_module("api.handlers")
+    audit_service = importlib.import_module("api.audit_service")
+    ProviderError = audit_service.ProviderError
+
+    mv_hint = handlers._collect_stage_error_hint(
+        {"diagnostics": {"category": "provider_error", "type": "ModelBindingError"}, "error": r"C:\secret\path"},
+        is_visual=True,
+    )
+    assert "ModelBindingError" in mv_hint and "Vision" in mv_hint
+    assert "secret" not in mv_hint and "C:\\" not in mv_hint
+
+    cr_hint = handlers._collect_stage_error_hint(
+        {"contract_errors": ["Planner request failed (ProviderHttpRuntimeError; code=text_model_incomplete; http_status=502)"]}
+    )
+    assert "ProviderHttpRuntimeError" in cr_hint and "text_model_incomplete" in cr_hint and "HTTP 502" in cr_hint
+
+    lib_dir = tmp_path / "library"
+    (lib_dir / "rules" / "selected").mkdir(parents=True)
+    (lib_dir / "rules" / "selected" / "execution_plan.json").write_text(
+        json.dumps({"summary": {"total_rules": 10, "llm_visual": 3}}),
+        encoding="utf-8",
+    )
+
+    class ModelBindingError(RuntimeError):
+        pass
+
+    async def missing_vision(*, skill_id: str, reasoning_effort: str | None = None) -> str:
+        raise ModelBindingError("No available vision-capable model matches the configured policy")
+
+    with pytest.raises(ProviderError) as exc_info:
+        asyncio.run(audit_service._preflight_visual_model(SimpleNamespace(visual_cache_identity=missing_vision), lib_dir, {}))
+    assert exc_info.value.code == "vision_model_not_configured"
+    assert exc_info.value.status_code == 400
+
+    # Text-only execution plan (llm_visual == 0) must not be blocked
+    (lib_dir / "rules" / "selected" / "execution_plan.json").write_text(
+        json.dumps({"summary": {"total_rules": 10, "llm_visual": 0}}),
+        encoding="utf-8",
+    )
+    asyncio.run(audit_service._preflight_visual_model(SimpleNamespace(visual_cache_identity=missing_vision), lib_dir, {}))
+
+    # Bound vision model passes cleanly
+    async def ready_vision(*, skill_id: str) -> str:
+        return "vision-digest-ok"
+
+    (lib_dir / "rules" / "selected" / "execution_plan.json").write_text(
+        json.dumps({"summary": {"total_rules": 10, "llm_visual": 2}}),
+        encoding="utf-8",
+    )
+    asyncio.run(audit_service._preflight_visual_model(SimpleNamespace(visual_cache_identity=ready_vision), lib_dir, {}))
+
+
+
 
 
 

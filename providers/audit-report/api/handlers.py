@@ -1013,6 +1013,117 @@ def _normalize_stage_status(raw: Any, default: str = "pending") -> str:
     return default
 
 
+_SAFE_DIAG_TYPES = (
+    "ModelBindingError",
+    "ProviderHttpRuntimeError",
+    "APITimeoutError",
+    "ReadTimeout",
+    "TimeoutError",
+    "ConnectError",
+    "RateLimitError",
+    "RuntimeError",
+)
+_SAFE_DIAG_CODE_RE = re.compile(r"\bcode=([a-z][a-z0-9_]{1,63})\b")
+_SAFE_DIAG_STATUS_RE = re.compile(r"\bhttp_status=(\d{3})\b")
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,63}$")
+
+
+def _format_diagnostic_hint(
+    diag: Any = None,
+    *,
+    error_type: str = "",
+    error_code: str = "",
+    raw_error: str = "",
+    is_visual: bool = False,
+) -> str:
+    """Turn structured stage diagnostics into a short, path-free user hint."""
+    err_type = str(error_type or "").strip()
+    err_code = str(error_code or "").strip()
+    http_status = ""
+    if isinstance(diag, dict):
+        if not err_type:
+            err_type = str(diag.get("type") or "").strip()
+        if not err_code:
+            err_code = str(diag.get("code") or "").strip()
+        raw_status = diag.get("http_status") or diag.get("status")
+        if isinstance(raw_status, int) and 100 <= raw_status <= 599:
+            http_status = str(raw_status)
+        causes = diag.get("causes")
+        if not err_type and isinstance(causes, list) and causes and isinstance(causes[0], dict):
+            err_type = str(causes[0].get("type") or "").strip()
+    if raw_error:
+        text = str(raw_error)
+        if not err_type:
+            for candidate in _SAFE_DIAG_TYPES:
+                if candidate in text:
+                    err_type = candidate
+                    break
+        if not err_code:
+            m_code = _SAFE_DIAG_CODE_RE.search(text)
+            if m_code:
+                err_code = m_code.group(1)
+        if not http_status:
+            m_status = _SAFE_DIAG_STATUS_RE.search(text)
+            if m_status:
+                http_status = m_status.group(1)
+    if err_type and not _SAFE_IDENT_RE.fullmatch(err_type):
+        err_type = ""
+    if err_code and not _SAFE_IDENT_RE.fullmatch(err_code):
+        err_code = ""
+    if not (err_type or err_code or http_status):
+        return ""
+    if err_type == "ModelBindingError" or err_code == "vision_model_not_configured":
+        if is_visual:
+            return "ModelBindingError：未绑定已开启视觉（Vision）能力的可用模型，请在模型管理中勾选 Vision 并确认策略白名单"
+        return "ModelBindingError：当前策略未绑定可用模型，请检查模型配置与策略白名单"
+    head = " · ".join(p for p in (err_type, err_code, f"HTTP {http_status}" if http_status else "") if p)
+    if err_type in {"TimeoutError", "ReadTimeout", "APITimeoutError"} or "timeout" in err_code.lower():
+        return f"{head}（模型响应超时）"
+    if err_code in {"text_model_incomplete", "visual_model_incomplete"}:
+        return f"{head}（模型输出中断或上游异常）"
+    if err_code in {"text_model_empty", "visual_model_empty"}:
+        return f"{head}（模型返回空内容）"
+    if err_type == "RateLimitError" or http_status == "429":
+        return f"{head}（触发上游限流）"
+    return head
+
+
+def _collect_stage_error_hint(*items: Any, is_visual: bool = False) -> str:
+    """Extract up to two distinct sanitized error hints from stage JSON records."""
+    hints: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            hint = _format_diagnostic_hint(raw_error=item, is_visual=is_visual)
+            if hint and hint not in hints:
+                hints.append(hint)
+        elif isinstance(item, dict):
+            hint = _format_diagnostic_hint(
+                item.get("diagnostics"),
+                error_type=str(item.get("error_type") or ""),
+                error_code=str(item.get("error_code") or ""),
+                raw_error=str(item.get("error") or ""),
+                is_visual=is_visual,
+            )
+            if hint and hint not in hints:
+                hints.append(hint)
+            for sub_key in ("contract_errors", "errors", "attempts"):
+                sub_val = item.get(sub_key)
+                if isinstance(sub_val, list):
+                    for sub in sub_val:
+                        sub_hint = _format_diagnostic_hint(
+                            sub.get("diagnostics") if isinstance(sub, dict) else None,
+                            error_type=str(sub.get("error_type") or "") if isinstance(sub, dict) else "",
+                            error_code=str(sub.get("error_code") or "") if isinstance(sub, dict) else "",
+                            raw_error=sub if isinstance(sub, str) else str(sub.get("error") or "") if isinstance(sub, dict) else "",
+                            is_visual=is_visual,
+                        )
+                        if sub_hint and sub_hint not in hints:
+                            hints.append(sub_hint)
+        if len(hints) >= 2:
+            break
+    return "；".join(hints[:2])
+
+
 def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> dict[str, Any]:
     """Assemble safe, path-free stage progress from persisted run artifacts."""
     doc_id = str(document["id"])
@@ -1122,6 +1233,10 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             "completed": mv_done if mv_imgs else 1, "total": len(mv_imgs) or 1,
             "duration_seconds": None, "detail": " · ".join(mv_parts),
         }
+        if mv_status in {"failed", "needs_review"}:
+            mv_hint = _collect_stage_error_hint(mat_vis_data, is_visual=True)
+            if mv_hint:
+                mv_stage["error_hint"] = mv_hint
     elif vis_data is not None or wf_data is not None or doc_status == "completed":
         mv_stage = {"key": "material_visual", "label": "材料嵌图视觉识别", "status": "skipped", "completed": 0, "total": 0, "duration_seconds": None, "detail": "无内嵌图片"}
     else:
@@ -1148,6 +1263,10 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             "completed": v_done, "total": v_total,
             "duration_seconds": None, "detail": " · ".join(detail_parts),
         }
+        if v_status in {"failed", "needs_review"} or v_errs > 0:
+            v_hint = _collect_stage_error_hint(vis_data, *v_groups, is_visual=True)
+            if v_hint:
+                vis_stage["error_hint"] = v_hint
     elif wf_data is not None or doc_status == "completed":
         vis_stage = {"key": "visual", "label": "报告页面视觉评审", "status": "complete" if doc_status == "completed" else "skipped", "completed": page_count, "total": page_count, "duration_seconds": None, "detail": ""}
     elif doc_status == "running" and prep_stage["status"] == "complete":
@@ -1258,6 +1377,13 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             "duration_seconds": round(max(p_durs), 1) if (p_durs and p_overall != "pending") else None,
             "detail": p_detail, "items": proj_items,
         }
+        if p_overall in {"failed", "needs_review"}:
+            p_hint = _collect_stage_error_hint(
+                *(p for p in wf_projects if _normalize_stage_status(p.get("status")) in {"failed", "needs_review"}),
+                *(p.get("provenance") for p in wf_projects if isinstance(p.get("provenance"), dict)),
+            )
+            if p_hint:
+                proj_stage["error_hint"] = p_hint
     else:
         proj_stage = {"key": "projects", "label": "分项目并发审核", "status": "pending", "completed": 0, "total": len(discovered_projects), "duration_seconds": None, "detail": "", "items": []}
 
@@ -1309,6 +1435,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             })
 
     plan_mode = str((cg_plan or {}).get("mode") or "")
+    cr_meta = wf.get("cross_review") if isinstance(wf.get("cross_review"), dict) else None
     if group_items:
         g_done = sum(1 for x in group_items if x["status"] in {"complete", "needs_review"})
         g_run = sum(1 for x in group_items if x["status"] == "running")
@@ -1326,6 +1453,10 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             "duration_seconds": round(max(cg_durs), 1) if cg_durs else plan_dur,
             "detail": " · ".join(cg_parts), "items": group_items,
         }
+        if cg_status in {"failed", "needs_review"}:
+            cg_hint = _collect_stage_error_hint(cg_plan, cr_meta, (cr_meta or {}).get("provenance"), *wf_groups)
+            if cg_hint:
+                cg_stage["error_hint"] = cg_hint
     elif cg_plan is not None or plan_reqs:
         p_st = _normalize_stage_status((cg_plan or {}).get("status"), "running")
         cg_stage = {
@@ -1335,6 +1466,10 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             "detail": "正在规划跨项目核查分组" if p_st != "complete" else "分组规划已完成，启动并发核查",
             "items": [],
         }
+        if p_st in {"failed", "needs_review"}:
+            cg_hint = _collect_stage_error_hint(cg_plan, cr_meta, (cr_meta or {}).get("provenance"))
+            if cg_hint:
+                cg_stage["error_hint"] = cg_hint
     else:
         cg_stage = {"key": "cross_review", "label": "跨项目规划与核查", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": "", "items": []}
 
@@ -1359,6 +1494,10 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         d_parts.append("Word / HTML 已生成")
         sd_status = "needs_review" if (ev_errs or (completion_data or {}).get("completion_status") == "needs_review") else "complete"
         sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": sd_status, "completed": 2, "total": 2, "duration_seconds": summ_dur, "detail": " · ".join(d_parts)}
+        if sd_status in {"failed", "needs_review"}:
+            sd_hint = _collect_stage_error_hint(summ_meta)
+            if sd_hint:
+                sd_stage["error_hint"] = sd_hint
     elif summ_st in {"complete", "needs_review"}:
         sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": "running", "completed": 1, "total": 2, "duration_seconds": summ_dur, "detail": f"汇总完成（{max(1, len(summ_atts) or len(summ_reqs))} 轮），正在生成红框截图与 Word/HTML"}
     elif summ_st == "running":

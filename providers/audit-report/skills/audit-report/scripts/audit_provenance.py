@@ -272,13 +272,17 @@ class StageEvidence:
             row_error_start = len(errors)
             if material_id not in known_materials:
                 errors.append(f"material:{material_id}: unknown material ID")
-            status = entry.get("status")
+            raw_status = entry.get("status")
+            status = "unavailable" if isinstance(raw_status, str) and raw_status in {"no_match", "no_matches"} else raw_status
             if not isinstance(status, str) or status not in {"used", "not_applicable", "unavailable"}:
-                errors.append(f"material:{material_id}: invalid status {status!r}")
+                errors.append(f"material:{material_id}: invalid status {raw_status!r}")
             if not self._reason(entry.get("reason")):
                 errors.append(f"material:{material_id}: reason must explain disposition")
             linked = material_rule_links.get(material_id, set())
-            evidence = self._evidence_list(entry, f"material:{material_id}", errors)
+            if isinstance(status, str) and status in {"not_applicable", "unavailable"} and entry.get("evidence") is None:
+                evidence = []
+            else:
+                evidence = self._evidence_list(entry, f"material:{material_id}", errors)
             if status == "used":
                 used_spans: list[tuple[int, int]] = []
                 for citation in evidence:
@@ -329,8 +333,14 @@ class StageEvidence:
             if entry.get("status") == "used" and not material_rule_links.get(material_id):
                 errors.append(f"material:{material_id}: used requires linked rule IDs")
 
-        dispositions = {material_id: entry.get("status")
-                        for material_id, entry in materials_by_id.items()}
+        dispositions = {
+            material_id: (
+                "unavailable"
+                if isinstance(entry.get("status"), str) and entry.get("status") in {"no_match", "no_matches"}
+                else entry.get("status")
+            )
+            for material_id, entry in materials_by_id.items()
+        }
         for scope, entries in (("rule", rules_by_id), ("fact", facts_by_id)):
             for identifier, entry in entries.items():
                 citations = entry.get("evidence", [])
@@ -341,8 +351,21 @@ class StageEvidence:
                         continue
                     reference_id = citation.get("reference_id")
                     if isinstance(reference_id, str) and reference_id in known_materials:
-                        if dispositions.get(reference_id) != "used":
-                            errors.append(f"material:{reference_id}: evidence is used by a rule/fact but disposition is not used")
+                        disposition = dispositions.get(reference_id)
+                        if disposition != "used":
+                            start, end = citation.get("line_start"), citation.get("line_end")
+                            rule_outcome = self._outcome(rule_results.get(identifier)) if scope == "rule" else ""
+                            allow_unavailable_ref = (
+                                scope == "rule"
+                                and disposition == "unavailable"
+                                and rule_outcome not in {"PASS", "FAIL"}
+                                and type(start) is int
+                                and type(end) is int
+                                and self._is_exposed(reference_id, start, end)
+                                and self._has_unavailable_trace(reference_id)
+                            )
+                            if not allow_unavailable_ref:
+                                errors.append(f"material:{reference_id}: evidence is used by a rule/fact but disposition is not used")
                         elif scope == "fact":
                             linked_rules = entry.get("rule_ids", [])
                             material_rules = material_rule_links.get(reference_id, set())

@@ -105,6 +105,71 @@ def _require_model_bridges(context: Any) -> None:
     return None
 
 
+def _snapshot_requires_vision(library_dir: Path, frozen_manifest: dict[str, Any]) -> bool:
+    """Return True when the frozen rule execution plan contains at least one enabled visual rule."""
+    plan_path = library_dir / "rules" / "selected" / "execution_plan.json"
+    if plan_path.is_file():
+        try:
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            plan = None
+        if isinstance(plan, dict):
+            summary = plan.get("summary")
+            if isinstance(summary, dict) and summary.get("llm_visual") is not None:
+                return int(summary.get("llm_visual") or 0) > 0
+            rules = plan.get("rules")
+            if isinstance(rules, list):
+                return any(
+                    isinstance(rule, dict)
+                    and rule.get("enabled", True) is not False
+                    and rule.get("audit_track") == "llm_visual"
+                    for rule in rules
+                )
+    rules_meta = frozen_manifest.get("rules") if isinstance(frozen_manifest, dict) else None
+    plan_summary = rules_meta.get("execution_plan_summary") if isinstance(rules_meta, dict) else None
+    if isinstance(plan_summary, dict) and plan_summary.get("llm_visual") is not None:
+        return int(plan_summary.get("llm_visual") or 0) > 0
+    return False
+
+
+async def _preflight_visual_model(
+    context: Any,
+    library_dir: Path,
+    frozen_manifest: dict[str, Any],
+) -> None:
+    """Fail fast before reserving a background audit when visual rules lack a vision model."""
+    if not await asyncio.to_thread(_snapshot_requires_vision, library_dir, frozen_manifest):
+        return
+    identity_runner = getattr(context, "visual_cache_identity", None)
+    if not callable(identity_runner):
+        return
+    import inspect
+
+    kwargs: dict[str, Any] = {"skill_id": AUDIT_SKILL_ID}
+    try:
+        if "reasoning_effort" in inspect.signature(identity_runner).parameters:
+            kwargs["reasoning_effort"] = "low"
+    except (TypeError, ValueError):
+        pass
+    try:
+        result = identity_runner(**kwargs)
+        if asyncio.iscoroutine(result):
+            await result
+    except Exception as exc:
+        if (
+            type(exc).__name__ == "ModelBindingError"
+            or getattr(exc, "code", "") == "provider_model_unavailable"
+        ):
+            raise ProviderError(
+                "当前选用的审核规则包含视觉检查项，但未绑定已开启视觉（Vision）能力的可用模型。"
+                "请在「模型管理」中开启视觉模型的 Vision 开关，并确认已加入 audit-report 模型策略白名单后重试。",
+                status_code=400,
+                code="vision_model_not_configured",
+            ) from exc
+        if getattr(exc, "code", "") == "provider_model_authz_denied":
+            raise
+
+
 async def start_document_audit(
     context: Any, store: HostDocumentRepository, document: dict[str, Any], *,
     standard_ids: list[str] | None = None, attachment_ids: list[str] | None = None,
@@ -229,6 +294,7 @@ async def start_document_audit(
             standards_service.read_json, library_dir / "audit-library-snapshot.json",
         )
         await standards_service.validate_frozen_rule_access(context, frozen_manifest)
+        await _preflight_visual_model(context, library_dir, frozen_manifest)
         if retry_snapshot_id:
             # Only an explicit retry may reference the same document's prior visual attempt.
             retry_visual_cache_dir = (previous_attempt / "visual").resolve()

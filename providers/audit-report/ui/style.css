@@ -927,6 +927,16 @@ select {
   color: #475569;
   margin-top: 2px;
 }
+.progress-stage-error {
+  font-size: 11.5px;
+  color: #b91c1c;
+  margin-top: 3px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.stage-needs_review .progress-stage-error {
+  color: #92400e;
+}
 .progress-stage-meta {
   display: flex;
   align-items: center;
