@@ -601,7 +601,10 @@ async def _run_document_audit(
                 except Exception:  # noqa: BLE001 - unavailable identity disables reuse only
                     return None
 
+        highest_progress = 10
+
         async def on_progress(event: dict[str, Any]) -> None:
+            nonlocal highest_progress
             stage = str(event.get("stage") or "audit")
             phase = stage.split(":", 1)[0]
             completed = int(event.get("completed") or 0)
@@ -611,7 +614,8 @@ async def _run_document_audit(
                       "projects": "准备逐项目审核", "cross-review": "跨项目核查",
                       "visual": "审核报告视觉页面", "summary": "全局审核与汇总", "delivery": "生成审核报告",
                       "complete": "审核处理完成"}
-            progress = {
+            raw_progress = {
+                "visual": 12 + int(23 * ratio),
                 "index": 35 + int(3 * ratio),
                 "projects": 38 + int(42 * ratio),
                 "cross-review": 80 + int(5 * ratio),
@@ -619,6 +623,10 @@ async def _run_document_audit(
                 "delivery": 93 + int(5 * ratio),
                 "complete": 98,
             }.get(phase)
+            progress = None
+            if raw_progress is not None:
+                highest_progress = max(highest_progress, raw_progress)
+                progress = highest_progress
             await _progress(store, document_id, progress,
                             f"{labels.get(phase, stage)}（{completed}/{total}）{str(event.get('message') or '')[:100]}")
 

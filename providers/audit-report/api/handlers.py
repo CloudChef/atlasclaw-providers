@@ -941,6 +941,486 @@ def _read_audit_telemetry(context: Any, run_dir: Path | None) -> dict[str, Any] 
     return telemetry or None
 
 
+def _parse_iso_dt(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _safe_read_owned_json(context: Any, path: Path) -> dict[str, Any] | None:
+    if not _owned_file_exists(context, str(path)):
+        return None
+    try:
+        raw, _ = _read_owned_file(context, str(path))
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError, ProviderError):
+        return None
+
+
+def _resolve_document_run_dir(context: Any, document: dict[str, Any]) -> Path | None:
+    """Resolve the active or latest run directory strictly inside provider report storage."""
+    try:
+        root = report_data_dir(context.host).resolve()
+    except Exception:
+        return None
+    doc_dir = _document_dir(context, str(document["id"]))
+    candidates: list[Path] = []
+    attempt_id = str(document.get("snapshot_attempt_id") or "").strip()
+    if attempt_id and Path(attempt_id).name == attempt_id:
+        candidates.append(doc_dir / "runs" / attempt_id)
+    raw_report_path = str(document.get("report_path") or "").strip()
+    if raw_report_path:
+        candidates.append(Path(raw_report_path).parent)
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+            resolved.relative_to(root)
+            if resolved.is_dir():
+                return resolved
+        except (OSError, ValueError):
+            continue
+    runs_dir = doc_dir / "runs"
+    try:
+        resolved_runs = runs_dir.resolve()
+        resolved_runs.relative_to(root)
+        if resolved_runs.is_dir():
+            subdirs = [p for p in resolved_runs.iterdir() if p.is_dir()]
+            if subdirs:
+                return max(subdirs, key=lambda p: p.stat().st_mtime)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _normalize_stage_status(raw: Any, default: str = "pending") -> str:
+    value = str(raw or "").strip().lower()
+    if value in {"complete", "completed", "done", "received"}:
+        return "complete"
+    if value in {"running", "in_progress", "repair_pending"}:
+        return "running"
+    if value in {"needs_review", "partial"}:
+        return "needs_review"
+    if value in {"failed", "error", "cancelled", "invalid_format", "invalid_contract"}:
+        return "failed"
+    if value in {"skipped", "not_applicable"}:
+        return "skipped"
+    return default
+
+
+def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> dict[str, Any]:
+    """Assemble safe, path-free stage progress from persisted run artifacts."""
+    doc_id = str(document["id"])
+    doc_status = str(document.get("status") or "pending")
+    doc_dir = _document_dir(context, doc_id)
+    run_dir = _resolve_document_run_dir(context, document)
+
+    created_dt = _parse_iso_dt(document.get("created_at"))
+    updated_dt = _parse_iso_dt(document.get("updated_at"))
+    generated_dt = _parse_iso_dt(document.get("report_generated_at"))
+    elapsed_seconds: float | None = None
+    if created_dt is not None:
+        end_dt = (
+            generated_dt or updated_dt
+            if doc_status in {"completed", "failed"}
+            else datetime.now(timezone.utc)
+        )
+        if end_dt is not None:
+            elapsed_seconds = round(max(0.0, (end_dt - created_dt).total_seconds()), 1)
+
+    snapshot_data = _safe_read_owned_json(context, run_dir / "library" / "audit-library-snapshot.json") if run_dir else None
+    exec_plan_data = _safe_read_owned_json(context, run_dir / "library" / "rules" / "selected" / "execution_plan.json") if run_dir else None
+    prep_data = _safe_read_owned_json(context, doc_dir / "prepared-v10" / "preparation.json")
+    if prep_data is None and run_dir is not None:
+        prep_data = _safe_read_owned_json(context, run_dir / "preparation.json")
+    mat_vis_data = _safe_read_owned_json(context, run_dir / "material-visual" / "material-visual.json") if run_dir else None
+    vis_data = _safe_read_owned_json(context, run_dir / "visual" / "visual.json") if run_dir else None
+    idx_stage_data = _safe_read_owned_json(context, run_dir / "index" / "index-stage.json") if run_dir else None
+    idx_json_data = _safe_read_owned_json(context, run_dir / "index.json") if run_dir else None
+    if idx_json_data is None and run_dir is not None:
+        idx_json_data = _safe_read_owned_json(context, run_dir / "index" / "index.json")
+    wf_data = _safe_read_owned_json(context, run_dir / "workflow.json") if run_dir else None
+    precheck_file_data = _safe_read_owned_json(context, run_dir / "precheck-facts.json") if run_dir else None
+    delivery_data = _safe_read_owned_json(context, run_dir / "delivery.json") if run_dir else None
+    completion_data = _safe_read_owned_json(context, run_dir / "completion.json") if run_dir else None
+    telemetry = _read_audit_telemetry(context, run_dir)
+
+    wf = wf_data or {}
+    reqs = [r for r in (wf.get("requests") or []) if isinstance(r, dict)]
+
+    # Group workflow request timings by stage prefix
+    req_by_stage: dict[str, list[dict[str, Any]]] = {}
+    for req in reqs:
+        st_name = str(req.get("stage") or "").strip()
+        if st_name:
+            req_by_stage.setdefault(st_name, []).append(req)
+
+    # 1. Snapshot & rule execution plan
+    exec_plan_summary: dict[str, Any] | None = None
+    if isinstance((wf.get("precheck") or {}).get("execution_plan_summary"), dict):
+        exec_plan_summary = wf["precheck"]["execution_plan_summary"]
+    elif isinstance(exec_plan_data, dict) and isinstance(exec_plan_data.get("summary"), dict):
+        exec_plan_summary = exec_plan_data["summary"]
+    elif isinstance(exec_plan_data, dict) and isinstance(exec_plan_data.get("rules"), list):
+        rules_list = [r for r in exec_plan_data["rules"] if isinstance(r, dict)]
+        exec_plan_summary = {
+            "total_rules": len(rules_list),
+            "code_precheck_llm_review": sum(1 for r in rules_list if r.get("audit_track") == "code_precheck_llm_review"),
+            "code_direct": sum(1 for r in rules_list if r.get("audit_track") == "code_direct"),
+            "llm_semantic": sum(1 for r in rules_list if r.get("audit_track") == "llm_semantic"),
+            "llm_visual": sum(1 for r in rules_list if r.get("audit_track") == "llm_visual"),
+        }
+
+    snap_mats = len(snapshot_data.get("materials") or []) if isinstance(snapshot_data, dict) else 0
+    if snapshot_data is not None:
+        total_rules = int((exec_plan_summary or {}).get("total_rules") or len(wf.get("rule_ids") or []) or 0)
+        snap_detail = f"已冻结 {snap_mats} 份资料" + (f" · {total_rules} 条规则" if total_rules else "")
+        snap_stage = {"key": "snapshot", "label": "资料快照与规则分轨", "status": "complete", "completed": 1, "total": 1, "duration_seconds": None, "detail": snap_detail}
+    elif doc_status == "running":
+        snap_stage = {"key": "snapshot", "label": "资料快照与规则分轨", "status": "running", "completed": 0, "total": 1, "duration_seconds": None, "detail": "正在冻结资料快照"}
+    else:
+        snap_stage = {"key": "snapshot", "label": "资料快照与规则分轨", "status": "pending", "completed": 0, "total": 1, "duration_seconds": None, "detail": ""}
+
+    # 2. PDF desensitization / preparation
+    has_desens = bool(document.get("desensitized_path")) or prep_data is not None
+    page_count = int(wf.get("page_count") or (prep_data or {}).get("prepared_page_count") or (prep_data or {}).get("pages") or document.get("pages") or 0)
+    if has_desens:
+        prep_dur = (prep_data or {}).get("duration_seconds")
+        prep_stage = {
+            "key": "prepare", "label": "PDF 脱敏与文本准备", "status": "complete",
+            "completed": page_count or 1, "total": page_count or 1,
+            "duration_seconds": round(float(prep_dur), 2) if isinstance(prep_dur, (int, float)) else None,
+            "detail": f"{page_count} 页脱敏就绪" if page_count else "脱敏 PDF 已就绪",
+        }
+    elif doc_status == "running" and snap_stage["status"] == "complete":
+        prep_stage = {"key": "prepare", "label": "PDF 脱敏与文本准备", "status": "running", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": "正在本地脱敏并提取文本"}
+    else:
+        prep_stage = {"key": "prepare", "label": "PDF 脱敏与文本准备", "status": "pending", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": ""}
+
+    # 3. Material embedded image visual
+    if mat_vis_data is not None:
+        mv_imgs = mat_vis_data.get("images") if isinstance(mat_vis_data.get("images"), list) else []
+        mv_status = _normalize_stage_status(mat_vis_data.get("status"), "running")
+        mv_done = len(mv_imgs) if mv_status == "complete" else sum(
+            1 for item in mv_imgs if isinstance(item, dict) and _normalize_stage_status(item.get("status")) == "complete"
+        )
+        cache_hits = int(mat_vis_data.get("cache_hits") or 0)
+        deduped = int(mat_vis_data.get("deduped_count") or 0)
+        mv_parts = [f"{len(mv_imgs)} 张嵌图"] if mv_imgs else ["无材料嵌图"]
+        if cache_hits:
+            mv_parts.append(f"缓存命中 {cache_hits}")
+        if deduped:
+            mv_parts.append(f"去重 {deduped}")
+        mv_stage = {
+            "key": "material_visual", "label": "材料嵌图视觉识别",
+            "status": "skipped" if (mv_status == "complete" and not mv_imgs) else mv_status,
+            "completed": mv_done if mv_imgs else 1, "total": len(mv_imgs) or 1,
+            "duration_seconds": None, "detail": " · ".join(mv_parts),
+        }
+    elif vis_data is not None or wf_data is not None or doc_status == "completed":
+        mv_stage = {"key": "material_visual", "label": "材料嵌图视觉识别", "status": "skipped", "completed": 0, "total": 0, "duration_seconds": None, "detail": "无内嵌图片"}
+    else:
+        mv_stage = {"key": "material_visual", "label": "材料嵌图视觉识别", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": ""}
+
+    # 4. Report page visual review
+    if vis_data is not None:
+        v_pages = [p for p in (vis_data.get("pages") or []) if isinstance(p, dict)]
+        v_groups = [g for g in (vis_data.get("groups") or []) if isinstance(g, dict)]
+        v_total = int(vis_data.get("page_count") or len(v_pages) or page_count or 0)
+        v_done = sum(1 for p in v_pages if _normalize_stage_status(p.get("status")) == "complete")
+        g_done = sum(1 for g in v_groups if _normalize_stage_status(g.get("status")) == "complete")
+        v_errs = len(vis_data.get("errors") or [])
+        v_status = _normalize_stage_status(vis_data.get("status"), "running")
+        if v_status == "complete" and v_total and v_done == 0:
+            v_done = v_total
+        detail_parts = [f"{v_done}/{v_total} 页"] if v_total else []
+        if v_groups:
+            detail_parts.append(f"{g_done}/{len(v_groups)} 组并发")
+        if v_errs:
+            detail_parts.append(f"{v_errs} 项异常")
+        vis_stage = {
+            "key": "visual", "label": "报告页面视觉评审", "status": v_status,
+            "completed": v_done, "total": v_total,
+            "duration_seconds": None, "detail": " · ".join(detail_parts),
+        }
+    elif wf_data is not None or doc_status == "completed":
+        vis_stage = {"key": "visual", "label": "报告页面视觉评审", "status": "complete" if doc_status == "completed" else "skipped", "completed": page_count, "total": page_count, "duration_seconds": None, "detail": ""}
+    elif doc_status == "running" and prep_stage["status"] == "complete":
+        vis_stage = {"key": "visual", "label": "报告页面视觉评审", "status": "running", "completed": 0, "total": page_count, "duration_seconds": None, "detail": "准备渲染页面图像"}
+    else:
+        vis_stage = {"key": "visual", "label": "报告页面视觉评审", "status": "pending", "completed": 0, "total": page_count, "duration_seconds": None, "detail": ""}
+
+    # 5. Directory & project index
+    idx_meta = (idx_stage_data.get("index") if isinstance(idx_stage_data, dict) and isinstance(idx_stage_data.get("index"), dict) else None) or (wf.get("index") if isinstance(wf.get("index"), dict) else None)
+    idx_reqs = [r for r in reqs if str(r.get("stage") or "").startswith("index")]
+    idx_dur = round(sum(float(r.get("duration_seconds") or 0.0) for r in idx_reqs), 1) if any(r.get("duration_seconds") for r in idx_reqs) else None
+    discovered_projects = [p for p in ((idx_json_data or {}).get("projects") or wf.get("projects") or []) if isinstance(p, dict)]
+    if idx_meta is not None:
+        chunks = [c for c in (idx_meta.get("chunks") or []) if isinstance(c, dict)]
+        idx_status = _normalize_stage_status(idx_meta.get("status"), "running")
+        mode = str(idx_meta.get("mode") or ("chunked" if chunks else "single"))
+        mode_label = {"skeleton": "目录骨架压缩", "chunked": "分段扫描", "single": "单次识别", "full": "全文识别"}.get(mode, mode)
+        parts_idx = [mode_label]
+        if chunks:
+            c_done = sum(1 for c in chunks if _normalize_stage_status(c.get("status")) == "complete")
+            parts_idx.append(f"{c_done}/{len(chunks)} 段")
+            c_total = len(chunks)
+        else:
+            c_done, c_total = (1, 1) if idx_status == "complete" else (0, 1)
+        if discovered_projects:
+            parts_idx.append(f"识别 {len(discovered_projects)} 个项目")
+        idx_stage = {
+            "key": "index", "label": "目录与项目识别", "status": idx_status,
+            "completed": c_done, "total": c_total,
+            "duration_seconds": idx_dur, "detail": " · ".join(parts_idx),
+        }
+    elif idx_reqs:
+        done_ir = sum(1 for r in idx_reqs if r.get("status") == "received")
+        idx_stage = {"key": "index", "label": "目录与项目识别", "status": "complete" if done_ir == len(idx_reqs) else "running", "completed": done_ir, "total": len(idx_reqs), "duration_seconds": idx_dur, "detail": "扫描报告目录"}
+    elif doc_status == "running" and prep_stage["status"] == "complete":
+        idx_stage = {"key": "index", "label": "目录与项目识别", "status": "running", "completed": 0, "total": 1, "duration_seconds": None, "detail": "等待目录识别"}
+    else:
+        idx_stage = {"key": "index", "label": "目录与项目识别", "status": "pending", "completed": 0, "total": 1, "duration_seconds": None, "detail": ""}
+
+    # 6. Local deterministic operator precheck
+    pre_meta = wf.get("precheck") if isinstance(wf.get("precheck"), dict) else None
+    if pre_meta is not None:
+        ops = pre_meta.get("active_operators") if isinstance(pre_meta.get("active_operators"), list) else []
+        p_status = _normalize_stage_status(pre_meta.get("status"), "complete")
+        p_dur = pre_meta.get("duration_seconds")
+        reused = int(pre_meta.get("reused_preprocessed_indices") or 0)
+        p_detail = f"{len(ops)} 个确定性算子" + (f" · 复用 {reused} 个预索引" if reused else "")
+        pre_stage = {
+            "key": "precheck", "label": "本地算子预检", "status": p_status,
+            "completed": len(ops) if p_status == "complete" else 0, "total": len(ops),
+            "duration_seconds": round(float(p_dur), 3) if isinstance(p_dur, (int, float)) else None,
+            "detail": p_detail,
+        }
+    elif precheck_file_data is not None:
+        ops_count = len(precheck_file_data.get("operators") or {})
+        pre_stage = {"key": "precheck", "label": "本地算子预检", "status": "complete", "completed": ops_count, "total": ops_count, "duration_seconds": None, "detail": f"{ops_count} 个确定性算子"}
+    else:
+        pre_stage = {"key": "precheck", "label": "本地算子预检", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": ""}
+
+    # 7. Per-project concurrent review
+    wf_projects = [p for p in (wf.get("projects") or []) if isinstance(p, dict)]
+    proj_items: list[dict[str, Any]] = []
+    for proj in wf_projects:
+        pid = str(proj.get("id") or "").strip()
+        p_reqs = [r for k, lst in req_by_stage.items() if k == f"project-review:{pid}" or k.startswith(f"project-review:{pid}:") for r in lst]
+        raw_st = _normalize_stage_status(proj.get("status"), "pending")
+        if raw_st == "pending" and any(r.get("status") != "received" for r in p_reqs):
+            raw_st = "running"
+        atts = [a for a in (proj.get("attempts") or []) if isinstance(a, dict)]
+        repaired = len(atts) > 1 or any(a.get("status") == "invalid_contract" for a in atts)
+        dur = proj.get("duration_seconds")
+        if not isinstance(dur, (int, float)):
+            d_sum = sum(float(r.get("duration_seconds") or 0.0) for r in p_reqs if isinstance(r.get("duration_seconds"), (int, float)))
+            dur = d_sum if d_sum > 0 else None
+        prov = proj.get("provenance") if isinstance(proj.get("provenance"), dict) else {}
+        proj_items.append({
+            "id": pid,
+            "title": str(proj.get("title") or "")[:40],
+            "status": raw_st,
+            "provenance": _normalize_stage_status(prov.get("status"), "") if prov.get("status") else "",
+            "attempts": len(atts) or len(p_reqs),
+            "repaired": repaired,
+            "evidence_rounds": int(proj.get("evidence_round_count") or 0),
+            "duration_seconds": round(float(dur), 1) if isinstance(dur, (int, float)) else None,
+        })
+    if proj_items:
+        p_done = sum(1 for x in proj_items if x["status"] in {"complete", "needs_review"})
+        p_fail = sum(1 for x in proj_items if x["status"] == "failed")
+        p_run = sum(1 for x in proj_items if x["status"] == "running")
+        p_rep = sum(1 for x in proj_items if x["repaired"])
+        if p_done + p_fail == len(proj_items):
+            p_overall = "needs_review" if (p_fail or any(x["status"] == "needs_review" for x in proj_items)) else "complete"
+        elif p_run or p_done or p_fail:
+            p_overall = "running"
+        else:
+            p_overall = "pending"
+        p_durs = [x["duration_seconds"] for x in proj_items if isinstance(x["duration_seconds"], (int, float))]
+        p_detail = f"{p_done}/{len(proj_items)} 个项目完成"
+        if p_run:
+            p_detail += f" · {p_run} 个并发中"
+        if p_rep:
+            p_detail += f" · 增量修复 {p_rep} 次"
+        if p_fail:
+            p_detail += f" · 失败 {p_fail}"
+        proj_stage = {
+            "key": "projects", "label": "分项目并发审核", "status": p_overall,
+            "completed": p_done, "total": len(proj_items),
+            "duration_seconds": round(max(p_durs), 1) if (p_durs and p_overall != "pending") else None,
+            "detail": p_detail, "items": proj_items,
+        }
+    else:
+        proj_stage = {"key": "projects", "label": "分项目并发审核", "status": "pending", "completed": 0, "total": len(discovered_projects), "duration_seconds": None, "detail": "", "items": []}
+
+    # 8. Cross-group planning & concurrent verification
+    cg_plan = wf.get("cross_group_plan") if isinstance(wf.get("cross_group_plan"), dict) else None
+    wf_groups = [g for g in (wf.get("cross_groups") or []) if isinstance(g, dict)]
+    cg_reqs = [r for r in reqs if str(r.get("stage") or "").startswith("cross-group-") and str(r.get("stage") or "") != "cross-group-plan"]
+    plan_reqs = req_by_stage.get("cross-group-plan") or []
+    plan_dur = round(sum(float(r.get("duration_seconds") or 0.0) for r in plan_reqs), 1) if any(r.get("duration_seconds") for r in plan_reqs) else None
+
+    group_items: list[dict[str, Any]] = []
+    if wf_groups:
+        for idx_g, g in enumerate(wf_groups, 1):
+            grp = g.get("group") if isinstance(g.get("group"), dict) else {}
+            gid = str(grp.get("id") or f"G{idx_g}")
+            prefix = f"cross-group-{idx_g:03d}"
+            g_reqs = [r for k, lst in req_by_stage.items() if k == prefix or k.startswith(prefix + ":") for r in lst]
+            g_atts = [a for a in (g.get("attempts") or []) if isinstance(a, dict)]
+            g_dur_sum = sum(float(r.get("duration_seconds") or 0.0) for r in g_reqs if isinstance(r.get("duration_seconds"), (int, float)))
+            group_items.append({
+                "id": gid,
+                "rule_count": len(grp.get("rule_ids") or []),
+                "status": _normalize_stage_status(g.get("status"), "pending"),
+                "attempts": len(g_atts) or len(g_reqs),
+                "repaired": len(g_atts) > 1,
+                "evidence_rounds": int(g.get("evidence_round_count") or 0),
+                "duration_seconds": round(g_dur_sum, 1) if g_dur_sum > 0 else None,
+            })
+    elif cg_reqs:
+        # Synthesize live running/received group chips while cross_groups list has not finalized yet
+        grouped_reqs: dict[str, list[dict[str, Any]]] = {}
+        for r in cg_reqs:
+            base_stage = str(r.get("stage") or "").split(":", 1)[0]
+            grouped_reqs.setdefault(base_stage, []).append(r)
+        for base_stage in sorted(grouped_reqs):
+            lst = grouped_reqs[base_stage]
+            num_m = re.search(r"(\d+)$", base_stage)
+            gid = f"G{int(num_m.group(1))}" if num_m else base_stage
+            running_any = any(r.get("status") != "received" for r in lst)
+            d_sum = sum(float(r.get("duration_seconds") or 0.0) for r in lst if isinstance(r.get("duration_seconds"), (int, float)))
+            group_items.append({
+                "id": gid,
+                "rule_count": None,
+                "status": "running" if running_any else "complete",
+                "attempts": len(lst),
+                "repaired": len(lst) > 1,
+                "evidence_rounds": 0,
+                "duration_seconds": round(d_sum, 1) if d_sum > 0 else None,
+            })
+
+    plan_mode = str((cg_plan or {}).get("mode") or "")
+    if group_items:
+        g_done = sum(1 for x in group_items if x["status"] in {"complete", "needs_review"})
+        g_run = sum(1 for x in group_items if x["status"] == "running")
+        g_warn = sum(1 for x in group_items if x["status"] in {"needs_review", "failed"})
+        if wf_groups and g_run == 0 and g_done + sum(1 for x in group_items if x["status"] == "failed") == len(group_items):
+            cg_status = "needs_review" if g_warn else "complete"
+        else:
+            cg_status = "running"
+        cg_durs = [x["duration_seconds"] for x in group_items if isinstance(x["duration_seconds"], (int, float))]
+        mode_txt = "单项目快路径（跳过规划）" if plan_mode == "single_project_fast_path" else (f"规划 {plan_dur}s" if plan_dur is not None else "")
+        cg_parts = [p for p in (mode_txt, f"{g_done}/{len(group_items)} 组完成", f"{g_run} 组并发中" if g_run else "", f"{g_warn} 组待复核" if g_warn else "") if p]
+        cg_stage = {
+            "key": "cross_review", "label": "跨项目规划与核查", "status": cg_status,
+            "completed": g_done, "total": len(group_items),
+            "duration_seconds": round(max(cg_durs), 1) if cg_durs else plan_dur,
+            "detail": " · ".join(cg_parts), "items": group_items,
+        }
+    elif cg_plan is not None or plan_reqs:
+        p_st = _normalize_stage_status((cg_plan or {}).get("status"), "running")
+        cg_stage = {
+            "key": "cross_review", "label": "跨项目规划与核查",
+            "status": "running" if p_st != "failed" else "failed",
+            "completed": 0, "total": 1, "duration_seconds": plan_dur,
+            "detail": "正在规划跨项目核查分组" if p_st != "complete" else "分组规划已完成，启动并发核查",
+            "items": [],
+        }
+    else:
+        cg_stage = {"key": "cross_review", "label": "跨项目规划与核查", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": "", "items": []}
+
+    # 9. Global summary & report delivery
+    summ_meta = wf.get("summary") if isinstance(wf.get("summary"), dict) else {}
+    summ_reqs = [r for r in reqs if str(r.get("stage") or "").startswith("summary")]
+    summ_atts = [a for a in (summ_meta.get("attempts") or []) if isinstance(a, dict)]
+    summ_st = _normalize_stage_status(summ_meta.get("status"), "pending")
+    if summ_st == "pending" and any(r.get("status") != "received" for r in summ_reqs):
+        summ_st = "running"
+    summ_dur = round(sum(float(r.get("duration_seconds") or 0.0) for r in summ_reqs if isinstance(r.get("duration_seconds"), (int, float))), 1) if any(r.get("duration_seconds") for r in summ_reqs) else None
+
+    if doc_status == "completed" or delivery_data is not None:
+        deliv_findings = len((delivery_data or {}).get("findings") or [])
+        with_img = sum(1 for f in ((delivery_data or {}).get("findings") or []) if isinstance(f, dict) and f.get("image"))
+        ev_errs = len((delivery_data or {}).get("evidence_errors") or [])
+        d_parts = [f"汇总 {max(1, len(summ_atts) or len(summ_reqs))} 轮" if (summ_atts or summ_reqs) else "汇总完成"]
+        if deliv_findings:
+            d_parts.append(f"截图 {with_img}/{deliv_findings}")
+        if ev_errs:
+            d_parts.append(f"{ev_errs} 项对照告警")
+        d_parts.append("Word / HTML 已生成")
+        sd_status = "needs_review" if (ev_errs or (completion_data or {}).get("completion_status") == "needs_review") else "complete"
+        sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": sd_status, "completed": 2, "total": 2, "duration_seconds": summ_dur, "detail": " · ".join(d_parts)}
+    elif summ_st in {"complete", "needs_review"}:
+        sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": "running", "completed": 1, "total": 2, "duration_seconds": summ_dur, "detail": f"汇总完成（{max(1, len(summ_atts) or len(summ_reqs))} 轮），正在生成红框截图与 Word/HTML"}
+    elif summ_st == "running":
+        sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": "running", "completed": 0, "total": 2, "duration_seconds": summ_dur, "detail": f"正在执行全局汇总（第 {max(1, len(summ_atts) or len(summ_reqs))} 轮）"}
+    else:
+        sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": "pending", "completed": 0, "total": 2, "duration_seconds": None, "detail": ""}
+
+    stages = [snap_stage, prep_stage, mv_stage, vis_stage, idx_stage, pre_stage, proj_stage, cg_stage, sd_stage]
+    if doc_status == "failed":
+        # Mark the first active stage as failed so users immediately see where it stopped
+        for st in stages:
+            if st["status"] == "running":
+                st["status"] = "failed"
+                break
+
+    llm_summary: dict[str, Any] = {
+        "total_calls": len(reqs),
+        "completed_calls": sum(1 for r in reqs if r.get("status") == "received"),
+        "running_calls": sum(1 for r in reqs if r.get("status") != "received"),
+        "cumulative_seconds": round(sum(float(r.get("duration_seconds") or 0.0) for r in reqs if isinstance(r.get("duration_seconds"), (int, float))), 1),
+    }
+    if isinstance(telemetry, dict):
+        for k in ("total_tokens", "prompt_tokens", "cached_tokens", "cache_hit_ratio", "completion_tokens", "reasoning_tokens", "cost_usd"):
+            if k in telemetry:
+                llm_summary[k] = telemetry[k]
+
+    raw_warnings: list[str] = []
+    for src in ((completion_data or {}).get("warnings"), wf.get("warnings")):
+        if isinstance(src, list):
+            for w in src:
+                text = str(w or "").strip()
+                if text and text not in raw_warnings:
+                    raw_warnings.append(text[:160])
+
+    return {
+        "document_id": doc_id,
+        "file_name": str(document.get("file_name") or ""),
+        "status": doc_status,
+        "progress": min(100, max(0, int(document.get("progress") or 0))),
+        "progress_text": str(document.get("progress_text") or ""),
+        "pages": page_count,
+        "created_at": document.get("created_at"),
+        "updated_at": document.get("updated_at"),
+        "report_generated_at": document.get("report_generated_at"),
+        "elapsed_seconds": elapsed_seconds,
+        "has_run_data": run_dir is not None,
+        "error_code": str(document.get("error_code") or ""),
+        "error_message": str(document.get("error_message") or "")[:300],
+        "execution_plan_summary": exec_plan_summary,
+        "llm_summary": llm_summary,
+        "warnings": raw_warnings[:12],
+        "stages": stages,
+    }
+
+
+async def document_progress(request: Any, context: Any) -> dict[str, Any]:
+    """Return live or historical per-stage audit progress for an owned document."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    return _build_document_progress_payload(context, document)
+
+
 async def document_results(request: Any, context: Any) -> dict[str, Any]:
     """Return the per-rule verdicts for one completed document."""
     store = _store(context)

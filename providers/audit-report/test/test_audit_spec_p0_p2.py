@@ -556,5 +556,104 @@ def test_p0_1_rendered_summary_parses_in_audit_service_and_presentation(tmp_path
     assert "检测标准号多空格" in html_out
 
 
+def test_document_progress_payload_running_completed_failed_and_no_path_leak(tmp_path: Path) -> None:
+    import handlers
+
+    doc_id = "doc-prog-1"
+    attempt_id = "att-001"
+    doc_dir = tmp_path / "default" / "u1" / "documents" / doc_id
+    run_dir = doc_dir / "runs" / attempt_id
+    (run_dir / "library" / "rules" / "selected").mkdir(parents=True)
+    (doc_dir / "prepared-v10").mkdir(parents=True)
+    (run_dir / "material-visual").mkdir(parents=True)
+    (run_dir / "visual").mkdir(parents=True)
+    (run_dir / "index").mkdir(parents=True)
+
+    (run_dir / "library" / "audit-library-snapshot.json").write_text(json.dumps({
+        "materials": [{"reference_id": "M01"}, {"reference_id": "M02"}],
+        "rules": {"rules_dir": str(run_dir / "library" / "rules")},
+    }), encoding="utf-8")
+    (run_dir / "library" / "rules" / "selected" / "execution_plan.json").write_text(json.dumps({
+        "summary": {"total_rules": 46, "code_precheck_llm_review": 18, "code_direct": 0, "llm_semantic": 20, "llm_visual": 8},
+    }), encoding="utf-8")
+    (doc_dir / "prepared-v10" / "preparation.json").write_text(json.dumps({
+        "prepared_page_count": 66, "duration_seconds": 12.4,
+    }), encoding="utf-8")
+    (run_dir / "material-visual" / "material-visual.json").write_text(json.dumps({
+        "status": "complete", "images": [{"id": "img1"}], "cache_hits": 1, "deduped_count": 0,
+    }), encoding="utf-8")
+    (run_dir / "visual" / "visual.json").write_text(json.dumps({
+        "status": "complete", "page_count": 66,
+        "pages": [{"status": "complete"}] * 66,
+        "groups": [{"status": "complete"}] * 9,
+        "errors": [],
+    }), encoding="utf-8")
+    (run_dir / "index" / "index-stage.json").write_text(json.dumps({
+        "index": {"status": "complete", "mode": "skeleton", "chunks": []},
+    }), encoding="utf-8")
+    (run_dir / "workflow.json").write_text(json.dumps({
+        "status": "running",
+        "page_count": 66,
+        "precheck": {"status": "complete", "duration_seconds": 0.272, "active_operators": ["date_chain_check", "report_id_consistency"]},
+        "projects": [
+            {"id": "2.1", "title": "项目A", "status": "complete", "duration_seconds": 120.5, "attempts": [{"status": "complete"}], "provenance": {"status": "complete"}},
+            {"id": "2.2", "title": "项目B", "status": "complete", "duration_seconds": 140.2, "attempts": [{"status": "invalid_contract"}, {"status": "complete"}], "provenance": {"status": "complete"}},
+        ],
+        "cross_group_plan": {"status": "complete"},
+        "cross_groups": [],
+        "requests": [
+            {"stage": "index", "status": "received", "duration_seconds": 4.4},
+            {"stage": "project-review:2.1", "status": "received", "duration_seconds": 120.5},
+            {"stage": "project-review:2.2", "status": "received", "duration_seconds": 126.0},
+            {"stage": "project-review:2.2", "status": "received", "duration_seconds": 14.2},
+            {"stage": "cross-group-plan", "status": "received", "duration_seconds": 45.0},
+            {"stage": "cross-group-001", "status": "received", "duration_seconds": 60.0},
+            {"stage": "cross-group-002", "status": "running", "duration_seconds": None},
+        ],
+    }), encoding="utf-8")
+
+    ctx = SimpleNamespace(host=SimpleNamespace(data_dir=tmp_path), user_id="u1", tenant_id="default")
+    orig_dir, orig_root = handlers._document_dir, handlers.report_data_dir
+    orig_exists, orig_read = handlers._owned_file_exists, handlers._read_owned_file
+    try:
+        handlers.report_data_dir = lambda _h: tmp_path
+        handlers._document_dir = lambda _c, _id: doc_dir
+        handlers._owned_file_exists = lambda _c, p: Path(p).is_file()
+        handlers._read_owned_file = lambda _c, p: (Path(p).read_bytes(), Path(p))
+
+        running_doc = {
+            "id": doc_id, "file_name": "big-66p.pdf", "status": "running", "progress": 82,
+            "progress_text": "跨项目核查（1/2）", "pages": 66, "snapshot_attempt_id": attempt_id,
+            "desensitized_path": str(doc_dir / "prepared-v10" / "desensitized.pdf"),
+            "created_at": "2026-12-09T01:00:00+00:00", "updated_at": "2026-12-09T01:10:00+00:00",
+        }
+        payload = handlers._build_document_progress_payload(ctx, running_doc)
+        assert len(payload["stages"]) == 9
+        by_key = {s["key"]: s for s in payload["stages"]}
+        assert by_key["snapshot"]["status"] == "complete"
+        assert by_key["visual"]["completed"] == 66 and by_key["visual"]["total"] == 66
+        assert by_key["precheck"]["duration_seconds"] == 0.272
+        assert by_key["projects"]["status"] == "complete"
+        assert by_key["projects"]["items"][1]["repaired"] is True
+        # Live cross-group chips synthesized from running requests while cross_groups is still empty
+        assert by_key["cross_review"]["status"] == "running"
+        assert [(c["id"], c["status"]) for c in by_key["cross_review"]["items"]] == [("G1", "complete"), ("G2", "running")]
+        assert payload["llm_summary"]["completed_calls"] == 6
+        assert payload["llm_summary"]["running_calls"] == 1
+        # Must NEVER leak host absolute directory paths
+        assert str(tmp_path) not in json.dumps(payload, ensure_ascii=False)
+
+        # Failed document flips active running stage to failed
+        failed_doc = {**running_doc, "status": "failed", "error_code": "run_failed", "error_message": "model timeout"}
+        failed_payload = handlers._build_document_progress_payload(ctx, failed_doc)
+        f_by_key = {s["key"]: s for s in failed_payload["stages"]}
+        assert f_by_key["cross_review"]["status"] == "failed"
+        assert failed_payload["elapsed_seconds"] == 600.0
+    finally:
+        handlers._document_dir, handlers.report_data_dir = orig_dir, orig_root
+        handlers._owned_file_exists, handlers._read_owned_file = orig_exists, orig_read
+
+
+
 
 

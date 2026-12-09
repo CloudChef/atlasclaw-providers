@@ -2845,8 +2845,10 @@ async def execute_audit(
                             request_prompt = build_evidence_continuation_prompt(
                                 request_prompt, _model_evidence(prior_evidence), stage_evidence.catalog(),
                             )
-                    await _emit(on_progress, "project-review", 0, 1,
-                                f"审核检测项目 {project['id']}（第{attempt + 1}次）")
+                    await _emit(
+                        on_progress, "project-review", completed, max(1, len(projects)),
+                        f"审核检测项目 {project['id']}（{'增量修复' if contract_only_retry else f'第{attempt + 1}次'}）",
+                    )
                     raw, evidence_rounds = await run_evidence_stage(
                         f"project-review:{project['id']}", request_prompt,
                         str(Path("projects") / (f"{project_index:03d}" + ("" if attempt == 0 else "-retry"))),
@@ -2959,8 +2961,11 @@ async def execute_audit(
                         )
                         _save_json(manifest_path, manifest)
                         persist_coverage()
-                        await _emit(on_progress, "project-review", 1, 1,
-                                    f"项目 {project['id']} 审核完成")
+                        await _emit(
+                            on_progress, "project-review",
+                            min(len(projects), completed + 1), max(1, len(projects)),
+                            f"项目 {project['id']} 审核完成",
+                        )
                         return {"project_id": project["id"], "project_index": project_index,
                                 "markdown": normalized}
                     except ValueError as exc:

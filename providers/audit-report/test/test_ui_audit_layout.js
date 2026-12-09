@@ -88,6 +88,7 @@ test('document row puts previews in Result and workflow actions under Status', (
   assert.match(resultCell, /脱敏文档[\s\S]*审核问题报告/);
   assert.doesNotMatch(resultCell, /0 finding|No findings|Download Word/);
   const statusCell = row.match(/<td><span class="status[\s\S]*?<\/td>/)?.[0] || '';
+  assert.match(statusCell, /status-clickable[\s\S]*data-action="progress"[\s\S]*aria-label/);
   assert.match(statusCell, /data-action="reaudit"/);
 
   const runningRow = renderDocumentRow({
@@ -96,18 +97,25 @@ test('document row puts previews in Result and workflow actions under Status', (
   });
   assert.match(runningRow, /document-progress-value">42%/);
   assert.match(runningRow, /document-progress-spinner/);
-  assert.match(runningRow, /document-progress-spinner-button[\s\S]*data-action="result"[\s\S]*aria-label/);
+  assert.match(runningRow, /status-clickable[\s\S]*data-action="progress"[\s\S]*aria-label/);
   assert.doesNotMatch(runningRow, /data-action="result"[^>]*>[^<]*查看进度/);
   assert.doesNotMatch(runningRow, /class="document-progress"|role="progressbar"|aria-valuenow/);
   assert.match(runningRow, /正在读取资料/);
   assert.doesNotMatch(row, /document-progress/);
   assert.match(html, /<th id="thResult">/);
+  assert.match(html, /id="progressModal"/);
   assert.doesNotMatch(html, /<th[^>]*>Actions<\/th>|id="thActions"/);
+
+  const failedRow = renderDocumentRow({
+    id: 'doc-failed', file_name: 'failed.pdf', status: 'failed', actions: ['retry', 'delete'],
+  });
+  assert.match(failedRow, /status-failed status-clickable[\s\S]*data-action="progress"/);
 
   const pendingRow = renderDocumentRow({
     id: 'doc-pending', file_name: 'prepared.pdf', status: 'pending', actions: ['start_audit'],
     report_generated_at: 'must-not-show', audit_rule_counts: null, urls: {},
   });
+  assert.doesNotMatch(pendingRow, /data-action="progress"/);
   assert.match(pendingRow, /data-action="audit"/);
   assert.doesNotMatch(pendingRow, /must-not-show|data-action="preview-report"/);
 
