@@ -50,7 +50,7 @@ async def test_http_and_chat_handlers(database):
     skill = _load("ops_advisory_skill", "skills/version-review/scripts/handler.py")
 
     report = {"support": "supported", "support_basis": "Vendor policy", "support_sources": ["https://example.org"],
-              "support_end_date": "2099-01", "retry_needed": False}
+              "eol_date": "2099-01", "eos_date": "2098-01", "retry_needed": False}
     model = FakeModel(lambda batch, cve: {str(i): report for i in range(len(batch))})
     context = make_context(provider_cache(), model)
 

@@ -16,9 +16,9 @@ SOURCE = "https://example.org/lifecycle"
 ITEM = {"kind": "os", "product": "ExampleOS", "version": "1.0"}
 
 
-def support(end="2001-12-31", status="ended"):
+def support(eol="2001-12-31", eos="2001-12-31", status="ended"):
     return {"support": status, "support_basis": "Vendor policy", "support_sources": [SOURCE],
-            "support_end_date": end, "retry_needed": False}
+            "eol_date": eol, "eos_date": eos, "retry_needed": False}
 
 
 def assessment(**overrides):
@@ -32,13 +32,26 @@ def answer_all(report_for):
 
 @pytest.mark.asyncio
 async def test_cache_hits_support_seeding_partial_batches_and_references(database):
-    model = FakeModel(answer_all(lambda item, cve: assessment(support="supported", support_end_date="2099-05") if cve else support()))
+    model = FakeModel(answer_all(lambda item, cve: assessment(support="supported", eol_date="2099-05", eos_date="2098-05") if cve else support()))
     context = make_context(provider_cache(), model)
 
     # cache_only miss and curated vendor reference never call the model.
     assert (await review_versions(context, items=[ITEM], cache_only=True))["needs_analysis"] == [ITEM]
-    ref = await review_versions(context, items=["MySQL 5.6"], check_cve=False)
-    assert ref["results"][0]["cache"] == "reference" and ref["results"][0]["report"]["support_provenance"] == "vendor_reference"
+    domain = VersionReview()
+    ref = await run_review(
+        domain,
+        ["MySQL 5.6", "Ubuntu 22.04"],
+        domain.options(check_cve=False, cache_only=True),
+        cache=provider_cache(),
+        model=model,
+        today="2026-04-20",
+    )
+    mysql_ref, ubuntu_ref = ref["results"][0], ref["results"][1]
+    assert mysql_ref["cache"] == "reference" and mysql_ref["report"]["support_provenance"] == "vendor_reference"
+    assert mysql_ref["report"]["eol_date"] == "2021-02-05" and mysql_ref["report"]["eos_date"] == "2021-02-05"
+    assert "support_end_date" not in mysql_ref["report"]
+    assert ubuntu_ref["cache"] == "reference"
+    assert ubuntu_ref["report"]["eol_date"] == "2032-04" and ubuntu_ref["report"]["eos_date"] == "2027-05"
     assert model.batches == []
 
     # Cold full review deduplicates, caches CVE (86400s), and seeds lifecycle cache (no TTL).
@@ -51,6 +64,8 @@ async def test_cache_hits_support_seeding_partial_batches_and_references(databas
     assert warm["results"][0]["cache"] == "hit" and warm["analysis_attempts"] == 0
     support_only = await review_versions(context, items=[ITEM], check_cve=False)
     assert support_only["results"][0]["cache"] == "hit" and support_only["ttl_seconds"] is None
+    assert support_only["results"][0]["report"]["eol_date"] == "2099-05"
+    assert support_only["results"][0]["report"]["eos_date"] == "2098-05"
     assert "security" not in support_only["results"][0]["report"]
     assert len(model.batches) == 1
 
@@ -63,14 +78,51 @@ async def test_cache_hits_support_seeding_partial_batches_and_references(databas
 
 
 @pytest.mark.asyncio
-async def test_support_refreshes_after_recorded_phase_end(database):
-    model = FakeModel(answer_all(lambda item, cve: support(end="2099-01", status="supported")))
+async def test_support_refreshes_only_after_all_recorded_cutoffs_pass(database):
+    model = FakeModel(answer_all(lambda item, cve: support(eol="2099-01", eos="2098-01", status="supported")))
     context = make_context(provider_cache(), model)
     await review_versions(context, items=[ITEM], check_cve=False)
+
+    # When only eos_date has passed but eol_date is still in the future, cache remains fresh (no re-query).
     with sqlite3.connect(database) as db:
-        db.execute("UPDATE extension_cache_entries SET payload = json_set(payload, '$.support_end_date', '2001-01')")
+        db.execute("UPDATE extension_cache_entries SET payload = json_set(payload, '$.eos_date', '2001-01')")
+    still_fresh = await review_versions(context, items=[ITEM], check_cve=False)
+    assert still_fresh["results"][0]["cache"] == "hit" and len(model.batches) == 1
+
+    # Reverse: eol_date passed while eos_date is still in the future -> still fresh.
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE extension_cache_entries SET payload = json_set(payload, '$.eol_date', '2001-01', '$.eos_date', '2099-01')")
+    reverse_fresh = await review_versions(context, items=[ITEM], check_cve=False)
+    assert reverse_fresh["results"][0]["cache"] == "hit" and len(model.batches) == 1
+
+    # Once both eol_date and eos_date have passed, cache expires and refreshes via the model.
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE extension_cache_entries SET payload = json_set(payload, '$.eos_date', '2001-01')")
     refreshed = await review_versions(context, items=[ITEM], check_cve=False)
     assert refreshed["results"][0]["cache"] == "stored" and len(model.batches) == 2
+
+    # Legacy cached payload without eol_date/eos_date keys is rejected as stale (even for ended) and refreshed.
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "UPDATE extension_cache_entries SET payload = ?",
+            ('{"support":"ended","support_basis":"old","support_sources":["https://example.org"],"support_end_date":"2020-01-01"}',),
+        )
+    migrated = await review_versions(context, items=[ITEM], check_cve=False)
+    assert migrated["results"][0]["cache"] == "stored" and len(model.batches) == 3
+    assert "support_end_date" not in migrated["results"][0]["report"]
+    assert migrated["results"][0]["report"]["eol_date"] == "2099-01"
+
+    # Mixed YYYY-MM / YYYY-MM-DD precision boundary & single-date active freshness.
+    domain = VersionReview()
+    support_opts = domain.options(check_cve=False, cache_only=False)
+    mixed_payload = support(eol="2027-05", eos="2027-05-15", status="supported")
+    assert domain.is_fresh(mixed_payload, support_opts, "2027-05-20") is True
+    assert domain.is_fresh(mixed_payload, support_opts, "2027-06-01") is False
+    single_date = support(eol=None, eos="2027-05-15", status="supported")
+    assert domain.is_fresh(single_date, support_opts, "2027-05-15") is True
+    assert domain.is_fresh(single_date, support_opts, "2027-05-16") is False
+    assert domain.is_fresh(support(eol=None, eos=None, status="conditional"), support_opts, "2026-04-20") is False
+    assert domain.is_fresh(support(eol=None, eos=None, status="conditional"), domain.options(check_cve=True, cache_only=False), "2026-04-20") is True
 
 
 @pytest.mark.asyncio
@@ -83,18 +135,20 @@ async def test_invalid_incomplete_and_unparseable_answers_are_not_cached(databas
             elif item["version"] == "bad-status":
                 reports[str(index)] = {**support(), "support": "invalid"}
             elif item["version"] == "no-end":
-                reports[str(index)] = support(end=None, status="supported")
+                reports[str(index)] = support(eol=None, eos=None, status="supported")
+            elif item["version"] == "past-conditional":
+                reports[str(index)] = support(eol=None, eos="2020-01-01", status="conditional")
         return reports
 
     context = make_context(provider_cache(), FakeModel(answer))
-    items = [{**ITEM, "version": "bad-link"}, {**ITEM, "version": "bad-status"}, {**ITEM, "version": "no-end"}, "CentOS 8"]
+    items = [{**ITEM, "version": "bad-link"}, {**ITEM, "version": "bad-status"}, {**ITEM, "version": "no-end"}, {**ITEM, "version": "past-conditional"}, "CentOS 8"]
     result = await review_versions(context, items=items, check_cve=False)
-    assert [r["cache"] for r in result["results"]] == ["uncached", "uncached"]
+    assert [r["cache"] for r in result["results"]] == ["uncached", "uncached", "uncached"]
     assert result["results"][0]["report"]["warnings"] == [{"field": "support_sources", "rule": "invalid_url"}]
     codes = [(e["code"], e.get("details")) for e in result["errors"]]
     assert ("invalid_identity", None) in codes
     assert ("analysis_failed", [{"field": "support", "rule": "literal_error"}]) in codes
-    assert (await review_versions(context, items=[items[0], items[2]], check_cve=False, cache_only=True))["needs_analysis"] == [items[0], items[2]]
+    assert (await review_versions(context, items=[items[0], items[2], items[3]], check_cve=False, cache_only=True))["needs_analysis"] == [items[0], items[2], items[3]]
 
     # Affected without valid advisory URL downgrades to unknown and is not cached.
     finding = {"id": "CVE-2099-0001", "severity": "critical", "severity_basis": "CVSS 9.8",

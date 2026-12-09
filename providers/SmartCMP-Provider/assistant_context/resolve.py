@@ -134,7 +134,8 @@ _RESOURCE_ATTRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("architecture", ("os_architecture", "architecture")),
     ("support_plan", ("os_support_plan", "support_plan")),
     ("support_status", ("support_status", "supportStatus")),
-    ("support_end_date", ("support_end_date", "supportEndDate")),
+    ("eol_date", ("eol_date", "eolDate")),
+    ("eos_date", ("eos_date", "eosDate")),
     ("cve_risk_level", ("cve_risk_level", "cveRiskLevel")),
     ("hostname", ("hostName", "hostname", "external_hostname")),
     ("cpu", ("cpu",)),
@@ -171,6 +172,8 @@ def _project_resource_attributes(resource: dict[str, Any]) -> dict[str, Any]:
     if isinstance(has_cve, bool):
         attrs["has_cve"] = has_cve
     return attrs
+
+
 _APPROVAL_TYPE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _SECURITY_POLICY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
 _OBJECT_PARAMETER_NAMES: dict[str, frozenset[str]] = {

@@ -10,7 +10,8 @@
     "until": null,
     "support": {
       "support": "ended",
-      "support_end_date": "2021-02-05",
+      "eol_date": "2021-02-05",
+      "eos_date": "2021-02-05",
       "support_basis": "Oracle ended maintenance for MySQL 5.6 on 2021-02-05 (5.6.51 was the final maintenance release); Sustaining Support provides access to existing materials only.",
       "support_sources": [
         "https://dev.mysql.com/blog-archive/5-6-goes-deep-six/"
@@ -28,8 +29,9 @@
     "until": "2027-05-01",
     "support": {
       "support": "supported",
-      "support_end_date": "2027-05",
-      "support_basis": "Ubuntu 22.04 LTS standard security maintenance runs through May 2027; Ubuntu Pro extends coverage separately.",
+      "eol_date": "2032-04",
+      "eos_date": "2027-05",
+      "support_basis": "Ubuntu 22.04 LTS standard security maintenance runs through May 2027; Ubuntu Pro extends coverage through April 2032.",
       "support_sources": [
         "https://ubuntu.com/about/release-cycle"
       ]
@@ -45,7 +47,8 @@
     "until": null,
     "support": {
       "support": "ended",
-      "support_end_date": "2024-06-30",
+      "eol_date": "2024-06-30",
+      "eos_date": "2024-06-30",
       "support_basis": "Official CentOS Linux 7 maintenance ended on 2024-06-30.",
       "support_sources": [
         "https://centos.org/centos-linux/"
@@ -62,7 +65,8 @@
     "until": "2028-05-01",
     "support": {
       "support": "conditional",
-      "support_end_date": null,
+      "eol_date": null,
+      "eos_date": null,
       "support_basis": "RHEL 9.8 reached GA on 2026-05-19. Standard 6-month support has ended; Premium (2 years) and EUS/ELCP terms differ, and no subscription plan was specified.",
       "support_sources": [
         "https://access.redhat.com/articles/3078",

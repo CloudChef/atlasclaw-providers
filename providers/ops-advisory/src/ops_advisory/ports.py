@@ -82,7 +82,7 @@ class Domain(Protocol):
         """Return the report as shown to the caller (for example with reviewed vendor facts)."""
 
     def derived(self, identity: dict[str, str], report: dict[str, Any],
-                options: ReviewOptions) -> list[DerivedEntry]:
+                options: ReviewOptions, today: str) -> list[DerivedEntry]:
         """Return results for other namespaces implied by a cacheable analysis."""
 
 

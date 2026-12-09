@@ -29,7 +29,7 @@ avoid_when:
 
 tool_review_name: ops_advisory_version_review
 tool_review_entrypoint: scripts/handler.py:review
-tool_review_description: Review vendor support status, end-of-support dates, and (when check_cve is true) High/Critical advisories for OS or software versions. Checks the cluster-shared cache first and only analyzes misses; set cache_only to true to read cache only.
+tool_review_description: Review vendor support status, EOL/EOS dates, and (when check_cve is true) High/Critical advisories for OS or software versions. Checks the cluster-shared cache first and only analyzes misses; set cache_only to true to read cache only.
 tool_review_result_mode: llm
 tool_review_read_only: true
 tool_review_parameters:
@@ -61,7 +61,7 @@ tool_review_parameters:
     check_cve:
       type: boolean
       default: true
-      description: Whether to also check High/Critical advisories. Set false to return support lifecycle status and end date only.
+      description: Whether to also check High/Critical advisories. Set false to return support lifecycle status and EOL/EOS dates only.
     cache_only:
       type: boolean
       default: false
@@ -92,6 +92,6 @@ External systems call the same pipeline via `POST /api/providers/ops-advisory/de
 - `ended`: All applicable security maintenance (or the explicitly specified `support_plan`) has ended.
 - `unknown`: Cannot be verified from authoritative vendor records.
 
-`report.support_end_date` is the end date of the current support phase (or final end date when ended), formatted at vendor precision (`YYYY-MM` or `YYYY-MM-DD`, or `null` when unconfirmed). `report.support_provenance` is `vendor_reference` (curated local vendor policy record) or `model_unverified`.
+`report.eos_date` is the end of standard/mainstream vendor support and `report.eol_date` is the final official end-of-life cutoff (equal when the vendor publishes a single cutoff date), each formatted at vendor precision (`YYYY-MM` or `YYYY-MM-DD`, or `null` when unconfirmed). `report.support_provenance` is `vendor_reference` (curated local vendor policy record) or `model_unverified`.
 
 When `check_cve` is `true`, the report also returns `security` (`affected` / `none_found` / `unknown`), `security_basis`, `security_sources`, and `findings[]` (`id`, `severity`, `severity_basis`, `affected_versions`, `fixed_version`, `source`). `none_found` means no matching High/Critical advisories were found in this check; `unknown` means verification did not complete. Chat replies should preserve the tool's conclusions and dates directly.

@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field
 
 Month = Annotated[str, Field(pattern=r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")]
-SUPPORT_FIELDS = ("support", "support_basis", "support_sources", "support_end_date")
+SUPPORT_FIELDS = ("support", "support_basis", "support_sources", "eol_date", "eos_date")
 
 
 class Finding(BaseModel):
@@ -30,7 +30,8 @@ class SupportReport(BaseModel):
     support: Literal["supported", "conditional", "ended", "unknown"]
     support_basis: str = Field(min_length=1)
     support_sources: list[str] = Field(default_factory=list)
-    support_end_date: date | Month | None
+    eol_date: date | Month | None
+    eos_date: date | Month | None
     retry_needed: bool = False
 
 
@@ -47,18 +48,23 @@ SUPPORT_INSTRUCTIONS = """Answer directly for each exact product and version as 
 Classify support strictly by whether maintenance is still active as of the supplied date:
 - supported: standard/default support (or every applicable plan, or the explicitly requested support_plan) is
   still active today, even if paid plans extend maintenance even further (for example MySQL 8.4 LTS or
-  Ubuntu 22.04 LTS while standard support is active). Set support_end_date to the standard support end date,
-  or the requested support_plan end date if support_plan was specified.
+  Ubuntu 22.04 LTS while standard support is active). Set eos_date to the standard support end date (or the
+  requested support_plan end date if support_plan was specified), and eol_date to the final official end-of-life
+  date (same as eos_date when the vendor publishes only a single end date).
 - conditional: ONLY when some plans/tiers are still active today while others (especially standard/default
   support) have ALREADY ended, and the caller did not specify a qualifying plan (for example standard support
-  ended, leaving only paid ESM/EUS/ELS/commercial support).
+  ended, leaving only paid ESM/EUS/ELS/commercial support). Set eos_date to the ended standard support date and
+  eol_date to the final official extended lifecycle date when confirmed. If the extended lifecycle end date is
+  ambiguous across plans and cannot be confirmed, leave both eol_date and eos_date as null.
 - ended: all applicable security maintenance (or the explicitly requested support_plan) has ended today;
-  sustaining/archive access without new security fixes counts as ended.
+  sustaining/archive access without new security fixes counts as ended. Set eos_date to the standard/mainstream
+  support end date and eol_date to the final end-of-life cutoff (equal when the vendor has one cutoff date).
 - unknown: cannot determine from vendor records.
-Give a short Chinese support_basis, including any applicable subscription conditions. Use support_end_date for
-the inclusive end of the current support phase, or the final maintenance cutoff for ended releases. Preserve
-YYYY-MM precision. Use null if the deadline is unknown or ambiguous between plans. Do not infer exact dates
-from typical release cadence. Sources are optional: supply only plain HTTP(S) URLs you know.
+Give a short Chinese support_basis, including any applicable subscription conditions. Use eos_date for the
+inclusive end of standard/mainstream vendor support and eol_date for the inclusive end of official product
+lifecycle (including published extended maintenance when applicable). Preserve YYYY-MM or YYYY-MM-DD precision.
+Use null when a date is unknown or ambiguous between plans. Do not infer exact dates from typical release
+cadence. Sources are optional: supply only plain HTTP(S) URLs you know.
 Use primary vendor sources. Honor the specified vendor support_plan, architecture and edition, if any; without
 a plan do not assume paid entitlement. For software with a platform, answer for the package shipped by that
 platform when the version is a distribution build, otherwise for the upstream release."""

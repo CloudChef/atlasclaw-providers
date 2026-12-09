@@ -61,23 +61,39 @@ def _strip_fence(text: str) -> str:
     return encoded
 
 
-def _support_cacheable(report: dict[str, Any]) -> bool:
-    """Cache a support conclusion only when it can expire by itself.
+def _lifecycle_cutoff_dates(report: dict[str, Any]) -> tuple[str, ...]:
+    """Return non-empty recorded lifecycle cutoff dates (eol_date / eos_date)."""
+    return tuple(
+        value.strip()
+        for field in ("eol_date", "eos_date")
+        if isinstance((value := report.get(field)), str) and value.strip()
+    )
 
-    Active support needs a recorded end date, which is the refresh trigger for
-    an entry without time-based expiry. Ended support needs evidence.
+
+def _has_unexpired_cutoff(report: dict[str, Any], today: str) -> bool:
+    """Return True when at least one recorded cutoff date has not passed as of today."""
+    return any(today[: len(end)] <= end for end in _lifecycle_cutoff_dates(report))
+
+
+def _support_cacheable(report: dict[str, Any], today: str) -> bool:
+    """Cache a support conclusion only when it can expire cleanly on its own.
+
+    Active support needs at least one recorded cutoff date (eol_date or eos_date)
+    that has not already passed; otherwise storing it would cause immediate cache
+    misses on every read. Ended support needs a date or source evidence.
     """
+    dates = _lifecycle_cutoff_dates(report)
     if report["support"] in _ACTIVE_SUPPORT:
-        return bool(report.get("support_end_date"))
-    return report["support"] == "ended" and bool(report.get("support_end_date") or report.get("support_sources"))
+        return bool(dates) and _has_unexpired_cutoff(report, today)
+    return report["support"] == "ended" and bool(dates or report.get("support_sources"))
 
 
 class VersionReview:
     """Domain for ``POST version-reviews`` and the ``version-review`` Skill.
 
     Modes:
-        ``support``: vendor support state and end date; no time-based expiry,
-        refreshed once the recorded support phase has ended.
+        ``support``: vendor support state, EOL and EOS dates; no time-based expiry,
+        refreshed once all recorded lifecycle cutoff dates have passed.
         ``cve``: support plus High/Critical advisories; 24 hour retention.
     """
 
@@ -99,10 +115,17 @@ class VersionReview:
         return f"{self.name}:{options.mode}"
 
     def is_fresh(self, payload: dict[str, Any], options: ReviewOptions, today: str) -> bool:
-        """Expire an active support conclusion once its recorded phase end has passed."""
-        end = payload.get("support_end_date")
-        if payload.get("support") in _ACTIVE_SUPPORT and isinstance(end, str) and end:
-            return today[: len(end)] <= end
+        """Keep a cached conclusion fresh only when it uses the eol_date/eos_date schema
+        and (for active support) at least one recorded cutoff date has not passed.
+        """
+        if "eol_date" not in payload or "eos_date" not in payload:
+            return False
+        if payload.get("support") in _ACTIVE_SUPPORT:
+            dates = _lifecycle_cutoff_dates(payload)
+            if dates:
+                return _has_unexpired_cutoff(payload, today)
+            if options.mode == SUPPORT_MODE:
+                return False
         return True
 
     def reference(self, identity: dict[str, str], options: ReviewOptions, today: str) -> Optional[dict[str, Any]]:
@@ -119,9 +142,12 @@ class VersionReview:
             SECURITY_INSTRUCTIONS if cve else "Only answer the support question.",
             OUTPUT_INSTRUCTIONS,
         ])
-        question = ("Is each version supported, until when, and which published High/Critical advisories overlap "
-                    "that product release or series?" if cve
-                    else "Is each version supported, and what is its support end date?")
+        question = (
+            "Is each version supported, what are its EOL (eol_date) and EOS (eos_date) dates, and which published "
+            "High/Critical advisories overlap that product release or series?"
+            if cve
+            else "Is each version supported, and what are its EOL (eol_date) and EOS (eos_date) dates?"
+        )
         request = {
             "question": question,
             "date": today,
@@ -141,13 +167,13 @@ class VersionReview:
             try:
                 if not isinstance(value, dict):
                     raise ValueError("missing_item_report")
-                analyses[index] = self._analysis(dict(value), options.mode == CVE_MODE)
+                analyses[index] = self._analysis(dict(value), options.mode == CVE_MODE, today=today)
             except (ValueError, ValidationError) as exc:
                 analyses[index] = exc
         return analyses
 
     @staticmethod
-    def _analysis(fields: dict[str, Any], cve: bool) -> Analysis:
+    def _analysis(fields: dict[str, Any], cve: bool, *, today: str) -> Analysis:
         warnings: list[dict[str, str]] = []
         for field in ("support_sources", "security_sources") if cve else ("support_sources",):
             sources = fields.get(field) or []
@@ -184,7 +210,7 @@ class VersionReview:
         if cve:
             complete = any(report[f] != "unknown" and report[f"{f}_sources"] for f in ("support", "security"))
         else:
-            complete = _support_cacheable(report)
+            complete = _support_cacheable(report, today)
         return Analysis(report=report, cacheable=complete and not warnings and not result.retry_needed)
 
     def present(self, identity: dict[str, str], report: dict[str, Any], options: ReviewOptions,
@@ -195,9 +221,9 @@ class VersionReview:
         return {**report, "support_provenance": "model_unverified"}
 
     def derived(self, identity: dict[str, str], report: dict[str, Any],
-                options: ReviewOptions) -> list[DerivedEntry]:
+                options: ReviewOptions, today: str) -> list[DerivedEntry]:
         """Reuse a complete support conclusion from a full review for support-only requests."""
-        if options.mode != CVE_MODE or not _support_cacheable(report):
+        if options.mode != CVE_MODE or not _support_cacheable(report, today):
             return []
         payload = {field: report[field] for field in SUPPORT_FIELDS}
         return [DerivedEntry(namespace=f"{self.name}:{SUPPORT_MODE}", identity=identity, payload=payload)]

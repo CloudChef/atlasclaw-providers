@@ -4,7 +4,7 @@
 
 `version-review` is the first advisory domain of the `ops-advisory` provider. For specific **operating system** and **software** releases, it verifies:
 
-1. **Vendor support lifecycle**: current status (`supported` / `conditional` / `ended` / `unknown`), phase end date (`support_end_date`), and plan/channel/architecture conditions (`support_plan`, `channel`, `architecture`).
+1. **Vendor support lifecycle**: current status (`supported` / `conditional` / `ended` / `unknown`), lifecycle cutoff dates (`eol_date` and `eos_date`), and plan/channel/architecture conditions (`support_plan`, `channel`, `architecture`).
 2. **High/Critical advisories**: published High or Critical security advisories affecting that release or build, along with fixed versions and source URLs.
 
 It supports standalone OS or software entries as well as OS+software combinations (software `platform` values normalize to canonical OS names and versions).
@@ -29,7 +29,7 @@ It supports standalone OS or software entries as well as OS+software combination
 
 ### Goal 3: Optional Lifecycle-Only Mode
 
-- `check_cve: false` checks and returns support status and end date only, omitting `security*` and `findings[]`.
+- `check_cve: false` checks and returns support status and `eol_date`/`eos_date` only, omitting `security*` and `findings[]`.
 - Both modes share the exact same `support*` schema.
 - Clean, warning-free support conclusions from a full (`check_cve: true`) run also seed the lifecycle cache so subsequent `check_cve: false` queries hit cache without calling a model.
 
@@ -37,10 +37,10 @@ It supports standalone OS or software entries as well as OS+software combination
 
 | Data | Namespace | TTL | Refresh Triggers |
 | --- | --- | --- | --- |
-| Support lifecycle | `version-review:support` | **No fixed expiry** (`default_ttl: null`) | Current date passes recorded `support_end_date` (when `supported` / `conditional`); cache row deleted; or local reference updated |
+| Support lifecycle | `version-review:support` | **No fixed expiry** (`default_ttl: null`) | Current date passes all recorded cutoff dates (`eol_date` and `eos_date`, when `supported` / `conditional`; stays fresh if either date has not passed); cache row deleted; or local reference updated |
 | Advisory / CVE | `version-review:cve` | **24 hours** (`86400` s) | Exceeds manifest TTL declared in `provider.schema.json` |
 
-Because lifecycle entries have no fixed TTL, active (`supported` / `conditional`) answers without a `support_end_date` are **not** stored in the lifecycle cache.
+Because lifecycle entries have no fixed TTL, active (`supported` / `conditional`) answers with neither `eol_date` nor `eos_date` are **not** stored in the lifecycle cache.
 
 ## 3. Grounding and Evidence Rules
 
