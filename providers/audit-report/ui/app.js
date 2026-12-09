@@ -24,6 +24,29 @@ const MESSAGES = {
     count: '共 {count} 份文档',
     startAudit: '开始审核',
     viewProgress: '查看进度',
+    viewProgressHint: '点击查看审核阶段进度与耗时',
+    viewProgressAria: '查看 {name} 的审核进度',
+    progressModalTitle: '审核进度详情',
+    progressLoading: '正在加载审核进度…',
+    progressLoadFailed: '加载审核进度失败：{message}',
+    progressAutoRefresh: '每 4 秒自动刷新 · 更新于 {time}',
+    progressUpdatedAt: '更新于 {time}',
+    progressRefreshNow: '立即刷新',
+    progressOpenResult: '查看审核结果',
+    progressElapsed: '已耗时',
+    progressTotalTime: '总耗时',
+    progressPages: '页数',
+    progressCalls: '模型调用',
+    progressTrackSummary: '规则分轨',
+    progressStagePending: '等待中',
+    progressStageRunning: '进行中',
+    progressStageComplete: '已完成',
+    progressStageNeedsReview: '待复核',
+    progressStageFailed: '失败',
+    progressStageSkipped: '已跳过',
+    progressRepairedTag: '已修复',
+    progressEvidenceTag: '取证×{count}',
+    progressNoRunData: '暂无阶段运行明细记录（可能是较早的历史任务）。',
     reaudit: '重新审核',
     delete: '删除',
     noFindings: '未发现问题',
@@ -253,6 +276,29 @@ const MESSAGES = {
     count: '{count} document(s)',
     startAudit: 'Start audit',
     viewProgress: 'View progress',
+    viewProgressHint: 'Click to inspect audit stages and timings',
+    viewProgressAria: 'View audit progress for {name}',
+    progressModalTitle: 'Audit progress details',
+    progressLoading: 'Loading audit progress…',
+    progressLoadFailed: 'Failed to load audit progress: {message}',
+    progressAutoRefresh: 'Auto-refreshing every 4s · updated {time}',
+    progressUpdatedAt: 'Updated {time}',
+    progressRefreshNow: 'Refresh',
+    progressOpenResult: 'View results',
+    progressElapsed: 'Elapsed',
+    progressTotalTime: 'Duration',
+    progressPages: 'Pages',
+    progressCalls: 'LLM calls',
+    progressTrackSummary: 'Rule tracks',
+    progressStagePending: 'Pending',
+    progressStageRunning: 'Running',
+    progressStageComplete: 'Done',
+    progressStageNeedsReview: 'Review',
+    progressStageFailed: 'Failed',
+    progressStageSkipped: 'Skipped',
+    progressRepairedTag: 'repaired',
+    progressEvidenceTag: 'ev×{count}',
+    progressNoRunData: 'No per-stage run metadata found for this document.',
     reaudit: 'Re-audit',
     delete: 'Delete',
     noFindings: 'No findings',
@@ -528,6 +574,12 @@ const state = {
   query: '',
   days: '',
   pendingFiles: [],
+  currentProgressId: '',
+  progressRequestVersion: 0,
+  progressPollTimer: null,
+  progressTickTimer: null,
+  progressLastPayload: null,
+  progressLoadedAtMs: 0,
   uploadValidationFailures: [],
   reportUploadResults: [],
   retryingReportUpload: false,
@@ -750,11 +802,15 @@ function renderDocumentRow(document) {
   const reportTime = document.status === 'completed' && document.report_generated_at ? formatTime(document.report_generated_at) : '';
   const statusActionButtons = statusActions(document);
   const progress = Math.min(100, Math.max(0, Number(document.progress) || 0));
-  const canViewProgress = document.status === 'running' && (document.actions || []).includes('view_progress');
+  const canOpenProgress = ['running', 'completed', 'failed'].includes(String(document.status || ''));
   const progressText = document.status === 'running' && String(document.progress_text || '').trim()
     ? String(document.progress_text).trim() : '';
   const runningProgress = progressText
-    ? `<small class="document-progress-text" title="${escapeHtml(progressText)}">${escapeHtml(progressText)}</small>` : '';
+    ? `<small class="document-progress-text${canOpenProgress ? ' document-progress-text-clickable' : ''}"${canOpenProgress ? ` data-action="progress" data-id="${escapeHtml(document.id)}"` : ''} title="${escapeHtml(progressText)}">${escapeHtml(progressText)}</small>` : '';
+  const statusInner = `${escapeHtml(statusLabel(document.status))}${document.status === 'running' ? `<b class="document-progress-value">${progress}%</b><i class="document-progress-spinner" aria-hidden="true"></i>` : ''}${canOpenProgress ? '<span class="status-chevron" aria-hidden="true">›</span>' : ''}`;
+  const statusBadge = canOpenProgress
+    ? `<span class="status status-${escapeHtml(document.status)} status-clickable" role="button" tabindex="0" data-action="progress" data-id="${escapeHtml(document.id)}" title="${escapeHtml(t('viewProgressHint'))}" aria-label="${escapeHtml(t('viewProgressAria', { name: document.file_name || '' }))}">${statusInner}</span>`
+    : `<span class="status status-${escapeHtml(document.status)}">${statusInner}</span>`;
   return `
     <tr>
       <td class="name-cell">
@@ -763,7 +819,7 @@ function renderDocumentRow(document) {
       </td>
       <td>${escapeHtml(formatTime(document.created_at))}</td>
       <td class="audit-attachments-cell">${auditAttachmentNames(document)}</td>
-      <td><span class="status status-${escapeHtml(document.status)}">${escapeHtml(statusLabel(document.status))}${document.status === 'running' ? `<b class="document-progress-value">${progress}%</b>${canViewProgress ? `<button type="button" class="document-progress-spinner-button" data-action="result" data-id="${escapeHtml(document.id)}" title="${escapeHtml(t('viewProgress'))}" aria-label="${escapeHtml(t('viewProgress'))}"><i class="document-progress-spinner" aria-hidden="true"></i></button>` : '<i class="document-progress-spinner" aria-hidden="true"></i>'}` : ''}</span>${runningProgress}${statusActionButtons ? `<div class="status-actions">${statusActionButtons}</div>` : ''}</td>
+      <td>${statusBadge}${runningProgress}${statusActionButtons ? `<div class="status-actions">${statusActionButtons}</div>` : ''}</td>
       <td class="result-cell"><div class="result-content">${document.status === 'completed' ? resultIndicator(document) : ''}<div class="result-actions">${resultActions(document)}</div></div></td>
       <td class="audit-time-cell">${escapeHtml(reportTime)}</td>
     </tr>
@@ -2176,6 +2232,214 @@ async function loadCurrentMaterials(documentId) {
   }
 }
 
+function formatDurationHuman(seconds) {
+  if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) return '';
+  const val = Math.max(0, Number(seconds));
+  if (val < 1) return `${val.toFixed(2)}s`;
+  if (val < 60) return `${val.toFixed(1)}s`;
+  const mins = Math.floor(val / 60);
+  const secs = Math.floor(val % 60);
+  if (mins < 60) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${String(mins % 60).padStart(2, '0')}m`;
+}
+
+function stopProgressTimers() {
+  if (state.progressPollTimer) {
+    clearTimeout(state.progressPollTimer);
+    state.progressPollTimer = null;
+  }
+  if (state.progressTickTimer) {
+    clearInterval(state.progressTickTimer);
+    state.progressTickTimer = null;
+  }
+}
+
+function closeProgressModal() {
+  stopProgressTimers();
+  state.currentProgressId = '';
+  state.progressLastPayload = null;
+  state.progressRequestVersion += 1;
+  if (els.progressModal) els.progressModal.hidden = true;
+}
+
+function stageStatusLabel(status) {
+  const map = {
+    pending: 'progressStagePending',
+    running: 'progressStageRunning',
+    complete: 'progressStageComplete',
+    needs_review: 'progressStageNeedsReview',
+    failed: 'progressStageFailed',
+    skipped: 'progressStageSkipped',
+  };
+  return t(map[status] || 'progressStagePending');
+}
+
+function stageStatusIcon(status) {
+  if (status === 'complete') return '✓';
+  if (status === 'running') return '<i class="document-progress-spinner" aria-hidden="true"></i>';
+  if (status === 'needs_review') return '!';
+  if (status === 'failed') return '×';
+  if (status === 'skipped') return '–';
+  return '○';
+}
+
+function renderProgressPayload(payload) {
+  const status = String(payload.status || 'pending');
+  const pct = status === 'completed' ? 100 : Math.min(100, Math.max(0, Number(payload.progress) || 0));
+  const barClass = status === 'completed' ? 'is-completed' : (status === 'failed' ? 'is-failed' : '');
+  const elapsedLabel = status === 'running' ? t('progressElapsed') : t('progressTotalTime');
+  const liveExtra = status === 'running' && state.progressLoadedAtMs
+    ? Math.max(0, (Date.now() - state.progressLoadedAtMs) / 1000) : 0;
+  const elapsedVal = payload.elapsed_seconds != null ? Number(payload.elapsed_seconds) + liveExtra : null;
+
+  const stats = [];
+  if (elapsedVal != null) {
+    stats.push(`<span class="progress-stat-pill">${escapeHtml(elapsedLabel)}：<strong data-progress-elapsed>${escapeHtml(formatDurationHuman(elapsedVal))}</strong></span>`);
+  }
+  if (payload.pages) {
+    stats.push(`<span class="progress-stat-pill">${escapeHtml(t('progressPages'))}：<strong>${Number(payload.pages)}</strong></span>`);
+  }
+  const llm = payload.llm_summary || {};
+  if (llm.total_calls > 0) {
+    const cumTxt = llm.cumulative_seconds ? ` · 串行 ${formatDurationHuman(llm.cumulative_seconds)}` : '';
+    stats.push(`<span class="progress-stat-pill">${escapeHtml(t('progressCalls'))}：<strong>${Number(llm.completed_calls || 0)}/${Number(llm.total_calls)}</strong>${escapeHtml(cumTxt)}</span>`);
+  }
+  if (llm.total_tokens > 0) {
+    const costTxt = typeof llm.cost_usd === 'number' && llm.cost_usd > 0 ? ` · $${llm.cost_usd.toFixed(4)}` : '';
+    stats.push(`<span class="progress-stat-pill">Tokens：<strong>${Number(llm.total_tokens).toLocaleString()}</strong>${escapeHtml(costTxt)}</span>`);
+  }
+  const ep = payload.execution_plan_summary;
+  if (ep && ep.total_rules) {
+    const directTxt = ep.code_direct ? ` / 直判 ${ep.code_direct}` : '';
+    stats.push(`<span class="progress-stat-pill">${escapeHtml(t('progressTrackSummary'))}：<strong>预检 ${Number(ep.code_precheck_llm_review || 0)} / 语义 ${Number(ep.llm_semantic || 0)} / 视觉 ${Number(ep.llm_visual || 0)}${escapeHtml(directTxt)}</strong></span>`);
+  }
+
+  let alerts = '';
+  if (payload.error_message) {
+    alerts += `<div class="progress-alert progress-alert-error"><strong>${escapeHtml(payload.error_code || 'ERROR')}：</strong>${escapeHtml(payload.error_message)}</div>`;
+  }
+  const warnings = Array.isArray(payload.warnings) ? payload.warnings.filter(Boolean) : [];
+  if (warnings.length) {
+    alerts += `<div class="progress-alert progress-alert-warn"><strong>提示：</strong>${warnings.map(w => escapeHtml(w)).join('；')}</div>`;
+  }
+  if (!payload.has_run_data) {
+    alerts += `<div class="progress-alert progress-alert-warn">${escapeHtml(t('progressNoRunData'))}</div>`;
+  }
+
+  const stagesHtml = (payload.stages || []).map(st => {
+    const stKey = escapeHtml(st.status || 'pending');
+    const countTxt = st.total > 0 && st.key !== 'snapshot' && st.key !== 'summary_delivery'
+      ? `<span>${Number(st.completed || 0)}/${Number(st.total)}</span>` : '';
+    const durTxt = st.duration_seconds != null
+      ? `<span class="progress-stage-dur">${escapeHtml(formatDurationHuman(st.duration_seconds))}</span>` : '';
+    const chips = Array.isArray(st.items) && st.items.length
+      ? `<div class="progress-chip-grid">${st.items.map(it => {
+          const cSt = escapeHtml(it.status || 'pending');
+          const idTxt = escapeHtml(it.id || '');
+          const rCnt = it.rule_count != null ? ` (${Number(it.rule_count)})` : '';
+          const dTxt = it.duration_seconds != null ? ` · ${escapeHtml(formatDurationHuman(it.duration_seconds))}` : '';
+          const repTag = it.repaired ? `<span class="progress-chip-tag">${escapeHtml(t('progressRepairedTag'))}</span>` : '';
+          const evTag = it.evidence_rounds > 0 ? `<span class="progress-chip-tag">${escapeHtml(t('progressEvidenceTag', { count: it.evidence_rounds }))}</span>` : '';
+          const tip = it.title ? `${it.id} ${it.title} (${stageStatusLabel(it.status)})` : `${it.id} (${stageStatusLabel(it.status)})`;
+          return `<span class="progress-chip chip-${cSt}" title="${escapeHtml(tip)}"><span>${idTxt}${rCnt}${dTxt}</span>${repTag}${evTag}</span>`;
+        }).join('')}</div>`
+      : '';
+    return `
+      <li class="progress-stage stage-${stKey}">
+        <div class="progress-stage-row">
+          <div class="progress-stage-left">
+            <span class="progress-stage-icon" aria-hidden="true">${stageStatusIcon(st.status)}</span>
+            <div>
+              <div class="progress-stage-name">${escapeHtml(st.label || st.key)}</div>
+              ${st.detail ? `<div class="progress-stage-detail">${escapeHtml(st.detail)}</div>` : ''}
+            </div>
+          </div>
+          <div class="progress-stage-meta">
+            ${countTxt}
+            ${durTxt}
+            <span>${escapeHtml(stageStatusLabel(st.status))}</span>
+          </div>
+        </div>
+        ${chips}
+      </li>`;
+  }).join('');
+
+  return `
+    <div class="progress-overview">
+      <div class="progress-overview-top">
+        <span class="status status-${escapeHtml(status)}">${escapeHtml(statusLabel(status))}${status === 'running' ? `<b class="document-progress-value">${pct}%</b><i class="document-progress-spinner" aria-hidden="true"></i>` : ''}</span>
+        <strong style="font-size:13px;color:#0f172a;font-variant-numeric:tabular-nums;">${pct}%</strong>
+      </div>
+      <div class="progress-bar-track"><div class="progress-bar-fill ${barClass}" style="width:${pct}%"></div></div>
+      ${payload.progress_text ? `<p class="progress-current-text">${escapeHtml(payload.progress_text)}</p>` : ''}
+      ${stats.length ? `<div class="progress-stats">${stats.join('')}</div>` : ''}
+    </div>
+    ${alerts}
+    <ol class="progress-timeline">${stagesHtml}</ol>
+  `;
+}
+
+async function fetchDocumentProgress(documentId, { silent = false } = {}) {
+  const version = ++state.progressRequestVersion;
+  if (!silent && els.progressModalBody) {
+    els.progressModalBody.innerHTML = `<p class="result-line">${escapeHtml(t('progressLoading'))}</p>`;
+  }
+  try {
+    const prevStatus = state.progressLastPayload?.status;
+    const payload = await api(`/documents/${encodeURIComponent(documentId)}/progress`);
+    if (version !== state.progressRequestVersion || state.currentProgressId !== documentId || els.progressModal.hidden) return;
+    state.progressLastPayload = payload;
+    state.progressLoadedAtMs = Date.now();
+    els.progressModalFile.textContent = payload.file_name || '';
+    els.progressModalBody.innerHTML = renderProgressPayload(payload);
+    els.progressOpenResult.hidden = payload.status !== 'completed';
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    stopProgressTimers();
+    if (payload.status === 'running') {
+      els.progressPollHint.textContent = t('progressAutoRefresh', { time: nowTime });
+      state.progressPollTimer = setTimeout(() => {
+        if (state.currentProgressId === documentId && !els.progressModal.hidden) {
+          fetchDocumentProgress(documentId, { silent: true });
+        }
+      }, 4000);
+      if (payload.elapsed_seconds != null) {
+        state.progressTickTimer = setInterval(() => {
+          const el = els.progressModalBody?.querySelector('[data-progress-elapsed]');
+          if (!el || !state.progressLastPayload || state.progressLastPayload.status !== 'running') return;
+          const next = Number(state.progressLastPayload.elapsed_seconds) + Math.max(0, (Date.now() - state.progressLoadedAtMs) / 1000);
+          el.textContent = formatDurationHuman(next);
+        }, 1000);
+      }
+    } else {
+      els.progressPollHint.textContent = t('progressUpdatedAt', { time: nowTime });
+      if (prevStatus === 'running' && typeof loadDocuments === 'function') {
+        loadDocuments({ silent: true });
+      }
+    }
+  } catch (error) {
+    if (version !== state.progressRequestVersion || state.currentProgressId !== documentId || els.progressModal.hidden) return;
+    els.progressModalBody.innerHTML = `<div class="progress-alert progress-alert-error">${escapeHtml(t('progressLoadFailed', { message: error?.message || String(error) }))}</div>`;
+  }
+}
+
+async function openProgressModal(documentId) {
+  const doc = state.items.find(item => String(item.id) === String(documentId));
+  if (!els.progressModal) return;
+  stopProgressTimers();
+  state.currentProgressId = String(documentId);
+  state.progressLastPayload = null;
+  els.progressModalTitle.textContent = t('progressModalTitle');
+  els.progressModalFile.textContent = doc?.file_name || '';
+  els.refreshProgress.textContent = t('progressRefreshNow');
+  els.progressOpenResult.textContent = t('progressOpenResult');
+  els.closeProgress.textContent = t('close');
+  els.progressOpenResult.hidden = doc?.status !== 'completed';
+  els.progressPollHint.textContent = '';
+  els.progressModal.hidden = false;
+  await fetchDocumentProgress(String(documentId), { silent: false });
+}
+
 async function showResult(documentId) {
   const document = state.items.find(item => item.id === documentId);
   if (!document) return;
@@ -2375,9 +2639,39 @@ function bindEvents() {
     if (action === 'audit') startAudit(id);
     else if (action === 'retry') retryAudit(id);
     else if (action === 'reaudit') openMaterialSetup(id);
+    else if (action === 'progress') openProgressModal(id);
     else if (action === 'result') showResult(id);
     else if (action === 'preview-desensitized') downloadDocumentArtifact(id, 'desensitized');
     else if (action === 'preview-report') openInlineReport(id);
+  });
+  els.rows.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const trigger = event.target.closest('[data-action="progress"]');
+    if (!trigger) return;
+    event.preventDefault();
+    openProgressModal(trigger.dataset.id);
+  });
+  if (els.closeProgress) els.closeProgress.addEventListener('click', closeProgressModal);
+  if (els.closeProgressIcon) els.closeProgressIcon.addEventListener('click', closeProgressModal);
+  if (els.progressModal) {
+    els.progressModal.addEventListener('click', event => {
+      if (event.target === els.progressModal) closeProgressModal();
+    });
+  }
+  if (els.refreshProgress) {
+    els.refreshProgress.addEventListener('click', () => {
+      if (state.currentProgressId) fetchDocumentProgress(state.currentProgressId, { silent: false });
+    });
+  }
+  if (els.progressOpenResult) {
+    els.progressOpenResult.addEventListener('click', () => {
+      const id = state.currentProgressId;
+      closeProgressModal();
+      if (id) showResult(id);
+    });
+  }
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && els.progressModal && !els.progressModal.hidden) closeProgressModal();
   });
   els.closeResult.addEventListener('click', () => {
     els.resultModal.hidden = true;
@@ -2666,6 +2960,15 @@ function start() {
     closeResult: document.getElementById('closeResult'),
     openReport: document.getElementById('openReport'),
     downloadDesensitized: document.getElementById('downloadDesensitized'),
+    progressModal: document.getElementById('progressModal'),
+    progressModalTitle: document.getElementById('progressModalTitle'),
+    progressModalFile: document.getElementById('progressModalFile'),
+    progressModalBody: document.getElementById('progressModalBody'),
+    progressPollHint: document.getElementById('progressPollHint'),
+    refreshProgress: document.getElementById('refreshProgress'),
+    progressOpenResult: document.getElementById('progressOpenResult'),
+    closeProgress: document.getElementById('closeProgress'),
+    closeProgressIcon: document.getElementById('closeProgressIcon'),
     viewTabs: [...document.querySelectorAll('.view-tab')],
     auditView: document.getElementById('auditView'),
     standardsView: document.getElementById('standardsView'),

@@ -155,6 +155,16 @@
       "response": "json"
     },
     {
+      "id": "documents.progress",
+      "method": "GET",
+      "path": "documents/{document_id}/progress",
+      "module": "api/handlers.py",
+      "handler": "document_progress",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
       "id": "documents.evidence",
       "method": "GET",
       "path": "documents/{document_id}/evidence/{evidence_name}",

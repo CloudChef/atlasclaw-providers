@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=22" />
+  <link rel="stylesheet" href="style.css?v=23" />
 </head>
 <body>
   <main class="audit-page">
@@ -234,6 +234,27 @@
     </div>
   </div>
 
+  <div class="modal" id="progressModal" hidden>
+    <div class="modal-card progress-card" role="dialog" aria-modal="true" aria-labelledby="progressModalTitle">
+      <div class="progress-modal-header">
+        <div>
+          <h2 id="progressModalTitle">审核进度详情</h2>
+          <p class="progress-modal-subtitle" id="progressModalFile"></p>
+        </div>
+        <button type="button" class="progress-modal-close" id="closeProgressIcon" aria-label="关闭">&times;</button>
+      </div>
+      <div class="progress-modal-body" id="progressModalBody"></div>
+      <div class="modal-actions progress-modal-footer">
+        <span class="progress-poll-hint" id="progressPollHint"></span>
+        <div class="progress-modal-buttons">
+          <button type="button" class="btn" id="refreshProgress">立即刷新</button>
+          <button type="button" class="btn btn-primary" id="progressOpenResult" hidden>查看审核结果</button>
+          <button type="button" class="btn" id="closeProgress">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="modal" id="managementDialog" hidden>
     <div class="modal-card"><h2 id="managementTitle"></h2><div id="managementBody"></div><div class="modal-actions"><button type="button" class="btn" id="managementCancel">取消</button><button type="button" class="btn btn-primary" id="managementSave">保存</button></div></div>
   </div>
@@ -242,6 +263,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=28"></script>
+  <script type="module" src="app.js?v=29"></script>
 </body>
 </html>
