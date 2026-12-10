@@ -32,3 +32,21 @@ def test_github_provider_metadata_declares_user_token_auth() -> None:
 
 def test_legacy_global_github_skill_removed() -> None:
     assert not (REPO_ROOT / "skills" / "github-1.0.0").exists()
+
+
+def test_scaffolding_and_discovery_skills_do_not_hijack_unavailable_provider_requests() -> None:
+    create_provider_text = (
+        REPO_ROOT / "skills" / "create-atlasclaw-provider" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    create_skill_text = (
+        REPO_ROOT / "skills" / "create-atlasclaw-skill" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    find_skills_text = (
+        REPO_ROOT / "skills" / "find-skills-skill-1.0.0" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+
+    assert 'routing_visibility: "explicit"' in create_provider_text
+    assert "avoid_when:" in create_provider_text
+    assert 'routing_visibility: "explicit"' in create_skill_text
+    assert "avoid_when:" in create_skill_text
+    assert "avoid_when:" in find_skills_text
