@@ -50,7 +50,7 @@ async def review_versions(context: Any, *, items: Any, check_cve: Any = True, ca
     Args:
         context: AtlasClaw provider runtime context (``host.cache`` and ``run_grounded_text``).
         items: Inventory labels such as ``"Ubuntu 22.04"`` or structured identities.
-        check_cve: False returns only support state and end date.
+        check_cve: False returns only support state and EOL/EOS dates.
         cache_only: True reads the shared cache only and never calls a model.
 
     Raises:

@@ -187,7 +187,7 @@ async def _analyze(domain: Domain, options: ReviewOptions, namespace: str, ident
                     outstanding.append(key)
                     continue
                 await _publish(domain, options, namespace, key, identities[key], value, rows,
-                               cache=cache, owner=owner, cacheable=key not in uncacheable)
+                               cache=cache, owner=owner, cacheable=key not in uncacheable, today=today)
     finally:
         for task in renewals:
             task.cancel()
@@ -203,7 +203,7 @@ async def _analyze(domain: Domain, options: ReviewOptions, namespace: str, ident
 
 async def _publish(domain: Domain, options: ReviewOptions, namespace: str, key: str, identity: dict[str, str],
                    analysis: Analysis, rows: dict[str, dict[str, Any]], *, cache: Cache, owner: str,
-                   cacheable: bool) -> None:
+                   cacheable: bool, today: str) -> None:
     stored = None
     if analysis.cacheable and cacheable:
         stored = await cache.store(namespace, key, owner, analysis.report)
@@ -211,7 +211,7 @@ async def _publish(domain: Domain, options: ReviewOptions, namespace: str, key: 
         rows[key] = _row(identity, "uncached", _now_iso(), None, analysis.report)
         return
     rows[key] = _row(identity, "stored", stored.checked_at_iso, stored.expires_at_iso, analysis.report)
-    for derived in domain.derived(identity, analysis.report, options):
+    for derived in domain.derived(identity, analysis.report, options, today):
         try:
             await cache.put(derived.namespace, domain.key(derived.identity), derived.payload)
         except Exception:
