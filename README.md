@@ -387,8 +387,8 @@ For the architecture rationale behind those boundaries, see:
 `ops-advisory` demonstrates the extension-only provider pattern (`catalog.extension_only: true`) for capabilities that do not connect to an external enterprise instance and instead run with an implicit `default` instance:
 
 - **Single shared review pipeline**: the `version-review` domain serves both chat (`ops_advisory_version_review` Skill tool) and external automation (`POST /api/providers/ops-advisory/default/version-reviews`) with identical normalization, validation, and permission checks (`version-review.run`).
-- **Cluster-shared caching & grounded research**: uses AtlasClaw Host API 1.1 (`host.cache` backed by `extension_cache_entries` and `run_grounded_text`) so cache hits and `cache_only: true` requests return structured support-lifecycle and High/Critical CVE results without model calls.
-- **Zero instance configuration**: requires no external credentials or `service_providers` instance setup beyond a bound web-search-capable model.
+- **Cluster-shared caching & optional grounded research**: uses AtlasClaw Host API 1.1 (`host.cache` backed by `extension_cache_entries` and `run_grounded_text` with `require_web_search=False` fallback) so cache hits and `cache_only: true` requests return structured support-lifecycle and High/Critical CVE results without model calls, while cache misses use native web search when supported and fall back cleanly when unavailable.
+- **Zero instance configuration**: requires no external credentials or `service_providers` instance setup beyond a bound model (a web-search-capable model is recommended for live advisory verification, but optional).
 
 For details, see:
 

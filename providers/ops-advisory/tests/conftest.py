@@ -46,15 +46,19 @@ class FakeModel:
     def __init__(self, answer):
         self.answer = answer
         self.batches: list[list[dict]] = []
+        self.require_web_search_calls: list[bool] = []
 
-    async def run_grounded_text(self, *, prompt, system_prompt, timeout_seconds=None, request_limit=1, skill_id=""):
+    async def run_grounded_text(
+        self, *, prompt, system_prompt, timeout_seconds=None, request_limit=1, skill_id="", require_web_search=True,
+    ):
         request = json.loads(prompt)
         assert request_limit == 1 and system_prompt
+        self.require_web_search_calls.append(require_web_search)
         batch = [value["item"] for value in request["items"].values()]
         self.batches.append(batch)
         cve = "security" in request["report_schema"]["properties"]
         output = self.answer(batch, cve)
-        return SimpleNamespace(output=output if isinstance(output, str) else json.dumps(output))
+        return SimpleNamespace(output=output if isinstance(output, str) else json.dumps(output), grounded=True)
 
 
 def make_context(cache, model, operations=("version-review.run",)):

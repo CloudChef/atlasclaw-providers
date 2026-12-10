@@ -105,6 +105,6 @@ class Cache(Protocol):
 
 
 class GroundedModel(Protocol):
-    """Single model call with verified live web search (``run_grounded_text``)."""
+    """Single model call using optional live web search (``run_grounded_text``)."""
 
     async def __call__(self, prompt: Prompt) -> str: ...

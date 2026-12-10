@@ -13,7 +13,7 @@ Design goals, cache policy and architecture: [skills/version-review/DESIGN.md](s
 
 - AtlasClaw Host API 1.1: `host.cache`, `run_grounded_text`, and `provider_context` for provider Skill tools.
 - Core database migration `016` (creates `extension_cache_entries`).
-- A bound model with native web search (for example DeepSeek web search, or a model supported by Pydantic AI `WebSearch`).
+- A bound model (native web search such as OpenRouter web search, DeepSeek web search, or Pydantic AI `WebSearch` is used automatically when supported; models without web search fall back to standard completion without error).
 - Non-admin callers need the provider operation `version-review.run` on `ops-advisory/default`.
 
 ## HTTP example

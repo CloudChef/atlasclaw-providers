@@ -38,6 +38,7 @@ def _grounded_model(context: Any):
             system_prompt=prompt.system_prompt,
             timeout_seconds=MODEL_TIMEOUT_SECONDS,
             request_limit=1,
+            require_web_search=False,
         )
         return result.output
 
