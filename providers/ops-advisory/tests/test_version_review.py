@@ -57,6 +57,7 @@ async def test_cache_hits_support_seeding_partial_batches_and_references(databas
     # Cold full review deduplicates, caches CVE (86400s), and seeds lifecycle cache (no TTL).
     cold = await review_versions(context, items=[ITEM, dict(ITEM)])
     assert cold["errors"] == [] and cold["analysis_attempts"] == 1 and len(model.batches) == 1
+    assert model.require_web_search_calls == [False]
     assert cold["results"][0]["cache"] == "stored" and cold["ttl_seconds"] == 86400
     assert cold["results"][0]["report"]["support_provenance"] == "model_unverified"
 

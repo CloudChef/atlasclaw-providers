@@ -83,6 +83,8 @@ none_found describes the result of this review. It is not a guarantee that no CV
 citation for a nonexistent finding. Reserve unknown for an incomplete review, and explain what prevented it.
 Do not invent CVEs, scores or URLs."""
 
-OUTPUT_INSTRUCTIONS = """Search the live web for each requested release, including applicable maintenance
-streams. Verify claims against vendor records and return plain URLs. Return only one JSON object keyed by the
-supplied indices, each value matching report_schema. Mark gaps unknown and transient failures retry_needed."""
+OUTPUT_INSTRUCTIONS = """When live web search is available, search the live web for each requested release,
+including applicable maintenance streams, and verify claims against vendor records. Otherwise answer from
+established vendor lifecycle and advisory knowledge without inventing URLs or CVEs. Return plain HTTP(S) URLs
+only when known. Return only one JSON object keyed by the supplied indices, each value matching report_schema.
+Mark gaps unknown and transient failures retry_needed."""

@@ -44,7 +44,7 @@ Because lifecycle entries have no fixed TTL, active (`supported` / `conditional`
 
 ## 3. Grounding and Evidence Rules
 
-1. **Verified live web search**: Model calls run through Core's `run_grounded_text`, which enables vendor-native web search and verifies completion (`web_search_not_completed` / `web_search_unsupported`).
+1. **Optional live web search**: Model calls run through Core's `run_grounded_text(..., require_web_search=False)`, which uses vendor-native web search automatically when the bound model supports it and falls back cleanly to standard text completion without error when native web search is unavailable or not invoked.
 2. **Incomplete results are not cached**: `unknown` answers without sources, `retry_needed` results, or entries with source validation `warnings` are returned once as `uncached`.
 3. **Provenance tracking**: `support_provenance` distinguishes curated local vendor records (`vendor_reference`, returned with `cache: "reference"` without model calls) from model-gathered results (`model_unverified`).
 
@@ -64,7 +64,7 @@ providers/ops-advisory/
     └── domains/version_review/
 ```
 
-Required Core Host API 1.1 services: `host.cache` (shared DB cache), `run_grounded_text` (single-turn grounded model call), and `provider_context` injection for provider-owned Skills.
+Required Core Host API 1.1 services: `host.cache` (shared DB cache), `run_grounded_text` (single-turn model call with optional native web search), and `provider_context` injection for provider-owned Skills.
 
 ## 5. Extending with Additional Domains
 

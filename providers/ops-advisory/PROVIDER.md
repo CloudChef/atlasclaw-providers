@@ -49,8 +49,9 @@ the shared review pipeline in `src/ops_advisory/pipeline.py`:
 
 1. normalize identities and de-duplicate them;
 2. read the AtlasClaw database-backed cache shared by all nodes;
-3. for misses only, take a cluster-wide refresh lease and ask the bound model once,
-   with verified live web search;
+3. for misses only, take a cluster-wide refresh lease and ask the bound model once
+   (using native live web search when supported, or falling back cleanly to normal
+   model completion when unavailable);
 4. validate, store, and return results in input order.
 
 Cache hits and `cache_only` requests never call a model.
