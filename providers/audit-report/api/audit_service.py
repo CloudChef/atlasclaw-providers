@@ -17,7 +17,7 @@ import shutil
 import sys
 import uuid
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -211,6 +211,7 @@ async def start_document_audit(
     reservation = asyncio.current_task()
     _TASKS[key] = (str(document["id"]), reservation)
     previous_status = str(document.get("status") or "pending")
+    audit_started_at = datetime.now(timezone.utc).isoformat()
     reserved = await store.reserve_audit(document["id"], str(document.get("user_id") or ""))
     if not reserved:
         _TASKS.pop(key, None)
@@ -327,6 +328,9 @@ async def start_document_audit(
                                     code="snapshot_not_found") from exc
             if retry_incomplete_projects:
                 retry_project_run_dir = previous_attempt
+        # A retry copies the prior library. Its clock still belongs to the new attempt.
+        await _thread_to_completion(standards_service.write_json, library_dir / "audit-library-snapshot.json",
+                                    {**frozen_manifest, "audit_started_at": audit_started_at})
         if not retry_snapshot_id:
             await store.set_material_selection(document["id"], str(document.get("user_id") or ""), selected_standards, selected_attachments, reserved=True)
         await store.update(document["id"], snapshot_attempt_id=attempt_id)
@@ -629,6 +633,33 @@ async def _run_document_audit(
         rules_dir = Path(snapshot["rules_dir"])
         await _progress(store, document_id, 15, f"资料快照完成，共 {len(material_paths)} 份参考资料")
 
+        model_requests: list[dict[str, str]] = []
+        model_requests_lock = asyncio.Lock()
+
+        async def save_model_requests() -> None:
+            async with model_requests_lock:
+                snapshot = {"requests": [request.copy() for request in model_requests]}
+                writer = asyncio.create_task(asyncio.to_thread(
+                    standards_service.write_json, attempt_dir / "model-requests.json", snapshot,
+                ))
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    await asyncio.gather(writer, return_exceptions=True)
+                    raise
+                except OSError:
+                    logger.warning("Could not persist audit model request timing", exc_info=True)
+
+        async def timed_model_call(kind: str, runner: Any, kwargs: dict[str, Any]) -> Any:
+            request = {"kind": kind, "started_at": datetime.now(timezone.utc).isoformat()}
+            model_requests.append(request)
+            try:
+                await save_model_requests()
+                return await runner(**kwargs)
+            finally:
+                request["completed_at"] = datetime.now(timezone.utc).isoformat()
+                await save_model_requests()
+
         async def submit(prompt: str) -> str:
             runner = getattr(context, "run_text", None)
             if not callable(runner):
@@ -649,7 +680,7 @@ async def _run_document_audit(
                 stage_effort = _stage_reasoning_effort(audit_workflow.CURRENT_AUDIT_STAGE.get())
                 if stage_effort is not None:
                     call_kwargs["reasoning_effort"] = stage_effort
-            answer = await runner(**call_kwargs)
+            answer = await timed_model_call("text", runner, call_kwargs)
             answer = str(answer or "")
             if not answer.strip():
                 raise ProviderError(
@@ -679,7 +710,7 @@ async def _run_document_audit(
                 call_kwargs["stream"] = True
             if "reasoning_effort" in runner_params:
                 call_kwargs["reasoning_effort"] = "low"
-            answer = await runner(**call_kwargs)
+            answer = await timed_model_call("visual", runner, call_kwargs)
             if not isinstance(answer, str) or not answer.strip():
                 raise ProviderError(
                     "Visual model bridge returned an empty response",
@@ -704,7 +735,8 @@ async def _run_document_audit(
                 except Exception:  # noqa: BLE001 - unavailable identity disables reuse only
                     return None
 
-        highest_progress = 10
+        highest_progress = 15
+        progress_lock = asyncio.Lock()
 
         async def on_progress(event: dict[str, Any]) -> None:
             nonlocal highest_progress
@@ -726,12 +758,14 @@ async def _run_document_audit(
                 "delivery": 93 + int(5 * ratio),
                 "complete": 98,
             }.get(phase)
-            progress = None
-            if raw_progress is not None:
-                highest_progress = max(highest_progress, raw_progress)
-                progress = highest_progress
-            await _progress(store, document_id, progress,
-                            f"{labels.get(phase, stage)}（{completed}/{total}）{str(event.get('message') or '')[:100]}")
+            # Parallel visual and text stages share one progress row for this attempt.
+            async with progress_lock:
+                progress = None
+                if raw_progress is not None:
+                    highest_progress = max(highest_progress, raw_progress)
+                    progress = highest_progress
+                await _progress(store, document_id, progress,
+                                f"{labels.get(phase, stage)}（{completed}/{total}）{str(event.get('message') or '')[:100]}")
 
         delivery = await run_document_audit.audit_prepared(
             prepared_pdf, material_paths, attempt_dir, submit,
@@ -742,6 +776,7 @@ async def _run_document_audit(
             visual_cache_dir=visual_cache_dir,
             visual_cache_identity=visual_identity_callback,
             visual_cache_context=hashlib.sha256(system_prompt_bytes).hexdigest(),
+            **({"prepared_report": prepared} if "table_supplement" in prepared else {}),
             **({"report_visual_cache_dir": report_visual_cache_dir} if report_visual_cache_dir is not None else {}),
             **({"retry_project_run_dir": retry_project_run_dir} if retry_project_run_dir else {}),
             source_metadata={
@@ -822,6 +857,40 @@ async def _run_document_audit(
         )
 
 
+def _main_coverage_cells(markdown: str, rule_ids: list[str]) -> list[list[str]] | None:
+    """Read main-report coverage columns in canonical order, including legacy headerless tables."""
+    scripts_dir = str(_skill_dir() / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from rule_tables import find_rule_tables, split_cells
+
+    # Headings and rows inside quoted examples must not start coverage or end the main report.
+    visible = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[`~]*[ \t]*\r?$|\Z)", "", markdown)
+    body = re.split(r"(?m)^#{1,6}[ \t]+(?:\d+[.、][ \t]*)?附录", visible, maxsplit=1)[0]
+    tables = find_rule_tables(body, rule_ids, full_report=True)
+    if tables:
+        fields = ("rule_id", "module", "item", "severity", "result", "basis")
+        return [
+            [row.cells[table.columns[field]] for field in fields]
+            if len(row.cells) == len(table.headers) else [row.cells[table.columns["rule_id"]]]
+            for table in tables for row in table.rows
+        ]
+    # Older stored reports can omit the Markdown header or separator in the named section.
+    section = re.search(r"(?ms)^#{1,2}[ \t]*[^\n]*检查覆盖表[^\n]*\n(.*?)(?=^#{1,6}[ \t]|\Z)", body)
+    if section is None:
+        return None
+    rows = []
+    for block in re.findall(r"(?m)(?:^[ \t]*\|[^\n]*(?:\n|$))+", section[1]):
+        cells = [split_cells(line) for line in block.splitlines()]
+        first = [value.strip("`*_ ") for value in cells[0]]
+        if first and (first[0] in rule_ids or (
+            len(first) == 6 and first[0] in {"#", "规则号", "规则", "编号"}
+            and first[2] in {"检查项", "检查内容"} and first[4] in {"结论", "结果"}
+        )):
+            rows.extend(cells)
+    return rows
+
+
 def _llm_report_metadata(
     markdown: str,
     required_rule_ids: list[str] | tuple[str, ...],
@@ -843,18 +912,16 @@ def _llm_report_metadata(
             raise RuntimeError("LLM report is missing its explicit overall verdict")
         verdict = "待复核（模型未给出结论）"
         warnings.append("overall_verdict_missing")
-    coverage_match = re.search(r"(?ms)^#{1,2}\s*[^\n]*检查覆盖表[^\n]*\n(.*?)(?=^#{1,2}\s|\Z)", main)
-    if not coverage_match:
+    coverage = _main_coverage_cells(main, required_ids)
+    if coverage is None:
         if not allow_incomplete:
             raise RuntimeError("LLM report is missing its main coverage table")
         warnings.append("coverage_table_missing")
     rows: list[dict[str, str]] = []
     observed_rule_ids: list[str] = []
-    for line in coverage_match.group(1).splitlines() if coverage_match else []:
-        if not line.lstrip().startswith("|"):
-            continue
+    for raw_cells in coverage or []:
         cells = [html.unescape(re.sub(r"[`*_]", "", cell.strip()))
-                 for cell in line.strip().strip("|").split("|")]
+                 for cell in raw_cells]
         if not cells or cells[0] not in required_ids:
             continue
         observed_rule_ids.append(cells[0])
@@ -879,7 +946,7 @@ def _llm_report_metadata(
     missing_rules = [rule_id for rule_id in required_ids if rule_id not in set(row_ids)]
     if missing_rules and not allow_incomplete:
         raise RuntimeError(f"LLM report is missing coverage rows: {', '.join(sorted(missing_rules))}")
-    if missing_rules and coverage_match:
+    if missing_rules and coverage is not None:
         warnings.append(f"coverage_rows_missing:{','.join(missing_rules)}")
     for rule_id in missing_rules:
         rows.append({"rule": rule_id, "name": "", "severity": "", "verdict": "REVIEW",
@@ -1188,7 +1255,7 @@ def _llm_report_metadata(
             "warnings": warnings,
             "completeness": {
                 "overall_verdict": overall_verdict_complete,
-                "coverage_table": coverage_match is not None,
+                "coverage_table": coverage is not None,
                 "required_rules": len(required_ids),
                 "reported_rules": len(required_ids) - len(missing_rules),
                 "missing_rules": missing_rules,
@@ -1326,7 +1393,17 @@ def _skill_dir() -> Path:
 
 
 async def _progress(store: HostDocumentRepository, document_id: str, progress: int | None, text: str) -> None:
+    from app.atlasclaw.core.provider_storage import ProviderStorageConflict
+
     fields: dict[str, Any] = {"progress_text": str(text or "")[:200]}
     if progress is not None:
         fields["progress"] = int(progress)
-    await store.update(document_id, **fields)
+    for attempt in range(3):
+        try:
+            await store.update(document_id, **fields)
+            return
+        except ProviderStorageConflict:
+            if attempt < 2:
+                await asyncio.sleep(0.05 * (attempt + 1))
+    # A missed progress notification must not abort an otherwise valid audit stage.
+    logger.warning("Skipped audit progress update for %s after repeated database conflicts", document_id)

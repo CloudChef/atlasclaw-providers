@@ -25,11 +25,12 @@ if str(_API_DIR) not in sys.path:
     sys.path.insert(0, str(_API_DIR))
 
 from audit_service import (
-    _llm_report_metadata, is_document_audit_active, reconcile_document, start_document_audit,
+    _llm_report_metadata, _skill_dir, is_document_audit_active, reconcile_document, start_document_audit,
     start_report_regeneration,
 )
 from errors import ProviderError
 from report_no import extract_report_no
+from report_page_links import link_report_pages
 import standards_service
 from storage import report_data_dir
 from store import HostDocumentRepository
@@ -359,7 +360,7 @@ async def _require_document(context: Any, store: HostDocumentRepository) -> dict
     return document
 
 
-def _read_owned_file(context: Any, path_value: str) -> tuple[bytes, Path]:
+def _owned_file_path(context: Any, path_value: str) -> Path:
     if not str(path_value or "").strip():
         raise ProviderError("File not found", status_code=404, code="file_not_found")
     data_root = report_data_dir(context.host).resolve()
@@ -370,6 +371,11 @@ def _read_owned_file(context: Any, path_value: str) -> tuple[bytes, Path]:
         raise ProviderError("File is outside provider storage", status_code=403, code="file_forbidden") from exc
     if not path.is_file():
         raise ProviderError("File not found", status_code=404, code="file_not_found")
+    return path
+
+
+def _read_owned_file(context: Any, path_value: str) -> tuple[bytes, Path]:
+    path = _owned_file_path(context, path_value)
     return path.read_bytes(), path
 
 
@@ -753,23 +759,74 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
     return _attachment_response(record)
 
 
-async def download_attachment(request: Any, context: Any) -> Response:
-    """Download one attachment after document and user ownership checks."""
-    store = _store(context)
-    document = await _require_document(context, store)
-    attachment_id = str(context.path_params.get("attachment_id") or "").strip()
-    record = await store.get_attachment(document["id"], attachment_id, _user_id(context))
+async def _owned_attachment(document: dict[str, Any], attachment_id: str, context: Any) -> tuple[dict[str, Any], Path]:
+    record = await _store(context).get_attachment(document["id"], attachment_id, _user_id(context))
     if record is None:
         raise ProviderError("Attachment not found", status_code=404, code="attachment_not_found")
-    data, path = _read_owned_file(context, str(record.get("file_path") or ""))
+    path = _owned_file_path(context, str(record.get("file_path") or ""))
     try:
         path.relative_to(_document_dir(context, str(document["id"])).resolve())
     except ValueError as exc:
         raise ProviderError("Attachment is outside its document storage", status_code=403, code="file_forbidden") from exc
+    return record, path
+
+
+async def _attachment_finding_pages(document: dict[str, Any], attachment_id: str, context: Any) -> dict[str, Any]:
+    """Resolve original quotations against a PDF explicitly selected for this document."""
+    record, path = await _owned_attachment(document, attachment_id, context)
+    if path.suffix.lower() != ".pdf":
+        raise ProviderError("请选择本报告的定稿 PDF。", status_code=422, code="pdf_required")
+    run_dir = Path(document["report_path"]).parent
+    for name in ("audit.md", "audit-raw.md"):
+        source = run_dir / name
+        if _owned_file_exists(context, str(source)):
+            break
+    else:
+        return {"file_name": record["file_name"], "page_count": None, "findings": {}}
+    source_sha = await asyncio.to_thread(_sha256_file, source)
+    pdf_sha = record.get("sha256") or await asyncio.to_thread(_sha256_file, path)
+    cache_key = hashlib.sha256(f"{pdf_sha}:{source_sha}".encode("utf-8")).hexdigest()
+    cache_path = run_dir / f"final-pdf-pages-v1-{cache_key}.json"
+    cached = _safe_read_owned_json(context, cache_path)
+    if cached is not None:
+        return {"file_name": record["file_name"], **cached}
+    # MuPDF must not share its native process state with concurrent audit or preview workers.
+    script = _skill_dir() / "scripts" / "audit_delivery.py"
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-X", "utf8", str(script), "--locate-pages", str(source), str(path),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _ = await proc.communicate()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.communicate()
+        raise
+    try:
+        result = json.loads(stdout) if proc.returncode == 0 else None
+    except (UnicodeDecodeError, ValueError):
+        result = None
+    if not isinstance(result, dict):
+        raise ProviderError("无法读取所选定稿 PDF。", status_code=422, code="pdf_unreadable")
+    try:
+        await asyncio.to_thread(standards_service.write_json, cache_path, result)
+    except OSError:
+        pass
+    return {"file_name": record["file_name"], **result}
+
+
+async def download_attachment(request: Any, context: Any) -> Response:
+    """Download an owned attachment, or show an explicitly requested PDF preview."""
+    document = await _require_document(context, _store(context))
+    attachment_id = str(context.path_params.get("attachment_id") or "").strip()
+    record, path = await _owned_attachment(document, attachment_id, context)
     filename = quote(str(record.get("file_name") or path.name))
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    return Response(content=data, media_type=media_type, headers={
-        "Content-Disposition": f"attachment; filename*=utf-8''{filename}",
+    inline = media_type == "application/pdf" and getattr(request, "query_params", {}).get("preview") == "1"
+    disposition = "inline" if inline else "attachment"
+    return Response(content=path.read_bytes(), media_type=media_type, headers={
+        "Content-Disposition": f"{disposition}; filename*=utf-8''{filename}",
         "X-Content-Type-Options": "nosniff",
     })
 
@@ -858,19 +915,50 @@ async def download_document(request: Any, context: Any) -> Response:
 
 async def download_report(request: Any, context: Any) -> Response:
     """Return the saved HTML result preview without invoking the audit model."""
-    document = await _require_document(context, _store(context))
+    store = _store(context)
+    document = await _require_document(context, store)
     report_path = str(document.get("report_path") or "")
     if not report_path:
         raise ProviderError("Audit report is not ready", status_code=404, code="report_not_ready")
-    _report_data, stored_path = _read_owned_file(context, report_path)
+    stored_path = _owned_file_path(context, report_path)
     preview_path = stored_path if stored_path.suffix.lower() == ".html" else stored_path.parent / "audit-report.html"
     data, path = _read_owned_file(context, str(preview_path))
+    headers = {"X-Content-Type-Options": "nosniff"}
+    params = getattr(request, "query_params", {})
+    verification = _safe_read_owned_json(context, path.parent / "verification.json")
+    if verification and (verification.get("findings") or verification.get("review_findings")):
+        attachments = None
+        final_id = ""
+        final_matches = {}
+        error = ""
+        if str(document.get("file_name") or "").lower().endswith(".docx"):
+            attachments = await store.list_attachments(document["id"], _user_id(context))
+            final_id = str(params.get("final_pdf") or "")
+            if final_id:
+                try:
+                    mapping = await _attachment_finding_pages(document, final_id, context)
+                    final_matches = mapping["findings"]
+                except ProviderError as exc:
+                    if exc.status_code not in (404, 422):
+                        raise
+                    error = "无法读取所选定稿 PDF，请检查附件并重新选择。"
+        embedded = params.get("embedded") == "1"
+        delivery = _safe_read_owned_json(context, path.parent / "delivery.json") or {}
+        data = link_report_pages(data, verification, embedded=embedded,
+                                 audit_pdf=_owned_file_exists(context, document.get("desensitized_path")),
+                                 captures=delivery.get("findings"),
+                                 attachments=attachments, final_id=final_id, final_matches=final_matches, error=error)
+        if embedded:
+            # Keep the report inert. A user-activated link opens the authenticated PDF
+            # as a top-level document, where the browser's PDF viewer can run.
+            headers["Content-Security-Policy"] = (
+                "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
+                "img-src data: blob:; style-src 'unsafe-inline'; font-src data:; "
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+            )
     filename = quote(_report_download_filename(document, stored_path, path), safe="")
-    media_type = "text/html; charset=utf-8"
-    return Response(content=data, media_type=media_type, headers={
-        "Content-Disposition": f"inline; filename*=utf-8''{filename}",
-        "X-Content-Type-Options": "nosniff",
-    })
+    headers["Content-Disposition"] = f"inline; filename*=utf-8''{filename}"
+    return Response(content=data, media_type="text/html; charset=utf-8", headers=headers)
 
 
 async def download_report_file(request: Any, context: Any) -> Response:
@@ -1132,6 +1220,36 @@ def _collect_stage_error_hint(*items: Any, is_visual: bool = False) -> str:
     return "；".join(hints[:2])
 
 
+def _model_elapsed_seconds(requests: list[dict[str, Any]], start: datetime | None,
+                           end: datetime | None, *, running: bool) -> float | None:
+    """Measure the union of in-flight model request intervals within this audit attempt."""
+    if end is None:
+        return None
+    intervals = []
+    for request in requests:
+        opened = _parse_iso_dt(request.get("started_at"))
+        closed = _parse_iso_dt(request.get("completed_at"))
+        if closed is None and running and request.get("status", "running") == "running":
+            closed = end
+        if opened is None or closed is None:
+            continue
+        lower, upper = max(opened, start) if start else opened, min(closed, end)
+        if lower <= upper:
+            intervals.append((lower, upper))
+    if not intervals:
+        return None
+    elapsed = 0.0
+    previous_end = None
+    for lower, upper in sorted(intervals):
+        if previous_end is not None:
+            lower = max(lower, previous_end)
+        if lower < upper:
+            elapsed += (upper - lower).total_seconds()
+        if previous_end is None or upper > previous_end:
+            previous_end = upper
+    return round(elapsed, 1)
+
+
 def _can_retry_incomplete_projects(workflow: dict[str, Any] | None, document: dict[str, Any]) -> bool:
     """Offer a targeted retry when a frozen run has both completed and failed projects."""
     if document.get("status") not in {"completed", "failed"} or not document.get("snapshot_attempt_id"):
@@ -1147,24 +1265,16 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     doc_id = str(document["id"])
     doc_status = str(document.get("status") or "pending")
     doc_dir = _document_dir(context, doc_id)
-    run_dir = _resolve_document_run_dir(context, document)
-
-    created_dt = _parse_iso_dt(document.get("created_at"))
-    updated_dt = _parse_iso_dt(document.get("updated_at"))
-    generated_dt = _parse_iso_dt(document.get("report_generated_at"))
-    elapsed_seconds: float | None = None
-    if created_dt is not None:
-        end_dt = (
-            generated_dt or updated_dt
-            if doc_status in {"completed", "failed"}
-            else datetime.now(timezone.utc)
-        )
-        if end_dt is not None:
-            elapsed_seconds = round(max(0.0, (end_dt - created_dt).total_seconds()), 1)
-
-    snapshot_data = _safe_read_owned_json(context, run_dir / "library" / "audit-library-snapshot.json") if run_dir else None
+    reserving = doc_status == "running" and document.get("progress") == 1
+    # Reservation precedes snapshot publication. The row can still refer to the previous run.
+    run_dir = None if reserving else _resolve_document_run_dir(context, document)
+    snapshot_path = run_dir / "library" / "audit-library-snapshot.json" if run_dir else None
+    snapshot_data = _safe_read_owned_json(context, snapshot_path) if snapshot_path else None
     exec_plan_data = _safe_read_owned_json(context, run_dir / "library" / "rules" / "selected" / "execution_plan.json") if run_dir else None
-    prep_data = _safe_read_owned_json(context, doc_dir / "prepared-v10" / "preparation.json")
+    prep_folder = Path(str(document.get("desensitized_path") or "")).parent.name
+    if not re.fullmatch(r"prepared-v[0-9]+", prep_folder):
+        prep_folder = "prepared-v10"  # Legacy records can lack the prepared PDF path.
+    prep_data = _safe_read_owned_json(context, doc_dir / prep_folder / "preparation.json")
     if prep_data is None and run_dir is not None:
         prep_data = _safe_read_owned_json(context, run_dir / "preparation.json")
     mat_vis_data = _safe_read_owned_json(context, run_dir / "material-visual" / "material-visual.json") if run_dir else None
@@ -1174,13 +1284,44 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     if idx_json_data is None and run_dir is not None:
         idx_json_data = _safe_read_owned_json(context, run_dir / "index" / "index.json")
     wf_data = _safe_read_owned_json(context, run_dir / "workflow.json") if run_dir else None
+    model_data = _safe_read_owned_json(context, run_dir / "model-requests.json") if run_dir else None
     precheck_file_data = _safe_read_owned_json(context, run_dir / "precheck-facts.json") if run_dir else None
     delivery_data = _safe_read_owned_json(context, run_dir / "delivery.json") if run_dir else None
     completion_data = _safe_read_owned_json(context, run_dir / "completion.json") if run_dir else None
     telemetry = _read_audit_telemetry(context, run_dir)
 
+    updated = _parse_iso_dt(document.get("updated_at"))
+    started = _parse_iso_dt((snapshot_data or {}).get("audit_started_at"))
+    regenerating = doc_status == "running" and bool(document.get("report_path"))
+    if reserving or regenerating:
+        # A local Word regeneration retains the old artifact while it renders.
+        started = updated
+    elapsed_seconds = None
+    ended = None
+    if doc_status in {"running", "completed", "failed"}:
+        ended = datetime.now(timezone.utc) if doc_status == "running" else updated
+        if doc_status == "completed":
+            ended = (_parse_iso_dt((delivery_data or {}).get("report_generated_at"))
+                     or _parse_iso_dt(document.get("report_generated_at")) or ended)
+        if started is None and snapshot_data is not None and ended:
+            # Legacy snapshots normally retain their freeze time. A restored file can be newer than the run.
+            try:
+                frozen = datetime.fromtimestamp(snapshot_path.stat().st_mtime, timezone.utc)
+            except OSError:
+                frozen = None
+            started = frozen if frozen and frozen <= ended else _parse_iso_dt(document.get("created_at"))
+        if started and ended:
+            elapsed_seconds = round(max(0.0, (ended - started).total_seconds()), 1)
+
     wf = wf_data or {}
     reqs = [r for r in (wf.get("requests") or []) if isinstance(r, dict)]
+    recorded_calls = (model_data or {}).get("requests")
+    model_requests = reqs if not isinstance(recorded_calls, list) else [
+        item for item in recorded_calls if isinstance(item, dict)
+    ]
+    model_seconds = None if regenerating else _model_elapsed_seconds(
+        model_requests, started, ended, running=doc_status == "running",
+    )
 
     # Group workflow request timings by stage prefix
     req_by_stage: dict[str, list[dict[str, Any]]] = {}
@@ -1576,6 +1717,8 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         "updated_at": document.get("updated_at"),
         "report_generated_at": document.get("report_generated_at"),
         "elapsed_seconds": elapsed_seconds,
+        "model_elapsed_seconds": model_seconds,
+        "model_elapsed_scope": ("all" if isinstance(recorded_calls, list) else "text") if model_seconds is not None else None,
         "has_run_data": run_dir is not None,
         "error_code": str(document.get("error_code") or ""),
         "error_message": str(document.get("error_message") or "")[:300],
@@ -1693,6 +1836,8 @@ async def document_results(request: Any, context: Any) -> dict[str, Any]:
         "counts": counts,
         "results": results,
         "findings": findings,
+        "duplicate_findings": [item for item in payload.get("duplicate_findings") or [] if isinstance(item, dict)],
+        "review_findings": [item for item in payload.get("review_findings") or [] if isinstance(item, dict)],
         "report_available": _owned_file_exists(context, str(document.get("report_path") or "")),
     }
     for key in ("completion_status", "warnings", "completeness"):

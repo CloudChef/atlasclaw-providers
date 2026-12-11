@@ -27,7 +27,7 @@ from urllib.parse import quote, unquote
 import httpx
 from dotenv import dotenv_values
 
-from audit_preparation import prepare_report, prepare_visual_pdf, report_text
+from audit_preparation import file_digest, prepare_report, prepare_visual_pdf, report_text
 from review_reason import ensure_specific_review_reason, normalize_review_detail_reasons
 from rule_tables import find_rule_tables, split_cells
 
@@ -488,7 +488,8 @@ def _gate_after_delivery_failure(markdown: str, result: dict[str, Any]) -> str:
         sys.path.insert(0, str(script_dir))
     from evidence_publication import apply_evidence_publication_gate
     findings = result.get("findings")
-    return apply_evidence_publication_gate(markdown, findings if isinstance(findings, list) else [])
+    return apply_evidence_publication_gate(markdown, findings if isinstance(findings, list) else [],
+                                           verified_merge_targets=result.get("verified_merge_targets"))
 
 
 _COVERAGE_COLUMNS = ("rule_id", "module", "item", "severity", "result", "basis")
@@ -890,18 +891,27 @@ def _apply_source_identity(markdown: str, source_metadata: dict[str, Any] | None
             values["文件大小"] = str(size)
     if sha256:
         values["SHA-256"] = f"`{sha256}`"
+    source_format = str(source_metadata.get("source_format") or Path(str(source_metadata.get("file_name") or "")).suffix.lstrip(".")).lower()
+    page_note = (
+        "页码说明：本报告的页码是转换后审核 PDF 的物理页码；DOCX 转换可能重新分页，"
+        "请勿直接当作原 Word/WPS 页码。可在脱敏 PDF 或证据截图中按此页码定位。"
+        if source_format == "docx" else ""
+    )
     if not section:
         rows = "\n".join(
             _report_resource("source-identity-row.md", LABEL=label, VALUE=value)
             for label, value in values.items()
         )
         object_section = _report_resource("source-identity-section.md", ROWS=rows)
+        notice = page_note + "\n\n" if page_note and page_note not in markdown else ""
         title = re.search(r"(?m)^#{1,6}[ \t]+[^\n]+$", markdown)
         if title:
-            return markdown[:title.end()] + "\n\n" + object_section + "\n\n" + markdown[title.end():].lstrip()
-        return object_section + "\n\n" + markdown
+            return markdown[:title.end()] + "\n\n" + notice + object_section + "\n\n" + markdown[title.end():].lstrip()
+        return notice + object_section + "\n\n" + markdown
 
     prefix = markdown[:section.start()]
+    if page_note and page_note not in markdown:
+        prefix = prefix.rstrip() + "\n\n" + page_note + "\n\n"
     following = re.search(r"(?m)^#{1,2}\s+", markdown[section.end():])
     end = section.end() + following.start() if following else len(markdown)
     object_text = markdown[section.start():end]
@@ -1375,6 +1385,8 @@ def _pipeline_incomplete_block(
             )
         elif warning == "report_text_unavailable":
             detail = _report_resource("pipeline-detail-text.md")
+        elif warning.startswith("docx_table_supplement_"):
+            detail = _report_resource("pipeline-detail-docx-tables.md")
         elif warning == "required_visual_stage_failed":
             detail = _report_resource(
                 "pipeline-detail-visual.md",
@@ -1543,6 +1555,44 @@ def _next_material_reference_id(materials: list[dict[str, Any]]) -> str:
     return f"M{candidate:02d}"
 
 
+def _prepared_table_material(prepared: dict, pdf_path: Path, output_dir: Path,
+                             source_sha256: str | None) -> dict[str, Any] | None:
+    """Read and archive only the verified DOCX table supplement for this prepared PDF."""
+    from docx_table_supplement import SUPPLEMENT_FILENAME, read_table_supplement
+
+    record = prepared.get("table_supplement")
+    if record is None:
+        return None
+    if not isinstance(record, dict):
+        raise ValueError("Prepared table supplement is unavailable")
+    pdf_path = pdf_path.resolve()
+    data = read_table_supplement(pdf_path.parent, record)
+    if data is None:
+        return None
+    if (prepared.get("source_format") != "docx" or prepared.get("pdf") != str(pdf_path)
+            or not re.fullmatch(r"[0-9a-f]{64}", str(prepared.get("source_sha256") or ""))
+            or (source_sha256 and source_sha256 != prepared["source_sha256"])
+            or file_digest(pdf_path) != prepared.get("pdf_sha256")):
+        raise ValueError("Prepared table supplement source mismatch")
+    content = data.decode("utf-8")
+    positions = []
+    rows = 0
+    for number, line in enumerate(content.splitlines(), 1):
+        match = re.match(r"^表 (T\d+) \| (列参考 )?行 (\d+) \| ", line)
+        if match is None:
+            raise ValueError("Invalid prepared table supplement row")
+        positions.append({"line": number, "table": match[1], "row": int(match[3])})
+        rows += int(match[2] is None)
+    if not rows or rows != record.get("row_count"):
+        raise ValueError("Prepared table supplement row count mismatch")
+    archived = output_dir / SUPPLEMENT_FILENAME
+    if archived != pdf_path.with_name(SUPPLEMENT_FILENAME):
+        archived.write_bytes(data)
+    return {"filename": SUPPLEMENT_FILENAME, "kind": "docx-table-supplement",
+            "source": "desensitized_report", "content": content,
+            "sha256": record["sha256"], "source_position": positions}
+
+
 def _annotate_embedded_image_identity(item: dict[str, Any], file: Path,
                                       material_manifest: dict[str, Any] | None,
                                       default_reference_id: str) -> dict[str, Any]:
@@ -1661,6 +1711,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                          visual_cache_dir: Path | None = None,
                          visual_cache_identity: Callable[[], Awaitable[str | None] | str | None] | None = None,
                          visual_cache_context: str | None = None,
+                         prepared_report: dict[str, Any] | None = None,
                          report_visual_cache_dir: Path | None = None,
                          retry_project_run_dir: Path | None = None) -> dict:
     """Submit supplied content to an LLM and deliver an editable report with preview."""
@@ -1673,12 +1724,13 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     # separate protocol and are only provided by callers supplying visual_cache_dir.
     page_cache_dir = report_visual_cache_dir or visual_cache_dir
     source_context = _source_pagination_context(source_metadata)
+    text_context = source_context
     visual_cache_context = hashlib.sha256(
         (source_context + "\0" + str(visual_cache_context or "")).encode("utf-8")
     ).hexdigest()
 
     async def submit_with_source_context(prompt: str) -> str:
-        return await submit(source_context + "\n\n" + prompt)
+        return await submit(text_context + "\n\n" + prompt)
 
     async def submit_visual_with_source_context(
         prompt: str, images: list[dict[str, Any]],
@@ -2013,6 +2065,23 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         else:
             index_artifact = index_result
 
+    table_material = None
+    if prepared_report and "table_supplement" in prepared_report:
+        try:
+            table_material = await asyncio.to_thread(
+                _prepared_table_material, prepared_report, pdf_path, output_dir,
+                (source_metadata or {}).get("sha256"),
+            )
+        except (OSError, ValueError):
+            incomplete_reasons.append("docx_table_supplement_unavailable")
+        if table_material:
+            ref = _next_material_reference_id(materials)
+            table_material["reference_id"] = ref
+            materials.append(table_material)
+            text_context += "\n" + _report_resource("docx-table-source.md", REFERENCE_ID=ref)
+            if prepared_report["table_supplement"].get("truncated"):
+                incomplete_reasons.append("docx_table_supplement_truncated")
+
     (output_dir / "materials-used.json").write_text(json.dumps([
         {"reference_id": item.get("reference_id") or f"M{index:02d}",
          **{key: item.get(key) for key in (
@@ -2122,6 +2191,15 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             markdown = await execute_audit(
                 text, materials, count, submit_with_source_context, output_dir, **execute_kwargs,
             )
+            if table_material:
+                table_appendix = _report_resource(
+                    "docx-table-appendix.md", REFERENCE_ID=table_material["reference_id"],
+                    ROWS="\n".join(f"- {line}" for line in table_material["content"].splitlines()),
+                )
+                # The publication renderer intentionally hides the raw project archive.
+                archive = re.search(r"(?m)^#\s+附录：分项目审核原文\s*$", markdown)
+                split_at = archive.start() if archive else len(markdown)
+                markdown = markdown[:split_at].rstrip() + "\n\n" + table_appendix + "\n\n" + markdown[split_at:]
             raw.write_text(markdown, encoding="utf-8")
         except Exception as exc:  # noqa: BLE001 - preserve partial stage files and publish a review shell
             workflow_failure_type = type(exc).__name__
@@ -2431,6 +2509,7 @@ async def run_cli(args: argparse.Namespace) -> None:
             visual_dpi=getattr(args, "visual_dpi", 144),
             visual_cache_dir=getattr(args, "visual_cache_dir", None),
             rules_dir=getattr(args, "rules_dir", None),
+            **({"prepared_report": prepared} if "table_supplement" in prepared else {}),
             source_metadata={key: prepared.get(key) for key in (
                 "source_format", "conversion_renderer", "pagination_matches_source",
                 "pagination_basis", "source_page_count", "prepared_page_count",
