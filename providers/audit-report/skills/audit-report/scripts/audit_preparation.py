@@ -221,6 +221,8 @@ def prepare_report(
         raise ValueError("A readable PDF or DOCX report is required")
     output_dir.mkdir(parents=True, exist_ok=True)
     original_sha = file_digest(source)
+    from docx_table_supplement import has_floating_tables, read_table_supplement, write_table_supplement
+
     record_path = output_dir / "preparation.json"
     if record_path.is_file():
         record = json.loads(record_path.read_text(encoding="utf-8"))
@@ -230,7 +232,12 @@ def prepare_report(
                 and docx_aligned
                 and record.get("source_sha256") == original_sha and prepared.is_file()
                 and file_digest(prepared) == record.get("pdf_sha256")):
-            return record
+            try:
+                read_table_supplement(output_dir, record.get("table_supplement") or {})
+            except (OSError, ValueError):
+                pass
+            else:
+                return record
     scripts = Path(__file__).resolve().parent
     stage = output_dir / ("prepare-" + uuid.uuid4().hex)
     stage.mkdir()
@@ -298,12 +305,26 @@ def prepare_report(
     else:
         pagination_features = _docx_pagination_features(source)
     pagination_matches_source = source_page_count == pages if source_page_count is not None else False
+    table_supplement = {"status": "none"}
+    if conversion_renderer == "LibreOffice":
+        try:
+            if single_pass_pdf_redaction:
+                if has_floating_tables(source):
+                    sanitized_docx = stage / "desensitized.docx"
+                    _dr.desensitize_docx(source, sanitized_docx)
+                    table_supplement = write_table_supplement(sanitized_docx, final, output_dir)
+            else:
+                table_supplement = write_table_supplement(sanitized, final, output_dir)
+        except Exception as exc:
+            # Supplemental evidence must not block delivery of the primary PDF.
+            table_supplement = {"status": "unavailable", "reason": type(exc).__name__}
     record = {"preparation_version": PREPARATION_VERSION,
               "pdf": str(final), "source_sha256": original_sha,
               "pdf_sha256": file_digest(final), "page_count": pages,
               "prepared_page_count": pages,
               "source_format": source.suffix.lower().lstrip("."),
               "conversion_renderer": conversion_renderer,
+              "table_supplement": table_supplement,
               "source_page_count": source_page_count,
               "pagination_matches_source": pagination_matches_source,
               "pagination_basis": "source_pdf_page_count_only" if source_page_count is not None
