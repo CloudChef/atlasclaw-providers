@@ -53,7 +53,7 @@ def _validate_highlight_rect(rect: pymupdf.Rect, page: pymupdf.Page) -> None:
 
 def find_quote(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
     """Locate complete quoted lines and sentences explicitly present in them."""
-    composite_table_quote, table_hits = _composite_numeric_table_rows(page, quote)
+    composite_table_quote, table_hits = _composite_table_rows(page, quote)
     if composite_table_quote:
         return table_hits
     normalized = re.sub(r"\s+", " ", quote).strip()
@@ -272,30 +272,41 @@ def _header_phrase_hits(page: pymupdf.Page, phrase: str) -> list[pymupdf.Rect]:
     return hits
 
 
+def _ruling_lines(page: pymupdf.Page, *, vertical: bool = False) -> list[tuple[float, float, float]]:
+    rules = []
+    for drawing in page.get_drawings():
+        for item in drawing["items"]:
+            if item[0] != "l":
+                continue
+            a, b = item[1:3]
+            if vertical and abs(a.x - b.x) <= 1 and abs(a.y - b.y) >= 16:
+                rules.append((a.x, min(a.y, b.y), max(a.y, b.y)))
+            elif not vertical and abs(a.y - b.y) < 0.5:
+                rules.append((min(a.x, b.x), max(a.x, b.x), a.y))
+    return rules
+
+
 def _same_table_column(page: pymupdf.Page, header: pymupdf.Rect,
                        row_first_cell: pymupdf.Rect) -> bool:
     """Require the quoted table header and row index to share a ruled column."""
-    header_center_x = (header.x0 + header.x1) / 2
-    row_center_x = (row_first_cell.x0 + row_first_cell.x1) / 2
-    verticals: list[tuple[float, float, float]] = []
-    for drawing in page.get_drawings():
-        for item in drawing.get("items", []):
-            if item[0] != "l":
-                continue
-            first, second = item[1], item[2]
-            if abs(first.x - second.x) <= 1.0 and abs(first.y - second.y) >= 16:
-                verticals.append((first.x, min(first.y, second.y), max(first.y, second.y)))
-    header_y = (header.y0 + header.y1) / 2
-    row_y = (row_first_cell.y0 + row_first_cell.y1) / 2
-    boundaries = sorted({x for x, top, bottom in verticals
-                         if top <= header_y <= bottom and top <= row_y <= bottom})
-    for left, right in zip(boundaries, boundaries[1:]):
-        if left < header_center_x < right and left < row_center_x < right:
-            return True
-    return False
+    verticals = _ruling_lines(page, vertical=True)
+    x, y = _center(header)
+    row_x, row_y = _center(row_first_cell)
+    shared = ((cx, top, bottom) for cx, top, bottom in verticals if top <= row_y <= bottom)
+    bounds = _column_bounds(shared, x, y)
+    return bool(bounds and bounds[0] < row_x < bounds[1])
 
 
-def _composite_numeric_table_rows(
+def _center(bbox) -> tuple[float, float]:
+    return (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
+
+
+def _column_bounds(rules, x: float, y: float) -> tuple[float, float] | None:
+    cuts = sorted({cx for cx, top, bottom in rules if top <= y <= bottom})
+    return next(((left, right) for left, right in zip(cuts, cuts[1:]) if left < x < right), None)
+
+
+def _composite_table_rows(
     page: pymupdf.Page, quote: str,
 ) -> tuple[bool, list[pymupdf.Rect]]:
     """Locate every full numeric row in quotes that repeat a table header label.
@@ -304,9 +315,21 @@ def _composite_numeric_table_rows(
     first numeric cell, and each quoted numeric sequence must match one complete
     visual row. A partial numeric fragment never qualifies as a table row.
     """
+    paired, paired_hits = _paired_column_quotes(page, quote)
+    if paired:
+        return True, paired_hits
+    layout, layout_hits = _quoted_layout_cells(page, quote)
+    if layout:
+        return True, layout_hits
     numeric_group, numeric_hits = _composite_plain_numeric_rows(page, quote)
     if numeric_group:
         return True, numeric_hits
+
+    labeled_rows = _quoted_labeled_rows(quote)
+    if labeled_rows:
+        labeled_hits = _labeled_row_hits(page, labeled_rows)
+        if labeled_hits:
+            return True, labeled_hits
 
     segments = re.split(r"(?<=[」』])\s*(?=[「『])", quote.strip())
     parsed: list[tuple[str, list[str]]] = []
@@ -354,11 +377,204 @@ def _composite_numeric_table_rows(
     return True, row_rects
 
 
+def _quoted_labeled_rows(quote: str) -> list[tuple[str, list[str]]]:
+    """Recognize quoted row labels followed by a complete series of numeric cells."""
+    rows = []
+    for part in re.split(r"[」』]\s*[；;]?\s*[「『]", quote.strip("「『」』 ")):
+        fields = part.split()
+        start = len(fields)
+        while start and _numeric_cell(fields[start - 1]):
+            start -= 1
+        if not start or len(fields) - start < 3 or not any(c.isalpha() for c in "".join(fields[:start])):
+            return []
+        rows.append(("".join(fields[:start]), fields[start:]))
+    return rows
+
+
+def _ruled_row(words, rules, word):
+    x, y = _center(word)
+    edges = sorted((height, left, right) for left, right, height in rules if left < x < right)
+    above = next((edge for edge in reversed(edges) if edge[0] < y), None)
+    below = next((edge for edge in edges if edge[0] > y), None)
+    if not above or not below:
+        return [], []
+    band = [w for w in words if above[0] < _center(w)[1] < below[0]]
+    row = [w for w in band if max(above[1], below[1]) < _center(w)[0] < min(above[2], below[2])]
+    return band, row
+
+
+def _words_by_text_line(words) -> dict[tuple[int, int], list]:
+    lines = {}
+    for word in words:
+        lines.setdefault(word[5:7], []).append(word)
+    return lines
+
+
+def _word_bounds(words) -> pymupdf.Rect:
+    area = pymupdf.Rect()
+    for word in words:
+        area |= pymupdf.Rect(word[:4])
+    return area
+
+
+def _paired_column_quotes(page, quote):
+    """Bind separately quoted identifiers and results to distinct physical table rows."""
+    parts = re.split(r"[；;]", quote.strip("。 \r\n"))
+    if len(parts) < 2:
+        return False, []
+    pattern = re.compile(r"\s*[「『]?([A-Za-z0-9]+[-_][A-Za-z0-9_-]+)[」』][^「『」』\n]{1,24}"
+                         r"[「『]([^「『」』\n]+)[」』]?\s*")
+    pairs = [pattern.fullmatch(part) for part in parts]
+    if not any(pairs):
+        return False, []
+    if not all(pairs):
+        return True, []
+    words, rules = page.get_text("words"), _ruling_lines(page)
+    hits = []
+    for pair in pairs:
+        ident, result = pair.groups()
+        anchors = [w for w in words if w[4] == ident]
+        if len(anchors) != 1:
+            return True, []
+        _, row = _ruled_row(words, rules, anchors[0])
+        cells = {}
+        for w in row:
+            for key in ((w[5],), (w[5], w[6])):
+                cells[key] = cells.get(key, "") + w[4]
+        if re.sub(r"\s+", "", result) not in cells.values():
+            return True, []
+        rect = _word_bounds(row)
+        if rect in hits:
+            return True, []
+        hits.append(rect)
+    return True, hits
+
+
+def _quoted_layout_cells(page, quote):
+    """Match quoted rows of separated text cells against whole printed lines."""
+    groups = re.split(r"[」』]\s*[；;]?\s*[「『]", quote.strip("「『」』 \r\n"))
+    if len(groups) < 2:
+        return False, []
+    rows = [re.split(r"\s{2,}|\u3000+", group.strip()) for group in groups]
+    separate_captions = all(len(cells) == 1 and re.fullmatch(
+            r"[^（(]+[（(][A-Za-z0-9]+[-_]\d+(?:[~～]\d+)?[）)]", cells[0]
+    ) for cells in rows)
+    if not separate_captions and any(len(cells) < 2 or not all(any(c.isalpha() for c in text)
+                                     for text in cells) for cells in rows):
+        return False, []
+    by_text = {}
+    for words in _words_by_text_line(page.get_text("words")).values():
+        by_text.setdefault("".join(w[4] for w in words), []).append(_word_bounds(words))
+    hits = []
+    for cells in rows:
+        found = [by_text.get(re.sub(r"\s+", "", text), []) for text in cells]
+        if any(len(matches) != 1 for matches in found):
+            return True, []
+        row = [matches[0] for matches in found]
+        if max(r.y0 for r in row) >= min(r.y1 for r in row) or any(a.x1 > b.x0 for a, b in zip(row, row[1:])):
+            return True, []
+        if hits and row[0].y0 < hits[-1].y1 and not (
+            separate_captions and hits[-1].x1 <= row[0].x0 and hits[-1].y0 < row[0].y1
+        ):
+            return True, []
+        hits.extend(row)
+    return True, hits
+
+
+def sample_measurement_row(page, pairs, clause):
+    """Verify exact readings, their row label and aligned sample headers on a continued table."""
+    words = page.get_text("words")
+    cells = []
+    for _, value in pairs:
+        matches = [w for w in words if w[4] == value]
+        if len(matches) != 1:
+            return None
+        cells.append(matches[0])
+    _, row = _ruled_row(words, _ruling_lines(page), cells[0])
+    first_numeric = min((w[0] for w in row if _numeric_cell(w[4])), default=0)
+    if not all(cell in row for cell in cells) or not any(
+        w[2] <= first_numeric and len(w[4]) >= 2 and w[4] in clause for w in row
+    ):
+        return None
+    # A continued table can have its column headings on the preceding page.
+    # Require all sample suffixes on one header line above the data, each
+    # overlapping the horizontal position of its own measured value.
+    for src in (page.number, page.number - 1):
+        if src < 0:
+            continue
+        header_page = page.parent[src]
+        header = words if src == page.number else header_page.get_text("words")
+        aligned = []
+        header_seen = False
+        for (sample, _), cell in zip(pairs, cells):
+            x, _ = _center(cell)
+            suffix = re.split(r"[-_]", sample)[-1]
+            above = [w for w in header if w[0] <= x <= w[2] and (src != page.number or w[3] < cell[1])]
+            if src == page.number:
+                header_seen |= any(re.search(rf"[-_]\d{{{len(suffix)}}}$", w[4]) for w in above)
+            aligned.append([w for w in above if re.search(r"(?:^|[-_])" + re.escape(sample) + "$", w[4])])
+        if not all(len(items) == 1 for items in aligned):
+            if src == page.number and header_seen:
+                return None
+            continue
+        headers = [items[0] for items in aligned]
+        if max(h[1] for h in headers) >= min(h[3] for h in headers):
+            return None
+        if src != page.number:
+            previous, current = (_ruling_lines(p, vertical=True) for p in (header_page, page))
+            for h, c in zip(headers, cells):
+                upper, lower = _column_bounds(previous, *_center(h)), _column_bounds(current, *_center(c))
+                if not upper or not lower or any(abs(a-b) > 1 for a, b in zip(upper, lower)):
+                    return None
+        return _word_bounds(row)
+    return None
+
+
+def _labeled_row_hits(page: pymupdf.Page, rows: list[tuple[str, list[str]]], *,
+                      cited_measurements: bool = False) -> list[pymupdf.Rect]:
+    """Verify labels and every numeric column within horizontal PDF table rules."""
+    words = page.get_text("words")
+    rules = _ruling_lines(page)
+    hits = []
+    for label, values in rows:
+        matches = []
+        for first in (w for w in words if w[4] == values[0]):
+            band, row = _ruled_row(words, rules, first)
+            if not row:
+                continue
+            if cited_measurements:
+                # Narrative comparisons cite individual observations rather than every column.
+                columns = sorted((w for w in row if _numeric_cell(w[4])), key=lambda w: w[0])
+                numbers = iter(w[4] for w in columns)
+                if not all(value in numbers for value in values):
+                    continue
+            else:
+                columns = sorted((w for w in band if w[0] >= first[0]), key=lambda w: w[0])
+                if [w[4] for w in columns] != values or any(w not in row for w in columns):
+                    continue
+            # The label may occupy multiple lines or share its cell with a translation.
+            labels = ["".join(w[4] for w in fields)
+                      for fields in _words_by_text_line(w for w in row if w[2] <= columns[0][0]).values()]
+            if cited_measurements:
+                if not any(re.match(re.escape(label) + r"(?:$|[（(])", line) for line in labels):
+                    continue
+            elif (any(_numeric_cell(w[4]) for w in row if w[2] <= first[0])
+                  or label not in [*labels, "".join(labels)]):
+                continue
+            rect = _word_bounds(row)
+            if not cited_measurements or rect not in matches:
+                matches.append(rect)
+        if len(matches) != 1 or (hits and matches[0].y0 <= hits[-1].y0):
+            return []
+        hits.append(matches[0])
+    return hits
+
+
 def _composite_plain_numeric_rows(
     page: pymupdf.Page, quote: str,
 ) -> tuple[bool, list[pymupdf.Rect]]:
     """Require every delimited numeric-only segment to match one complete source row."""
-    raw_segments = re.split(r"[;；\r\n]+", quote.strip())
+    raw_segments = re.split(r"[;；\r\n]+|(?<=[」』])\s*(?=[「『])", quote.strip())
     segments = [segment.strip(" \t「『」』\"'") for segment in raw_segments if segment.strip()]
     if not segments:
         return False, []
@@ -389,6 +605,8 @@ def _composite_plain_numeric_rows(
         row = pymupdf.Rect(cell_hits[0])
         for hit in cell_hits[1:]:
             row |= hit
+        if row in row_rects:
+            return True, []
         row_rects.append(row)
     return True, row_rects
 
@@ -397,7 +615,7 @@ def search_complete(page: pymupdf.Page, query: str | None) -> bool | None:
     """Report whether the full quote, all source lines, or all exact table cells exist."""
     if not query:
         return None
-    composite_table_quote, _table_hits = _composite_numeric_table_rows(page, query)
+    composite_table_quote, _table_hits = _composite_table_rows(page, query)
     if composite_table_quote:
         return bool(_table_hits)
     normalized = re.sub(r"\s+", " ", query).strip()
@@ -407,8 +625,6 @@ def search_complete(page: pymupdf.Page, query: str | None) -> bool | None:
     if (normalized and not has_numbers
             and (not has_grouped_cells and normalized_hits
                  or has_grouped_cells and len(normalized_hits) == 1)):
-        return True
-    if normalized and has_numbers and not has_grouped_cells and _normalized_word_hits(page, normalized):
         return True
     if normalized and not has_grouped_cells and _normalized_word_hits(page, normalized):
         return True

@@ -2,10 +2,8 @@
 # -*- coding: utf-8 -*-
 """Extract deterministic image facts for photo-related rules.
 
-The script never decides R30/R32. It reports what can be measured locally:
-image count, dimensions, aspect ratio, SHA-256, repeated-image candidates, and
-ratio outliers. Repetition and shape are evidence for the LLM to review, not
-automatic classifications or audit decisions.
+Report image dimensions, displayed placements, SHA-256, and recurring image
+and aspect ratio candidates as evidence for the active rules.
 """
 
 from __future__ import annotations
@@ -21,14 +19,21 @@ import pymupdf
 
 
 def scan_pdf(pdf_path: str | Path) -> dict[str, Any]:
-    """Return per-image facts, exact duplicate groups and ratio outliers."""
+    """Return per-image facts, page placements, exact duplicate groups and ratio outliers."""
     pdf_path = Path(pdf_path)
     with pymupdf.open(pdf_path) as document:
         page_count = document.page_count
         images: list[dict[str, Any]] = []
+        displayed_boxes: dict[int, list[list[float]]] = {}
         by_hash: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for page_index in range(page_count):
             page = document[page_index]
+            boxes = [pymupdf.Rect(item["bbox"]) * page.rotation_matrix for item in page.get_image_info()]
+            if boxes:
+                displayed_boxes[page_index + 1] = [
+                    [round(value, 2) for value in (box.x0, box.y0, box.width, box.height)]
+                    for box in boxes
+                ]
             for image in page.get_images(full=True):
                 xref = image[0]
                 try:
@@ -68,6 +73,7 @@ def scan_pdf(pdf_path: str | Path) -> dict[str, Any]:
         "page_count": page_count,
         "image_count": len(images),
         "images": images,
+        "displayed_boxes": displayed_boxes,
         "exact_duplicates": duplicate_groups,
         "ratio_median": round(statistics.median(ratios), 3) if ratios else None,
         "ratio_outliers": ratio_outliers,
@@ -101,6 +107,11 @@ def to_markdown(facts: dict[str, Any]) -> str:
             )
     else:
         lines.append("- 无")
+    if displayed_boxes := facts.get("displayed_boxes"):
+        lines += ["", "## 页面图片摆放框（左上角与显示宽高，单位 pt）"]
+        for page, boxes in displayed_boxes.items():
+            values = "；".join(f"({x:g}, {y:g}) {width:g}×{height:g}" for x, y, width, height in boxes)
+            lines.append(f"- 第 {page} 页：{values}")
     lines.append("")
     return "\n".join(lines)
 
