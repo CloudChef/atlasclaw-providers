@@ -1657,6 +1657,7 @@ async def document_results(request: Any, context: Any) -> dict[str, Any]:
         "counts": counts,
         "results": results,
         "findings": findings,
+        "duplicate_findings": [item for item in payload.get("duplicate_findings") or [] if isinstance(item, dict)],
         "report_available": _owned_file_exists(context, str(document.get("report_path") or "")),
     }
     for key in ("completion_status", "warnings", "completeness"):

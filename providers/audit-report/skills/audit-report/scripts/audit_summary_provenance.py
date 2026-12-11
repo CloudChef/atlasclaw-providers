@@ -240,8 +240,14 @@ def _summary_contract(markdown: str) -> dict[str, Any] | None:
 
 def append_prompt_catalog(prompt: str, catalog: dict[str, dict[str, Any]]) -> str:
     """Expose updated short IDs after the summary stage retrieves requested source text."""
-    payload = json.dumps(prompt_catalog(catalog), ensure_ascii=False, separators=(",", ":"))
-    from audit_project_prompts import render_prompt_template
+    from audit_project_prompts import _summary_catalog_json, render_prompt_template
+    rows = prompt_catalog(catalog)
+    inherited = [row for row in rows if row.get("source_stage") != "summary"]
+    if inherited and "\n```json\n" + _summary_catalog_json(inherited) + "\n```" in prompt:
+        rows = [row for row in rows if row.get("source_stage") == "summary"]
+    if not rows:
+        return prompt
+    payload = _summary_catalog_json(rows)
     return prompt + "\n\n" + render_prompt_template("summary-evidence-catalog.md", CATALOG=payload)
 
 

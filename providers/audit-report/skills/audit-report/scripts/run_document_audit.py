@@ -488,7 +488,8 @@ def _gate_after_delivery_failure(markdown: str, result: dict[str, Any]) -> str:
         sys.path.insert(0, str(script_dir))
     from evidence_publication import apply_evidence_publication_gate
     findings = result.get("findings")
-    return apply_evidence_publication_gate(markdown, findings if isinstance(findings, list) else [])
+    return apply_evidence_publication_gate(markdown, findings if isinstance(findings, list) else [],
+                                           verified_merge_targets=result.get("verified_merge_targets"))
 
 
 _COVERAGE_COLUMNS = ("rule_id", "module", "item", "severity", "result", "basis")

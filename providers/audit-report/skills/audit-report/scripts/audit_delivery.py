@@ -1149,8 +1149,11 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         for finding in findings
         for message in finding.get("comparison_errors", [])
     ]
-    from evidence_publication import apply_evidence_publication_gate
-    published_markdown = apply_evidence_publication_gate(markdown, findings)
+    from evidence_publication import apply_evidence_publication_gate, read_verified_merge_targets
+    verified_merge_targets = read_verified_merge_targets(report_dir)
+    published_markdown = apply_evidence_publication_gate(
+        markdown, findings, verified_merge_targets=verified_merge_targets,
+    )
     published_path.write_text(published_markdown, encoding="utf-8")
     render_script = SCRIPT_DIR / "render_report.py"
     html_temp = report_dir / f".{html_path.stem}.{os.getpid()}.{id(findings)}.tmp.html"
@@ -1197,6 +1200,7 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
     delivered_pdf = str(requested_path) if pdf_success else None
     delivered_docx = str(requested_path) if docx_success else None
     return {"markdown": str(enriched_path), "raw_markdown": str(source), "enriched_markdown": str(enriched_path),
+            "verified_merge_targets": verified_merge_targets,
             "published_markdown": str(published_path),
             "html": str(html_path) if html_success else None,
             "report_html": str(html_path) if html_success else None,

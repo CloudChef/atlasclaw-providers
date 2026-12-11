@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
+from collections import Counter
 from typing import Any
 
 from finding_ids import FINDING_ID_PATTERN
@@ -241,6 +243,95 @@ def _format_context(ctx: Any, fallback: str = "") -> str:
     return "无"
 
 
+def _same_cited_ranges(left: list, right: list, catalog: dict, rule: str) -> bool:
+    """Compare validated source spans even when stage-local evidence IDs differ."""
+    if not left or not right or not all(isinstance(key, str) and key in catalog for key in [*left, *right]):
+        return False
+    if set(left) == set(right):
+        return any(rule in catalog[key].get("rule_ids", ()) for key in left)
+
+    def source_ranges(ids: list) -> dict:
+        spans = {}
+        for key in ids:
+            item = catalog[key]
+            ref, digest = item.get("reference_id"), item.get("content_sha256")
+            start, end = item.get("line_start"), item.get("line_end")
+            if not ref or not digest or type(start) is not int or type(end) is not int or not 0 < start <= end:
+                return {}
+            span = (ref, digest, start, end)
+            spans[span] = spans.get(span, False) or rule in item.get("rule_ids", ())
+        return spans
+
+    sources, targets = source_ranges(left), source_ranges(right)
+    if not sources or len(sources) != len(targets):
+        return False
+    authorized = set()
+    for a, b in zip(sorted(sources), sorted(targets)):
+        if a[:2] != b[:2]:
+            return False
+        same_rule = sources[a] and targets[b]
+        if a != b:
+            # A ledger row can include one context line on either side.
+            small, large = sorted((a[2:], b[2:]), key=lambda span: span[1] - span[0])
+            if not same_rule or small[0] != small[1] or large != (small[0] - 1, small[1] + 1):
+                return False
+        if same_rule:
+            authorized.add(a[:2])
+    return authorized == {span[:2] for span in sources}
+
+
+def _same_fact_links(candidates: list, cards: dict, evidence_catalog: dict, rules: dict) -> dict[str, str]:
+    """Carry explicit same-fact links to publication only when the cited evidence agrees."""
+    items = {str(item.get("candidate_id")): item for item in candidates if isinstance(item, dict)}
+    counts = Counter(str(item.get("candidate_id")) for item in candidates if isinstance(item, dict))
+    targets = {str(item["merged_into"]) for item in items.values() if item.get("merged_into")}
+    if not targets:
+        return {}
+    from audit_delivery import _finding_context_data
+
+    links = {}
+    for source, item in items.items():
+        target = str(item.get("merged_into") or "")
+        rule = item.get("rule_id")
+        if (target not in cards or source not in cards or source in targets or counts[target] != 1
+                or counts[source] != 1 or items[target].get("merged_into") or not isinstance(rule, str) or rule not in rules
+                or rule != items[target].get("rule_id")):
+            continue
+        refs = item.get("evidence_ids")
+        target_refs = items[target].get("evidence_ids")
+        if not isinstance(refs, list) or not isinstance(target_refs, list) or not _same_cited_ranges(refs, target_refs, evidence_catalog, rule):
+            continue
+        source_card, target_card = cards[source], cards[target]
+        if any(card["rule_id"] != rule or card["evidence_type"].strip("` ") != "文字"
+               for card in (source_card, target_card)):
+            continue
+        # Distinct comparison regions can describe separate facts even when the quoted table row is identical.
+        controls = [str(candidate.get("control_region") or card.get("control_region") or "").strip()
+                    for card, candidate in ((source_card, item), (target_card, items[target]))]
+        if controls[0] != controls[1] and not all(re.fullmatch(r"(?:无(?:[（(][^）)]*[）)])?|—|-)?", c) for c in controls):
+            continue
+        anchors = []
+        for card, candidate in ((source_card, item), (target_card, items[target])):
+            pages, quote = _finding_context_data(f"- **页码**：{card['pages']}\n- **原文上下文**：{card['context']}")
+            if candidate.get("pages") or candidate.get("context") or candidate.get("evidence_type"):
+                rendered_pages = _format_pages(candidate.get("pages"), card["pages"])
+                rendered_context = _format_context(candidate.get("context"), card["context"])
+                if (str(candidate.get("evidence_type") or "文字").strip("` ") != "文字"
+                        or _finding_context_data(f"- **页码**：{rendered_pages}\n- **原文上下文**：{rendered_context}") != (pages, quote)):
+                    break
+            excerpt = unicodedata.normalize("NFKC", quote or "")
+            excerpt = re.sub(r"」\s*[;、]?\s*「", "", excerpt)
+            anchors.append((pages, re.sub(r"[\s「」]+", "", excerpt)))
+        if len(anchors) != 2:
+            continue
+        (pages, excerpt), (target_pages, target_excerpt) = anchors
+        if (len(pages) == 1 and pages[0][0] == pages[0][1] and pages == target_pages
+                and min(len(excerpt), len(target_excerpt)) >= 12
+                and (excerpt in target_excerpt or target_excerpt in excerpt)):
+            links[source] = target
+    return links
+
+
 def render_summary_from_decision(
     decision: dict[str, Any],
     *,
@@ -254,6 +345,7 @@ def render_summary_from_decision(
     upstream_pending_findings: set[str] | None = None,
     required_scopes_by_rule: dict[str, list[dict[str, Any]]] | None = None,
     report_meta: dict[str, Any] | None = None,
+    verified_merge_targets: dict[str, str] | None = None,
 ) -> str:
     """Deterministically render full `audit.md` + `summary_provenance` from `decision` JSON."""
     upstream_cards = extract_upstream_finding_cards(reviews, cross_review)
@@ -609,6 +701,10 @@ def render_summary_from_decision(
                 f"{row['disposition']} | {row['rule_id']} | {_clean_cell(row['rationale'])} |"
             )
         parts.append("")
+    if verified_merge_targets is not None:
+        verified_merge_targets.update(_same_fact_links(
+            raw_candidates, upstream_cards, evidence_catalog, rules_map,
+        ))
 
     parts.extend([
         "**问题总表**",

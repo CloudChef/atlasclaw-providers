@@ -542,6 +542,18 @@ def build_material_image_prompt(images: list[dict[str, Any]]) -> str:
     return render_prompt_template("material-images.md", LOCATIONS=json.dumps(locations, ensure_ascii=False, indent=2))
 
 
+def _summary_catalog_json(entries: list[dict]) -> str:
+    """Render large, uniform evidence catalogs with one ordered header for all rows."""
+    standard = json.dumps(entries, ensure_ascii=False, separators=(",", ":"))
+    if len(standard) < 16_000 or len(entries) < 2:
+        return standard
+    columns = entries[0].keys()
+    if any(entry.keys() != columns for entry in entries):
+        return standard
+    table = {"columns": list(columns), "rows": [[entry[key] for key in columns] for entry in entries]}
+    return json.dumps(table, ensure_ascii=False, separators=(",", ":"))
+
+
 def build_summary_prompt(
     report_text: str,
     materials: list[dict],
@@ -604,9 +616,7 @@ def build_summary_prompt(
             separators=(", ", ": "),
         ),
         FINDING_INDEX=json.dumps(accepted_finding_index, ensure_ascii=False, separators=(", ", ": ")),
-        SUMMARY_PROVENANCE_CATALOG=json.dumps(
-            summary_provenance_catalog or [], ensure_ascii=False, separators=(",", ":"),
-        ),
+        SUMMARY_PROVENANCE_CATALOG=_summary_catalog_json(summary_provenance_catalog or []),
         SUMMARY_SCOPE_CATALOG=json.dumps(
             summary_scope_catalog or {}, ensure_ascii=False, separators=(",", ":"),
         ))
