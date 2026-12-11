@@ -1123,27 +1123,46 @@ def _collect_stage_error_hint(*items: Any, is_visual: bool = False) -> str:
     return "；".join(hints[:2])
 
 
+def _model_elapsed_seconds(requests: list[dict[str, Any]], start: datetime | None,
+                           end: datetime | None, *, running: bool) -> float | None:
+    """Measure the union of in-flight model request intervals within this audit attempt."""
+    if end is None:
+        return None
+    intervals = []
+    for request in requests:
+        opened = _parse_iso_dt(request.get("started_at"))
+        closed = _parse_iso_dt(request.get("completed_at"))
+        if closed is None and running and request.get("status", "running") == "running":
+            closed = end
+        if opened is None or closed is None:
+            continue
+        lower, upper = max(opened, start) if start else opened, min(closed, end)
+        if lower <= upper:
+            intervals.append((lower, upper))
+    if not intervals:
+        return None
+    elapsed = 0.0
+    previous_end = None
+    for lower, upper in sorted(intervals):
+        if previous_end is not None:
+            lower = max(lower, previous_end)
+        if lower < upper:
+            elapsed += (upper - lower).total_seconds()
+        if previous_end is None or upper > previous_end:
+            previous_end = upper
+    return round(elapsed, 1)
+
+
 def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> dict[str, Any]:
     """Assemble safe, path-free stage progress from persisted run artifacts."""
     doc_id = str(document["id"])
     doc_status = str(document.get("status") or "pending")
     doc_dir = _document_dir(context, doc_id)
-    run_dir = _resolve_document_run_dir(context, document)
-
-    created_dt = _parse_iso_dt(document.get("created_at"))
-    updated_dt = _parse_iso_dt(document.get("updated_at"))
-    generated_dt = _parse_iso_dt(document.get("report_generated_at"))
-    elapsed_seconds: float | None = None
-    if created_dt is not None:
-        end_dt = (
-            generated_dt or updated_dt
-            if doc_status in {"completed", "failed"}
-            else datetime.now(timezone.utc)
-        )
-        if end_dt is not None:
-            elapsed_seconds = round(max(0.0, (end_dt - created_dt).total_seconds()), 1)
-
-    snapshot_data = _safe_read_owned_json(context, run_dir / "library" / "audit-library-snapshot.json") if run_dir else None
+    reserving = doc_status == "running" and document.get("progress") == 1
+    # Reservation precedes snapshot publication. The row can still refer to the previous run.
+    run_dir = None if reserving else _resolve_document_run_dir(context, document)
+    snapshot_path = run_dir / "library" / "audit-library-snapshot.json" if run_dir else None
+    snapshot_data = _safe_read_owned_json(context, snapshot_path) if snapshot_path else None
     exec_plan_data = _safe_read_owned_json(context, run_dir / "library" / "rules" / "selected" / "execution_plan.json") if run_dir else None
     prep_folder = Path(str(document.get("desensitized_path") or "")).parent.name
     if not re.fullmatch(r"prepared-v[0-9]+", prep_folder):
@@ -1158,13 +1177,44 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     if idx_json_data is None and run_dir is not None:
         idx_json_data = _safe_read_owned_json(context, run_dir / "index" / "index.json")
     wf_data = _safe_read_owned_json(context, run_dir / "workflow.json") if run_dir else None
+    model_data = _safe_read_owned_json(context, run_dir / "model-requests.json") if run_dir else None
     precheck_file_data = _safe_read_owned_json(context, run_dir / "precheck-facts.json") if run_dir else None
     delivery_data = _safe_read_owned_json(context, run_dir / "delivery.json") if run_dir else None
     completion_data = _safe_read_owned_json(context, run_dir / "completion.json") if run_dir else None
     telemetry = _read_audit_telemetry(context, run_dir)
 
+    updated = _parse_iso_dt(document.get("updated_at"))
+    started = _parse_iso_dt((snapshot_data or {}).get("audit_started_at"))
+    regenerating = doc_status == "running" and bool(document.get("report_path"))
+    if reserving or regenerating:
+        # A local Word regeneration retains the old artifact while it renders.
+        started = updated
+    elapsed_seconds = None
+    ended = None
+    if doc_status in {"running", "completed", "failed"}:
+        ended = datetime.now(timezone.utc) if doc_status == "running" else updated
+        if doc_status == "completed":
+            ended = (_parse_iso_dt((delivery_data or {}).get("report_generated_at"))
+                     or _parse_iso_dt(document.get("report_generated_at")) or ended)
+        if started is None and snapshot_data is not None and ended:
+            # Legacy snapshots normally retain their freeze time. A restored file can be newer than the run.
+            try:
+                frozen = datetime.fromtimestamp(snapshot_path.stat().st_mtime, timezone.utc)
+            except OSError:
+                frozen = None
+            started = frozen if frozen and frozen <= ended else _parse_iso_dt(document.get("created_at"))
+        if started and ended:
+            elapsed_seconds = round(max(0.0, (ended - started).total_seconds()), 1)
+
     wf = wf_data or {}
     reqs = [r for r in (wf.get("requests") or []) if isinstance(r, dict)]
+    recorded_calls = (model_data or {}).get("requests")
+    model_requests = reqs if not isinstance(recorded_calls, list) else [
+        item for item in recorded_calls if isinstance(item, dict)
+    ]
+    model_seconds = None if regenerating else _model_elapsed_seconds(
+        model_requests, started, ended, running=doc_status == "running",
+    )
 
     # Group workflow request timings by stage prefix
     req_by_stage: dict[str, list[dict[str, Any]]] = {}
@@ -1545,6 +1595,8 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         "updated_at": document.get("updated_at"),
         "report_generated_at": document.get("report_generated_at"),
         "elapsed_seconds": elapsed_seconds,
+        "model_elapsed_seconds": model_seconds,
+        "model_elapsed_scope": ("all" if isinstance(recorded_calls, list) else "text") if model_seconds is not None else None,
         "has_run_data": run_dir is not None,
         "error_code": str(document.get("error_code") or ""),
         "error_message": str(document.get("error_message") or "")[:300],

@@ -17,7 +17,7 @@ import shutil
 import sys
 import uuid
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -194,6 +194,7 @@ async def start_document_audit(
     reservation = asyncio.current_task()
     _TASKS[key] = (str(document["id"]), reservation)
     previous_status = str(document.get("status") or "pending")
+    audit_started_at = datetime.now(timezone.utc).isoformat()
     reserved = await store.reserve_audit(document["id"], str(document.get("user_id") or ""))
     if not reserved:
         _TASKS.pop(key, None)
@@ -307,6 +308,9 @@ async def start_document_audit(
             except ValueError as exc:
                 raise ProviderError("Visual retry inputs are outside document storage.", status_code=409,
                                     code="snapshot_not_found") from exc
+        # A retry copies the prior library. Its clock still belongs to the new attempt.
+        await _thread_to_completion(standards_service.write_json, library_dir / "audit-library-snapshot.json",
+                                    {**frozen_manifest, "audit_started_at": audit_started_at})
         if not retry_snapshot_id:
             await store.set_material_selection(document["id"], str(document.get("user_id") or ""), selected_standards, selected_attachments, reserved=True)
         await store.update(document["id"], snapshot_attempt_id=attempt_id)
@@ -602,6 +606,33 @@ async def _run_document_audit(
         rules_dir = Path(snapshot["rules_dir"])
         await _progress(store, document_id, 15, f"资料快照完成，共 {len(material_paths)} 份参考资料")
 
+        model_requests: list[dict[str, str]] = []
+        model_requests_lock = asyncio.Lock()
+
+        async def save_model_requests() -> None:
+            async with model_requests_lock:
+                snapshot = {"requests": [request.copy() for request in model_requests]}
+                writer = asyncio.create_task(asyncio.to_thread(
+                    standards_service.write_json, attempt_dir / "model-requests.json", snapshot,
+                ))
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    await asyncio.gather(writer, return_exceptions=True)
+                    raise
+                except OSError:
+                    logger.warning("Could not persist audit model request timing", exc_info=True)
+
+        async def timed_model_call(kind: str, runner: Any, kwargs: dict[str, Any]) -> Any:
+            request = {"kind": kind, "started_at": datetime.now(timezone.utc).isoformat()}
+            model_requests.append(request)
+            try:
+                await save_model_requests()
+                return await runner(**kwargs)
+            finally:
+                request["completed_at"] = datetime.now(timezone.utc).isoformat()
+                await save_model_requests()
+
         async def submit(prompt: str) -> str:
             runner = getattr(context, "run_text", None)
             if not callable(runner):
@@ -622,7 +653,7 @@ async def _run_document_audit(
                 stage_effort = _stage_reasoning_effort(audit_workflow.CURRENT_AUDIT_STAGE.get())
                 if stage_effort is not None:
                     call_kwargs["reasoning_effort"] = stage_effort
-            answer = await runner(**call_kwargs)
+            answer = await timed_model_call("text", runner, call_kwargs)
             answer = str(answer or "")
             if not answer.strip():
                 raise ProviderError(
@@ -652,7 +683,7 @@ async def _run_document_audit(
                 call_kwargs["stream"] = True
             if "reasoning_effort" in runner_params:
                 call_kwargs["reasoning_effort"] = "low"
-            answer = await runner(**call_kwargs)
+            answer = await timed_model_call("visual", runner, call_kwargs)
             if not isinstance(answer, str) or not answer.strip():
                 raise ProviderError(
                     "Visual model bridge returned an empty response",
@@ -677,7 +708,8 @@ async def _run_document_audit(
                 except Exception:  # noqa: BLE001 - unavailable identity disables reuse only
                     return None
 
-        highest_progress = 10
+        highest_progress = 15
+        progress_lock = asyncio.Lock()
 
         async def on_progress(event: dict[str, Any]) -> None:
             nonlocal highest_progress
@@ -699,12 +731,14 @@ async def _run_document_audit(
                 "delivery": 93 + int(5 * ratio),
                 "complete": 98,
             }.get(phase)
-            progress = None
-            if raw_progress is not None:
-                highest_progress = max(highest_progress, raw_progress)
-                progress = highest_progress
-            await _progress(store, document_id, progress,
-                            f"{labels.get(phase, stage)}（{completed}/{total}）{str(event.get('message') or '')[:100]}")
+            # Parallel visual and text stages share one progress row for this attempt.
+            async with progress_lock:
+                progress = None
+                if raw_progress is not None:
+                    highest_progress = max(highest_progress, raw_progress)
+                    progress = highest_progress
+                await _progress(store, document_id, progress,
+                                f"{labels.get(phase, stage)}（{completed}/{total}）{str(event.get('message') or '')[:100]}")
 
         delivery = await run_document_audit.audit_prepared(
             prepared_pdf, material_paths, attempt_dir, submit,
@@ -1330,7 +1364,17 @@ def _skill_dir() -> Path:
 
 
 async def _progress(store: HostDocumentRepository, document_id: str, progress: int | None, text: str) -> None:
+    from app.atlasclaw.core.provider_storage import ProviderStorageConflict
+
     fields: dict[str, Any] = {"progress_text": str(text or "")[:200]}
     if progress is not None:
         fields["progress"] = int(progress)
-    await store.update(document_id, **fields)
+    for attempt in range(3):
+        try:
+            await store.update(document_id, **fields)
+            return
+        except ProviderStorageConflict:
+            if attempt < 2:
+                await asyncio.sleep(0.05 * (attempt + 1))
+    # A missed progress notification must not abort an otherwise valid audit stage.
+    logger.warning("Skipped audit progress update for %s after repeated database conflicts", document_id)
