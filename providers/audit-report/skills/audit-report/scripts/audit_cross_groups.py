@@ -17,15 +17,22 @@ def parse_and_validate_group_plan(
     rule_ids: list[str],
     unassigned_pages: list[int],
     unavailable_project_scopes: list[dict[str, Any]] | None = None,
+    *,
+    repairable_scope_ids: list[str] | None = None,
+    scope_repair: tuple[str, list[str]] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Parse a planner response and validate references and declared coverage.
 
     Facts are namespaced as ``<escaped-project>::<escaped-fact>`` in groups and
     comparison scopes. Each rule/fact relationship must occur in a complete
     model-declared scope or have a rule-specific exclusion reason. Page coverage
-    is checked independently from project-fact comparison scopes.
+    is checked independently from project-fact comparison scopes. On request,
+    report which scopes can be repaired in isolation. A retry may supply just
+    those edits or a complete replacement plan. Both undergo full validation.
     """
     errors: list[str] = []
+    if repairable_scope_ids is not None:
+        repairable_scope_ids.clear()
     if isinstance(raw_plan, str):
         parsed, parse_errors = _parse_json(raw_plan)
         errors.extend(parse_errors)
@@ -34,6 +41,8 @@ def parse_and_validate_group_plan(
     else:
         parsed = None
         errors.append("plan: response must be a JSON object or JSON text")
+    if scope_repair and isinstance(parsed, dict) and "scope_updates" in parsed:
+        parsed, errors = _apply_scope_updates(parsed, *scope_repair)
     if not isinstance(parsed, dict):
         if parsed is not None:
             errors.append("plan: top-level value must be an object")
@@ -54,9 +63,10 @@ def parse_and_validate_group_plan(
     dispositions = _normalize_dispositions(
         _list(parsed.get("rule_dispositions"), "rule_dispositions", errors), known_rules, errors,
     )
+    unlinked_fact_scopes: list[str] = []
     scopes = _normalize_scopes(
         _list(parsed.get("comparison_scopes"), "comparison_scopes", errors),
-        fact_index, known_projects, known_rules, known_pages, errors,
+        fact_index, known_projects, known_rules, known_pages, errors, unlinked_fact_scopes,
     )
     exclusions = _normalize_fact_rule_exclusions(
         _list(parsed.get("excluded_fact_rules"), "excluded_fact_rules", errors),
@@ -79,6 +89,8 @@ def parse_and_validate_group_plan(
     _check_relationship_coverage(groups, scopes, exclusions, fact_index, dispositions, errors)
     _check_page_coverage(groups, known_pages, errors)
     _check_rule_page_coverage(groups, known_rules, known_pages, errors)
+    if repairable_scope_ids is not None and len(unlinked_fact_scopes) == len(errors):
+        repairable_scope_ids.extend(sorted(set(unlinked_fact_scopes)))
 
     normalized = {
         "schema_version": 2,
@@ -104,6 +116,32 @@ def _parse_json(raw: str) -> tuple[Any, list[str]]:
         return json.loads(raw), []
     except json.JSONDecodeError as exc:
         return None, [f"plan: invalid JSON at line {exc.lineno}, column {exc.colno}"]
+
+
+def _apply_scope_updates(
+    response: dict[str, Any], original: str, scope_ids: list[str],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    updates = response.get("scope_updates")
+    if (set(response) != {"scope_updates"} or not isinstance(updates, dict)
+            or not scope_ids or set(updates) != set(scope_ids)):
+        return None, ["plan: scope_updates must contain exactly the requested scope IDs"]
+    for scope_id, update in updates.items():
+        if (not isinstance(update, dict) or not {"fact_ids", "reason"} <= update.keys()
+                or update.keys() - {"fact_ids", "project_ids", "reason"}):
+            return None, [f"scope:{scope_id}: update requires fact_ids and reason; project_ids is optional"]
+    # Only the previously validated response with isolated link errors is eligible.
+    plan, errors = _parse_json(original)
+    if not isinstance(plan, dict) or errors:
+        return None, ["plan: the original scope repair plan is unreadable"]
+    for scope in plan["comparison_scopes"]:
+        if scope["id"] in updates:
+            scope.update(updates[scope["id"]])
+    for group in plan["groups"]:
+        if updates.keys() & set(group["scope_ids"]):
+            # Both fields are exact unions. Recompute them from the revised scopes.
+            group.pop("fact_ids", None)
+            group.pop("project_ids", None)
+    return plan, []
 
 
 def _expected_strings(value: Any, scope: str, errors: list[str]) -> set[str]:
@@ -191,7 +229,7 @@ def _normalize_dispositions(
 
 def _normalize_scopes(
     items: list[Any], facts: dict[str, dict[str, Any]], known_projects: set[str],
-    known_rules: set[str], known_pages: set[int], errors: list[str],
+    known_rules: set[str], known_pages: set[int], errors: list[str], unlinked_fact_scopes: list[str],
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     ids: set[str] = set()
@@ -226,6 +264,7 @@ def _normalize_scopes(
                 errors.append(f"scope:{scope_id}: unknown fact ID {fact_id}")
             elif rule_id not in fact["rule_ids"]:
                 errors.append(f"scope:{scope_id}: fact {fact_id} is not linked to rule {rule_id}")
+                unlinked_fact_scopes.append(scope_id)
         for project_id in project_ids:
             if project_id not in known_projects:
                 errors.append(f"scope:{scope_id}: unknown project ID {project_id}")
@@ -295,8 +334,6 @@ def _normalize_groups(
         if not rules:
             errors.append(f"group:{group_id}: rule_ids must contain at least one rule")
         scope_ids = _string_list(item.get("scope_ids"), f"group:{group_id}.scope_ids", errors)
-        fact_ids = _string_list(item.get("fact_ids"), f"group:{group_id}.fact_ids", errors)
-        projects = _string_list(item.get("project_ids"), f"group:{group_id}.project_ids", errors)
         pages = _integer_list(item.get("unassigned_pages"), f"group:{group_id}.unassigned_pages", errors)
         expected_facts: set[str] = set()
         expected_rules: set[str] = set()
@@ -318,16 +355,20 @@ def _normalize_groups(
             errors.append(f"group:{group_id}: missing scope rule IDs {sorted(expected_rules - set(rules))}")
         if not pages and set(rules) != expected_rules:
             errors.append(f"group:{group_id}: rule_ids must exactly cover its declared comparison scopes")
-        if set(fact_ids) != expected_facts:
-            errors.append(f"group:{group_id}: fact_ids must exactly cover its declared comparison scopes")
-        for project_id in projects:
-            if project_id not in known_projects:
-                errors.append(f"group:{group_id}: unknown project ID {project_id}")
         required_projects = expected_projects | {
             facts[fact_id]["project_id"] for fact_id in expected_facts if fact_id in facts
         }
-        if set(projects) != required_projects:
-            errors.append(f"group:{group_id}: project_ids must exactly cover its comparison scopes")
+        if "fact_ids" in item:
+            fact_ids = _string_list(item["fact_ids"], f"group:{group_id}.fact_ids", errors)
+            if set(fact_ids) != expected_facts:
+                errors.append(f"group:{group_id}: fact_ids must exactly cover its declared comparison scopes")
+        if "project_ids" in item:
+            projects = _string_list(item["project_ids"], f"group:{group_id}.project_ids", errors)
+            for project_id in projects:
+                if project_id not in known_projects:
+                    errors.append(f"group:{group_id}: unknown project ID {project_id}")
+            if set(projects) != required_projects:
+                errors.append(f"group:{group_id}: project_ids must exactly cover its comparison scopes")
         if not expected_pages.issubset(set(pages)):
             errors.append(f"group:{group_id}: unassigned_pages omit pages represented by its comparison scopes")
         for page in pages:
@@ -335,7 +376,7 @@ def _normalize_groups(
                 errors.append(f"group:{group_id}: unknown unassigned page {page}")
         groups.append({
             "id": group_id, "rule_ids": sorted(set(rules)), "scope_ids": sorted(set(scope_ids)),
-            "fact_ids": sorted(set(fact_ids)), "project_ids": sorted(set(projects)),
+            "fact_ids": sorted(expected_facts), "project_ids": sorted(required_projects),
             "unassigned_pages": sorted(set(pages)),
         })
     return groups
