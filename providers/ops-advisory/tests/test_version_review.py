@@ -166,6 +166,44 @@ async def test_invalid_incomplete_and_unparseable_answers_are_not_cached(databas
 
 
 @pytest.mark.asyncio
+async def test_contradictory_ended_and_support_plan_cache_behavior(database):
+    cache = provider_cache()
+
+    def contradictory(batch, cve):
+        return {
+            "0": support(eol="2099-01-11", eos="2022-01-11", status="ended"),
+            "1": support(eol="2099-05-31", eos="2098-05-31", status="ended"),
+            "2": support(eol="2098-01-01", eos="2099-01-01", status="supported"),
+        }
+
+    items = [{**ITEM, "version": "10.0"}, {**ITEM, "version": "11.0"}, {**ITEM, "version": "12.0"}]
+    res = await review_versions(make_context(cache, FakeModel(contradictory)), items=items, check_cve=False)
+    assert [r["cache"] for r in res["results"]] == ["uncached", "uncached", "uncached"]
+    assert res["results"][0]["report"]["support"] == "conditional"
+    assert res["results"][0]["report"]["warnings"] == [{"field": "support", "rule": "ended_with_future_cutoff"}]
+    assert res["results"][1]["report"]["support"] == "supported"
+    assert res["results"][1]["report"]["warnings"] == [{"field": "support", "rule": "ended_with_future_cutoff"}]
+    assert res["results"][2]["report"]["warnings"] == [{"field": "eol_date", "rule": "eol_before_eos"}]
+
+    # Previously poisoned ended cache row with future eol_date is rejected by is_fresh and refreshed.
+    model = FakeModel(answer_all(lambda item, cve: support(eol="2099-01-09", eos="2024-01-09", status="conditional")))
+    await review_versions(make_context(cache, model), items=[ITEM], check_cve=False)
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE extension_cache_entries SET payload = json_set(payload, '$.support', 'ended')")
+    healed = await review_versions(make_context(cache, model), items=[ITEM], check_cve=False)
+    assert healed["results"][0]["cache"] == "stored" and healed["results"][0]["report"]["support"] == "conditional"
+    assert len(model.batches) == 2
+
+    # Explicit support_plan ended (eos_date past, extended eol_date future) caches and hits cleanly.
+    planned_item = {**ITEM, "version": "13.0", "support_plan": "standard"}
+    plan_model = FakeModel(answer_all(lambda item, cve: support(eol="2099-05-31", eos="2024-05-31", status="ended")))
+    first = await review_versions(make_context(cache, plan_model), items=[planned_item], check_cve=False)
+    second = await review_versions(make_context(cache, plan_model), items=[planned_item], check_cve=False)
+    assert first["results"][0]["cache"] == "stored" and first["results"][0]["report"]["support"] == "ended"
+    assert second["results"][0]["cache"] == "hit" and len(plan_model.batches) == 1
+
+
+@pytest.mark.asyncio
 async def test_busy_lease_request_validation_and_permission_check(database):
     cache = provider_cache()
     other = {**ITEM, "version": "2.0"}

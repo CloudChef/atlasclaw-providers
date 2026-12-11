@@ -64,7 +64,8 @@ class Domain(Protocol):
     def namespace(self, options: ReviewOptions) -> str:
         """Return the provider-local cache namespace for this mode."""
 
-    def is_fresh(self, payload: dict[str, Any], options: ReviewOptions, today: str) -> bool:
+    def is_fresh(self, payload: dict[str, Any], options: ReviewOptions, today: str, *,
+                 identity: Optional[dict[str, str]] = None) -> bool:
         """Reject a cached payload for domain reasons beyond time-based expiry."""
 
     def reference(self, identity: dict[str, str], options: ReviewOptions, today: str) -> Optional[dict[str, Any]]:
