@@ -20,7 +20,7 @@ import pymupdf
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
-PREPARATION_VERSION = 10
+PREPARATION_VERSION = 12
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
