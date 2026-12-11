@@ -62,7 +62,7 @@ def _exposure_map_text(exposure_map: dict[str, Any] | None) -> str:
             unique_positions = []
             seen_positions: set[str] = set()
             for position in positions:
-                compact = {key: position[key] for key in ("page", "sheet", "row", "cell_range")
+                compact = {key: position[key] for key in ("page", "sheet", "table", "row", "cell_range")
                            if key in position}
                 key = json.dumps(compact, ensure_ascii=False, sort_keys=True)
                 if compact and key not in seen_positions:

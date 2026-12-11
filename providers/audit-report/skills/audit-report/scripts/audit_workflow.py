@@ -214,6 +214,8 @@ def _parse_evidence_requests(raw: str) -> list[dict[str, Any]] | None:
     try:
         value = _parse_json_object(raw, "evidence request")
     except ValueError:
+        if re.match(r'^\s*(?:```(?i:json)?\s*)?\{\s*"evidence_requests"\s*:', raw):
+            raise
         return None
     if "evidence_requests" not in value:
         return None
@@ -221,9 +223,10 @@ def _parse_evidence_requests(raw: str) -> list[dict[str, Any]] | None:
     if not isinstance(requests, list) or not requests:
         raise ValueError("Evidence request response must contain a non-empty evidence_requests array")
     for index, request in enumerate(requests, 1):
-        if not isinstance(request, dict) or not isinstance(request.get("reference_id"), str):
+        if (not isinstance(request, dict) or not isinstance(request.get("reference_id"), str)
+                or not request["reference_id"].strip()):
             raise ValueError(f"Evidence request {index} must identify a reference_id")
-        if request.get("operation") not in {"search", "read"}:
+        if request.get("operation") not in ("search", "read"):
             raise ValueError(f"Evidence request {index} operation must be search or read")
     return requests
 
@@ -2351,6 +2354,11 @@ def _materials_for_project(
     """Keep page-specific visual evidence and rule-derived transcription eager."""
     selected: list[dict[str, Any]] = []
     for item in materials:
+        if item.get("kind") == "docx-table-supplement":
+            # Larger supplements are available through the existing evidence catalog.
+            if len(item["content"]) <= 3500:
+                selected.append(item)
+            continue
         if item.get("kind") == "visual-facts":
             selected.extend(_materials_for_group(
                 [item], set(range(page_start, page_end + 1)), [],
@@ -2651,6 +2659,8 @@ async def execute_audit(
                 persist_coverage()
         raise RuntimeError("Text model request exhausted its retry budget")
 
+    evidence_repairs: set[tuple[str, str]] = set()
+
     async def run_evidence_stage(
         stage: str, base_prompt: str, response_stem: str, canonical_path: Path,
         source_pages: list[int], source_materials: list[str], evidence_store: Any,
@@ -2658,7 +2668,7 @@ async def execute_audit(
         project_id: str | None = None,
         stage_hint: str | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
-        """Run one LLM task with an unbounded request/resolve/continue evidence loop."""
+        """Resolve successive evidence requests with one format correction per audit stage."""
         collected: list[dict[str, Any]] = []
         collected_keys: set[tuple[str, str, str, str, str]] = set()
         seen_requests: set[str] = set()
@@ -2672,7 +2682,26 @@ async def execute_audit(
                              prompt, raw_path, sorted(request_source_pages), source_materials,
                              scope_id=stage_evidence.stage_id, project_id=project_id,
                              stage_hint=stage_hint if round_index == 0 else None)
-            requests = _parse_evidence_requests(raw)
+            for repair_response in (False, True):
+                try:
+                    requests = _parse_evidence_requests(raw)
+                    if repair_response and requests is None:
+                        raise ValueError("Correction must return an evidence_requests object")
+                    break
+                except ValueError as exc:
+                    manifest.setdefault("evidence_protocol_errors", []).append({
+                        "stage": stage, "error": str(exc),
+                        "response_file": str(raw_path.relative_to(output_dir)),
+                    })
+                    _save_json(manifest_path, manifest)
+                    repair_key = (stage, hashlib.sha256(raw.encode("utf-8")).hexdigest())
+                    if repair_response or repair_key in evidence_repairs:
+                        raise RuntimeError(f"Evidence request correction exhausted for {stage}: {exc}") from exc
+                    evidence_repairs.add(repair_key)
+                    repair_prompt = render_prompt_template("evidence-request-repair.md", ERROR=str(exc), RAW=raw)
+                    raw_path = output_dir / f"{response_stem}-round-{round_index:03d}-evidence-repair.md"
+                    raw = await send(f"{stage}:evidence-repair", repair_prompt, raw_path,
+                                     [], [], scope_id=stage_evidence.stage_id, project_id=project_id)
             if requests is None:
                 canonical_path.parent.mkdir(parents=True, exist_ok=True)
                 canonical_path.write_bytes(raw.encode("utf-8"))
@@ -2793,6 +2822,7 @@ async def execute_audit(
         projects = index["projects"]
         first_project_page = min((item["page_start"] for item in projects), default=page_count + 1)
         frontmatter = "\n\n".join(page_map[number] for number in range(1, first_project_page))
+        attachment_part_rows = evidence_store.prefetch_attachment_part_rows(frontmatter or page_map.get(1, ""))
         records = []
         for project_index, project in enumerate(projects, 1):
             records.append({
@@ -3277,7 +3307,7 @@ async def execute_audit(
                     for position in positions:
                         if not isinstance(position, dict):
                             continue
-                        compact_position = {name: position[name] for name in ("page", "sheet", "row", "cell_range")
+                        compact_position = {name: position[name] for name in ("page", "sheet", "table", "row", "cell_range")
                                             if name in position}
                         position_key = json.dumps(compact_position, ensure_ascii=False, sort_keys=True)
                         if compact_position and position_key not in seen_positions:
@@ -3348,17 +3378,23 @@ async def execute_audit(
             else:
                 use_single_project_fast_path = False
         if not use_single_project_fast_path:
+            repairable_scope_ids: list[str] = []
             for attempt in range(2):
                 prompt = planner_prompt
+                scope_repair = (prior_plan_raw, repairable_scope_ids) if attempt and repairable_scope_ids else None
                 if attempt:
-                    prompt += "\n\n" + render_prompt_template(
-                        "cross-group-plan-retry.md",
-                        ERRORS=json.dumps(plan_errors, ensure_ascii=False, separators=(",", ":")),
-                        PREVIOUS_PLAN=prior_plan_raw,
-                    )
+                    template = "cross-group-plan-retry.md"
+                    retry_fields = {"ERRORS": json.dumps(plan_errors, ensure_ascii=False, separators=(",", ":")),
+                                    "PREVIOUS_PLAN": prior_plan_raw}
+                    if scope_repair:
+                        template = "cross-group-scope-repair.md"
+                        retry_fields["SCOPE_IDS"] = json.dumps(repairable_scope_ids, ensure_ascii=False)
+                    prompt += "\n\n" + render_prompt_template(template, **retry_fields)
                 request_started = time.perf_counter()
                 response_file = f"cross-group-plan-attempt-{attempt + 1:02d}.txt"
                 entry = {"attempt": attempt + 1, "response_file": response_file, "status": "running"}
+                if scope_repair:
+                    entry["requested_scope_updates"] = list(repairable_scope_ids)
                 manifest["cross_group_plan"]["attempts"].append(entry)
                 try:
                     prior_plan_raw = await send(
@@ -3391,6 +3427,7 @@ async def execute_audit(
                     prior_plan_raw, [str(item["id"]) for item in projects],
                     planner_facts, rule_ids, unassigned_pages,
                     manifest.get("unavailable_project_scopes", []),
+                    repairable_scope_ids=repairable_scope_ids if not attempt else None, scope_repair=scope_repair,
                 )
                 if not plan_errors:
                     entry["status"] = "complete"
@@ -3508,7 +3545,7 @@ async def execute_audit(
                         for position in span.get("source_position", []):
                             if not isinstance(position, dict):
                                 continue
-                            compact = {name: position[name] for name in ("page", "sheet", "row", "cell_range")
+                            compact = {name: position[name] for name in ("page", "sheet", "table", "row", "cell_range")
                                        if name in position}
                             position_key = json.dumps(compact, ensure_ascii=False, sort_keys=True)
                             if compact and position_key not in seen_positions:
@@ -3522,6 +3559,13 @@ async def execute_audit(
                         _expose_material_body(stage_evidence, evidence_store, material)
                     except KeyError:
                         continue
+                group_part_rows = attachment_part_rows if any(
+                    (active_rules.rules[rule_id].get("check") or {}).get("type") == "cross_file"
+                    or "交叉验证" in str(active_rules.rules[rule_id].get("module") or "")
+                    for rule_id in group["rule_ids"]
+                ) else []
+                for row in group_part_rows:
+                    stage_evidence.record_resolution(row)
                 group_record.update(evidence_file=_save_stage_evidence(
                     output_dir, stage_evidence, manifest, group_rule_definitions,
                 ))
@@ -3553,6 +3597,10 @@ async def execute_audit(
                 )
                 if precheck_prompt_block:
                     base_prompt += precheck_prompt_block
+                if group_part_rows:
+                    base_prompt = build_evidence_continuation_prompt(
+                        base_prompt, _model_evidence(group_part_rows), stage_evidence.catalog(),
+                    )
                 group_attempts = []
                 group_errors: list[str] = []
                 group_contract = None
