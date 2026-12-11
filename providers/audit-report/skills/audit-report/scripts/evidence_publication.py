@@ -714,7 +714,9 @@ def add_retry_history_notes(markdown: str, previous: Path, current: Path) -> str
         finding_id = record.get("id") if isinstance(record, dict) else None
         if not isinstance(finding_id, str) or finding_id in existing_ids or finding_id not in old_blocks:
             continue
-        detail = old_details[finding_id]
+        detail = old_details.get(finding_id)
+        if not detail:
+            continue
         rule = detail["rule"]
         if rule in reported_rules or (rule, detail["grade"]) != (record.get("rule"), record.get("severity")):
             continue

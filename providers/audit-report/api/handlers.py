@@ -36,6 +36,7 @@ from storage import report_data_dir
 from store import HostDocumentRepository
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
+_LOCATE_PAGES_TIMEOUT_SECONDS = 120.0
 ALLOWED_EXTENSIONS = frozenset(standards_service.SUPPORTED_SUFFIXES)
 STATUS_VALUES = frozenset({"pending", "running", "completed", "failed"})
 CONTENT_TYPES = {
@@ -797,12 +798,14 @@ async def _attachment_finding_pages(document: dict[str, Any], attachment_id: str
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
     try:
-        stdout, _ = await proc.communicate()
-    except asyncio.CancelledError:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=_LOCATE_PAGES_TIMEOUT_SECONDS)
+    except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
         if proc.returncode is None:
             proc.kill()
         await proc.communicate()
-        raise
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise ProviderError("定稿 PDF 页码定位超时。", status_code=422, code="pdf_locate_timeout") from exc
     try:
         result = json.loads(stdout) if proc.returncode == 0 else None
     except (UnicodeDecodeError, ValueError):
