@@ -308,16 +308,15 @@ test('result manifest displays frozen attachment and shared standard filenames',
     escapeHtml: value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
   });
 
-  render({ snapshot: { rules: { packs: [{ pack: 'ISO 17025' }] }, materials: [
+  render({ snapshot: { rules: { packs: [{ pack: 'role-selected' }, { pack: 'ISO 17025' }] }, materials: [
     { filename: 'test-outline.pdf', source: 'report_attachment' },
     { filename: 'IEC-999.pdf', source: 'shared_standard' },
   ] } });
 
   assert.match(rendered, /test-outline\.pdf · Report attachment/);
   assert.match(rendered, /IEC-999\.pdf · Shared test standards library/);
-  assert.doesNotMatch(rendered, /base audit rules/);
+  assert.doesNotMatch(rendered, /base audit rules|role-selected|Frozen at audit start/);
   assert.match(rendered, /ISO 17025 · Shared standard rule pack/);
-  assert.match(rendered, /Frozen at audit start/);
 });
 
 test('duplicate filenames remain distinct in the frozen manifest', () => {

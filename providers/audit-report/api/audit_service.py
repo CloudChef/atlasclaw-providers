@@ -140,19 +140,23 @@ async def _preflight_visual_model(
     """Fail fast before reserving a background audit when visual rules lack a vision model."""
     if not await asyncio.to_thread(_snapshot_requires_vision, library_dir, frozen_manifest):
         return
+    checker = getattr(context, "check_model_binding", None)
     identity_runner = getattr(context, "visual_cache_identity", None)
-    if not callable(identity_runner):
+    if not callable(checker) and not callable(identity_runner):
         return
-    import inspect
+    try:
+        if callable(checker):
+            result = checker(skill_id=AUDIT_SKILL_ID, required_capabilities={"vision": True})
+        else:
+            import inspect
 
-    kwargs: dict[str, Any] = {"skill_id": AUDIT_SKILL_ID}
-    try:
-        if "reasoning_effort" in inspect.signature(identity_runner).parameters:
-            kwargs["reasoning_effort"] = "low"
-    except (TypeError, ValueError):
-        pass
-    try:
-        result = identity_runner(**kwargs)
+            kwargs: dict[str, Any] = {"skill_id": AUDIT_SKILL_ID}
+            try:
+                if "reasoning_effort" in inspect.signature(identity_runner).parameters:
+                    kwargs["reasoning_effort"] = "low"
+            except (TypeError, ValueError):
+                pass
+            result = identity_runner(**kwargs)
         if asyncio.iscoroutine(result):
             await result
     except Exception as exc:
@@ -545,7 +549,13 @@ async def _run_document_audit(
             }
 
         await _progress(store, document_id, 4, "正在脱敏并准备报告")
-        prepared = await asyncio.to_thread(audit_preparation.prepare_report, document["file_path"], prepared_dir)
+        visual_cache_dir_shared = doc_dir / "visual-source-cache"
+        prepare_kwargs: dict[str, Any] = {}
+        if "visual_cache_dir" in _explicit_param_names(audit_preparation.prepare_report):
+            prepare_kwargs["visual_cache_dir"] = visual_cache_dir_shared
+        prepared = await asyncio.to_thread(
+            audit_preparation.prepare_report, document["file_path"], prepared_dir, **prepare_kwargs,
+        )
         prepared_pdf = Path(str(prepared.get("pdf") or "")).resolve()
         try:
             prepared_pdf.relative_to(report_data_dir(host).resolve())
@@ -562,7 +572,7 @@ async def _run_document_audit(
             visual_source = await asyncio.to_thread(
                 audit_preparation.prepare_visual_pdf,
                 document["file_path"],
-                attempt_dir / "visual-source",
+                visual_cache_dir_shared,
             )
             visual_pdf = Path(str(visual_source.get("pdf") or "")).resolve()
             if not visual_pdf.is_file():

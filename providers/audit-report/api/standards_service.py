@@ -1183,6 +1183,68 @@ async def validate_frozen_rule_access(context: Any, manifest: dict[str, Any]) ->
                                 code="audit_rules_selection_changed")
 
 
+def _load_cached_rule_pack(
+    cache_path: Path,
+    *,
+    document_id: str,
+    file_name: str,
+    sha256: str,
+    rule_sheets: Any,
+) -> dict[str, Any] | None:
+    """Return a cached parsed rule pack only when content hash and sheet selection match."""
+    if not sha256 or not cache_path.is_file():
+        return None
+    try:
+        cached = read_json(cache_path)
+    except Exception:  # noqa: BLE001
+        return None
+    if (
+        not isinstance(cached, dict)
+        or cached.get("schema_version") != 1
+        or str(cached.get("document_id") or "") != str(document_id)
+        or str(cached.get("file_name") or "") != str(file_name)
+        or str(cached.get("sha256") or "").lower() != sha256.lower()
+        or (cached.get("rule_sheets") or None) != (rule_sheets or None)
+    ):
+        return None
+    pack = cached.get("pack")
+    if not isinstance(pack, dict) or not isinstance(pack.get("rules"), list) or not pack["rules"]:
+        return None
+    return pack
+
+
+def _save_cached_rule_pack(
+    cache_path: Path,
+    *,
+    document_id: str,
+    file_name: str,
+    sha256: str,
+    rule_sheets: Any,
+    pack: dict[str, Any],
+) -> None:
+    """Persist a single-document parsed rule pack atomically for future audit starts."""
+    if not sha256:
+        return
+    import uuid as _uuid
+
+    tmp_path = cache_path.parent / f".{cache_path.name}.{_uuid.uuid4().hex}.tmp"
+    try:
+        write_json(
+            tmp_path,
+            {
+                "schema_version": 1,
+                "document_id": document_id,
+                "file_name": file_name,
+                "sha256": sha256,
+                "rule_sheets": rule_sheets or None,
+                "pack": pack,
+            },
+        )
+        tmp_path.replace(cache_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+
+
 def _snapshot_selected_rules(destination: Path, documents: list[dict[str, Any]]) -> dict[str, Any]:
     """Parse frozen, selected rule sources without adding bundled rules."""
     if not documents:
@@ -1190,8 +1252,30 @@ def _snapshot_selected_rules(destination: Path, documents: list[dict[str, Any]])
     scripts = skill_root() / "scripts"
     if str(scripts) not in sys.path:
         sys.path.insert(0, str(scripts))
-    from selected_rules import build_selected_rule_pack
-    pack = build_selected_rule_pack(documents)
+    doc_hashes = [str(item.get("sha256") or "") or _sha256(Path(item["path"])) for item in documents]
+    pack: dict[str, Any] | None = None
+    single_cache_path: Path | None = None
+    if len(documents) == 1 and documents[0].get("pack_cache_path"):
+        single_cache_path = Path(str(documents[0]["pack_cache_path"]))
+        pack = _load_cached_rule_pack(
+            single_cache_path,
+            document_id=str(documents[0].get("document_id") or ""),
+            file_name=str(documents[0].get("file_name") or ""),
+            sha256=doc_hashes[0],
+            rule_sheets=documents[0].get("rule_sheets"),
+        )
+    if pack is None:
+        from selected_rules import build_selected_rule_pack
+        pack = build_selected_rule_pack(documents)
+        if single_cache_path is not None:
+            _save_cached_rule_pack(
+                single_cache_path,
+                document_id=str(documents[0].get("document_id") or ""),
+                file_name=str(documents[0].get("file_name") or ""),
+                sha256=doc_hashes[0],
+                rule_sheets=documents[0].get("rule_sheets"),
+                pack=pack,
+            )
     pack_path = destination / "selected" / "pack.json"
     write_json(pack_path, pack)
     from rule_analyzer import analyze_rules_heuristic_baseline, validate_rule_execution_plan
@@ -1224,8 +1308,8 @@ def _snapshot_selected_rules(destination: Path, documents: list[dict[str, Any]])
             "execution_plan_file": str(plan_file),
             "execution_plan_summary": execution_plan.get("summary", {}),
             "sources": [{"document_id": item["document_id"], "file_name": item["file_name"],
-                         "sha256": _sha256(Path(item["path"])),
-                         "rule_sheets": item.get("rule_sheets")} for item in documents],
+                         "sha256": doc_sha,
+                         "rule_sheets": item.get("rule_sheets")} for item, doc_sha in zip(documents, doc_hashes)],
             "labels": [pack["pack"]], "packs": [{"pack": pack["pack"], "sha256": _sha256(pack_path)}]}
 
 
@@ -1314,7 +1398,9 @@ async def snapshot_audit_library(
                 )
                 rule_documents.append({
                     "document_id": standard_id, "file_name": original_name, "path": target,
+                    "sha256": copied_hash,
                     "rule_sheets": record.get("rule_sheets"),
+                    "pack_cache_path": str(_preprocessed_dir(record_root) / "rule_pack.json"),
                     "execution_plan_path": str(cached_plan_path) if valid_plan is not None else None,
                 })
             # Freeze preprocessed index files if available and SHA-256 matches

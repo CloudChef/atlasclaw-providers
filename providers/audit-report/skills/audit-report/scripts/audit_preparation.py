@@ -50,28 +50,83 @@ def _convert_docx_with_word(source: Path, target: Path) -> Path:
     return target
 
 
+def _read_valid_pdf_pages(pdf: Path) -> int | None:
+    if not pdf.is_file():
+        return None
+    try:
+        with pymupdf.open(pdf) as document:
+            if document.needs_pass or document.page_count < 1:
+                return None
+            return int(document.page_count)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def prepare_visual_pdf(source: str | Path, output_dir: str | Path) -> dict:
     """Return an original-page PDF for the separately authorized visual review."""
     source, output_dir = Path(source).resolve(), Path(output_dir).resolve()
     if source.suffix.lower() not in {".pdf", ".docx"} or not source.is_file():
         raise ValueError("A readable PDF or DOCX report is required for visual review")
     output_dir.mkdir(parents=True, exist_ok=True)
+    source_sha = file_digest(source)
     if source.suffix.lower() == ".pdf":
         pdf = source
-    else:
-        pdf = output_dir / "visual-source.pdf"
-        if not pdf.is_file() or pdf.stat().st_mtime < source.stat().st_mtime:
-            from extract_report import convert_office
-            converted, _note = convert_office(source, output_dir, "pdf")
-            if converted is None:
-                _convert_docx_with_word(source, pdf)
-            else:
-                converted.replace(pdf)
-    with pymupdf.open(pdf) as document:
-        if document.needs_pass or document.page_count < 1:
+        page_count = _read_valid_pdf_pages(pdf)
+        if page_count is None:
             raise ValueError("Visual PDF is empty or encrypted")
-        page_count = document.page_count
-    return {"pdf": str(pdf), "page_count": page_count, "source_sha256": file_digest(source)}
+        return {"pdf": str(pdf), "page_count": page_count, "source_sha256": source_sha,
+                "conversion_renderer": "none (source PDF)"}
+
+    pdf = output_dir / "visual-source.pdf"
+    meta_path = output_dir / "visual-source.meta.json"
+    cached_sha = ""
+    cached_renderer = "LibreOffice"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                cached_sha = str(meta.get("source_sha256") or "")
+                cached_renderer = str(meta.get("conversion_renderer") or "LibreOffice")
+        except (OSError, ValueError):
+            cached_sha = ""
+    if cached_sha == source_sha:
+        cached_pages = _read_valid_pdf_pages(pdf)
+        if cached_pages is not None:
+            return {"pdf": str(pdf), "page_count": cached_pages, "source_sha256": source_sha,
+                    "conversion_renderer": cached_renderer, "cached": True}
+
+    import shutil
+
+    work_dir = output_dir / f".visual-tmp-{uuid.uuid4().hex}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from extract_report import convert_office
+        candidate = work_dir / "visual-source.pdf"
+        converted, _note = convert_office(source, work_dir, "pdf")
+        if converted is None:
+            _convert_docx_with_word(source, candidate)
+            conversion_renderer = "Microsoft Word"
+        else:
+            converted.replace(candidate)
+            conversion_renderer = "LibreOffice"
+        page_count = _read_valid_pdf_pages(candidate)
+        if page_count is None:
+            raise ValueError("Visual PDF is empty or encrypted")
+        candidate.replace(pdf)
+        meta_tmp = work_dir / "visual-source.meta.json"
+        meta_tmp.write_text(
+            json.dumps({
+                "source_sha256": source_sha,
+                "page_count": page_count,
+                "conversion_renderer": conversion_renderer,
+            }),
+            encoding="utf-8",
+        )
+        meta_tmp.replace(meta_path)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    return {"pdf": str(pdf), "page_count": page_count, "source_sha256": source_sha,
+            "conversion_renderer": conversion_renderer, "cached": False}
 
 
 def file_digest(path: Path) -> str:
@@ -147,12 +202,19 @@ def _docx_pagination_features(source: Path) -> dict[str, bool | None]:
     return {"has_automatic_numbering": has_numbering, "has_page_number_fields": has_page_fields}
 
 
-def prepare_report(source: str | Path, output_dir: str | Path) -> dict:
+def prepare_report(
+    source: str | Path,
+    output_dir: str | Path,
+    *,
+    visual_cache_dir: str | Path | None = None,
+) -> dict:
     """Desensitize a PDF/DOCX and return its checked PDF and local provenance.
 
-    A valid prior preparation in the same directory can be reused. Exceptions
-    stop the text workflow before any model request. The original document is
-    kept local and used only by the separately authorized visual review.
+    A valid prior preparation in the same directory can be reused. For DOCX inputs
+    on the in-process path, convert the original DOCX to PDF once (reusing
+    ``visual_cache_dir`` when supplied) and apply in-place PDF redaction so text
+    review and visual review share identical pagination without running
+    LibreOffice or Word twice.
     """
     source, output_dir = Path(source).resolve(), Path(output_dir).resolve()
     if source.suffix.lower() not in {".pdf", ".docx"} or not source.is_file():
@@ -163,24 +225,33 @@ def prepare_report(source: str | Path, output_dir: str | Path) -> dict:
     if record_path.is_file():
         record = json.loads(record_path.read_text(encoding="utf-8"))
         prepared = Path(record.get("pdf", ""))
+        docx_aligned = source.suffix.lower() != ".docx" or record.get("single_pass_pdf_redaction") is True
         if (record.get("preparation_version") == PREPARATION_VERSION
+                and docx_aligned
                 and record.get("source_sha256") == original_sha and prepared.is_file()
                 and file_digest(prepared) == record.get("pdf_sha256")):
             return record
     scripts = Path(__file__).resolve().parent
     stage = output_dir / ("prepare-" + uuid.uuid4().hex)
     stage.mkdir()
-    sanitized = stage / ("desensitized" + source.suffix.lower())
     desensitize_report_path = stage / "desensitize.json"
+    conversion_renderer = "none (source PDF)"
+    single_pass_pdf_redaction = False
     if subprocess.run is _ORIG_SUBPROCESS_RUN:
         if str(scripts) not in sys.path:
             sys.path.insert(0, str(scripts))
         import desensitize_report as _dr
+        if source.suffix.lower() == ".docx":
+            convert_dir = Path(visual_cache_dir).resolve() if visual_cache_dir is not None else (stage / "converted")
+            visual_info = prepare_visual_pdf(source, convert_dir)
+            conversion_renderer = str(visual_info.get("conversion_renderer") or "LibreOffice")
+            redaction_input = Path(visual_info["pdf"])
+            single_pass_pdf_redaction = True
+        else:
+            redaction_input = source
+        sanitized = stage / "desensitized.pdf"
         try:
-            if source.suffix.lower() == ".pdf":
-                summary = _dr.desensitize_pdf(source, sanitized, tables=True)
-            else:
-                summary = _dr.desensitize_docx(source, sanitized)
+            summary = _dr.desensitize_pdf(redaction_input, sanitized, tables=True)
             desensitize_report_path.write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
             )
@@ -188,7 +259,9 @@ def prepare_report(source: str | Path, output_dir: str | Path) -> dict:
             raise RuntimeError("Local desensitization failed; no model request was made") from exc
         if not sanitized.is_file():
             raise RuntimeError("Local desensitization failed; no model request was made")
+        pdf = sanitized
     else:
+        sanitized = stage / ("desensitized" + source.suffix.lower())
         command = [sys.executable, str(scripts / "desensitize_report.py"), str(source),
                    "--out", str(sanitized), "--report", str(desensitize_report_path)]
         if source.suffix.lower() == ".pdf":
@@ -196,17 +269,16 @@ def prepare_report(source: str | Path, output_dir: str | Path) -> dict:
         result = subprocess.run(command, capture_output=True)
         if result.returncode or not sanitized.is_file():
             raise RuntimeError("Local desensitization failed; no model request was made")
-    conversion_renderer = "none (source PDF)"
-    if sanitized.suffix == ".docx":
-        from extract_report import convert_office
-        pdf, _note = convert_office(sanitized, stage, "pdf")
-        if pdf is None:
-            pdf = _convert_docx_with_word(sanitized, stage / (sanitized.stem + ".pdf"))
-            conversion_renderer = "Microsoft Word"
+        if sanitized.suffix == ".docx":
+            from extract_report import convert_office
+            pdf, _note = convert_office(sanitized, stage, "pdf")
+            if pdf is None:
+                pdf = _convert_docx_with_word(sanitized, stage / (sanitized.stem + ".pdf"))
+                conversion_renderer = "Microsoft Word"
+            else:
+                conversion_renderer = "LibreOffice"
         else:
-            conversion_renderer = "LibreOffice"
-    else:
-        pdf = sanitized
+            pdf = sanitized
     with pymupdf.open(pdf) as document:
         if document.needs_pass or document.page_count < 1:
             raise ValueError("Prepared PDF is empty or encrypted")
@@ -237,6 +309,7 @@ def prepare_report(source: str | Path, output_dir: str | Path) -> dict:
               "pagination_basis": "source_pdf_page_count_only" if source_page_count is not None
                   else "converted_docx_pdf_physical_page_index",
               **pagination_features,
+              "single_pass_pdf_redaction": single_pass_pdf_redaction,
               "split_label_regions": split_regions,
               "desensitization": json.loads((stage / "desensitize.json").read_text(encoding="utf-8"))}
     temp = record_path.with_suffix(".tmp")

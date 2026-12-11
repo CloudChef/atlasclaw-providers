@@ -1234,6 +1234,89 @@ def _validate_index_chunk(
     return result
 
 
+def resolve_chunk_project_bounds(
+    chunk_segment_lists: list[list[dict[str, Any]]],
+) -> tuple[list[list[dict[str, Any]]], set[str], dict[str, list[int]], list[dict[str, Any]]]:
+    """Derive contiguous project bounds across chunk scans.
+
+    When a project's pages are split solely by pages belonging to other detected
+    projects (interleaved photo/visual-inspection sections in long test reports),
+    assign deterministic ``-partN`` suffix IDs per contiguous run so downstream
+    review neither drops pages nor swallows intervening projects. Genuine gaps
+    containing non-project or unclassified pages still raise ``ValueError``.
+    """
+    pages_by_id: dict[str, set[int]] = {}
+    all_project_pages: set[int] = set()
+    for segments in chunk_segment_lists:
+        for segment in segments:
+            project_id = segment["id"].strip()
+            page_range = range(segment["page_start"], segment["page_end"] + 1)
+            pages_by_id.setdefault(project_id, set()).update(page_range)
+            all_project_pages.update(page_range)
+
+    used_ids = set(pages_by_id)
+    run_id_map: dict[tuple[str, int, int], str] = {}
+    splits: list[dict[str, Any]] = []
+    for project_id in sorted(pages_by_id):
+        ordered = sorted(pages_by_id[project_id])
+        runs: list[tuple[int, int]] = []
+        run_start = run_end = ordered[0]
+        for page in ordered[1:]:
+            if page == run_end + 1:
+                run_end = page
+            else:
+                runs.append((run_start, run_end))
+                run_start = run_end = page
+        runs.append((run_start, run_end))
+        if len(runs) == 1:
+            run_id_map[(project_id, runs[0][0], runs[0][1])] = project_id
+            continue
+        gap_pages = set(range(runs[0][0], runs[-1][1] + 1)) - pages_by_id[project_id]
+        if gap_pages - all_project_pages:
+            raise ValueError(
+                f"Directory scan segments for project {project_id} have a gap; refusing to merge across unclassified pages"
+            )
+        assigned_runs: list[dict[str, Any]] = []
+        suffix_num = 2
+        for idx, (r_start, r_end) in enumerate(runs):
+            if idx == 0:
+                assigned = project_id
+            else:
+                assigned = f"{project_id}-part{suffix_num}"
+                while assigned in used_ids:
+                    suffix_num += 1
+                    assigned = f"{project_id}-part{suffix_num}"
+                suffix_num += 1
+                used_ids.add(assigned)
+            run_id_map[(project_id, r_start, r_end)] = assigned
+            assigned_runs.append({"id": assigned, "page_start": r_start, "page_end": r_end})
+        splits.append({"original_id": project_id, "parts": assigned_runs})
+
+    def _map_id(project_id: str, start: int, end: int) -> str:
+        for (orig_id, r_start, r_end), assigned in run_id_map.items():
+            if orig_id == project_id and r_start <= start and end <= r_end:
+                return assigned
+        return project_id
+
+    normalized_chunks: list[list[dict[str, Any]]] = []
+    project_ids: set[str] = set()
+    project_bounds: dict[str, list[int]] = {}
+    for segments in chunk_segment_lists:
+        norm_list: list[dict[str, Any]] = []
+        for segment in segments:
+            orig_id = segment["id"].strip()
+            start, end = segment["page_start"], segment["page_end"]
+            mapped_id = _map_id(orig_id, start, end)
+            norm_seg = {**segment, "id": mapped_id} if mapped_id != orig_id else dict(segment)
+            norm_list.append(norm_seg)
+            project_ids.add(mapped_id)
+            bounds = project_bounds.setdefault(mapped_id, [start, end])
+            bounds[0] = min(bounds[0], start)
+            bounds[1] = max(bounds[1], end)
+        normalized_chunks.append(norm_list)
+    return normalized_chunks, project_ids, project_bounds, splits
+
+
 async def _run_chunked_index(
     page_map: dict[int, str],
     page_count: int,
@@ -1364,14 +1447,26 @@ async def _run_chunked_index(
         await _emit(on_progress, "index", chunk_index, len(ranges),
                     f"目录扫描第 {chunk_index}/{len(ranges)} 段完成")
 
-    for project_id, bounds in project_bounds.items():
-        expected_pages = set(range(bounds[0], bounds[1] + 1))
-        if project_segment_pages[project_id] != expected_pages:
-            index_record["status"] = "failed"
-            _save_json(manifest_path, manifest)
-            raise ValueError(
-                f"Directory scan segments for project {project_id} have a gap; refusing to merge across unclassified pages"
-            )
+    try:
+        normalized_chunks, project_ids, project_bounds, interleaved_splits = resolve_chunk_project_bounds(
+            [item["scan"]["segments"] for item in scans]
+        )
+    except ValueError:
+        index_record["status"] = "failed"
+        _save_json(manifest_path, manifest)
+        raise
+    if interleaved_splits:
+        index_record["interleaved_splits"] = interleaved_splits
+        for item, norm_segments in zip(scans, normalized_chunks):
+            item["scan"] = {
+                **item["scan"],
+                "segments": norm_segments,
+                "project_ids": sorted({seg["id"].strip() for seg in norm_segments}),
+            }
+            raw_obj = _parse_json_object(item["raw_response"], "directory chunk response")
+            raw_obj["segments"] = norm_segments
+            item["raw_response"] = json.dumps(raw_obj, ensure_ascii=False)
+        _save_json(manifest_path, manifest)
 
     merge_base = (
         build_merge_prompt(scans, page_count, ruleset=ruleset)

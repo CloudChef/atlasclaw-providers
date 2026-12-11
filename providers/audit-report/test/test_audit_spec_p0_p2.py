@@ -125,6 +125,11 @@ def test_p0_1_structured_summary_renderer_inherits_evidence_and_passes_provenanc
     assert "R09" not in sec3
     assert "R18" not in sec3
 
+    # Section 4 coverage table must not expose internal EV- hashes while summary_provenance keeps them
+    sec4 = rendered.split("## 4. 检查覆盖表", 1)[1].split("```summary_provenance", 1)[0]
+    assert "EV-" not in sec4
+    assert "EV-rep0000000000001" in rendered.split("```summary_provenance", 1)[1]
+
     # Provenance must validate cleanly AND inherit M01 evidence_id automatically!
     checked = audit_workflow._check_global(
         rendered, ruleset.ids, {k: v["severity"] for k, v in ruleset.rules.items()},
@@ -714,6 +719,173 @@ def test_progress_stage_error_hints_and_visual_preflight(tmp_path):
         encoding="utf-8",
     )
     asyncio.run(audit_service._preflight_visual_model(SimpleNamespace(visual_cache_identity=ready_vision), lib_dir, {}))
+
+
+def test_start_audit_fast_paths_binding_check_rule_pack_and_visual_pdf_cache(tmp_path, monkeypatch):
+    """Lightweight binding check skips visual_cache_identity, rule_pack caches by sha/sheets, and docx PDF caches by sha."""
+    import asyncio
+    import importlib
+    from types import SimpleNamespace
+    import pymupdf
+    import pytest
+
+    prov_root = Path(__file__).resolve().parents[1]
+    for p in (str(prov_root), str(prov_root / "api"), str(prov_root / "skills" / "audit-report" / "scripts")):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    audit_service = importlib.import_module("audit_service")
+    standards_service = importlib.import_module("standards_service")
+    audit_preparation = importlib.import_module("audit_preparation")
+    selected_rules = importlib.import_module("selected_rules")
+
+    # 1. check_model_binding is preferred over visual_cache_identity
+    lib_dir = tmp_path / "library"
+    (lib_dir / "rules" / "selected").mkdir(parents=True)
+    (lib_dir / "rules" / "selected" / "execution_plan.json").write_text(
+        json.dumps({"summary": {"total_rules": 4, "llm_visual": 1}}),
+        encoding="utf-8",
+    )
+    seen_caps: list[dict] = []
+
+    async def fast_check(*, skill_id: str = "", required_capabilities=None) -> bool:
+        seen_caps.append(dict(required_capabilities or {}))
+        return True
+
+    async def should_not_call(**_kwargs) -> str:
+        raise AssertionError("visual_cache_identity should not run when check_model_binding is present")
+
+    asyncio.run(
+        audit_service._preflight_visual_model(
+            SimpleNamespace(check_model_binding=fast_check, visual_cache_identity=should_not_call),
+            lib_dir,
+            {},
+        )
+    )
+    assert seen_caps == [{"vision": True}]
+
+    # 2. Single-document rule_pack cache hits on matching sha + sheets and invalidates on change
+    rule_src = tmp_path / "rules.xlsx"
+    rule_src.write_bytes(b"v1")
+    cache_file = tmp_path / "preprocessed" / "rule_pack.json"
+    build_calls = 0
+
+    def fake_build(docs):
+        nonlocal build_calls
+        build_calls += 1
+        return {"pack": "role-selected", "version": "1.0.0", "rules": [{"id": "R01", "title": "t", "requirement": "r"}]}
+
+    monkeypatch.setattr(selected_rules, "build_selected_rule_pack", fake_build)
+    doc_entry = {
+        "document_id": "std-1",
+        "file_name": "rules.xlsx",
+        "path": rule_src,
+        "sha256": "aaa111",
+        "rule_sheets": ["Sheet1"],
+        "pack_cache_path": str(cache_file),
+    }
+    standards_service._snapshot_selected_rules(tmp_path / "snap1", [doc_entry])
+    standards_service._snapshot_selected_rules(tmp_path / "snap2", [doc_entry])
+    assert build_calls == 1
+    standards_service._snapshot_selected_rules(tmp_path / "snap3", [{**doc_entry, "rule_sheets": ["Sheet2"]}])
+    assert build_calls == 2
+    standards_service._snapshot_selected_rules(tmp_path / "snap4", [{**doc_entry, "sha256": "bbb222"}])
+    assert build_calls == 3
+
+    # 3. prepare_visual_pdf caches docx conversion by source_sha256
+    docx_src = tmp_path / "report.docx"
+    docx_src.write_bytes(b"docx-v1")
+    cache_dir = tmp_path / "visual-source-cache"
+    conv_calls = 0
+    extract_report = importlib.import_module("extract_report")
+
+    def fake_convert(_src, out_dir, _fmt):
+        nonlocal conv_calls
+        conv_calls += 1
+        out_pdf = Path(out_dir) / "converted.pdf"
+        doc = pymupdf.open()
+        doc.new_page()
+        doc.save(out_pdf)
+        doc.close()
+        return out_pdf, "fake"
+
+    monkeypatch.setattr(extract_report, "convert_office", fake_convert)
+    first = audit_preparation.prepare_visual_pdf(docx_src, cache_dir)
+    second = audit_preparation.prepare_visual_pdf(docx_src, cache_dir)
+    assert conv_calls == 1
+    assert first["cached"] is False and second["cached"] is True and second["page_count"] == 1
+    docx_src.write_bytes(b"docx-v2")
+    third = audit_preparation.prepare_visual_pdf(docx_src, cache_dir)
+    assert conv_calls == 2 and third["cached"] is False
+
+
+def test_interleaved_chunk_project_splits_and_single_pass_docx_prepare(tmp_path, monkeypatch):
+    """Interleaved projects split deterministically into -partN; unclassified gaps fail; docx converts only once."""
+    import importlib
+    import pymupdf
+    import pytest
+
+    prov_root = Path(__file__).resolve().parents[1]
+    scripts_dir = str(prov_root / "skills" / "audit-report" / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    audit_workflow = importlib.import_module("audit_workflow")
+    audit_preparation = importlib.import_module("audit_preparation")
+    extract_report = importlib.import_module("extract_report")
+
+    # 1. Exact GDTSQ2502519C01C interleaved pattern (6.2 visual pages sit between 6.13 p31 and p43)
+    chunk1 = [
+        {"id": "6.13-五点功能", "title": "五点功能", "page_start": 31, "page_end": 31, "start_quote": "6.13"},
+        {"id": "6.2-目视检查", "title": "目视检查", "page_start": 32, "page_end": 32, "start_quote": "6.2"},
+    ]
+    chunk2 = [
+        {"id": "6.2-目视检查", "title": "目视检查", "page_start": 33, "page_end": 42},
+        {"id": "6.13-五点功能", "title": "五点功能", "page_start": 43, "page_end": 43},
+    ]
+    norm_chunks, ids, bounds, splits = audit_workflow.resolve_chunk_project_bounds([chunk1, chunk2])
+    assert ids == {"6.13-五点功能", "6.13-五点功能-part2", "6.2-目视检查"}
+    assert bounds == {
+        "6.13-五点功能": [31, 31],
+        "6.2-目视检查": [32, 42],
+        "6.13-五点功能-part2": [43, 43],
+    }
+    assert norm_chunks[1][1]["id"] == "6.13-五点功能-part2"
+    assert len(splits) == 1 and splits[0]["original_id"] == "6.13-五点功能"
+
+    # Unclassified gap page (page 11 missing from all projects) is still strictly rejected
+    with pytest.raises(ValueError, match="project P have a gap"):
+        audit_workflow.resolve_chunk_project_bounds([[
+            {"id": "P", "title": "P", "page_start": 1, "page_end": 10},
+            {"id": "P", "title": "P", "page_start": 12, "page_end": 20},
+        ]])
+
+    # 2. prepare_report + prepare_visual_pdf sharing visual_cache_dir convert DOCX strictly once
+    docx_src = tmp_path / "sample.docx"
+    docx_src.write_bytes(b"fake-docx")
+    vis_cache = tmp_path / "visual-source-cache"
+    prep_dir = tmp_path / "prepared"
+    conv_calls = 0
+
+    def fake_convert(_src, out_dir, _fmt):
+        nonlocal conv_calls
+        conv_calls += 1
+        out_pdf = Path(out_dir) / "sample.pdf"
+        doc = pymupdf.open()
+        doc.new_page()
+        doc.new_page()
+        doc.new_page()
+        doc.save(out_pdf)
+        doc.close()
+        return out_pdf, ""
+
+    monkeypatch.setattr(extract_report, "convert_office", fake_convert)
+    prep = audit_preparation.prepare_report(docx_src, prep_dir, visual_cache_dir=vis_cache)
+    vis = audit_preparation.prepare_visual_pdf(docx_src, vis_cache)
+    assert conv_calls == 1
+    assert prep["single_pass_pdf_redaction"] is True
+    assert prep["prepared_page_count"] == vis["page_count"] == 3
+    assert vis["cached"] is True
+
+
 
 
 
