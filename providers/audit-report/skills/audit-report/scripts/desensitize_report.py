@@ -550,9 +550,10 @@ def desensitize_pdf(input_path: Path, output_path: Path, max_pages: int | None =
     # Tagged PDF exports can retain Office picture descriptions outside the page content.
     for xref in range(1, doc.xref_length()):
         if doc.xref_get_key(xref, "S") == ("name", "/Figure"):
-            kind, description = doc.xref_get_key(xref, "Alt")
-            if kind == "string" and PICTURE_PATH_RE.search(description):
-                doc.xref_set_key(xref, "Alt", "null")
+            for key in ("Alt", "T"):
+                kind, description = doc.xref_get_key(xref, key)
+                if kind == "string" and PICTURE_PATH_RE.search(description):
+                    doc.xref_set_key(xref, key, "null")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path), garbage=4, deflate=True)

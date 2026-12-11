@@ -22,6 +22,13 @@ _ORIG_SUBPROCESS_RUN = subprocess.run
 
 PREPARATION_VERSION = 12
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_CACHED_UNAVAILABLE_SUPPLEMENT_REASONS = frozenset({
+    "TimeoutExpired",
+    "hidden_default_style",
+    "no_verified_rows",
+    "nonstandard_document_xml",
+    "verified_rows_exceed_budget",
+})
 
 
 def _convert_docx_with_word(source: Path, target: Path) -> Path:
@@ -232,8 +239,13 @@ def prepare_report(
                 and docx_aligned
                 and record.get("source_sha256") == original_sha and prepared.is_file()
                 and file_digest(prepared) == record.get("pdf_sha256")):
+            supp_record = record.get("table_supplement") or {}
+            if (isinstance(supp_record, dict)
+                    and supp_record.get("status") == "unavailable"
+                    and supp_record.get("reason") in _CACHED_UNAVAILABLE_SUPPLEMENT_REASONS):
+                return record
             try:
-                read_table_supplement(output_dir, record.get("table_supplement") or {})
+                read_table_supplement(output_dir, supp_record)
             except (OSError, ValueError):
                 pass
             else:
