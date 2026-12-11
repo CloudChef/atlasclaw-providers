@@ -25,11 +25,12 @@ if str(_API_DIR) not in sys.path:
     sys.path.insert(0, str(_API_DIR))
 
 from audit_service import (
-    _llm_report_metadata, is_document_audit_active, reconcile_document, start_document_audit,
+    _llm_report_metadata, _skill_dir, is_document_audit_active, reconcile_document, start_document_audit,
     start_report_regeneration,
 )
 from errors import ProviderError
 from report_no import extract_report_no
+from report_page_links import link_report_pages
 import standards_service
 from storage import report_data_dir
 from store import HostDocumentRepository
@@ -359,7 +360,7 @@ async def _require_document(context: Any, store: HostDocumentRepository) -> dict
     return document
 
 
-def _read_owned_file(context: Any, path_value: str) -> tuple[bytes, Path]:
+def _owned_file_path(context: Any, path_value: str) -> Path:
     if not str(path_value or "").strip():
         raise ProviderError("File not found", status_code=404, code="file_not_found")
     data_root = report_data_dir(context.host).resolve()
@@ -370,6 +371,11 @@ def _read_owned_file(context: Any, path_value: str) -> tuple[bytes, Path]:
         raise ProviderError("File is outside provider storage", status_code=403, code="file_forbidden") from exc
     if not path.is_file():
         raise ProviderError("File not found", status_code=404, code="file_not_found")
+    return path
+
+
+def _read_owned_file(context: Any, path_value: str) -> tuple[bytes, Path]:
+    path = _owned_file_path(context, path_value)
     return path.read_bytes(), path
 
 
@@ -744,23 +750,74 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
     return _attachment_response(record)
 
 
-async def download_attachment(request: Any, context: Any) -> Response:
-    """Download one attachment after document and user ownership checks."""
-    store = _store(context)
-    document = await _require_document(context, store)
-    attachment_id = str(context.path_params.get("attachment_id") or "").strip()
-    record = await store.get_attachment(document["id"], attachment_id, _user_id(context))
+async def _owned_attachment(document: dict[str, Any], attachment_id: str, context: Any) -> tuple[dict[str, Any], Path]:
+    record = await _store(context).get_attachment(document["id"], attachment_id, _user_id(context))
     if record is None:
         raise ProviderError("Attachment not found", status_code=404, code="attachment_not_found")
-    data, path = _read_owned_file(context, str(record.get("file_path") or ""))
+    path = _owned_file_path(context, str(record.get("file_path") or ""))
     try:
         path.relative_to(_document_dir(context, str(document["id"])).resolve())
     except ValueError as exc:
         raise ProviderError("Attachment is outside its document storage", status_code=403, code="file_forbidden") from exc
+    return record, path
+
+
+async def _attachment_finding_pages(document: dict[str, Any], attachment_id: str, context: Any) -> dict[str, Any]:
+    """Resolve original quotations against a PDF explicitly selected for this document."""
+    record, path = await _owned_attachment(document, attachment_id, context)
+    if path.suffix.lower() != ".pdf":
+        raise ProviderError("请选择本报告的定稿 PDF。", status_code=422, code="pdf_required")
+    run_dir = Path(document["report_path"]).parent
+    for name in ("audit.md", "audit-raw.md"):
+        source = run_dir / name
+        if _owned_file_exists(context, str(source)):
+            break
+    else:
+        return {"file_name": record["file_name"], "page_count": None, "findings": {}}
+    source_sha = await asyncio.to_thread(_sha256_file, source)
+    pdf_sha = record.get("sha256") or await asyncio.to_thread(_sha256_file, path)
+    cache_key = hashlib.sha256(f"{pdf_sha}:{source_sha}".encode("utf-8")).hexdigest()
+    cache_path = run_dir / f"final-pdf-pages-v1-{cache_key}.json"
+    cached = _safe_read_owned_json(context, cache_path)
+    if cached is not None:
+        return {"file_name": record["file_name"], **cached}
+    # MuPDF must not share its native process state with concurrent audit or preview workers.
+    script = _skill_dir() / "scripts" / "audit_delivery.py"
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-X", "utf8", str(script), "--locate-pages", str(source), str(path),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _ = await proc.communicate()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.communicate()
+        raise
+    try:
+        result = json.loads(stdout) if proc.returncode == 0 else None
+    except (UnicodeDecodeError, ValueError):
+        result = None
+    if not isinstance(result, dict):
+        raise ProviderError("无法读取所选定稿 PDF。", status_code=422, code="pdf_unreadable")
+    try:
+        await asyncio.to_thread(standards_service.write_json, cache_path, result)
+    except OSError:
+        pass
+    return {"file_name": record["file_name"], **result}
+
+
+async def download_attachment(request: Any, context: Any) -> Response:
+    """Download an owned attachment, or show an explicitly requested PDF preview."""
+    document = await _require_document(context, _store(context))
+    attachment_id = str(context.path_params.get("attachment_id") or "").strip()
+    record, path = await _owned_attachment(document, attachment_id, context)
     filename = quote(str(record.get("file_name") or path.name))
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    return Response(content=data, media_type=media_type, headers={
-        "Content-Disposition": f"attachment; filename*=utf-8''{filename}",
+    inline = media_type == "application/pdf" and getattr(request, "query_params", {}).get("preview") == "1"
+    disposition = "inline" if inline else "attachment"
+    return Response(content=path.read_bytes(), media_type=media_type, headers={
+        "Content-Disposition": f"{disposition}; filename*=utf-8''{filename}",
         "X-Content-Type-Options": "nosniff",
     })
 
@@ -849,19 +906,50 @@ async def download_document(request: Any, context: Any) -> Response:
 
 async def download_report(request: Any, context: Any) -> Response:
     """Return the saved HTML result preview without invoking the audit model."""
-    document = await _require_document(context, _store(context))
+    store = _store(context)
+    document = await _require_document(context, store)
     report_path = str(document.get("report_path") or "")
     if not report_path:
         raise ProviderError("Audit report is not ready", status_code=404, code="report_not_ready")
-    _report_data, stored_path = _read_owned_file(context, report_path)
+    stored_path = _owned_file_path(context, report_path)
     preview_path = stored_path if stored_path.suffix.lower() == ".html" else stored_path.parent / "audit-report.html"
     data, path = _read_owned_file(context, str(preview_path))
+    headers = {"X-Content-Type-Options": "nosniff"}
+    params = getattr(request, "query_params", {})
+    verification = _safe_read_owned_json(context, path.parent / "verification.json")
+    if verification and (verification.get("findings") or verification.get("review_findings")):
+        attachments = None
+        final_id = ""
+        final_matches = {}
+        error = ""
+        if str(document.get("file_name") or "").lower().endswith(".docx"):
+            attachments = await store.list_attachments(document["id"], _user_id(context))
+            final_id = str(params.get("final_pdf") or "")
+            if final_id:
+                try:
+                    mapping = await _attachment_finding_pages(document, final_id, context)
+                    final_matches = mapping["findings"]
+                except ProviderError as exc:
+                    if exc.status_code not in (404, 422):
+                        raise
+                    error = "无法读取所选定稿 PDF，请检查附件并重新选择。"
+        embedded = params.get("embedded") == "1"
+        delivery = _safe_read_owned_json(context, path.parent / "delivery.json") or {}
+        data = link_report_pages(data, verification, embedded=embedded,
+                                 audit_pdf=_owned_file_exists(context, document.get("desensitized_path")),
+                                 captures=delivery.get("findings"),
+                                 attachments=attachments, final_id=final_id, final_matches=final_matches, error=error)
+        if embedded:
+            # Keep the report inert. A user-activated link opens the authenticated PDF
+            # as a top-level document, where the browser's PDF viewer can run.
+            headers["Content-Security-Policy"] = (
+                "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
+                "img-src data: blob:; style-src 'unsafe-inline'; font-src data:; "
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+            )
     filename = quote(_report_download_filename(document, stored_path, path), safe="")
-    media_type = "text/html; charset=utf-8"
-    return Response(content=data, media_type=media_type, headers={
-        "Content-Disposition": f"inline; filename*=utf-8''{filename}",
-        "X-Content-Type-Options": "nosniff",
-    })
+    headers["Content-Disposition"] = f"inline; filename*=utf-8''{filename}"
+    return Response(content=data, media_type="text/html; charset=utf-8", headers=headers)
 
 
 async def download_report_file(request: Any, context: Any) -> Response:
@@ -1713,6 +1801,7 @@ async def document_results(request: Any, context: Any) -> dict[str, Any]:
         "results": results,
         "findings": findings,
         "duplicate_findings": [item for item in payload.get("duplicate_findings") or [] if isinstance(item, dict)],
+        "review_findings": [item for item in payload.get("review_findings") or [] if isinstance(item, dict)],
         "report_available": _owned_file_exists(context, str(document.get("report_path") or "")),
     }
     for key in ("completion_status", "warnings", "completeness"):

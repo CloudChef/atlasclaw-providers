@@ -891,18 +891,27 @@ def _apply_source_identity(markdown: str, source_metadata: dict[str, Any] | None
             values["文件大小"] = str(size)
     if sha256:
         values["SHA-256"] = f"`{sha256}`"
+    source_format = str(source_metadata.get("source_format") or Path(str(source_metadata.get("file_name") or "")).suffix.lstrip(".")).lower()
+    page_note = (
+        "页码说明：本报告的页码是转换后审核 PDF 的物理页码；DOCX 转换可能重新分页，"
+        "请勿直接当作原 Word/WPS 页码。可在脱敏 PDF 或证据截图中按此页码定位。"
+        if source_format == "docx" else ""
+    )
     if not section:
         rows = "\n".join(
             _report_resource("source-identity-row.md", LABEL=label, VALUE=value)
             for label, value in values.items()
         )
         object_section = _report_resource("source-identity-section.md", ROWS=rows)
+        notice = page_note + "\n\n" if page_note and page_note not in markdown else ""
         title = re.search(r"(?m)^#{1,6}[ \t]+[^\n]+$", markdown)
         if title:
-            return markdown[:title.end()] + "\n\n" + object_section + "\n\n" + markdown[title.end():].lstrip()
-        return object_section + "\n\n" + markdown
+            return markdown[:title.end()] + "\n\n" + notice + object_section + "\n\n" + markdown[title.end():].lstrip()
+        return notice + object_section + "\n\n" + markdown
 
     prefix = markdown[:section.start()]
+    if page_note and page_note not in markdown:
+        prefix = prefix.rstrip() + "\n\n" + page_note + "\n\n"
     following = re.search(r"(?m)^#{1,2}\s+", markdown[section.end():])
     end = section.end() + following.start() if following else len(markdown)
     object_text = markdown[section.start():end]
