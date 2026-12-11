@@ -42,6 +42,13 @@ const MESSAGES = {
     progressModelTimeHint: '至少有一个模型请求在途的时间，并发重叠只计一次。',
     progressModelTimeUnknown: '暂无耗时记录',
     progressEvidenceIncomplete: '部分证据截图需要复核',
+    progressIncompleteProjects: '未完成的检测项目',
+    progressReason_model_quota: '模型配额不足',
+    progressReason_evidence_protocol: '模型取证请求格式错误',
+    progressReason_cancelled: '审核已取消',
+    progressReason_audit_incomplete: '未取得有效审核结果',
+    progressRetryIncomplete: '重试未完成项目',
+    progressRetryIncompleteHint: '复用输入一致且已完成的项目结果，再汇总报告。',
     progressTrackSummary: '规则分轨',
     progressStagePending: '等待中',
     progressStageRunning: '进行中',
@@ -50,6 +57,7 @@ const MESSAGES = {
     progressStageFailed: '失败',
     progressStageSkipped: '已跳过',
     progressRepairedTag: '已修复',
+    progressReusedTag: '已复用',
     progressEvidenceTag: '取证×{count}',
     progressNoRunData: '暂无阶段运行明细记录（可能是较早的历史任务）。',
     reaudit: '重新审核',
@@ -301,6 +309,13 @@ const MESSAGES = {
     progressModelTimeHint: 'Time with at least one model request in flight. Overlapping requests are counted once.',
     progressModelTimeUnknown: 'No timing data',
     progressEvidenceIncomplete: 'Some evidence screenshots need review',
+    progressIncompleteProjects: 'Incomplete test items',
+    progressReason_model_quota: 'Model quota exceeded',
+    progressReason_evidence_protocol: 'Invalid model evidence request',
+    progressReason_cancelled: 'Audit cancelled',
+    progressReason_audit_incomplete: 'No valid audit result',
+    progressRetryIncomplete: 'Retry incomplete items',
+    progressRetryIncompleteHint: 'Reuse completed items with matching inputs, then rebuild the report.',
     progressTrackSummary: 'Rule tracks',
     progressStagePending: 'Pending',
     progressStageRunning: 'Running',
@@ -309,6 +324,7 @@ const MESSAGES = {
     progressStageFailed: 'Failed',
     progressStageSkipped: 'Skipped',
     progressRepairedTag: 'repaired',
+    progressReusedTag: 'reused',
     progressEvidenceTag: 'ev×{count}',
     progressNoRunData: 'No per-stage run metadata found for this document.',
     reaudit: 'Re-audit',
@@ -2073,16 +2089,21 @@ async function startAudit(documentId) {
   await openMaterialSetup(documentId);
 }
 
-async function retryAudit(documentId) {
+async function retryAudit(documentId, incompleteOnly = false) {
   try {
     await api(`/documents/${encodeURIComponent(documentId)}/audit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ retry: true }),
+      body: incompleteOnly
+        ? JSON.stringify({ retry: true, retry_incomplete_projects: true })
+        : JSON.stringify({ retry: true }),
     });
     showToast(t('auditStarted'), 'success');
     notifyCore(t('auditStarted'), 'success');
     await loadDocuments();
+    if (incompleteOnly && state.currentProgressId === documentId) {
+      await fetchDocumentProgress(documentId, { silent: false });
+    }
   } catch (error) {
     showToast(t('auditFailed', { message: error.message }), 'error');
   }
@@ -2369,6 +2390,13 @@ function renderProgressPayload(payload) {
     alerts += `<div class="progress-alert progress-alert-warn">${warnings.map(w =>
       escapeHtml(w === 'delivery_evidence_incomplete' ? t('progressEvidenceIncomplete') : w)).join('；')}</div>`;
   }
+  const incompleteProjects = Array.isArray(payload.incomplete_projects) ? payload.incomplete_projects : [];
+  if (incompleteProjects.length) {
+    alerts += `<div class="progress-alert progress-alert-warn"><strong>${escapeHtml(t('progressIncompleteProjects'))}</strong><ul>${incompleteProjects.map(item =>
+      `<li>${escapeHtml([item.id, item.title].filter(Boolean).join(' '))} · ${escapeHtml(t(`progressReason_${item.reason || 'audit_incomplete'}`))}</li>`).join('')}</ul>${
+      payload.can_retry_incomplete_projects ? `<button type="button" class="btn" data-progress-retry-incomplete title="${escapeHtml(t('progressRetryIncompleteHint'))}">${escapeHtml(t('progressRetryIncomplete'))}</button>` : ''
+    }</div>`;
+  }
   if (!payload.has_run_data) {
     alerts += `<div class="progress-alert progress-alert-warn">${escapeHtml(t('progressNoRunData'))}</div>`;
   }
@@ -2385,7 +2413,7 @@ function renderProgressPayload(payload) {
           const idTxt = escapeHtml(it.id || '');
           const rCnt = it.rule_count != null ? ` (${Number(it.rule_count)})` : '';
           const dTxt = it.duration_seconds != null ? ` · ${escapeHtml(formatDurationHuman(it.duration_seconds))}` : '';
-          const repTag = it.repaired ? `<span class="progress-chip-tag">${escapeHtml(t('progressRepairedTag'))}</span>` : '';
+          const repTag = it.reused || it.repaired ? `<span class="progress-chip-tag">${escapeHtml(t(it.reused ? 'progressReusedTag' : 'progressRepairedTag'))}</span>` : '';
           const evTag = it.evidence_rounds > 0 ? `<span class="progress-chip-tag">${escapeHtml(t('progressEvidenceTag', { count: it.evidence_rounds }))}</span>` : '';
           const tip = it.title ? `${it.id} ${it.title} (${stageStatusLabel(it.status)})` : `${it.id} (${stageStatusLabel(it.status)})`;
           return `<span class="progress-chip chip-${cSt}" title="${escapeHtml(tip)}"><span>${idTxt}${rCnt}${dTxt}</span>${repTag}${evTag}</span>`;
@@ -2705,6 +2733,12 @@ function bindEvents() {
   if (els.progressModal) {
     els.progressModal.addEventListener('click', event => {
       if (event.target === els.progressModal) closeProgressModal();
+      const retryButton = event.target.closest('[data-progress-retry-incomplete]');
+      const id = state.currentProgressId;
+      if (retryButton && id && !retryButton.disabled) {
+        retryButton.disabled = true;
+        retryAudit(id, true).finally(() => { retryButton.disabled = false; });
+      }
     });
   }
   if (els.refreshProgress) {

@@ -472,6 +472,9 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ProviderError("Audit request must be a JSON object.", status_code=422, code="invalid_request")
     retry = payload.get("retry") is True
+    retry_incomplete = payload.get("retry_incomplete_projects") is True
+    if retry_incomplete and not retry:
+        raise ProviderError("Retrying incomplete projects requires frozen inputs.", status_code=422, code="invalid_selection")
     draft_id = str(payload.get("draft_id") or "")
     if draft_id and ("standard_ids" in payload or retry):
         raise ProviderError("draft_id cannot be combined with standard_ids or retry.", status_code=422, code="invalid_selection")
@@ -479,8 +482,13 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
         if payload.get("standard_ids") is not None or payload.get("attachment_ids") is not None or payload.get("draft_id") is not None:
             raise ProviderError("A retry always reuses its frozen inputs.", status_code=422, code="invalid_selection")
         snapshot_id = str(document.get("snapshot_attempt_id") or "")
-        if not snapshot_id:
+        if not snapshot_id or Path(snapshot_id).name != snapshot_id or snapshot_id in {".", ".."}:
             raise ProviderError("No frozen audit inputs are available to retry.", status_code=409, code="snapshot_not_found")
+        if retry_incomplete:
+            previous = _document_dir(context, str(document["id"])) / "runs" / snapshot_id / "workflow.json"
+            if not _can_retry_incomplete_projects(_safe_read_owned_json(context, previous), document):
+                raise ProviderError("No incomplete project retry is available for this run.",
+                                    status_code=409, code="incomplete_projects_not_retryable")
         standard_ids = list(document.get("standard_ids") or [])
         attachment_ids = list(document.get("attachment_ids") or [])
     elif draft_id:
@@ -515,6 +523,7 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
         context, store, document, standard_ids=standard_ids, attachment_ids=attachment_ids,
         retry_snapshot_id=snapshot_id if retry else "", draft_id=draft_id,
         draft_revision=draft_revision if draft_id else None,
+        **({"retry_incomplete_projects": True} if retry_incomplete else {}),
     )
     updated = await store.get(document["id"], _user_id(context)) or document
     return await _document_response(context, updated)
@@ -1241,6 +1250,16 @@ def _model_elapsed_seconds(requests: list[dict[str, Any]], start: datetime | Non
     return round(elapsed, 1)
 
 
+def _can_retry_incomplete_projects(workflow: dict[str, Any] | None, document: dict[str, Any]) -> bool:
+    """Offer a targeted retry when a frozen run has both completed and failed projects."""
+    if document.get("status") not in {"completed", "failed"} or not document.get("snapshot_attempt_id"):
+        return False
+    if not workflow or workflow.get("project_replay_version") != 1:
+        return False
+    statuses = {p.get("status") for p in workflow.get("projects", []) if isinstance(p, dict)}
+    return "complete" in statuses and bool(statuses & {"failed", "cancelled"})
+
+
 def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> dict[str, Any]:
     """Assemble safe, path-free stage progress from persisted run artifacts."""
     doc_id = str(document["id"])
@@ -1469,12 +1488,24 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     # 7. Per-project concurrent review
     wf_projects = [p for p in (wf.get("projects") or []) if isinstance(p, dict)]
     proj_items: list[dict[str, Any]] = []
+    incomplete_projects: list[dict[str, str]] = []
     for proj in wf_projects:
         pid = str(proj.get("id") or "").strip()
         p_reqs = [r for k, lst in req_by_stage.items() if k == f"project-review:{pid}" or k.startswith(f"project-review:{pid}:") for r in lst]
         raw_st = _normalize_stage_status(proj.get("status"), "pending")
-        if raw_st == "pending" and any(r.get("status") != "received" for r in p_reqs):
+        if raw_st == "pending" and any(r.get("status") == "running" for r in p_reqs):
             raw_st = "running"
+        if raw_st == "failed" and pid:
+            internal_error = str(proj.get("internal_error") or "")
+            if "ModelQuotaExceededError" in internal_error:
+                reason = "model_quota"
+            elif "Evidence request correction exhausted" in internal_error or "evidence protocol" in internal_error:
+                reason = "evidence_protocol"
+            elif proj.get("failure_kind") == "cancelled":
+                reason = "cancelled"
+            else:
+                reason = "audit_incomplete"
+            incomplete_projects.append({"id": pid, "title": str(proj.get("title") or "")[:80], "reason": reason})
         atts = [a for a in (proj.get("attempts") or []) if isinstance(a, dict)]
         repaired = len(atts) > 1 or any(a.get("status") == "invalid_contract" for a in atts)
         dur = proj.get("duration_seconds")
@@ -1489,6 +1520,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             "provenance": _normalize_stage_status(prov.get("status"), "") if prov.get("status") else "",
             "attempts": len(atts) or len(p_reqs),
             "repaired": repaired,
+            "reused": raw_st == "complete" and bool(p_reqs) and all(r.get("reused") is True for r in p_reqs),
             "evidence_rounds": int(proj.get("evidence_round_count") or 0),
             "duration_seconds": round(float(dur), 1) if isinstance(dur, (int, float)) else None,
         })
@@ -1653,11 +1685,13 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
                 st["status"] = "failed"
                 break
 
+    actual_requests = [r for r in reqs if not r.get("reused")]
     llm_summary: dict[str, Any] = {
-        "total_calls": len(reqs),
-        "completed_calls": sum(1 for r in reqs if r.get("status") == "received"),
-        "running_calls": sum(1 for r in reqs if r.get("status") != "received"),
-        "cumulative_seconds": round(sum(float(r.get("duration_seconds") or 0.0) for r in reqs if isinstance(r.get("duration_seconds"), (int, float))), 1),
+        "total_calls": len(actual_requests),
+        "completed_calls": sum(1 for r in actual_requests if r.get("status") == "received"),
+        "running_calls": sum(1 for r in actual_requests if r.get("status") == "running"),
+        "cumulative_seconds": round(sum(float(r.get("duration_seconds") or 0.0) for r in actual_requests
+                                        if isinstance(r.get("duration_seconds"), (int, float))), 1),
     }
     if isinstance(telemetry, dict):
         for k in ("total_tokens", "prompt_tokens", "cached_tokens", "cache_hit_ratio", "completion_tokens", "reasoning_tokens", "cost_usd"):
@@ -1690,6 +1724,8 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         "error_message": str(document.get("error_message") or "")[:300],
         "execution_plan_summary": exec_plan_summary,
         "llm_summary": llm_summary,
+        "incomplete_projects": incomplete_projects,
+        "can_retry_incomplete_projects": _can_retry_incomplete_projects(wf, document),
         "warnings": raw_warnings[:12],
         "stages": stages,
     }

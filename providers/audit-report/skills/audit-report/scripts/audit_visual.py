@@ -112,6 +112,7 @@ async def transcribe_material_images(
     rules_dir: Path | None = None,
     visual_cache_dir: Path | None = None,
     visual_cache_identity: Any = None,
+    retry_dir: Path | None = None,
 ) -> str:
     """Send original embedded material images to the existing vision bridge.
 
@@ -191,6 +192,30 @@ async def transcribe_material_images(
         manifest.update(status="failed", diagnostics=diagnostics)
         _save_json(manifest_path, manifest)
         raise
+
+    if retry_dir is not None and retry_dir.resolve() != output_dir.resolve():
+        try:
+            previous = json.loads((retry_dir / manifest_path.name).read_bytes())
+            previous_bytes = (retry_dir / final_path.name).read_bytes()
+            transcription = previous_bytes.decode("utf-8")
+            identity = ("identifier", "sha256", "source")
+            same_images = [
+                tuple(image[key] for key in identity) for image in previous["images"]
+            ] == [tuple(image[key] for key in identity) for image in image_records]
+            valid = (previous["status"] == "complete" and same_images and transcription.strip()
+                     and previous["response_sha256"] == hashlib.sha256(previous_bytes).hexdigest()
+                     and all(entry["identifier"] in transcription for entry in payload))
+        except (OSError, ValueError, TypeError, KeyError):
+            valid = False
+        if valid:
+            final_path.write_bytes(previous_bytes)
+            for record in image_records:
+                record["status"] = "cached"
+            attempt.update(status="complete", cache_hit=True, response_file=final_path.name)
+            manifest.update(status="complete", cache_hit=True, cache_hits=len(payload),
+                            response_file=final_path.name, response_sha256=previous["response_sha256"])
+            _save_json(manifest_path, manifest)
+            return transcription
 
     # Resolve SHA-256 disk cache + within-batch deduplication
     cache_root: Path | None = None
@@ -1292,6 +1317,7 @@ async def inspect_report(
     visual_cache_identity: VisualCacheIdentity | None = None,
     visual_cache_context: str | None = None,
     visual_dpi: int = RENDER_DPI,
+    read_only_cache: bool = False,
 ) -> list[dict[str, Any]]:
     """Run an exclusive, recoverable visual attempt with preparation diagnostics."""
     output_dir = Path(output_dir)
@@ -1299,14 +1325,15 @@ async def inspect_report(
     if cache_dir is not None and cache_dir.resolve() == output_dir.resolve():
         raise ValueError("Visual cache must refer to a separate prior attempt directory")
     output_dir.mkdir(parents=True, exist_ok=True)
-    lock_dirs = sorted({output_dir.resolve(), *([cache_dir.resolve()] if cache_dir else [])}, key=str)
+    recovery_dir = cache_dir if not read_only_cache else None
+    lock_dirs = sorted({output_dir.resolve(), *([recovery_dir.resolve()] if recovery_dir else [])}, key=str)
     with ExitStack() as stack:
         for directory in lock_dirs:
             directory.mkdir(parents=True, exist_ok=True)
             stack.enter_context(_visual_writer_lock(directory))
         _recover_interrupted_visual_attempt(output_dir)
-        if cache_dir is not None:
-            _recover_interrupted_visual_attempt(cache_dir)
+        if recovery_dir is not None:
+            _recover_interrupted_visual_attempt(recovery_dir)
         manifest_path = output_dir / "visual.json"
         initial = {"status": "running", "writer_lock_protocol": WRITER_LOCK_PROTOCOL}
         _save_json(manifest_path, initial)

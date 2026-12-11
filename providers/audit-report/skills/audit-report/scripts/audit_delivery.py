@@ -1094,13 +1094,14 @@ def _requires_comparison(block: str, finding_id: str, *, selected_rules: bool) -
 
 
 def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path,
-                   *, selected_rules: bool = False) -> dict[str, Any]:
+                   *, selected_rules: bool = False, retry_run_dir: Path | None = None) -> dict[str, Any]:
     """Generate screenshots, publication-safe HTML, and PDF or editable DOCX locally.
 
     Args:
         markdown_path: Path to the untouched Markdown returned by the model.
         desensitized_pdf: PDF used for evidence capture.
         output_path: PDF for historical callers or DOCX for new audits; sibling Markdown/HTML are created.
+        retry_run_dir: Prior frozen run with a revalidated project index, if resuming incomplete items.
 
     Returns:
         Metadata containing artifact paths, per-finding capture status, and technical errors.
@@ -1121,6 +1122,10 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         sys.path.insert(0, str(SCRIPT_DIR))
     from audit_workflow import _normalize_finding_markdown
     markdown = _safe_image_refs(_normalize_finding_markdown(original), report_dir)
+    if retry_run_dir is not None and source_pdf.is_file():
+        from evidence_publication import add_retry_history_notes
+
+        markdown = add_retry_history_notes(markdown, retry_run_dir, report_dir)
     findings: list[dict[str, Any]] = []
     errors: list[str] = []
     matches = list(FINDING_RE.finditer(markdown))
