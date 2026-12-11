@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import re
+import shutil
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -362,6 +363,7 @@ async def build_index_artifact(
     *,
     rules_dir: Path | None = None,
     ruleset: Any = None,
+    retry_run_dir: Path | None = None,
 ) -> ValidatedIndexArtifact:
     """Build and persist a validated project index independently of project review.
 
@@ -390,6 +392,31 @@ async def build_index_artifact(
         "requests": [],
     }
     manifest_path = index_dir / "index-stage.json"
+    if retry_run_dir is not None and retry_run_dir.resolve() != output_dir.resolve():
+        previous_dir = retry_run_dir / "index"
+        try:
+            saved = json.loads((previous_dir / "index-stage.json").read_bytes())
+            saved_index = saved["index"]
+            identity = saved_index["input_identity"]
+            artifact = ValidatedIndexArtifact(
+                json.loads((retry_run_dir / "index.json").read_bytes()),
+                identity["report_text_sha256"], identity["page_count"], identity["ruleset_snapshot_sha256"],
+                saved_index, saved["requests"],
+            )
+            validate_index_artifact(artifact, report_text, page_count, active_rules, retry_run_dir)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        else:
+            # Keep the validated responses with the new run without inheriting their elapsed time.
+            shutil.copytree(previous_dir, index_dir, dirs_exist_ok=True)
+            for request in artifact.requests:
+                request.update(reused=True, duration_seconds=0)
+                request.pop("started_at", None)
+                request.pop("completed_at", None)
+            artifact.index_manifest["reused"] = True
+            audit_workflow._save_json(manifest_path, {"index": artifact.index_manifest, "requests": artifact.requests})
+            await audit_workflow._emit(on_progress, "index", 1, 1, "已复用原审核项目目录")
+            return artifact
     audit_workflow._save_json(manifest_path, manifest)
 
     async def send(

@@ -566,6 +566,87 @@ def _remove_candidate_index(lines: list[str], main_end: int) -> int:
     return main_end - (end - index)
 
 
+def _detail_blocks(markdown: str) -> dict[str, str]:
+    return {match[1]: match[0] for match in re.finditer(
+        r"(?ms)^###\s+(F-[A-Za-z0-9-]+)\s+[^\n]+\n.*?(?=^#{1,3}[ \t]|\Z)", markdown,
+    )}
+
+
+def _text_anchor(block: str) -> tuple[int, str] | None:
+    from audit_delivery import EVIDENCE_TYPE_RE, _finding_context_data, _normalize_evidence_type
+
+    evidence_type = EVIDENCE_TYPE_RE.search(block)
+    if not evidence_type or _normalize_evidence_type(evidence_type[1]) != "文字":
+        return None
+    pages, quote = _finding_context_data(block)
+    if len(pages) == 1 and pages[0][0] == pages[0][1] and quote:
+        return pages[0][0], quote
+    return None
+
+
+def add_retry_history_notes(markdown: str, previous: Path, current: Path) -> str:
+    """Point to prior verified text findings for review when the input snapshot matches.
+
+    Args:
+        markdown: Publishable Markdown for the current attempt.
+        previous: Previous frozen run with delivery evidence and material metadata.
+        current: Current run with the frozen material metadata.
+
+    Returns:
+        Markdown with historical page references in the current rule coverage table.
+    """
+    snapshot = "library/audit-library-snapshot.json"
+    try:
+        old_inputs = json.loads((previous / snapshot).read_bytes())["materials"]
+        if not isinstance(old_inputs, list) or old_inputs != json.loads((current / snapshot).read_bytes())["materials"]:
+            return markdown
+        old_text = (previous / "audit.md").read_text(encoding="utf-8").partition("# 附录：分项目审核原文")[0]
+        old_findings = json.loads((previous / "verification.json").read_bytes())["findings"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return markdown
+
+    if not isinstance(old_findings, list):
+        return markdown
+    main, appendix, tail = markdown.partition("# 附录：分项目审核原文")
+    lines = main.splitlines()
+    decisions, _ = _parse_dispositions(lines, len(lines), len(lines))
+    reported_rules = {item["rule"] for item in decisions.values()}
+    old_blocks = _detail_blocks(old_text)
+    old_details = _finding_details(old_text)
+    existing_ids = set(FINDING_ID_RE.findall(markdown))
+    history_pages: dict[str, set[int]] = {}
+    for record in old_findings:
+        finding_id = record.get("id") if isinstance(record, dict) else None
+        if not isinstance(finding_id, str) or finding_id in existing_ids or finding_id not in old_blocks:
+            continue
+        detail = old_details[finding_id]
+        rule = detail["rule"]
+        if rule in reported_rules or (rule, detail["grade"]) != (record.get("rule"), record.get("severity")):
+            continue
+        if anchor := _text_anchor(old_blocks[finding_id]):
+            history_pages.setdefault(rule, set()).add(anchor[0])
+    if not history_pages:
+        return markdown
+
+    for table in reversed(find_rule_tables(main, full_report=True)):
+        for row in reversed(table.rows):
+            if len(row.cells) != len(table.headers):
+                continue
+            rule = clean_cell(row.cells[table.columns["rule_id"]])
+            pages = history_pages.get(rule)
+            if not pages:
+                continue
+            locations = "、".join(map(str, sorted(pages)))
+            note = f"同一批资料的上一轮曾确认问题（上一轮审核 PDF 第 {locations} 页），供人工复核。"
+            basis = table.columns["basis"]
+            if note in row.cells[basis]:
+                continue
+            cells = list(row.cells)
+            cells[basis] = f"{cells[basis]} {note}".strip()
+            main = main[:row.start] + _replace_row(cells) + main[row.end:]
+    return main + appendix + tail
+
+
 def apply_evidence_publication_gate(
     markdown: str,
     delivery_findings: list[dict[str, Any]],

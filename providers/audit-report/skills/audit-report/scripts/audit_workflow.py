@@ -2460,6 +2460,40 @@ def _integer_runs(values: list[int]) -> list[tuple[int, int]]:
     return runs
 
 
+def _completed_project_replay(run_dir: Path | None) -> dict[tuple[str, str, str], tuple[Path, str] | None]:
+    """Index immutable model responses from complete projects in the previous frozen run."""
+    if run_dir is None:
+        return {}
+    try:
+        workflow = json.loads((run_dir / "workflow.json").read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(workflow, dict) or workflow.get("project_replay_version") != 1:
+        return {}
+    completed = {str(item["id"]) for item in workflow.get("projects", [])
+                 if isinstance(item, dict) and item.get("id") and item.get("status") == "complete"}
+    results: dict[tuple[str, str, str], tuple[Path, str] | None] = {}
+    raw_dir = (run_dir / "raw-responses").resolve()
+    if raw_dir.parent != run_dir.resolve():
+        return {}
+    for item in workflow.get("requests", []):
+        if not isinstance(item, dict) or item.get("status") != "received":
+            continue
+        project, stage, digest = (str(item.get(key) or "") for key in ("project_id", "stage", "prompt_sha256"))
+        if project not in completed or not (stage == f"project-review:{project}" or stage.startswith(f"project-review:{project}:")):
+            continue
+        target = (run_dir / str(item.get("raw_response_file") or "")).resolve()
+        response_hash = str(item.get("response_sha256") or "")
+        if target.parent != raw_dir or not re.fullmatch(r"[0-9a-f]{64}", response_hash):
+            continue
+        key = (project, stage, digest)
+        if key not in results:
+            results[key] = (target, response_hash)
+        elif results[key] is not None and results[key][1] != response_hash:
+            results[key] = None
+    return results
+
+
 async def execute_audit(
     report_text: str,
     materials: list[dict[str, Any]],
@@ -2471,6 +2505,7 @@ async def execute_audit(
     rules_dir: Path | None = None,
     ruleset: Any = None,
     index_artifact: ValidatedIndexArtifact | None = None,
+    retry_project_run_dir: Path | None = None,
 ) -> str:
     """Identify projects, review them concurrently, and request global synthesis.
 
@@ -2511,6 +2546,7 @@ async def execute_audit(
     active_rules = ruleset or load_rules(Path(rules_dir) if rules_dir is not None else None)
     manifest: dict[str, Any] = {
         "status": "running", "page_count": page_count, "materials": material_state,
+        "project_replay_version": 1,
         "material_availability": {"kinds": sorted(availability["kinds"]),
                                   "supports_materials": availability["supports_materials"],
                                   "supporting_files": availability["supporting_files"],
@@ -2522,6 +2558,7 @@ async def execute_audit(
     }
     manifest_path = output_dir / "workflow.json"
     coverage_path = output_dir / "coverage.json"
+    replay = _completed_project_replay(retry_project_run_dir)
 
     def persist_coverage() -> None:
         coverage = _coverage_ledger(
@@ -2582,11 +2619,22 @@ async def execute_audit(
             request_record["sequence"] = request_sequence
             _save_json(manifest_path, manifest)
             try:
-                stage_token = CURRENT_AUDIT_STAGE.set(stage_hint or stage)
-                try:
-                    raw = await submit(prompt)
-                finally:
-                    CURRENT_AUDIT_STAGE.reset(stage_token)
+                raw = None
+                saved = replay.get((project_id or "", stage, prompt_sha256))
+                if saved is not None and attempt == 1:
+                    try:
+                        original = saved[0].read_bytes()
+                        if hashlib.sha256(original).hexdigest() == saved[1]:
+                            raw = original.decode("utf-8")
+                            request_record["reused"] = True
+                    except (OSError, UnicodeDecodeError):
+                        pass
+                if raw is None:
+                    stage_token = CURRENT_AUDIT_STAGE.set(stage_hint or stage)
+                    try:
+                        raw = await submit(prompt)
+                    finally:
+                        CURRENT_AUDIT_STAGE.reset(stage_token)
                 if not isinstance(raw, str):
                     raise TypeError("submit callback must return a string")
                 response_sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -2747,6 +2795,7 @@ async def execute_audit(
                 index_artifact = await build_index_artifact(
                     report_text, page_count, submit, output_dir, on_progress,
                     rules_dir=rules_dir, ruleset=active_rules,
+                    **({"retry_run_dir": retry_project_run_dir} if retry_project_run_dir else {}),
                 )
             except BaseException:
                 stage_manifest_path = output_dir / "index" / "index-stage.json"

@@ -1660,13 +1660,18 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                          material_sheet_filters: dict[str, set[str] | list[str] | tuple[str, ...]] | None = None,
                          visual_cache_dir: Path | None = None,
                          visual_cache_identity: Callable[[], Awaitable[str | None] | str | None] | None = None,
-                         visual_cache_context: str | None = None) -> dict:
+                         visual_cache_context: str | None = None,
+                         report_visual_cache_dir: Path | None = None,
+                         retry_project_run_dir: Path | None = None) -> dict:
     """Submit supplied content to an LLM and deliver an editable report with preview."""
     from audit_materials import read_material
     from audit_delivery import deliver_report
     from audit_workflow import execute_audit
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Report-page responses are validated per group; material-image caches use a
+    # separate protocol and are only provided by callers supplying visual_cache_dir.
+    page_cache_dir = report_visual_cache_dir or visual_cache_dir
     source_context = _source_pagination_context(source_metadata)
     visual_cache_context = hashlib.sha256(
         (source_context + "\0" + str(visual_cache_context or "")).encode("utf-8")
@@ -1708,6 +1713,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         return asyncio.create_task(build_index_artifact(
             text, count, submit_with_source_context, output_dir,
             on_progress=on_progress, rules_dir=rules_dir, ruleset=active_rules,
+            **({"retry_run_dir": retry_project_run_dir} if retry_project_run_dir else {}),
         ))
     try:
         text, count = await asyncio.to_thread(report_text, pdf_path)
@@ -1775,6 +1781,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         if isinstance(image, dict)
     ]
     parallel_visual_tasks = bool(embedded_material_images and submit_visual and visual_pdf)
+    material_retry = ({"retry_dir": retry_project_run_dir / "material-visual"} if retry_project_run_dir else {})
     parallel_results: list[Any] | None = None
     if parallel_visual_tasks:
         import audit_visual
@@ -1786,11 +1793,13 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             rules_dir=rules_dir,
             visual_cache_dir=visual_cache_dir,
             visual_cache_identity=visual_cache_identity,
+            **material_retry,
         ))
         inspection_task = asyncio.create_task(audit_visual.inspect_report(
             visual_pdf, text, submit_visual_with_source_context, output_dir / "visual",
             on_progress=on_progress, rules_dir=rules_dir, visual_dpi=visual_dpi,
-            visual_cache_dir=visual_cache_dir, visual_cache_identity=visual_cache_identity,
+            visual_cache_dir=page_cache_dir, read_only_cache=report_visual_cache_dir is not None,
+            visual_cache_identity=visual_cache_identity,
             visual_cache_context=visual_cache_context,
         ))
         if count > 0:
@@ -1819,6 +1828,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                         rules_dir=rules_dir,
                         visual_cache_dir=visual_cache_dir,
                         visual_cache_identity=visual_cache_identity,
+                        **material_retry,
                     )
                 else:
                     transcription_result = parallel_results[0]
@@ -1869,7 +1879,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                 inspection_task = asyncio.create_task(audit_visual.inspect_report(
                     visual_pdf, text, submit_visual_with_source_context, output_dir / "visual",
                     on_progress=on_progress, rules_dir=rules_dir, visual_dpi=visual_dpi,
-                    visual_cache_dir=visual_cache_dir, visual_cache_identity=visual_cache_identity,
+                    visual_cache_dir=page_cache_dir, read_only_cache=report_visual_cache_dir is not None,
+                    visual_cache_identity=visual_cache_identity,
                     visual_cache_context=visual_cache_context,
                 ))
                 if count > 0:
@@ -2105,6 +2116,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         execute_kwargs = {"on_progress": on_progress, "rules_dir": rules_dir, "ruleset": active_rules}
         if index_artifact is not None:
             execute_kwargs["index_artifact"] = index_artifact
+        if retry_project_run_dir is not None:
+            execute_kwargs["retry_project_run_dir"] = retry_project_run_dir
         try:
             markdown = await execute_audit(
                 text, materials, count, submit_with_source_context, output_dir, **execute_kwargs,
@@ -2118,6 +2131,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             (output_dir / "audit-incomplete.md").write_text(markdown, encoding="utf-8")
 
     workflow_path = output_dir / "workflow.json"
+    workflow_state = {}
     if workflow_path.is_file():
         try:
             workflow_state = json.loads(workflow_path.read_text(encoding="utf-8"))
@@ -2193,6 +2207,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         result = await asyncio.to_thread(
             deliver_report, render_source, pdf_path, output_docx,
             selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
+            **({"retry_run_dir": retry_project_run_dir}
+               if retry_project_run_dir and not failed_materials and workflow_state.get("index", {}).get("reused") else {}),
         )
     except Exception as exc:  # noqa: BLE001 - retry delivery after adding a visible technical status
         result = {"report_file": None, "report_docx": None, "report_format": "docx",

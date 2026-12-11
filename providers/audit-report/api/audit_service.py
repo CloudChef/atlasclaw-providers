@@ -87,6 +87,22 @@ def is_document_audit_active(store: HostDocumentRepository, document_id: str) ->
     return active is not None and not active[1].done()
 
 
+def _previous_report_visual_dir(document: dict[str, Any], runs_root: Path, source_sha256: str | None) -> Path | None:
+    """Offer the last attempt's report pages only for the same immutable upload."""
+    previous_id = document.get("snapshot_attempt_id")
+    if (not isinstance(previous_id, str) or not previous_id or Path(previous_id).name != previous_id
+            or not source_sha256 or source_sha256 != document.get("sha256")):
+        return None
+    manifest = runs_root / previous_id / "visual" / "visual.json"
+    try:
+        if manifest.resolve() == manifest and manifest.is_file():
+            return manifest.parent
+    except (OSError, RuntimeError, ValueError):
+        # A missing or stale cache must not prevent new visual inspection.
+        return None
+    return None
+
+
 async def _thread_to_completion(function: Any, *args: Any, **kwargs: Any) -> Any:
     """Await a filesystem worker to completion even if its request is cancelled."""
     worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
@@ -178,6 +194,7 @@ async def start_document_audit(
     context: Any, store: HostDocumentRepository, document: dict[str, Any], *,
     standard_ids: list[str] | None = None, attachment_ids: list[str] | None = None,
     retry_snapshot_id: str = "", draft_id: str = "", draft_revision: int | None = None,
+    retry_incomplete_projects: bool = False,
 ) -> None:
     """Start one isolated LLM audit attempt with selected or frozen materials."""
     host = getattr(context, "host", context)
@@ -205,6 +222,7 @@ async def start_document_audit(
     selected_attachments = list(attachment_ids or [])
     library_dir = attempt_dir / "library"
     retry_visual_cache_dir: Path | None = None
+    retry_project_run_dir: Path | None = None
     try:
         if draft_id:
             current = await store.material_draft(document["id"], str(document.get("user_id") or ""), draft_id)
@@ -300,13 +318,15 @@ async def start_document_audit(
         await standards_service.validate_frozen_rule_access(context, frozen_manifest)
         await _preflight_visual_model(context, library_dir, frozen_manifest)
         if retry_snapshot_id:
-            # Only an explicit retry may reference the same document's prior visual attempt.
+            # A retry also retains the frozen material-image cache behavior.
             retry_visual_cache_dir = (previous_attempt / "visual").resolve()
             try:
                 retry_visual_cache_dir.relative_to(runs_root)
             except ValueError as exc:
                 raise ProviderError("Visual retry inputs are outside document storage.", status_code=409,
                                     code="snapshot_not_found") from exc
+            if retry_incomplete_projects:
+                retry_project_run_dir = previous_attempt
         if not retry_snapshot_id:
             await store.set_material_selection(document["id"], str(document.get("user_id") or ""), selected_standards, selected_attachments, reserved=True)
         await store.update(document["id"], snapshot_attempt_id=attempt_id)
@@ -327,6 +347,7 @@ async def start_document_audit(
                 await _run_document_audit(
                     context, store, document, attempt_dir,
                     visual_cache_dir=retry_visual_cache_dir,
+                    **({"retry_project_run_dir": retry_project_run_dir} if retry_project_run_dir else {}),
                 )
         finally:
             active_task = _TASKS.get(key)
@@ -501,7 +522,7 @@ async def reconcile_document(store: HostDocumentRepository, document: dict[str, 
 
 async def _run_document_audit(
     context: Any, store: HostDocumentRepository, document: dict[str, Any], attempt_dir: Path | None = None,
-    *, visual_cache_dir: Path | None = None,
+    *, visual_cache_dir: Path | None = None, retry_project_run_dir: Path | None = None,
 ) -> None:
     """Prepare a private snapshot, run the skill LLM workflow, and persist its PDF."""
     document_id = str(document["id"])
@@ -510,7 +531,7 @@ async def _run_document_audit(
         if attempt_dir is None:
             attempt_dir = report_data_dir(host) / "documents" / document_id / "runs" / uuid.uuid4().hex
         await asyncio.to_thread(attempt_dir.mkdir, parents=True, exist_ok=True)
-        doc_dir = report_data_dir(host) / "documents" / document_id
+        doc_dir = report_data_dir(host).resolve() / "documents" / document_id
         skill_dir = _skill_dir()
         scripts_dir = skill_dir / "scripts"
         if str(scripts_dir) not in sys.path:
@@ -520,7 +541,8 @@ async def _run_document_audit(
         import audit_workflow
         import run_document_audit
         prepared_dir = doc_dir / f"prepared-v{audit_preparation.PREPARATION_VERSION}"
-        text_system_prompt = (skill_dir / "references" / "audit-system.md").read_text(encoding="utf-8")
+        system_prompt_bytes = (skill_dir / "references" / "audit-system.md").read_bytes()
+        text_system_prompt = system_prompt_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
         def _stage_reasoning_effort(stage: str) -> str | None:
             """Apply low reasoning only to purely structural/repair stages; keep full reasoning for audit judgments."""
@@ -568,6 +590,7 @@ async def _run_document_audit(
             progress=10, progress_text="脱敏 PDF 已就绪，正在读取共享资料",
         )
         visual_prepare_error = None
+        report_visual_cache_dir = None
         try:
             visual_source = await asyncio.to_thread(
                 audit_preparation.prepare_visual_pdf,
@@ -577,6 +600,10 @@ async def _run_document_audit(
             visual_pdf = Path(str(visual_source.get("pdf") or "")).resolve()
             if not visual_pdf.is_file():
                 raise RuntimeError("visual source was not created")
+            if visual_cache_dir is None:
+                report_visual_cache_dir = _previous_report_visual_dir(
+                    document, doc_dir / "runs", visual_source.get("source_sha256"),
+                )
         except Exception as exc:  # noqa: BLE001 - publish text/partial results with a visible visual warning
             visual_pdf = None
             visual_prepare_error = type(exc).__name__
@@ -714,7 +741,9 @@ async def _run_document_audit(
             visual_prepare_error=visual_prepare_error,
             visual_cache_dir=visual_cache_dir,
             visual_cache_identity=visual_identity_callback,
-            visual_cache_context=hashlib.sha256(text_system_prompt.encode("utf-8")).hexdigest(),
+            visual_cache_context=hashlib.sha256(system_prompt_bytes).hexdigest(),
+            **({"report_visual_cache_dir": report_visual_cache_dir} if report_visual_cache_dir is not None else {}),
+            **({"retry_project_run_dir": retry_project_run_dir} if retry_project_run_dir else {}),
             source_metadata={
                 "file_name": document.get("file_name"),
                 "size": document.get("size"),
