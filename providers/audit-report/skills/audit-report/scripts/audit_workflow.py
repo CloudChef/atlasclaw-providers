@@ -166,12 +166,24 @@ def _build_incremental_json_repair_prompt(
     if len(matches) != 1:
         return None
     err_text = "\n".join(f"- {e}" for e in errors) if isinstance(errors, list) else str(errors)
+    if fence_name == "summary_provenance":
+        from audit_project_prompts import _summary_catalog_json
+        from rule_tables import split_cells
+        finding_ids = set(re.findall(rf"finding:({FINDING_ID_PATTERN}):", err_text))
+        rows = [line for line in previous_raw[:matches[0].start()].splitlines()
+                if line.lstrip().startswith("|") and (cells := split_cells(line))
+                and cells[0].strip("`* ") in finding_ids]
+        if rows:
+            err_text += "\n\nMatch the rule and disposition to these accepted main-report rows:\n" + "\n".join(rows)
+        exposure_json = _summary_catalog_json(exposure_payload)
+    else:
+        exposure_json = json.dumps(exposure_payload, ensure_ascii=False, separators=(",", ":"))
     return render_prompt_template(
         "contract-json-repair.md",
         FENCE_NAME=fence_name,
         ERRORS=err_text,
         PREVIOUS_JSON=matches[0].group(1).strip(),
-        EXPOSURE_MAP=json.dumps(exposure_payload, ensure_ascii=False, separators=(",", ":")),
+        EXPOSURE_MAP=exposure_json,
     )
 PAGE_MARKER = re.compile(r"(?m)^## Page (\d+)\s*$")
 FINDING = re.compile(rf"(?m)^###\s+({FINDING_ID_PATTERN})\b.*$")
@@ -202,6 +214,8 @@ def _parse_evidence_requests(raw: str) -> list[dict[str, Any]] | None:
     try:
         value = _parse_json_object(raw, "evidence request")
     except ValueError:
+        if re.match(r'^\s*(?:```(?i:json)?\s*)?\{\s*"evidence_requests"\s*:', raw):
+            raise
         return None
     if "evidence_requests" not in value:
         return None
@@ -209,9 +223,10 @@ def _parse_evidence_requests(raw: str) -> list[dict[str, Any]] | None:
     if not isinstance(requests, list) or not requests:
         raise ValueError("Evidence request response must contain a non-empty evidence_requests array")
     for index, request in enumerate(requests, 1):
-        if not isinstance(request, dict) or not isinstance(request.get("reference_id"), str):
+        if (not isinstance(request, dict) or not isinstance(request.get("reference_id"), str)
+                or not request["reference_id"].strip()):
             raise ValueError(f"Evidence request {index} must identify a reference_id")
-        if request.get("operation") not in {"search", "read"}:
+        if request.get("operation") not in ("search", "read"):
             raise ValueError(f"Evidence request {index} operation must be search or read")
     return requests
 
@@ -701,7 +716,7 @@ def _contract_indices(contract: dict[str, Any] | None) -> tuple[list[dict[str, A
 
 
 def _summary_coverage(coverage: dict[str, Any], records: list[dict[str, Any]],
-                      cross_review: dict[str, Any]) -> dict[str, Any]:
+                      cross_review: dict[str, Any], cross_markdown: str = "") -> dict[str, Any]:
     """Build a compact summary prompt view while full provenance remains persisted."""
     raw_pages = coverage.get("pages") if isinstance(coverage.get("pages"), list) else []
     covered_pages = [
@@ -751,6 +766,12 @@ def _summary_coverage(coverage: dict[str, Any], records: list[dict[str, Any]],
         if isinstance(item, dict)
         and (item.get("status") != "responded" or item.get("result") in {"待复核", "不通过"})
     }
+    cross_rows = set(cross_markdown.partition("\n### 分组核查结果")[0].splitlines())
+    for rule_id, row in flagged_cross_rules.items():
+        basis = row.get("basis")
+        if isinstance(basis, str) and len(basis) > 32 and f"| {rule_id} | {row['result']} | {basis} |" in cross_rows:
+            del row["basis"]
+            row["basis_ref"] = f"跨项目覆盖/{rule_id}"
     raw_plan = coverage.get("cross_group_plan") if isinstance(coverage.get("cross_group_plan"), dict) else {}
     compact_plan = {
         key: raw_plan[key]
@@ -2333,6 +2354,11 @@ def _materials_for_project(
     """Keep page-specific visual evidence and rule-derived transcription eager."""
     selected: list[dict[str, Any]] = []
     for item in materials:
+        if item.get("kind") == "docx-table-supplement":
+            # Larger supplements are available through the existing evidence catalog.
+            if len(item["content"]) <= 3500:
+                selected.append(item)
+            continue
         if item.get("kind") == "visual-facts":
             selected.extend(_materials_for_group(
                 [item], set(range(page_start, page_end + 1)), [],
@@ -2633,6 +2659,8 @@ async def execute_audit(
                 persist_coverage()
         raise RuntimeError("Text model request exhausted its retry budget")
 
+    evidence_repairs: set[tuple[str, str]] = set()
+
     async def run_evidence_stage(
         stage: str, base_prompt: str, response_stem: str, canonical_path: Path,
         source_pages: list[int], source_materials: list[str], evidence_store: Any,
@@ -2640,7 +2668,7 @@ async def execute_audit(
         project_id: str | None = None,
         stage_hint: str | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
-        """Run one LLM task with an unbounded request/resolve/continue evidence loop."""
+        """Resolve successive evidence requests with one format correction per audit stage."""
         collected: list[dict[str, Any]] = []
         collected_keys: set[tuple[str, str, str, str, str]] = set()
         seen_requests: set[str] = set()
@@ -2654,7 +2682,26 @@ async def execute_audit(
                              prompt, raw_path, sorted(request_source_pages), source_materials,
                              scope_id=stage_evidence.stage_id, project_id=project_id,
                              stage_hint=stage_hint if round_index == 0 else None)
-            requests = _parse_evidence_requests(raw)
+            for repair_response in (False, True):
+                try:
+                    requests = _parse_evidence_requests(raw)
+                    if repair_response and requests is None:
+                        raise ValueError("Correction must return an evidence_requests object")
+                    break
+                except ValueError as exc:
+                    manifest.setdefault("evidence_protocol_errors", []).append({
+                        "stage": stage, "error": str(exc),
+                        "response_file": str(raw_path.relative_to(output_dir)),
+                    })
+                    _save_json(manifest_path, manifest)
+                    repair_key = (stage, hashlib.sha256(raw.encode("utf-8")).hexdigest())
+                    if repair_response or repair_key in evidence_repairs:
+                        raise RuntimeError(f"Evidence request correction exhausted for {stage}: {exc}") from exc
+                    evidence_repairs.add(repair_key)
+                    repair_prompt = render_prompt_template("evidence-request-repair.md", ERROR=str(exc), RAW=raw)
+                    raw_path = output_dir / f"{response_stem}-round-{round_index:03d}-evidence-repair.md"
+                    raw = await send(f"{stage}:evidence-repair", repair_prompt, raw_path,
+                                     [], [], scope_id=stage_evidence.stage_id, project_id=project_id)
             if requests is None:
                 canonical_path.parent.mkdir(parents=True, exist_ok=True)
                 canonical_path.write_bytes(raw.encode("utf-8"))
@@ -2775,6 +2822,7 @@ async def execute_audit(
         projects = index["projects"]
         first_project_page = min((item["page_start"] for item in projects), default=page_count + 1)
         frontmatter = "\n\n".join(page_map[number] for number in range(1, first_project_page))
+        attachment_part_rows = evidence_store.prefetch_attachment_part_rows(frontmatter or page_map.get(1, ""))
         records = []
         for project_index, project in enumerate(projects, 1):
             records.append({
@@ -3259,7 +3307,7 @@ async def execute_audit(
                     for position in positions:
                         if not isinstance(position, dict):
                             continue
-                        compact_position = {name: position[name] for name in ("page", "sheet", "row", "cell_range")
+                        compact_position = {name: position[name] for name in ("page", "sheet", "table", "row", "cell_range")
                                             if name in position}
                         position_key = json.dumps(compact_position, ensure_ascii=False, sort_keys=True)
                         if compact_position and position_key not in seen_positions:
@@ -3330,17 +3378,23 @@ async def execute_audit(
             else:
                 use_single_project_fast_path = False
         if not use_single_project_fast_path:
+            repairable_scope_ids: list[str] = []
             for attempt in range(2):
                 prompt = planner_prompt
+                scope_repair = (prior_plan_raw, repairable_scope_ids) if attempt and repairable_scope_ids else None
                 if attempt:
-                    prompt += "\n\n" + render_prompt_template(
-                        "cross-group-plan-retry.md",
-                        ERRORS=json.dumps(plan_errors, ensure_ascii=False, separators=(",", ":")),
-                        PREVIOUS_PLAN=prior_plan_raw,
-                    )
+                    template = "cross-group-plan-retry.md"
+                    retry_fields = {"ERRORS": json.dumps(plan_errors, ensure_ascii=False, separators=(",", ":")),
+                                    "PREVIOUS_PLAN": prior_plan_raw}
+                    if scope_repair:
+                        template = "cross-group-scope-repair.md"
+                        retry_fields["SCOPE_IDS"] = json.dumps(repairable_scope_ids, ensure_ascii=False)
+                    prompt += "\n\n" + render_prompt_template(template, **retry_fields)
                 request_started = time.perf_counter()
                 response_file = f"cross-group-plan-attempt-{attempt + 1:02d}.txt"
                 entry = {"attempt": attempt + 1, "response_file": response_file, "status": "running"}
+                if scope_repair:
+                    entry["requested_scope_updates"] = list(repairable_scope_ids)
                 manifest["cross_group_plan"]["attempts"].append(entry)
                 try:
                     prior_plan_raw = await send(
@@ -3373,6 +3427,7 @@ async def execute_audit(
                     prior_plan_raw, [str(item["id"]) for item in projects],
                     planner_facts, rule_ids, unassigned_pages,
                     manifest.get("unavailable_project_scopes", []),
+                    repairable_scope_ids=repairable_scope_ids if not attempt else None, scope_repair=scope_repair,
                 )
                 if not plan_errors:
                     entry["status"] = "complete"
@@ -3490,7 +3545,7 @@ async def execute_audit(
                         for position in span.get("source_position", []):
                             if not isinstance(position, dict):
                                 continue
-                            compact = {name: position[name] for name in ("page", "sheet", "row", "cell_range")
+                            compact = {name: position[name] for name in ("page", "sheet", "table", "row", "cell_range")
                                        if name in position}
                             position_key = json.dumps(compact, ensure_ascii=False, sort_keys=True)
                             if compact and position_key not in seen_positions:
@@ -3504,6 +3559,13 @@ async def execute_audit(
                         _expose_material_body(stage_evidence, evidence_store, material)
                     except KeyError:
                         continue
+                group_part_rows = attachment_part_rows if any(
+                    (active_rules.rules[rule_id].get("check") or {}).get("type") == "cross_file"
+                    or "交叉验证" in str(active_rules.rules[rule_id].get("module") or "")
+                    for rule_id in group["rule_ids"]
+                ) else []
+                for row in group_part_rows:
+                    stage_evidence.record_resolution(row)
                 group_record.update(evidence_file=_save_stage_evidence(
                     output_dir, stage_evidence, manifest, group_rule_definitions,
                 ))
@@ -3535,6 +3597,10 @@ async def execute_audit(
                 )
                 if precheck_prompt_block:
                     base_prompt += precheck_prompt_block
+                if group_part_rows:
+                    base_prompt = build_evidence_continuation_prompt(
+                        base_prompt, _model_evidence(group_part_rows), stage_evidence.catalog(),
+                    )
                 group_attempts = []
                 group_errors: list[str] = []
                 group_contract = None
@@ -3972,7 +4038,7 @@ async def execute_audit(
             "", validation_materials, page_count, reviews,
             ruleset=active_rules,
             cross_review=cross_markdown,
-            coverage=_summary_coverage(coverage, records, manifest["cross_review"]),
+            coverage=_summary_coverage(coverage, records, manifest["cross_review"], cross_markdown),
             material_catalog=evidence_catalog,
             summary_provenance_catalog=prompt_catalog(inherited_summary_catalog),
             summary_scope_catalog=summary_required_scopes,
@@ -4009,6 +4075,7 @@ async def execute_audit(
             else:
                 name = f"audit-main-retry-{summary_attempt_index:02d}-raw.md"
             entry = {"response_file": name, "status": "pending"}
+            verified_merge_targets: dict[str, str] = {}
             manifest["summary"]["attempts"].append(entry)
             _save_json(manifest_path, manifest)
             provenance_only_retry = bool(
@@ -4090,6 +4157,7 @@ async def execute_audit(
                         upstream_pending_rules=_upstream_pending_rules,
                         upstream_pending_findings=_upstream_pending_findings,
                         required_scopes_by_rule=summary_required_scopes,
+                        verified_merge_targets=verified_merge_targets,
                         report_meta={"file_name": str(report_file_name or "report")}
                         if "report_file_name" in locals() else None,
                     )
@@ -4219,6 +4287,11 @@ async def execute_audit(
                                      unresolved_findings=sorted(unresolved_upstream_findings))
                     else:
                         entry["status"] = "complete"
+                        if verified_merge_targets:
+                            from finding_ids import published_merge_targets
+                            manifest["summary"]["verified_merge_targets"] = published_merge_targets(
+                                clean_summary, verified_merge_targets,
+                            )
                 manifest["summary"]["status"] = "needs_review" if summary_provenance_pending else "complete"
                 manifest["summary"]["completed_response_file"] = name
                 break

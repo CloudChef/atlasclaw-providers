@@ -42,7 +42,7 @@ def _explicit_candidate_mappings(markdown: str) -> tuple[dict[str, str], set[str
     return mappings, conflicts
 
 
-def normalize_published_finding_ids(markdown: str) -> tuple[str, list[str]]:
+def normalize_published_finding_ids(markdown: str, *, published_ids: dict[str, str] | None = None) -> tuple[str, list[str]]:
     """Map temporary finding IDs to stable per-rule IDs throughout a report.
 
     Returns:
@@ -187,7 +187,29 @@ def normalize_published_finding_ids(markdown: str) -> tuple[str, list[str]]:
 
     if not mapping:
         return markdown, warnings
+    if published_ids is not None:
+        published_ids.update(mapping)
     id_pattern = re.compile(r"(?<![A-Za-z0-9-])(" + "|".join(
         re.escape(item) for item in sorted(mapping, key=len, reverse=True)
     ) + r")(?![A-Za-z0-9])")
     return id_pattern.sub(lambda match: mapping[match.group(1)], markdown), warnings
+
+
+def published_merge_targets(markdown: str, verified_targets: dict[str, str]) -> dict[str, str]:
+    """Map independently verified candidate pairs to their same-rule publication IDs."""
+    if not verified_targets:
+        return {}
+    published: dict[str, str] = {}
+    _, warnings = normalize_published_finding_ids(markdown, published_ids=published)
+    invalid = {warning.rsplit(":", 1)[-1] for warning in warnings}
+    conflicts = set()
+    result = {}
+    for source, target in verified_targets.items():
+        left, right = published.get(source, ""), published.get(target, "")
+        if (source in invalid or target in invalid or not left or not right or left == right
+                or left.rsplit("-", 1)[0] != right.rsplit("-", 1)[0]):
+            continue
+        if left in result and result[left] != right:
+            conflicts.add(left)
+        result[left] = right
+    return {left: right for left, right in result.items() if left not in conflicts and right not in conflicts}

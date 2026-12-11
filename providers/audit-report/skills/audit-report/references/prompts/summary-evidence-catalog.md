@@ -1,6 +1,6 @@
-## Updated final-summary evidence ID catalog
+## Additional final-summary evidence IDs
 
-The following IDs resolve only to immutable ranges exposed to or returned for the summary stage:
+Use these IDs alongside the earlier catalog. Each refers to an immutable range exposed to or returned for the summary stage.
 ```json
 {{CATALOG}}
 ```

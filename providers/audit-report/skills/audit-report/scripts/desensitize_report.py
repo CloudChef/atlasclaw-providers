@@ -68,14 +68,20 @@ PARTIAL_REPLACE_WORDS = ["小米", "Xiaomi", "XIAOMI", "主机厂"]
 SENSITIVE_LABELS = [label for group in ALL_LABELS for label in group]
 FIELD_LABELS = SENSITIVE_LABELS + RETAINED_LABELS
 FIELD_ALTERNATIVES = "|".join(re.escape(label) for label in sorted(FIELD_LABELS, key=len, reverse=True))
+LABEL_SEPARATORS = re.compile(r"[\s:：/／()（）\[\]【】]")
+INLINE_LABEL = (
+    rf"(?:{FIELD_ALTERNATIVES})(?:[ \t/／()（）\[\]【】]+(?:{FIELD_ALTERNATIVES}))*"
+    r"[ \t)）\]】]*\s*[:：]\s*"
+)
 LABEL_PATTERN = re.compile(
-    r"(?<![A-Za-z])((?:" + FIELD_ALTERNATIVES + r")\s*[:：]\s*)([^\n]*?)(?=(?<![A-Za-z])(?:"
-    + FIELD_ALTERNATIVES + r")\s*[:：]|\n|$)", re.IGNORECASE | re.MULTILINE,
+    rf"(?<![A-Za-z])({INLINE_LABEL})([^\n]*?)(?=(?<![A-Za-z]){INLINE_LABEL}|\n|$)",
+    re.IGNORECASE | re.MULTILINE,
 )
 LABEL_VALUE_RE = re.compile(r"^\s*(.+?)\s*[:：]\s*(.*)$")
+PICTURE_PATH_RE = re.compile(r"(?<![\w/\\])(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|file:[\\/]+|/(?![/\s])\S)", re.IGNORECASE)
 LABEL_MATCHERS = {
     tuple(labels): re.compile("(?:" + "|".join(re.escape(label) for label in sorted(
-        {re.sub(r"[\s:：/()]", "", label).casefold() for label in labels}, key=len, reverse=True
+        {LABEL_SEPARATORS.sub("", label).casefold() for label in labels}, key=len, reverse=True
     )) + ")+") for labels in (SENSITIVE_LABELS, RETAINED_LABELS, FIELD_LABELS, SIGNATURE_LABELS)
 }
 
@@ -85,7 +91,7 @@ def is_excluded(text: str) -> bool:
 
 
 def _matches_labels(text: str, labels: list[str]) -> bool:
-    clean = re.sub(r"[\s:：/()]", "", text).casefold()
+    clean = LABEL_SEPARATORS.sub("", text).casefold()
     return bool(clean and LABEL_MATCHERS[tuple(labels)].fullmatch(clean))
 
 
@@ -245,7 +251,8 @@ def _process_table(table, stats: dict) -> None:
                 unique_cells.append(cell)
         for index, cell in enumerate(unique_cells[:-1]):
             text = cell.text.strip()
-            if not is_label(text) or (LABEL_VALUE_RE.match(text) and LABEL_VALUE_RE.match(text).group(2).strip()):
+            # A bilingual label cell can contain a colon on each line.
+            if is_excluded(text) or not _matches_labels(text, SENSITIVE_LABELS):
                 continue
             target = unique_cells[index + 1]
             target_text = target.text.strip()
@@ -311,6 +318,12 @@ def desensitize_docx(input_path: Path, output_path: Path) -> dict:
             for cell in row.cells:
                 for paragraph in cell.paragraphs:
                     stats["redacted_paragraphs"] += _process_paragraph(paragraph)
+
+    # Office exports picture descriptions as PDF Alt text, including source paths.
+    for picture in doc.element.xpath(".//wp:docPr | .//pic:cNvPr"):
+        for attribute in ("descr", "title"):
+            if PICTURE_PATH_RE.search(picture.get(attribute, "")):
+                picture.attrib.pop(attribute)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
@@ -533,6 +546,13 @@ def desensitize_pdf(input_path: Path, output_path: Path, max_pages: int | None =
         if image_rects:
             page.apply_redactions(images=2, graphics=0)
             stats["redacted_regions"] += len(image_rects)
+
+    # Tagged PDF exports can retain Office picture descriptions outside the page content.
+    for xref in range(1, doc.xref_length()):
+        if doc.xref_get_key(xref, "S") == ("name", "/Figure"):
+            kind, description = doc.xref_get_key(xref, "Alt")
+            if kind == "string" and PICTURE_PATH_RE.search(description):
+                doc.xref_set_key(xref, "Alt", "null")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path), garbage=4, deflate=True)

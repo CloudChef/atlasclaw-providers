@@ -147,8 +147,127 @@ def _normalized_area(value: str) -> tuple[float, float, float, float] | None:
     return values
 
 
+def _normalized_pdf_rect(page: pymupdf.Page, rect: pymupdf.Rect) -> tuple[float, float, float, float]:
+    rect = rect * page.rotation_matrix
+    bounds = page.rect
+    return ((rect.x0 - bounds.x0) / bounds.width, (rect.y0 - bounds.y0) / bounds.height,
+            (rect.x1 - bounds.x0) / bounds.width, (rect.y1 - bounds.y0) / bounds.height)
+
+
+_REFERENCE_PAGE = re.compile(r"(?:Page\s*(\d+)|第\s*(\d+)\s*页)", re.I)
+_ID_RANGE = re.compile(r"(?<![\w-])([A-Za-z0-9]+[-_])?(\d+)\s*[~～至]\s*([A-Za-z0-9]+[-_])?(\d+)(?![\w-])", re.ASCII)
+_SAMPLE_VALUE = re.compile(r"(?<![\w-])([A-Za-z0-9_-]*\d{2,})\s*(?:=|为|[：:])\s*([+-]?\d+(?:\.\d+)?)(?![\w.])", re.ASCII)
+
+
+def _cited_id_range(clause, block):
+    ranges = _ID_RANGE.findall(clause)
+    if not ranges:
+        listing = re.search(r"(?<![\w-])([A-Za-z0-9]+[-_])(\d+)((?:\s*[、,，]\s*\d+)+)(?![\w-])", clause, re.ASCII)
+        if listing:
+            numbers = [listing[2], *re.findall(r"\d+", listing[3])]
+            if all(len(s) == len(numbers[0]) <= 16 and int(s) == int(numbers[0]) + i
+                   for i, s in enumerate(numbers)):
+                ranges = [(listing[1], numbers[0], "", numbers[-1])]
+    if len(ranges) != 1:
+        return None
+    prefix, start, end_prefix, end = ranges[0]
+    if not prefix:
+        if not start.startswith("0") or len(start) < 3:
+            return None
+        prefixes = set(re.findall(rf"(?<![\w-])([A-Za-z0-9]+[-_])\d{{{len(start)}}}(?!\d)", block, re.ASCII))
+        if len(prefixes) != 1:
+            return None
+        prefix = prefixes.pop()
+    if end_prefix and prefix != end_prefix:
+        return None
+    return prefix, start, end
+
+
+def _page_table_citations(block, issue_page):
+    basis = COMPARISON_BASIS_RE.search(block)
+    if not basis:
+        return []
+    references = []
+    for clause in re.split(r"[；;。]", basis[1]):
+        clause = clause.strip().translate(str.maketrans("", "", "`「」『』"))
+        if not _REFERENCE_PAGE.match(clause):
+            continue
+        pages = [int(a or b) for a, b in _REFERENCE_PAGE.findall(clause)]
+        pairs = _SAMPLE_VALUE.findall(clause)
+        identifiers = _cited_id_range(clause, block)
+        if not identifiers and (len(pairs) < 2 or len(pages) != 1):
+            continue
+        for number in dict.fromkeys(pages):
+            if number != issue_page:
+                references.append((number, clause, pairs, identifiers))
+    return references
+
+
+def _caption_range_areas(page, identifiers, clause):
+    """Return every exact occurrence only for an unqualified page-level identifier caption."""
+    prefix, start, end = identifiers
+    content = re.split(rf"(?:Page\s*{page.number + 1}(?!\d)|第\s*{page.number + 1}\s*页)", clause, flags=re.I)[-1]
+    caption = re.fullmatch(r"\s*(试验前|试验后|试验中)?\s*(?:照片|图片|图)?(?:下标|图注|标注)"
+                           r"\s*(?:为|是|[：:])?\s*" + _ID_RANGE.pattern + r"\s*", content, re.ASCII)
+    if not caption:
+        return []
+    candidates, words = [], page.get_text("words")
+    images = [pymupdf.Rect(image["bbox"]) for image in page.get_image_info()]
+    for word in words:
+        text = word[4].strip("()（）").replace("～", "~")
+        if _ID_RANGE.fullmatch(text):
+            if text not in {f"{prefix}{start}~{end}", f"{prefix}{start}~{prefix}{end}"}:
+                return []
+            rect = pymupdf.Rect(word[:4])
+            if not any(image.x0 <= (rect.x0 + rect.x1) / 2 <= image.x1
+                       and 0 <= rect.y0 - image.y1 <= 2 * rect.height for image in images):
+                return []
+            line = "".join(w[4] for w in words if w[5:7] == word[5:7])
+            if caption[1] and caption[1] not in line:
+                return []
+            candidates.append(_normalized_pdf_rect(page, rect))
+    return candidates
+
+
+def _identifier_range_area(block: str, page: pymupdf.Page, identifiers=None) -> tuple[float, float, float, float] | None:
+    """Locate a cited identifier range only when every ID is unique and ordered in one column."""
+    basis = COMPARISON_BASIS_RE.search(block)
+    if not basis:
+        return None
+    number = page.number + 1
+    if identifiers is None:
+        found = [ids for p, _, _, ids in _page_table_citations(block, None) if p == number and ids]
+        if len(found) != 1:
+            return None
+        identifiers = found[0]
+    prefix, start, end = identifiers
+    words = page.get_text("words")
+    if len(start) != len(end) or len(end) > 16 or not 0 < int(end) - int(start) < len(words):
+        return None
+    positions = {}
+    for word in words:
+        if word[4].startswith(prefix):
+            positions.setdefault(word[4], []).append(pymupdf.Rect(word[:4]))
+    rows = [positions.get(f"{prefix}{value:0{len(start)}d}", []) for value in range(int(start), int(end) + 1)]
+    if any(len(row) != 1 for row in rows):
+        return None
+    boxes = [row[0] for row in rows]
+    if (any(a.y1 > b.y0 for a, b in zip(boxes, boxes[1:]))
+            or max(box.x0 for box in boxes) >= min(box.x1 for box in boxes)):
+        return None
+    return _normalized_pdf_rect(page, pymupdf.Rect(min(b.x0 for b in boxes), boxes[0].y0,
+                                                   max(b.x1 for b in boxes), boxes[-1].y1))
+
+
+def _comparison_page_segments(text: str):
+    mentions = list(_REFERENCE_PAGE.finditer(text))
+    for index, match in enumerate(mentions):
+        end = mentions[index + 1].start() if index + 1 < len(mentions) else len(text)
+        yield int(match[1] or match[2]), text[match.end():end]
+
+
 def _comparison_evidence_areas(
-    block: str,
+    block: str, source_doc: pymupdf.Document | None = None,
 ) -> tuple[bool, list[tuple[int | None, tuple[float, float, float, float] | None]], bool]:
     """Read page-bound comparison rectangles from new fields or legacy comparison text."""
     fields = list(COMPARISON_AREA_RE.finditer(block))
@@ -156,30 +275,30 @@ def _comparison_evidence_areas(
         areas = []
         valid = True
         for field in fields:
-            text = field.group(1)
-            page_mentions = list(re.finditer(
-                r"(?:第\s*(\d+)\s*页|Page\s*(\d+))", text, re.IGNORECASE,
-            ))
+            citations = list(_comparison_page_segments(field[1]))
             # A single field may cite several independent comparison pages.  Bind
             # each rectangle to the page mention before it; do not reject the
             # whole field merely because it contains more than one pair.
-            if not page_mentions:
+            if not citations:
                 valid = False
                 areas.append((None, None))
                 continue
-            for index, page_match in enumerate(page_mentions):
-                end = page_mentions[index + 1].start() if index + 1 < len(page_mentions) else len(text)
-                segment = text[page_match.end():end]
+            for number, segment in citations:
                 boxes = re.findall(r"\[[^\]]*\]", segment)
                 if not boxes:
-                    valid = False
-                    areas.append((int(page_match.group(1) or page_match.group(2)), None))
+                    area = None
+                    if (source_doc is not None and 1 <= number <= len(source_doc)
+                            and re.search(r"无(?:图像|图片|截图)坐标[。，；;\s]*$", segment)):
+                        area = _identifier_range_area(block, source_doc[number - 1])
+                    if area is None:
+                        valid = False
+                    areas.append((number, area))
                     continue
                 for box in boxes:
                     area = _normalized_area(box)
                     if area is None:
                         valid = False
-                    areas.append((int(page_match.group(1) or page_match.group(2)), area))
+                    areas.append((number, area))
         # A repeated citation of the issue rectangle is not a comparison
         # rectangle.  Drop it here, while retaining the requirement that at
         # least one distinct, valid comparison region remains downstream.
@@ -195,13 +314,9 @@ def _comparison_evidence_areas(
     basis = COMPARISON_BASIS_RE.search(block)
     if not basis:
         return False, [], True
-    text = basis.group(1)
-    page_mentions = list(re.finditer(r"(?:第\s*(\d+)\s*页|Page\s*(\d+))", text, re.IGNORECASE))
     areas = []
     invalid_bound_region = False
-    for index, page_match in enumerate(page_mentions):
-        end = page_mentions[index + 1].start() if index + 1 < len(page_mentions) else len(text)
-        segment = text[page_match.end():end]
+    for number, segment in _comparison_page_segments(basis[1]):
         regions = list(re.finditer(r"区域\s*(\[[^\]]*\])?", segment))
         if not regions:
             continue
@@ -211,8 +326,32 @@ def _comparison_evidence_areas(
         area = _normalized_area(region.group(1) or "")
         if area is None:
             invalid_bound_region = True
-        areas.append((int(page_match.group(1) or page_match.group(2)), area))
+        areas.append((number, area))
     return bool(areas or invalid_bound_region), areas, not invalid_bound_region
+
+
+def _cited_measurements(block: str) -> list[tuple[int, str, list[str]]]:
+    """Read comparisons whose clauses explicitly bind a measured row and values to a PDF page."""
+    basis = COMPARISON_BASIS_RE.search(block)
+    if not basis:
+        return []
+    page = None
+    result = []
+    number = r"[+-]?\d+(?:\.\d+)?"
+    for clause in re.split(r"[；;]", basis[1].strip().rstrip("。.")):
+        page_ref = re.match(r"\s*(?:Page\s*(\d+)|第\s*(\d+)\s*页)\s*", clause, re.I)
+        if page_ref:
+            page = int(page_ref[1] or page_ref[2])
+            clause = clause[page_ref.end():]
+        measured = re.fullmatch(
+            rf"\s*([^，,、；;：:\d]+?)\s*({number}(?:\s*[、,，]\s*{number})*)\s*"
+            rf"(?:超过|高于|低于|小于|大于)\s*{number}(?:\s*[~～–至]\s*{number})?\s*[A-Za-z%℃]*\s*",
+            clause,
+        )
+        if not page or not measured:
+            return []
+        result.append((page, re.sub(r"\s+", "", measured[1]), re.findall(number, measured[2])))
+    return result
 
 
 def _evidence_verification_reason(key: str) -> str:
@@ -522,6 +661,12 @@ def _problem_context_quote(block: str) -> tuple[bool, str | None]:
     while normalized and not normalized[-1].strip():
         normalized.pop()
     if normalized:
+        if normalized[0].startswith(("「", "『", '"', "'")):
+            # The audit Markdown sometimes appends a REPORT line reference outside the quote.
+            normalized[-1] = re.sub(
+                r"""(?<=[」』"'])\s*[（(]REPORT\s+L\d+(?:\s*[-–—]\s*L?\d+)?[）)]\s*$""",
+                "", normalized[-1],
+            )
         normalized[0] = re.sub(r"^[「『\"']", "", normalized[0])
         normalized[-1] = re.sub(r"[」』\"']$", "", normalized[-1])
     quote = "\n".join(normalized).strip("\n")
@@ -908,6 +1053,11 @@ def _subset_and_validate_pdf(path: Path) -> None:
     optimized.replace(path)
 
 
+def _comparison_not_applicable(value: str) -> bool:
+    normalized = value.strip(" `*_").strip("。.;；，,").casefold()
+    return normalized in {"无", "不适用", "n/a", "na", "none", "—", "-"}
+
+
 def _requires_comparison(block: str, finding_id: str, *, selected_rules: bool) -> bool:
     """Use explicit comparison evidence for dynamic rules, never a historic rule number."""
     if selected_rules:
@@ -925,17 +1075,13 @@ def _requires_comparison(block: str, finding_id: str, *, selected_rules: bool) -
         evidence_type = _normalize_evidence_type(
             evidence_type_field.group(1) if evidence_type_field else None
         )
-        def is_not_applicable(value: str) -> bool:
-            normalized = value.strip(" `*_").strip("。.;；，,").casefold()
-            return normalized in {"无", "不适用", "n/a", "na", "none", "—", "-"}
-
         basis_has_image_region = bool(
             evidence_type == "图像"
-            and not is_not_applicable(basis_text)
+            and not _comparison_not_applicable(basis_text)
             and (page_reference or has_region_reference)
         )
         area_fields = list(COMPARISON_AREA_RE.finditer(block))
-        area_has_reference = any(not is_not_applicable(field.group(1)) for field in area_fields)
+        area_has_reference = any(not _comparison_not_applicable(field.group(1)) for field in area_fields)
         return bool(
             area_has_reference
             or basis_has_text_region
@@ -1023,9 +1169,22 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         )
         evidence_area_present, normalized_area = _evidence_area(block)
         is_r32 = _requires_comparison(block, finding_id, selected_rules=selected_rules)
-        comparison_regions_present, comparison_regions, comparison_regions_valid = (
-            _comparison_evidence_areas(block) if is_r32 else (False, [], True)
+        comparison_regions_present, comparison_regions, comparison_regions_valid = False, [], True
+        area_declared = any(
+            not _comparison_not_applicable(field[1])
+            for field in COMPARISON_AREA_RE.finditer(block)
         )
+        measured_rows = _cited_measurements(block) if evidence_type == "文字" and not area_declared else []
+        page_table_refs = _page_table_citations(block, page) if evidence_type == "文字" and not area_declared else []
+        if page_table_refs:
+            is_r32 = True
+        if measured_rows:
+            is_r32 = True
+            # A model note after a quoted result (e.g. how many samples passed)
+            # is not printed in the PDF. Keep the literal problem quotation.
+            literal = re.search(r"(?m)^\s*[-*]?\s*问题处[：:]\s*「([^「」\n]+)」\s*（[^（）\n]*）\s*$", block)
+            if literal:
+                quote = literal[1]
         text_search_allowed = evidence_type in {None, "文字"}
         image_path = evidence_dir / f"{finding_id}.png"
         for stale in evidence_dir.glob(f"{finding_id}-p*.png"):
@@ -1051,6 +1210,31 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             try:
                 with pymupdf.open(source_pdf) as source_doc:
                     page_count = source_doc.page_count
+                    if measured_rows or page_table_refs:
+                        from capture_evidence import _labeled_row_hits, sample_measurement_row
+
+                        comparison_regions_present = True
+                        citations = [(p, label, values, None) for p, label, values in measured_rows] or page_table_refs
+                        for cited_page, clause, values, identifiers in citations:
+                            areas = []
+                            if 1 <= cited_page <= page_count:
+                                pdf_page = source_doc[cited_page - 1]
+                                if identifiers:
+                                    area = _identifier_range_area(block, pdf_page, identifiers)
+                                    areas = [area] if area else _caption_range_areas(pdf_page, identifiers, clause)
+                                elif measured_rows:
+                                    hits = _labeled_row_hits(pdf_page, [(clause, values)], cited_measurements=True)
+                                    areas = [_normalized_pdf_rect(pdf_page, hit) for hit in hits]
+                                else:
+                                    rect = sample_measurement_row(pdf_page, values, clause)
+                                    if rect is not None:
+                                        areas = [_normalized_pdf_rect(pdf_page, rect)]
+                            comparison_regions.extend((cited_page, area) for area in (areas or [None]))
+                        comparison_regions_valid = all(area is not None for _, area in comparison_regions)
+                    elif is_r32:
+                        comparison_regions_present, comparison_regions, comparison_regions_valid = (
+                            _comparison_evidence_areas(block, source_doc)
+                        )
                     needed_pages = {
                         number for first, last in page_intervals
                         for number in range(max(first, 1), min(last, page_count) + 1)
@@ -1326,8 +1510,11 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         for finding in findings
         for message in finding.get("comparison_errors", [])
     ]
-    from evidence_publication import apply_evidence_publication_gate
-    published_markdown = apply_evidence_publication_gate(markdown, findings)
+    from evidence_publication import apply_evidence_publication_gate, read_verified_merge_targets
+    verified_merge_targets = read_verified_merge_targets(report_dir)
+    published_markdown = apply_evidence_publication_gate(
+        markdown, findings, verified_merge_targets=verified_merge_targets,
+    )
     published_path.write_text(published_markdown, encoding="utf-8")
     render_script = SCRIPT_DIR / "render_report.py"
     html_temp = report_dir / f".{html_path.stem}.{os.getpid()}.{id(findings)}.tmp.html"
@@ -1374,6 +1561,7 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
     delivered_pdf = str(requested_path) if pdf_success else None
     delivered_docx = str(requested_path) if docx_success else None
     return {"markdown": str(enriched_path), "raw_markdown": str(source), "enriched_markdown": str(enriched_path),
+            "verified_merge_targets": verified_merge_targets,
             "published_markdown": str(published_path),
             "html": str(html_path) if html_success else None,
             "report_html": str(html_path) if html_success else None,

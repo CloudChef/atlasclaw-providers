@@ -36,7 +36,11 @@ const MESSAGES = {
     progressElapsed: '已耗时',
     progressTotalTime: '总耗时',
     progressPages: '页数',
-    progressCalls: '模型调用',
+    progressCalls: '文本模型调用',
+    progressModelTime: '模型耗时',
+    progressTextModelTime: '文本模型耗时',
+    progressModelTimeHint: '至少有一个模型请求在途的时间，并发重叠只计一次。',
+    progressModelTimeUnknown: '暂无耗时记录',
     progressEvidenceIncomplete: '部分证据截图需要复核',
     progressTrackSummary: '规则分轨',
     progressStagePending: '等待中',
@@ -291,7 +295,11 @@ const MESSAGES = {
     progressElapsed: 'Elapsed',
     progressTotalTime: 'Duration',
     progressPages: 'Pages',
-    progressCalls: 'LLM calls',
+    progressCalls: 'Text model calls',
+    progressModelTime: 'Model time',
+    progressTextModelTime: 'Text model time',
+    progressModelTimeHint: 'Time with at least one model request in flight. Overlapping requests are counted once.',
+    progressModelTimeUnknown: 'No timing data',
     progressEvidenceIncomplete: 'Some evidence screenshots need review',
     progressTrackSummary: 'Rule tracks',
     progressStagePending: 'Pending',
@@ -2326,6 +2334,12 @@ function renderProgressPayload(payload) {
   const elapsedVal = payload.elapsed_seconds != null ? Number(payload.elapsed_seconds) + liveExtra : null;
 
   const stats = [];
+  if (payload.model_elapsed_seconds != null || !['pending', 'running'].includes(status)) {
+    const label = t(payload.model_elapsed_scope === 'text' ? 'progressTextModelTime' : 'progressModelTime');
+    const duration = payload.model_elapsed_seconds == null
+      ? t('progressModelTimeUnknown') : formatDurationHuman(payload.model_elapsed_seconds);
+    stats.push(`<span class="progress-stat-pill" title="${escapeHtml(t('progressModelTimeHint'))}">${escapeHtml(label)}：<strong>${escapeHtml(duration)}</strong></span>`);
+  }
   if (elapsedVal != null) {
     stats.push(`<span class="progress-stat-pill">${escapeHtml(elapsedLabel)}：<strong data-progress-elapsed>${escapeHtml(formatDurationHuman(elapsedVal))}</strong></span>`);
   }
@@ -2334,8 +2348,7 @@ function renderProgressPayload(payload) {
   }
   const llm = payload.llm_summary || {};
   if (llm.total_calls > 0) {
-    const cumTxt = llm.cumulative_seconds ? ` · 串行 ${formatDurationHuman(llm.cumulative_seconds)}` : '';
-    stats.push(`<span class="progress-stat-pill">${escapeHtml(t('progressCalls'))}：<strong>${Number(llm.completed_calls || 0)}/${Number(llm.total_calls)}</strong>${escapeHtml(cumTxt)}</span>`);
+    stats.push(`<span class="progress-stat-pill">${escapeHtml(t('progressCalls'))}：<strong>${Number(llm.completed_calls || 0)}/${Number(llm.total_calls)}</strong></span>`);
   }
   if (llm.total_tokens > 0) {
     const costTxt = typeof llm.cost_usd === 'number' && llm.cost_usd > 0 ? ` · $${llm.cost_usd.toFixed(4)}` : '';

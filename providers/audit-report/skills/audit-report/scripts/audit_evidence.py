@@ -258,8 +258,8 @@ class EvidenceStore:
             result[-1]["source_position"] = source_summary
         return result
 
-    def resolve(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Resolve one requested search or range read without making audit judgments."""
+    def resolve(self, request: dict[str, Any], *, max_search_chars: int | None = None) -> dict[str, Any]:
+        """Resolve one search or read. An over-budget search exposes no source lines."""
         ref = str(request.get("reference_id") or "")
         operation = str(request.get("operation") or "")
         base = {"reference_id": ref, "operation": operation, "content": "", "locations": [],
@@ -282,8 +282,8 @@ class EvidenceStore:
             if not needles:
                 base["error"] = "empty_query"
                 return base
-            matched = [i for i, line in enumerate(record["lines"], 1)
-                       if any(needle in _normalize(line) for needle in needles)]
+            matched = [i for i, line in enumerate(map(_normalize, record["lines"]), 1)
+                       if any(needle in line for needle in needles)]
             selected_set = {j for i in matched
                             for j in range(max(1, i - 1), min(len(record["lines"]), i + 1) + 1)}
             first_sheet_rows: dict[str, tuple[int, int]] = {}
@@ -321,8 +321,12 @@ class EvidenceStore:
                 elif sheet in first_sheet_rows:
                     selected_set.add(first_sheet_rows[sheet][1])
             selected = sorted(selected_set)
+            content = "\n".join(self._render_line(record, i) for i in selected)
+            if max_search_chars is not None and len(content) > max_search_chars:
+                base["error"] = "search_budget_exceeded"
+                return base
             self._retrieved_lines[ref].update(selected)
-            base["content"] = "\n".join(self._render_line(record, i) for i in selected)
+            base["content"] = content
             base["locations"] = [self._location(record, group[0], group[-1])
                                   for group in self._line_groups(selected)]
             matched_locations = []
@@ -501,7 +505,7 @@ class EvidenceStore:
         search-only LLM roundtrip for codes explicitly printed on its pages.
         """
         norm_text = _normalize(str(text or ""))
-        if not norm_text:
+        if not norm_text or max_terms_per_source < 1 or max_result_chars < 1:
             return []
         compact_text = re.sub(r"\s+", "", norm_text)
         refs = (
@@ -536,14 +540,44 @@ class EvidenceStore:
             if not matched_terms:
                 continue
             req = {"reference_id": ref, "operation": "search", "terms": matched_terms}
-            response = self.resolve(req)
-            if response.get("status") != "ok":
-                continue
-            content = str(response.get("content") or "")
-            if not content or len(content) > max_result_chars:
-                continue
-            prefetched.append({**response, "request": req})
+            response = self.resolve(req, max_search_chars=max_result_chars)
+            if response.get("error") == "search_budget_exceeded":
+                # Common model codes can fill the budget before individual asset IDs.
+                # Drop broad terms as a whole so every returned query still has complete results.
+                source = _normalize(self._records[ref]["text"])
+                broadest_first = sorted(matched_terms, key=lambda term: (-source.count(_normalize(term)), len(term)))
+                for term in broadest_first:
+                    matched_terms.remove(term)
+                    if not matched_terms:
+                        break
+                    response = self.resolve(req, max_search_chars=max_result_chars)
+                    if response.get("error") != "search_budget_exceeded":
+                        break
+            if response.get("status") == "ok":
+                prefetched.append({**response, "request": req})
         return prefetched
+
+    def prefetch_attachment_part_rows(self, report_frontmatter: str) -> list[dict[str, Any]]:
+        """Expose applicant rows containing an exact part number printed on the report cover."""
+        parts = {_normalize(value) for value in re.findall(
+            r"(?:零件(?:号|编号)|part\s*(?:no\.?|number))[\s|:：]*([A-Za-z0-9][A-Za-z0-9/_-]{5,31})",
+            report_frontmatter, flags=re.IGNORECASE,
+        ) if any(ch.isdigit() for ch in value)}
+        if not parts:
+            return []
+        responses = []
+        for ref, record in self._records.items():
+            if record.get("source") != "report_attachment" or record["read_error"]:
+                continue
+            for lines in record["excel_rows"].values():
+                if not any(_normalize(match.group(1).strip()) in parts
+                           for line_no in lines for match in _EXCEL_CELL_VALUE.finditer(record["lines"][line_no - 1])):
+                    continue
+                req = {"reference_id": ref, "operation": "read", "line_start": min(lines), "line_end": max(lines)}
+                response = self.resolve(req)
+                if response.get("status") == "ok":
+                    responses.append({**response, "request": req})
+        return responses
 
     def snapshot(self) -> dict[str, Any]:
         """Describe retrieved and still-unretrieved lines/pages without implying review."""
