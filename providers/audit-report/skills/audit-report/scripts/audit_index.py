@@ -276,9 +276,8 @@ def validate_index_artifact(
         if len(chunks) != len(range(1, page_count + 1, 32)):
             raise ValueError("Index artifact chunk count does not cover the current report")
         page_map = audit_workflow._pages(report_text, page_count)
-        project_ids: set[str] = set()
-        project_segment_pages: dict[str, set[int]] = {}
-        project_bounds: dict[str, list[int]] = {}
+        raw_project_ids: set[str] = set()
+        raw_chunk_segments: list[list[dict[str, Any]]] = []
         for chunk_index, chunk in enumerate(chunks, 1):
             start = (chunk_index - 1) * 32 + 1
             formal_pages = list(range(start, min(start + 32, page_count + 1)))
@@ -304,25 +303,18 @@ def validate_index_artifact(
                 raise ValueError("Index artifact chunk response hash does not match its manifest")
             raw = raw_bytes.decode("utf-8")
             scan = audit_workflow._validate_index_chunk(
-                raw, formal_pages, page_count, page_map, known_project_ids=project_ids,
+                raw, formal_pages, page_count, page_map, known_project_ids=raw_project_ids,
             )
             if scan["project_ids"] != chunk.get("project_ids"):
                 raise ValueError("Index artifact chunk project IDs differ from its validated response")
+            raw_project_ids.update(scan["project_ids"])
             raw_chunk = audit_workflow._parse_json_object(raw, "directory chunk response")
-            for segment in raw_chunk.get("segments", []):
-                project_id = segment["id"].strip()
-                segment_start, segment_end = segment["page_start"], segment["page_end"]
-                project_segment_pages.setdefault(project_id, set()).update(
-                    range(segment_start, segment_end + 1),
-                )
-                bounds = project_bounds.setdefault(project_id, [segment_start, segment_end])
-                bounds[0] = min(bounds[0], segment_start)
-                bounds[1] = max(bounds[1], segment_end)
-            project_ids.update(scan["project_ids"])
+            raw_chunk_segments.append(list(raw_chunk.get("segments", [])))
 
-        for project_id, bounds in project_bounds.items():
-            if project_segment_pages[project_id] != set(range(bounds[0], bounds[1] + 1)):
-                raise ValueError(f"Index artifact project {project_id} has a gap between chunks")
+        try:
+            _, project_ids, project_bounds, _ = audit_workflow.resolve_chunk_project_bounds(raw_chunk_segments)
+        except ValueError as exc:
+            raise ValueError(f"Index artifact chunk gap validation failed: {exc}") from exc
         if index_record.get("chunk_project_ids") != sorted(project_ids):
             raise ValueError("Index artifact merged project IDs differ from chunk scans")
         merge_attempts = index_record.get("merge_attempts")

@@ -450,10 +450,8 @@ def build_selected_rule_pack(documents: list[dict[str, Any]]) -> dict[str, Any]:
             if identity in seen_identity:
                 raise ValueError(f"选中文档规则身份重复: {document_id}/{source_id}")
             seen_identity.add(identity)
-            source_sheet = raw.get("source_sheet_name")
-            sheet_label = f"；工作表：{source_sheet}" if source_sheet else ""
             original_id = raw.get("source_original_rule_id", source_id)
-            source_label = f"来源：{file_name}{sheet_label}；原编号：{original_id}"
+            source_label = f"来源：{file_name}；原编号：{original_id}"
             source_title = raw.get("title") or raw.get("requirement") or "来源规则原文"
             source_condition = raw.get("fail_when") or (
                 f"不满足以下要求：{raw['requirement']}" if raw.get("requirement") else source_title

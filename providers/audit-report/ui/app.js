@@ -158,6 +158,7 @@ const MESSAGES = {
     attachmentDeleteConfirm: '确定移除这份本次报告附件？',
     attachmentRemoveFailed: '附件移除失败：{message}',
     startConfiguredAudit: '开始审核',
+    startingAudit: '正在启动…',
     setupCancelled: '取消',
     setupSavedFailed: '审核未能启动，已保留当前选择。{message}',
     nextReport: '已开始审核，继续配置下一份报告',
@@ -410,6 +411,7 @@ const MESSAGES = {
     attachmentDeleteConfirm: 'Remove this attachment from the current report?',
     attachmentRemoveFailed: 'Could not remove attachment: {message}',
     startConfiguredAudit: 'Start audit',
+    startingAudit: 'Starting...',
     setupCancelled: 'Cancel',
     setupSavedFailed: 'The audit could not start. Your current selections are saved here. {message}',
     nextReport: 'Audit started. Configure the next report.',
@@ -2006,6 +2008,8 @@ async function startConfiguredAudit() {
   els.cancelSetup.disabled = true;
   els.setupBack.disabled = true;
   els.startConfiguredAudit.disabled = true;
+  els.startConfiguredAudit.textContent = t('startingAudit');
+  els.startConfiguredAudit.classList?.add('is-loading');
   try {
     await api(`/documents/${encodeURIComponent(documentId)}/audit`, {
       method: 'POST',
@@ -2019,14 +2023,15 @@ async function startConfiguredAudit() {
     showToast(t('auditStarted'), 'success');
     notifyCore(t('auditStarted'), 'success');
     const nextDocumentId = state.setupQueue.shift();
-    await loadDocuments();
     if (nextDocumentId) {
+      void loadDocuments();
       showToast(t('nextReport'), 'success');
       await openMaterialSetup(nextDocumentId, state.setupQueue);
     } else {
       state.setupQueue = [];
       switchView('audit');
-      if (state.reportUploadResults.some(item => !item.success)) renderReportUploadResults();
+      if (state.reportUploadResults?.some(item => !item.success)) renderReportUploadResults();
+      void loadDocuments();
     }
   } catch (error) {
     if (state.setupDocumentId === documentId) {
@@ -2036,6 +2041,8 @@ async function startConfiguredAudit() {
     state.auditStarting = false;
     els.cancelSetup.disabled = false;
     els.setupBack.disabled = false;
+    els.startConfiguredAudit.classList?.remove('is-loading');
+    els.startConfiguredAudit.textContent = t('startConfiguredAudit');
     if (state.setupDocumentId === documentId) {
       els.startConfiguredAudit.disabled = Boolean(state.materialLoadError);
     }
@@ -2120,7 +2127,12 @@ function renderResults(payload) {
   const counts = payload.counts || {};
   const rows = (payload.results || []).map(item => {
     const verdict = String(item.verdict || '').toUpperCase();
-    const detail = [item.problem || item.reason, item.suggestion].filter(Boolean).join(' ／ ');
+    const rawTitle = String(item.title || item.name || '');
+    const displayTitle = rawTitle.replace(/[；;]\s*工作表[：:][^；;）)]+/g, '').trim();
+    const stripInternalEv = value => String(value || '')
+      .replace(/\s*(?:证据|Evidence)[：:]\s*EV-[A-Za-z0-9_-]+(?:\s*[,，、]\s*EV-[A-Za-z0-9_-]+)*[。.;；]?/g, '')
+      .trim();
+    const detail = [stripInternalEv(item.problem || item.reason), stripInternalEv(item.suggestion)].filter(Boolean).join(' ／ ');
     const imageUrl = evidenceUrl(payload.document_id, item.image);
     const evidenceCell = imageUrl
       ? `<a href="${imageUrl}" target="_blank" rel="noopener"><img class="evidence-thumb" src="${imageUrl}" alt="${escapeHtml(t('colEvidence'))}"></a>`
@@ -2128,7 +2140,7 @@ function renderResults(payload) {
     return `
       <tr>
         <td class="rule-cell">${escapeHtml(item.rule)}</td>
-        <td>${escapeHtml(item.title || item.name || '')}</td>
+        <td>${escapeHtml(displayTitle)}</td>
         <td><span class="verdict verdict-${verdict.toLowerCase()}">${escapeHtml(verdictLabel(verdict))}</span></td>
         <td>${item.page ? escapeHtml(t('pageValue', { page: item.page })) : ''}</td>
         <td class="detail-cell">${escapeHtml(detail || '')}</td>
@@ -2189,9 +2201,12 @@ function renderActualMaterials(payload) {
     return;
   }
   const entries = [];
-  if (snapshot.rules && typeof snapshot.rules === 'object') {
+  if (snapshot.rules && typeof snapshot.rules === 'object' && snapshot.rules.selection_mode !== 'authorized_documents') {
     for (const pack of Array.isArray(snapshot.rules.packs) ? snapshot.rules.packs : []) {
-      if (pack?.pack) entries.push({ name: pack.pack, source: t('rulePackSource') });
+      const packName = String(pack?.pack || '').trim();
+      if (packName && packName !== 'role-selected') {
+        entries.push({ name: packName, source: t('rulePackSource') });
+      }
     }
   }
   for (const item of Array.isArray(snapshot.materials) ? snapshot.materials : []) {
@@ -2209,7 +2224,7 @@ function renderActualMaterials(payload) {
   els.resultMaterials.innerHTML = `
     <h3>${escapeHtml(t('resultMaterialsTitle'))}</h3>
     ${recordedEntries.length
-      ? `<ul>${recordedEntries.map(item => `<li>${escapeHtml(item.name)}${item.source ? ` · ${escapeHtml(item.source)}` : ''}</li>`).join('')}</ul><p>${escapeHtml(t('frozenSnapshotNote'))}</p>`
+      ? `<ul>${recordedEntries.map(item => `<li>${escapeHtml(item.name)}${item.source ? ` · ${escapeHtml(item.source)}` : ''}</li>`).join('')}</ul>`
       : `<p>${escapeHtml(t('resultMaterialsEmpty'))}</p>`}
   `;
 }

@@ -510,9 +510,8 @@ def render_summary_from_decision(
         if outcome == "待复核":
             review_rule_count += 1
             review_items.append(f"{len(review_items) + 1}. **{rule_id} {title}**：{reason}")
-        ev_suffix = f" 证据：{', '.join(ev_ids[:6])}。" if ev_ids else ""
         rendered_rule_rows.append(
-            f"| {rule_id} | {module} | {title} | {sev} | {outcome} | {_clean_cell(reason + ev_suffix)} |"
+            f"| {rule_id} | {module} | {title} | {sev} | {outcome} | {_clean_cell(reason)} |"
         )
         prov_entry: dict[str, Any] = {
             "rule_id": rule_id,

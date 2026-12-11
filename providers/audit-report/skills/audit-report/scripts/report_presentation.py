@@ -13,6 +13,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 LANGUAGE_PATH = SCRIPT_DIR.parent / "references" / "report" / "publication-language.json"
 IMAGE_RE = re.compile(r"^!\[(.*?)\]\((.+?)\)$")
 SOURCE_SUFFIX_RE = re.compile(r"\s*[（(]来源：.*?[）)]\s*$")
+INTERNAL_EVIDENCE_ID_RE = re.compile(
+    r"\s*(?:证据|Evidence)[：:]\s*EV-[A-Za-z0-9_-]+(?:\s*[,，、]\s*EV-[A-Za-z0-9_-]+)*[。.;；]?"
+)
 
 
 def _table_cells(line: str) -> list[str]:
@@ -407,7 +410,7 @@ def _display_basis_item(value: str, language: dict) -> str:
     """Apply configured customer-language replacements to generated basis text."""
     for old, new in language["phrase_replacements"].items():
         value = value.replace(old, new)
-    return value
+    return INTERNAL_EVIDENCE_ID_RE.sub("", value)
 
 
 def _identity_values(text: str, language: dict) -> dict[str, str]:

@@ -2098,7 +2098,8 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         })
         _save_json(output_dir / "workflow.json", workflow_state)
         _save_json(output_dir / "coverage.json", coverage)
-        markdown = _incomplete_report_shell(output_dir, partial_failure_type, required_rule_ids, rules_dir)
+        index_failure_type = type(index_failure).__name__
+        markdown = _incomplete_report_shell(output_dir, index_failure_type, required_rule_ids, rules_dir)
         (output_dir / "audit-incomplete.md").write_text(markdown, encoding="utf-8")
     else:
         execute_kwargs = {"on_progress": on_progress, "rules_dir": rules_dir, "ruleset": active_rules}
@@ -2110,9 +2111,10 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             )
             raw.write_text(markdown, encoding="utf-8")
         except Exception as exc:  # noqa: BLE001 - preserve partial stage files and publish a review shell
-            partial_failure_type = partial_failure_type or type(exc).__name__
+            workflow_failure_type = type(exc).__name__
+            partial_failure_type = partial_failure_type or workflow_failure_type
             incomplete_reasons.append("audit_workflow_incomplete")
-            markdown = _incomplete_report_shell(output_dir, partial_failure_type, required_rule_ids, rules_dir)
+            markdown = _incomplete_report_shell(output_dir, workflow_failure_type, required_rule_ids, rules_dir)
             (output_dir / "audit-incomplete.md").write_text(markdown, encoding="utf-8")
 
     workflow_path = output_dir / "workflow.json"

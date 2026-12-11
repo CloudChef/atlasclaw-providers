@@ -498,7 +498,6 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
         if has_standard_ids:
             standard_ids = _selection_ids(payload["standard_ids"], "standard_ids")
             attachment_ids = _selection_ids(payload["attachment_ids"], "attachment_ids")
-            await _validate_material_selection(context, store, document, standard_ids, attachment_ids)
         elif document.get("material_configured"):
             standard_ids = list(document.get("standard_ids") or [])
             attachment_ids = list(document.get("attachment_ids") or [])
