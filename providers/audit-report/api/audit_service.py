@@ -715,6 +715,7 @@ async def _run_document_audit(
             visual_cache_dir=visual_cache_dir,
             visual_cache_identity=visual_identity_callback,
             visual_cache_context=hashlib.sha256(text_system_prompt.encode("utf-8")).hexdigest(),
+            **({"prepared_report": prepared} if "table_supplement" in prepared else {}),
             source_metadata={
                 "file_name": document.get("file_name"),
                 "size": document.get("size"),
