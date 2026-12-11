@@ -272,27 +272,38 @@ def _header_phrase_hits(page: pymupdf.Page, phrase: str) -> list[pymupdf.Rect]:
     return hits
 
 
+def _ruling_lines(page: pymupdf.Page, *, vertical: bool = False) -> list[tuple[float, float, float]]:
+    rules = []
+    for drawing in page.get_drawings():
+        for item in drawing["items"]:
+            if item[0] != "l":
+                continue
+            a, b = item[1:3]
+            if vertical and abs(a.x - b.x) <= 1 and abs(a.y - b.y) >= 16:
+                rules.append((a.x, min(a.y, b.y), max(a.y, b.y)))
+            elif not vertical and abs(a.y - b.y) < 0.5:
+                rules.append((min(a.x, b.x), max(a.x, b.x), a.y))
+    return rules
+
+
 def _same_table_column(page: pymupdf.Page, header: pymupdf.Rect,
                        row_first_cell: pymupdf.Rect) -> bool:
     """Require the quoted table header and row index to share a ruled column."""
-    header_center_x = (header.x0 + header.x1) / 2
-    row_center_x = (row_first_cell.x0 + row_first_cell.x1) / 2
-    verticals: list[tuple[float, float, float]] = []
-    for drawing in page.get_drawings():
-        for item in drawing.get("items", []):
-            if item[0] != "l":
-                continue
-            first, second = item[1], item[2]
-            if abs(first.x - second.x) <= 1.0 and abs(first.y - second.y) >= 16:
-                verticals.append((first.x, min(first.y, second.y), max(first.y, second.y)))
-    header_y = (header.y0 + header.y1) / 2
-    row_y = (row_first_cell.y0 + row_first_cell.y1) / 2
-    boundaries = sorted({x for x, top, bottom in verticals
-                         if top <= header_y <= bottom and top <= row_y <= bottom})
-    for left, right in zip(boundaries, boundaries[1:]):
-        if left < header_center_x < right and left < row_center_x < right:
-            return True
-    return False
+    verticals = _ruling_lines(page, vertical=True)
+    x, y = _center(header)
+    row_x, row_y = _center(row_first_cell)
+    shared = ((cx, top, bottom) for cx, top, bottom in verticals if top <= row_y <= bottom)
+    bounds = _column_bounds(shared, x, y)
+    return bool(bounds and bounds[0] < row_x < bounds[1])
+
+
+def _center(bbox) -> tuple[float, float]:
+    return (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
+
+
+def _column_bounds(rules, x: float, y: float) -> tuple[float, float] | None:
+    cuts = sorted({cx for cx, top, bottom in rules if top <= y <= bottom})
+    return next(((left, right) for left, right in zip(cuts, cuts[1:]) if left < x < right), None)
 
 
 def _composite_numeric_table_rows(
@@ -352,6 +363,86 @@ def _composite_numeric_table_rows(
             return True, []
         row_rects.append(row)
     return True, row_rects
+
+
+def _quoted_labeled_rows(quote: str) -> list[tuple[str, list[str]]]:
+    """Recognize quoted row labels followed by a complete series of numeric cells."""
+    rows = []
+    for part in re.split(r"[」』]\s*[；;]?\s*[「『]", quote.strip("「『」』 ")):
+        fields = part.split()
+        start = len(fields)
+        while start and _numeric_cell(fields[start - 1]):
+            start -= 1
+        if not start or len(fields) - start < 3 or not any(c.isalpha() for c in "".join(fields[:start])):
+            return []
+        rows.append(("".join(fields[:start]), fields[start:]))
+    return rows
+
+
+def _ruled_row(words, rules, word):
+    x, y = _center(word)
+    edges = sorted((height, left, right) for left, right, height in rules if left < x < right)
+    above = next((edge for edge in reversed(edges) if edge[0] < y), None)
+    below = next((edge for edge in edges if edge[0] > y), None)
+    if not above or not below:
+        return [], []
+    band = [w for w in words if above[0] < _center(w)[1] < below[0]]
+    row = [w for w in band if max(above[1], below[1]) < _center(w)[0] < min(above[2], below[2])]
+    return band, row
+
+
+def _words_by_text_line(words) -> dict[tuple[int, int], list]:
+    lines = {}
+    for word in words:
+        lines.setdefault(word[5:7], []).append(word)
+    return lines
+
+
+def _word_bounds(words) -> pymupdf.Rect:
+    area = pymupdf.Rect()
+    for word in words:
+        area |= pymupdf.Rect(word[:4])
+    return area
+
+
+def _labeled_row_hits(page: pymupdf.Page, rows: list[tuple[str, list[str]]], *,
+                      cited_measurements: bool = False) -> list[pymupdf.Rect]:
+    """Verify labels and every numeric column within horizontal PDF table rules."""
+    words = page.get_text("words")
+    rules = _ruling_lines(page)
+    hits = []
+    for label, values in rows:
+        matches = []
+        for first in (w for w in words if w[4] == values[0]):
+            band, row = _ruled_row(words, rules, first)
+            if not row:
+                continue
+            if cited_measurements:
+                # Narrative comparisons cite individual observations rather than every column.
+                columns = sorted((w for w in row if _numeric_cell(w[4])), key=lambda w: w[0])
+                numbers = iter(w[4] for w in columns)
+                if not all(value in numbers for value in values):
+                    continue
+            else:
+                columns = sorted((w for w in band if w[0] >= first[0]), key=lambda w: w[0])
+                if [w[4] for w in columns] != values or any(w not in row for w in columns):
+                    continue
+            # The label may occupy multiple lines or share its cell with a translation.
+            labels = ["".join(w[4] for w in fields)
+                      for fields in _words_by_text_line(w for w in row if w[2] <= columns[0][0]).values()]
+            if cited_measurements:
+                if not any(re.match(re.escape(label) + r"(?:$|[（(])", line) for line in labels):
+                    continue
+            elif (any(_numeric_cell(w[4]) for w in row if w[2] <= first[0])
+                  or label not in [*labels, "".join(labels)]):
+                continue
+            rect = _word_bounds(row)
+            if not cited_measurements or rect not in matches:
+                matches.append(rect)
+        if len(matches) != 1 or (hits and matches[0].y0 <= hits[-1].y0):
+            return []
+        hits.append(matches[0])
+    return hits
 
 
 def _composite_plain_numeric_rows(

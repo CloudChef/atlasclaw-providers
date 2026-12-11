@@ -37,6 +37,7 @@ const MESSAGES = {
     progressTotalTime: '总耗时',
     progressPages: '页数',
     progressCalls: '模型调用',
+    progressEvidenceIncomplete: '部分证据截图需要复核',
     progressTrackSummary: '规则分轨',
     progressStagePending: '等待中',
     progressStageRunning: '进行中',
@@ -69,7 +70,8 @@ const MESSAGES = {
     colRule: '规则',
     colCheck: '检查项',
     colVerdict: '判定',
-    colPage: '页码',
+    colPage: '审核 PDF 页码',
+    docxPageNotice: 'DOCX 转换后可能重新分页；这里的页码对应审核 PDF，请用脱敏 PDF 或证据截图定位。',
     pageValue: '第 {page} 页',
     colDetail: '问题与整改建议',
     colEvidence: '证据截图',
@@ -290,6 +292,7 @@ const MESSAGES = {
     progressTotalTime: 'Duration',
     progressPages: 'Pages',
     progressCalls: 'LLM calls',
+    progressEvidenceIncomplete: 'Some evidence screenshots need review',
     progressTrackSummary: 'Rule tracks',
     progressStagePending: 'Pending',
     progressStageRunning: 'Running',
@@ -322,7 +325,8 @@ const MESSAGES = {
     colRule: 'Rule',
     colCheck: 'Check',
     colVerdict: 'Verdict',
-    colPage: 'Page',
+    colPage: 'Audit PDF page',
+    docxPageNotice: 'DOCX conversion may change pagination. These page numbers refer to the audit PDF; use its preview or evidence images to locate them.',
     pageValue: 'Page {page}',
     colDetail: 'Issue and remediation',
     colEvidence: 'Evidence',
@@ -919,7 +923,7 @@ function syncResultSummary(document) {
 function syncResultArtifacts(document) {
   const actions = document.actions || [];
   els.downloadDesensitized.hidden = !actions.includes('preview_desensitized') || !serverUrl(document.urls?.desensitized);
-  const previewUrl = actions.includes('view_result') ? reportPreviewUrl(document) : '';
+  const previewUrl = actions.includes('view_result') ? reportPreviewUrl(document, true) : '';
   els.openReport.hidden = !previewUrl;
   els.reportPreviewTitle.textContent = t('previewTitle');
   els.reportPreviewSection.hidden = !previewUrl;
@@ -931,15 +935,15 @@ function syncResultArtifacts(document) {
   }
 }
 
-function reportPreviewUrl(document) {
+function reportPreviewUrl(document, embedded = false) {
   const url = serverUrl(document?.urls?.report_preview || document?.urls?.report);
   if (!url) return '';
   const version = document.report_version || document.artifact_version
     || (document.status === 'completed' ? document.updated_at : '');
-  if (!version) return url;
   try {
     const versioned = new URL(url, window.location.origin);
-    versioned.searchParams.set('artifact_version', String(version));
+    if (version) versioned.searchParams.set('artifact_version', String(version));
+    if (embedded) versioned.searchParams.set('embedded', '1');
     return versioned.href;
   } catch (_) {
     return url;
@@ -2122,9 +2126,12 @@ function evidenceUrl(documentId, image) {
   return `${apiBase()}/documents/${encodeURIComponent(documentId)}/evidence/${encodeURIComponent(name)}`;
 }
 
-function renderResults(payload) {
+function renderResults(payload, auditPdfUrl = '') {
   const incomplete = payload.completion_status === 'needs_review';
+  const docxPageNotice = String(payload.file_name || '').toLowerCase().endsWith('.docx')
+    ? `<p class="muted">${escapeHtml(t('docxPageNotice'))}</p>` : '';
   const counts = payload.counts || {};
+  const findings = [...(payload.findings || []), ...(payload.review_findings || [])];
   const rows = (payload.results || []).map(item => {
     const verdict = String(item.verdict || '').toUpperCase();
     const rawTitle = String(item.title || item.name || '');
@@ -2133,6 +2140,15 @@ function renderResults(payload) {
       .replace(/\s*(?:证据|Evidence)[：:]\s*EV-[A-Za-z0-9_-]+(?:\s*[,，、]\s*EV-[A-Za-z0-9_-]+)*[。.;；]?/g, '')
       .trim();
     const detail = [stripInternalEv(item.problem || item.reason), stripInternalEv(item.suggestion)].filter(Boolean).join(' ／ ');
+    const located = findings.filter(finding => finding.rule === item.rule && finding.page);
+    const pages = (located.length ? located : [item]).map(finding => {
+      const raw = String(finding.page || '').trim();
+      const page = /^(?:第\s*)?([1-9][0-9]*)(?:\s*页)?$/.exec(raw)?.[1];
+      const label = [finding.id, page ? t('pageValue', { page }) : raw].filter(Boolean).join(' · ');
+      return page && auditPdfUrl
+        ? `<a href="${escapeHtml(auditPdfUrl)}#page=${page}" target="_blank" rel="noopener" title="${escapeHtml(finding.title || '')}">${escapeHtml(label)}</a>`
+        : escapeHtml(label);
+    }).join('<br>');
     const imageUrl = evidenceUrl(payload.document_id, item.image);
     const evidenceCell = imageUrl
       ? `<a href="${imageUrl}" target="_blank" rel="noopener"><img class="evidence-thumb" src="${imageUrl}" alt="${escapeHtml(t('colEvidence'))}"></a>`
@@ -2142,7 +2158,7 @@ function renderResults(payload) {
         <td class="rule-cell">${escapeHtml(item.rule)}</td>
         <td>${escapeHtml(displayTitle)}</td>
         <td><span class="verdict verdict-${verdict.toLowerCase()}">${escapeHtml(verdictLabel(verdict))}</span></td>
-        <td>${item.page ? escapeHtml(t('pageValue', { page: item.page })) : ''}</td>
+        <td>${pages}</td>
         <td class="detail-cell">${escapeHtml(detail || '')}</td>
         <td class="evidence-cell">${evidenceCell}</td>
       </tr>
@@ -2176,6 +2192,7 @@ function renderResults(payload) {
   }
   return `
     <p class="result-overview ${isPass ? 'ok' : 'bad'}">${escapeHtml(overview)}</p>
+    ${docxPageNotice}
     ${telemetryBar}
     ${incomplete ? `<p class="result-incomplete-note">${escapeHtml(t('incompleteNoFindings'))}</p>` : ''}
     <table class="result-table">
@@ -2336,7 +2353,8 @@ function renderProgressPayload(payload) {
   }
   const warnings = Array.isArray(payload.warnings) ? payload.warnings.filter(Boolean) : [];
   if (warnings.length) {
-    alerts += `<div class="progress-alert progress-alert-warn"><strong>提示：</strong>${warnings.map(w => escapeHtml(w)).join('；')}</div>`;
+    alerts += `<div class="progress-alert progress-alert-warn">${warnings.map(w =>
+      escapeHtml(w === 'delivery_evidence_incomplete' ? t('progressEvidenceIncomplete') : w)).join('；')}</div>`;
   }
   if (!payload.has_run_data) {
     alerts += `<div class="progress-alert progress-alert-warn">${escapeHtml(t('progressNoRunData'))}</div>`;
@@ -2486,7 +2504,9 @@ async function loadCurrentResults(documentId) {
     if (state.resultRequestVersion !== requestVersion
       || state.currentResultId !== documentId
       || els.resultModal.hidden) return;
-    els.resultBody.innerHTML = renderResults(payload);
+    const doc = state.items.find(item => String(item.id) === String(documentId));
+    const auditPdfUrl = doc?.actions?.includes('preview_desensitized') ? serverUrl(doc.urls?.desensitized) : '';
+    els.resultBody.innerHTML = renderResults(payload, auditPdfUrl);
   } catch (error) {
     if (state.resultRequestVersion !== requestVersion
       || state.currentResultId !== documentId

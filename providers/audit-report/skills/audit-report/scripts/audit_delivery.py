@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from datetime import datetime, timezone
 from string import Template
 from pathlib import Path
@@ -534,6 +535,182 @@ def _finding_context(block: str) -> tuple[int | None, str | None]:
     """Compatibility view of the first cited page and extracted context quote."""
     intervals, quote = _finding_context_data(block)
     return (intervals[0][0] if intervals else None, quote)
+
+
+def _page_search_text(value: str) -> str:
+    """Ignore layout whitespace while retaining complete words, numbers and punctuation."""
+    value = unicodedata.normalize("NFKC", value)
+    # Reflow changes the number of dots between a TOC heading and its page number.
+    value = re.sub(r"(?<=[^\s.\d])[.·]{3,}(?=[ \t]*[1-9]\d*[ \t]*$)", "...", value, flags=re.MULTILINE)
+    tokens = re.findall(r"[a-zA-Z]+|\d+(?:\.\d+)?|[^\s]", value)
+    return " " + " ".join(tokens) + " "
+
+
+def _numeric_table_pages(quote: str, spatial_pages: list[str]) -> list[int]:
+    """Find semicolon-separated numeric rows in one ordered run of complete PDF rows."""
+    from capture_evidence import _numeric_cell
+
+    rows = [line.split() for line in re.split(r"[；;]", quote)]
+    columns = len(rows[0])
+    if len(rows) < 2 or columns < 2:
+        return []
+    if any(len(row) != columns or not all(_numeric_cell(cell) for cell in row) for row in rows):
+        return []
+    pages = []
+    for page, text in enumerate(spatial_pages, 1):
+        matched = 0
+        for line in text.splitlines():
+            cells = line.split()
+            if not cells:
+                continue
+            if cells == rows[matched]:
+                matched += 1
+                if matched == len(rows):
+                    pages.append(page)
+                    break
+            elif matched and (len(cells) != columns or not all(_numeric_cell(cell) for cell in cells)):
+                matched = 0
+    return pages
+
+
+def _contains_quoted_parts(text: str, parts: list[str]) -> bool:
+    """Require complete, ordered excerpts from the same text representation."""
+    start = 0
+    for part in parts:
+        pos = text.find(part, start)
+        if pos < 0:
+            return False
+        start = pos + len(part) - 1
+    return True
+
+
+_NUMBERED_HEADING = re.compile(r"^\s*(\d+(?:\.\d+)+)(?![.\d])\s*(?=[a-zA-Z\u3400-\u9fff])")
+
+
+def _section_page_views(spatial_pages: list[str], section: str) -> list[set[str]]:
+    """Restrict duplicate quotations to the explicitly cited section, including continuation pages."""
+    active = False
+    views = []
+    for text in spatial_pages:
+        lines = []
+        for line in text.splitlines():
+            heading = _NUMBERED_HEADING.match(line)
+            if heading:
+                active = heading[1] == section
+            if active:
+                lines.append(line)
+        views.append({_page_search_text("\n".join(lines))})
+    return views
+
+
+def _locate_quoted_parts(views: list[set[str]], parts: list[str], anchors: list[tuple[bool, str]]) -> tuple[str, list[int]]:
+    if not parts:
+        return "unmatched", []
+    def matches(page: int, excerpts: list[str]) -> bool:
+        return any(_contains_quoted_parts(view, excerpts) for view in views[page])
+
+    hits = [{i for i, page in enumerate(views) if any(part in view for view in page)} for part in parts]
+    if not all(hits):
+        return "unmatched", []
+    candidates = [i for i in set.intersection(*hits) if matches(i, parts)]
+    # A complete copy may span two consecutive pages, even if another page contains all parts.
+    for first in hits[0]:
+        second = first + 1
+        if second in hits[-1] and any(matches(first, parts[:cut]) and matches(second, parts[cut:])
+                                      for cut in range(1, len(parts))):
+            if candidates or set.union(*hits) != {first, second}:
+                return "ambiguous", []
+            return "matched", [first + 1, second + 1]
+    if len(candidates) > 1:
+        # The neighbor can be unique itself, or form a unique contiguous quote with the row.
+        anchored = set()
+        for before, anchor in anchors:
+            found = [i for i, page in enumerate(views) if any(anchor in view for view in page)]
+            combined = [anchor, *parts] if before else [*parts, anchor]
+            if len(found) == 1 and found[0] in candidates and matches(found[0], combined):
+                anchored.add(found[0])
+            elif len(found) > 1:
+                literal = " " + " ".join(part.strip() for part in combined) + " "
+                adjacent = [i for i in candidates if any(literal in view for view in views[i])]
+                if len(adjacent) == 1:
+                    anchored.add(adjacent[0])
+        if len(anchored) != 1:
+            return "ambiguous", []
+        candidates = list(anchored)
+    if candidates:
+        return "matched", [candidates[0] + 1]
+    return "unmatched", []
+
+
+def locate_finding_pages(markdown: str, pdf_path: Path) -> dict[str, Any]:
+    """Find uniquely quoted physical pages in the PDF chosen by the report owner."""
+    headings = list(FINDING_RE.finditer(markdown.split("# 附录：分项目审核原文", 1)[0]))
+    with pymupdf.open(pdf_path) as pdf:
+        if not pdf.is_pdf or pdf.needs_pass:
+            raise ValueError("The selected PDF has no readable text layer.")
+        views = []
+        spatial_pages = []
+        for page in pdf:
+            # WPS may store cells in table order or scatter them across drawing blocks.
+            text_page = page.get_textpage()
+            spatial = page.get_text("text", textpage=text_page, sort=True)
+            spatial_pages.append(spatial)
+            views.append({_page_search_text(spatial), _page_search_text(page.get_text("text", textpage=text_page))})
+        locations = {}
+        for index, heading in enumerate(headings):
+            next_start = headings[index + 1].start() if index + 1 < len(headings) else len(markdown)
+            block = markdown[heading.start():_finding_block_end(markdown, heading, next_start)]
+            _, quote = _problem_context_quote(block)
+            pieces = re.split(r"[」』]\s*[;；]?\s*[「『]|\n+", quote or "")
+            # Short labels alone cannot reliably identify a finding in a different layout.
+            parts = (
+                [_page_search_text(piece) for piece in pieces if piece.strip()]
+                if len(re.sub(r"\s", "", quote or "")) >= 5 else []
+            )
+            anchors = []
+            for line in _context_source_lines(block):
+                match = re.fullmatch(r"[-\s>]*(前文|后文)[：:]\s*「([^「」]+)」", line)
+                if match and len(match[2].strip()) >= 5:
+                    anchors.append((match[1] == "前文", _page_search_text(match[2])))
+            # A continued table may share a final page with its explicitly quoted source heading.
+            heading_ref = re.search(
+                r"(?m)^-\s*\*\*位置\*\*[：:][^\n]*?承接\s*(?:第\s*\d+\s*页\s*)?「(\d+(?:\.\d+)+\s+[^「」\n]+[：:])」",
+                block,
+            )
+            if heading_ref:
+                anchors.append((True, _page_search_text(heading_ref[1])))
+            status, pages = _locate_quoted_parts(views, parts, anchors)
+            if status == "ambiguous":
+                position = re.search(r"(?m)^-\s*\*\*位置\*\*[：:]([^\n]+)", block)
+                primary = re.split(r"对照|参照|[；;]", position[1], maxsplit=1)[0] if position else ""
+                sections = set(re.findall(r"(?<![\d.])(\d+(?:\.\d+){2,})(?![\d.])\s*(?=[a-zA-Z\u3400-\u9fff])", primary))
+                if len(sections) == 1:
+                    scoped, scoped_pages = _locate_quoted_parts(_section_page_views(spatial_pages, sections.pop()), parts, [])
+                    if scoped == "matched":
+                        status, pages = scoped, scoped_pages
+            if quote and status != "ambiguous":
+                from capture_evidence import _labeled_row_hits, _quoted_labeled_rows
+
+                alternatives = set()
+                value, newline, label = quote.partition("\n")
+                # Some renderers extract a date before its label even though both occupy one row.
+                if newline and re.fullmatch(r"\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s*[~～–]\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2})?\s*", value):
+                    target = _page_search_text(label + " " + value)
+                    alternatives.update(i for i, text in enumerate(spatial_pages, 1)
+                                        if any(_page_search_text(line) == target for line in text.splitlines()))
+                rows = _quoted_labeled_rows(quote)
+                if rows:
+                    sequences = [_page_search_text(" ".join(values)) for _, values in rows]
+                    alternatives.update(i for i, page_views in enumerate(views, 1)
+                                        if all(any(seq in view for view in page_views) for seq in sequences)
+                                        and _labeled_row_hits(pdf[i - 1], rows))
+                if re.search(r"[;；]", quote):
+                    alternatives.update(_numeric_table_pages(quote, spatial_pages))
+                if alternatives:
+                    alternatives.update(pages)
+                    status, pages = ("matched", sorted(alternatives)) if len(alternatives) == 1 else ("ambiguous", [])
+            locations[heading.group(1)] = {"status": status, "page": pages[0] if pages else None, "pages": pages}
+        return {"page_count": len(views), "findings": locations}
 
 
 def _technical_note(block: str, message: str) -> str:
@@ -1065,9 +1242,9 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
             primary_capture = next((item for item in captures if item["page"] == page), captures[0])
             shutil.copyfile(primary_capture["image"], image_path)
             # Keep the model-cited page at the legacy path for existing references.
-            capture_references = [f"![{finding_id} 证据：第 {primary_capture['page']} 页](evidence/{finding_id}.png)"]
+            capture_references = [f"![{finding_id} 证据：审核 PDF 物理页 {primary_capture['page']}](evidence/{finding_id}.png)"]
             capture_references.extend(
-                f"![{finding_id} 证据：第 {item['page']} 页](evidence/{Path(item['image']).name})"
+                f"![{finding_id} 证据：审核 PDF 物理页 {item['page']}](evidence/{Path(item['image']).name})"
                 for item in captures if item is not primary_capture
             )
         else:
@@ -1213,8 +1390,17 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--locate-pages", action="store_true", help="Locate published quotations in the supplied final PDF.")
     parser.add_argument("markdown")
     parser.add_argument("desensitized_pdf")
-    parser.add_argument("output_pdf")
+    parser.add_argument("output_pdf", nargs="?")
     args = parser.parse_args()
-    print(json.dumps(deliver_report(args.markdown, args.desensitized_pdf, args.output_pdf), ensure_ascii=False, indent=2))
+    if args.locate_pages:
+        if args.output_pdf:
+            parser.error("--locate-pages takes only the markdown and final PDF")
+        result = locate_finding_pages(Path(args.markdown).read_text(encoding="utf-8"), Path(args.desensitized_pdf))
+    else:
+        if not args.output_pdf:
+            parser.error("output_pdf is required for report delivery")
+        result = deliver_report(args.markdown, args.desensitized_pdf, args.output_pdf)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
