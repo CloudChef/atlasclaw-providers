@@ -2336,6 +2336,11 @@ def _materials_for_project(
     """Keep page-specific visual evidence and rule-derived transcription eager."""
     selected: list[dict[str, Any]] = []
     for item in materials:
+        if item.get("kind") == "docx-table-supplement":
+            # Larger supplements are available through the existing evidence catalog.
+            if len(item["content"]) <= 3500:
+                selected.append(item)
+            continue
         if item.get("kind") == "visual-facts":
             selected.extend(_materials_for_group(
                 [item], set(range(page_start, page_end + 1)), [],
@@ -3284,7 +3289,7 @@ async def execute_audit(
                     for position in positions:
                         if not isinstance(position, dict):
                             continue
-                        compact_position = {name: position[name] for name in ("page", "sheet", "row", "cell_range")
+                        compact_position = {name: position[name] for name in ("page", "sheet", "table", "row", "cell_range")
                                             if name in position}
                         position_key = json.dumps(compact_position, ensure_ascii=False, sort_keys=True)
                         if compact_position and position_key not in seen_positions:
@@ -3522,7 +3527,7 @@ async def execute_audit(
                         for position in span.get("source_position", []):
                             if not isinstance(position, dict):
                                 continue
-                            compact = {name: position[name] for name in ("page", "sheet", "row", "cell_range")
+                            compact = {name: position[name] for name in ("page", "sheet", "table", "row", "cell_range")
                                        if name in position}
                             position_key = json.dumps(compact, ensure_ascii=False, sort_keys=True)
                             if compact and position_key not in seen_positions:

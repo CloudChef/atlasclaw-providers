@@ -1145,7 +1145,10 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
 
     snapshot_data = _safe_read_owned_json(context, run_dir / "library" / "audit-library-snapshot.json") if run_dir else None
     exec_plan_data = _safe_read_owned_json(context, run_dir / "library" / "rules" / "selected" / "execution_plan.json") if run_dir else None
-    prep_data = _safe_read_owned_json(context, doc_dir / "prepared-v10" / "preparation.json")
+    prep_folder = Path(str(document.get("desensitized_path") or "")).parent.name
+    if not re.fullmatch(r"prepared-v[0-9]+", prep_folder):
+        prep_folder = "prepared-v10"  # Legacy records can lack the prepared PDF path.
+    prep_data = _safe_read_owned_json(context, doc_dir / prep_folder / "preparation.json")
     if prep_data is None and run_dir is not None:
         prep_data = _safe_read_owned_json(context, run_dir / "preparation.json")
     mat_vis_data = _safe_read_owned_json(context, run_dir / "material-visual" / "material-visual.json") if run_dir else None
