@@ -335,11 +335,8 @@ def _finding_details(markdown: str) -> dict[str, dict[str, str]]:
         block = markdown[match.end():end]
         rule = re.search(r"(?:规则号|规则)\*{0,2}\s*[：:]\s*[`*]*([A-Z]\d{2,})", block)
         page = re.search(r"(?:页码|页面)\*{0,2}\s*[：:]\s*([^\n]+)", block)
-        location = re.search(r"位置\*{0,2}\s*[：:]\s*([^\n]+)", block)
-        title = re.sub(r"\s*[（(][A-Z]\d{2,}[）)]\s*$", "", match.group(4).strip())
         details[match.group(2)] = {
             "rule": rule.group(1) if rule else "", "page": page.group(1).strip() if page else "—",
-            "location": location.group(1).strip() if location else "—", "title": title,
             "grade": match.group(3) or "",
         }
     return details
@@ -483,6 +480,7 @@ def _update_grade_counts(lines: list[str], end: int, confirmed: dict[str, dict[s
 def _update_detail_headings(
     markdown: str, statuses: dict[str, tuple[str, str]], resource: dict[str, str],
     downgraded_ids: set[str] | None = None,
+    restored_grades: dict[str, str] | None = None,
 ) -> str:
     matches = list(DETAIL_HEADING_RE.finditer(markdown))
     if not matches:
@@ -516,6 +514,10 @@ def _update_detail_headings(
                 insertion = template.format(reason=reason.replace("\n", " ").strip())
                 block = re.sub(r"(?m)^-\s+\*\*审核状态\*\*[：:].*$", insertion, block, count=1)
             chunk = title + block
+        elif grade := (restored_grades or {}).get(finding_id):
+            body = re.sub(r"(?m)^- \*\*审核状态\*\*[：:].*\n", "", chunk[match.end() - match.start():], count=1)
+            body = re.sub(r"(?m)^- \*\*等级\*\*[：:].*$", f"- **等级**：`{grade}`", body, count=1)
+            chunk = f"{match[1]}{finding_id} [{grade}]{match[4]}" + body
         chunks.append(chunk)
     return "".join(chunks)
 
@@ -566,10 +568,122 @@ def _remove_candidate_index(lines: list[str], main_end: int) -> int:
     return main_end - (end - index)
 
 
+def read_verified_merge_targets(report_dir: Path) -> dict[str, str]:
+    """Read only the candidate links saved by the accepted summary validator."""
+    try:
+        summary = json.loads((report_dir / "workflow.json").read_bytes())["summary"]
+        links = summary.get("verified_merge_targets") if isinstance(summary, dict) and summary.get("status") == "complete" else None
+        return links if isinstance(links, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _detail_blocks(markdown: str) -> dict[str, str]:
+    return {match[1]: match[0] for match in re.finditer(
+        r"(?ms)^###\s+(F-[A-Za-z0-9-]+)\s+[^\n]+\n.*?(?=^#{1,3}[ \t]|\Z)", markdown,
+    )}
+
+
+def _text_anchor(block: str) -> tuple[int, str] | None:
+    from audit_delivery import EVIDENCE_TYPE_RE, _finding_context_data, _normalize_evidence_type
+
+    evidence_type = EVIDENCE_TYPE_RE.search(block)
+    if not evidence_type or _normalize_evidence_type(evidence_type[1]) != "文字":
+        return None
+    pages, quote = _finding_context_data(block)
+    if len(pages) == 1 and pages[0][0] == pages[0][1] and quote:
+        return pages[0][0], quote
+    return None
+
+
+def _publish_same_fact_links(
+    markdown: str, evidence: dict[str, dict[str, Any]], links: dict[str, str],
+) -> tuple[str, dict[str, tuple[str, str, str]]]:
+    """Keep individual evidence until both dispositions are known and a representative survives."""
+    if not (links or "并入" in markdown or "不重复计" in markdown):
+        return markdown, {}
+    main, appendix, tail = markdown.partition("# 附录：分项目审核原文")
+    lines = main.splitlines(keepends=True)
+    all_lines = markdown.splitlines()
+    decisions, _ = _parse_dispositions(all_lines, len(lines), len(all_lines))
+    links = dict(links)
+    representatives = set(links.values())
+    blocks = None
+    for finding_id, record in decisions.items():
+        item = evidence.get(finding_id, {})
+        if finding_id in links or finding_id in representatives:
+            continue
+        # Older and flat reports may only have the declaration in the report itself.
+        reason = _comparison_text(record["reason"])
+        declared = re.fullmatch(r"成立[（(]并入\s*(F-[A-Za-z0-9-]+)[）)]", record["decision"])
+        if not declared and "不重复计" in reason and ("同一事实" in reason or "同一页同一" in reason):
+            declared = re.search(r"(?:合并至|合并到|并入)\s*(F-[A-Za-z0-9-]+)|与\s*(F-[A-Za-z0-9-]+)\s*为同一事实", reason)
+        if declared and item.get("evidence_verified") is True:
+            target = next(group for group in declared.groups() if group)
+            if target in decisions and target != finding_id and target not in links:
+                if blocks is None:
+                    blocks = _detail_blocks(main)
+                anchor = _text_anchor(blocks.get(finding_id, ""))
+                if (anchor and item.get("page") == evidence.get(target, {}).get("page") == anchor[0]
+                        and anchor == _text_anchor(blocks.get(target, ""))):
+                    links[finding_id] = target
+                    representatives.add(target)
+    changes: dict[str, tuple[str, str, str]] = {}
+    for source, target in links.items():
+        if not isinstance(target, str) or source in links.values() or target in links:
+            continue
+        a, b = decisions.get(source), decisions.get(target)
+        if not a or not b or a.get("conflict") or b.get("conflict") or not b["has_detail"] or not a["rule"] or a["rule"] != b["rule"]:
+            continue
+        if b["decision"] == "成立" and evidence.get(target, {}).get("evidence_verified") is not True:
+            # A later artifact check can invalidate the target after the initial publication.
+            if (a["decision"] == "撤回（重复合并）" and a["duplicate"] and a["has_detail"]
+                    and b["grade"] in {"A", "B", "C"} and evidence.get(source, {}).get("evidence_verified") is True):
+                changes[source] = ("成立", b["grade"], f"{target} 的证据未通过交付核验，本条保留已核验的独立证据。")
+            continue
+        if a["decision"] == "撤回" and b["decision"] in {"成立", "待复核"}:
+            reason = _comparison_text(a["reason"])
+            if ("同一事实" in reason and "重复计" in reason
+                    and re.search(r"(?:合并至|合并到|并入)\s*" + re.escape(target) + r"(?![A-Za-z0-9-])", reason)):
+                changes[source] = ("撤回（重复）", "—", f"与 {target} 为同一事实，本条不重复计。")
+            continue
+        declared_alias = re.fullmatch(r"成立[（(]并入\s*" + re.escape(target) + r"[）)]", a["decision"])
+        if not (declared_alias and b["decision"] == "成立") and not (
+            _same_disposition(a, b) and a["decision"] in {"成立", "待复核"} and a["has_detail"]
+        ):
+            continue
+        page = evidence.get(source, {}).get("page")
+        page_note = f"本条所在页为第 {page} 页。" if isinstance(page, int) else ""
+        changes[source] = ("撤回（重复合并）", "—", f"与 {target} 为同一事实，本条不重复计。{page_note}")
+    if not changes:
+        return markdown, {}
+    for start, stop, columns in _table_regions(lines):
+        headers = _cells(lines[start])
+        if {"id", "decision", "grade", "reason"}.issubset(columns):
+            mapping = False
+        elif all(cell in headers for cell in ("原候选编号", "处置", "说明")):
+            columns = {name: headers.index(label) for name, label in (("id", "原候选编号"), ("decision", "处置"), ("reason", "说明"))}
+            mapping = True
+        else:
+            continue
+        for index in range(start + 2, stop):
+            cells = _cells(lines[index])
+            if len(cells) <= max(columns.values()) or cells[columns["id"]] not in changes:
+                continue
+            decision, grade, reason = changes[cells[columns["id"]]]
+            cells[columns["decision"]] = decision
+            cells[columns["reason"]] = reason
+            if not mapping:
+                cells[columns["grade"]] = grade
+            lines[index] = _replace_row(cells) + "\n"
+    return "".join(lines) + appendix + tail, changes
+
+
 def apply_evidence_publication_gate(
     markdown: str,
     delivery_findings: list[dict[str, Any]],
     resource_path: str | Path | None = None,
+    *, verified_merge_targets: dict[str, str] | None = None,
 ) -> str:
     """Downgrade unannotated or detail-less findings in the publication Markdown.
 
@@ -578,6 +692,7 @@ def apply_evidence_publication_gate(
         delivery_findings: Delivery records keyed by finding ID. A finding is verified only
             when ``evidence_verified`` is exactly ``True``.
         resource_path: Optional JSON resource containing publication wording templates.
+        verified_merge_targets: Verified aliases from the upstream summary.
 
     Returns:
         Publication Markdown with synchronized dispositions, coverage, grades, and summaries.
@@ -587,14 +702,13 @@ def apply_evidence_publication_gate(
     markdown = _clean_superseded_capture_text(markdown, captured_ids)
     markdown = _remove_resolved_screenshot_limitations(markdown, captured_ids)
     markdown = _remove_internal_candidate_note(markdown)
+    evidence = {str(item.get("id")): item for item in delivery_findings if isinstance(item, dict) and item.get("id")}
+    markdown, merged = _publish_same_fact_links(markdown, evidence, verified_merge_targets or {})
     lines = markdown.splitlines()
     appendix_start = next((i for i, line in enumerate(lines)
                            if re.match(r"^#\s+附录：分项目审核原文\s*$", line)), len(lines))
     detail_data = _finding_details(markdown)
     decisions, detail_ids = _parse_dispositions(lines, appendix_start, len(lines))
-    evidence = {
-        str(item.get("id")): item for item in delivery_findings if isinstance(item, dict) and item.get("id")
-    }
     conflict_reasons = _normalize_disposition_conflicts(decisions, resource)
     downgraded: dict[str, str] = dict(conflict_reasons)
     for finding_id, record in decisions.items():
@@ -661,7 +775,7 @@ def apply_evidence_publication_gate(
         lines, len(lines), decisions, confirmed_rules, resource, review_details,
     )
     unsupported_overall_failure = original_overall_failure and not has_confirmed_finding
-    if not downgraded and not coverage_changed and not unsupported_overall_failure:
+    if not merged and not downgraded and not coverage_changed and not unsupported_overall_failure:
         return _update_detail_headings(markdown, detail_statuses, resource)
 
     appendix_start = next((i for i, line in enumerate(lines)
@@ -674,7 +788,7 @@ def apply_evidence_publication_gate(
         and evidence.get(finding_id, {}).get("evidence_verified") is True
     }
     review_count = sum(1 for row in published_decisions.values() if _starts_with(row["decision"], "待复核"))
-    withdrawn_count = sum(1 for row in published_decisions.values() if _starts_with(row["decision"], "撤回"))
+    withdrawn_count = sum(1 for row in published_decisions.values() if _starts_with(row["decision"], "撤回") and not row["duplicate"])
     grade_counts = {grade: sum(1 for row in confirmed.values()
                                if _comparison_text(row["grade"]).startswith(grade))
                     for grade in "ABC"}
@@ -720,4 +834,5 @@ def apply_evidence_publication_gate(
             )
     appendix_start = _remove_candidate_index(lines, appendix_start)
     result = "\n".join(lines)
-    return _update_detail_headings(result, detail_statuses, resource, set(downgraded))
+    restored = {fid: grade for fid, (decision, grade, _) in merged.items() if decision == "成立"}
+    return _update_detail_headings(result, detail_statuses, resource, set(downgraded), restored)

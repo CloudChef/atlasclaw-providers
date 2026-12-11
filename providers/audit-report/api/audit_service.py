@@ -794,6 +794,40 @@ async def _run_document_audit(
         )
 
 
+def _main_coverage_cells(markdown: str, rule_ids: list[str]) -> list[list[str]] | None:
+    """Read main-report coverage columns in canonical order, including legacy headerless tables."""
+    scripts_dir = str(_skill_dir() / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from rule_tables import find_rule_tables, split_cells
+
+    # Headings and rows inside quoted examples must not start coverage or end the main report.
+    visible = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[`~]*[ \t]*\r?$|\Z)", "", markdown)
+    body = re.split(r"(?m)^#{1,6}[ \t]+(?:\d+[.、][ \t]*)?附录", visible, maxsplit=1)[0]
+    tables = find_rule_tables(body, rule_ids, full_report=True)
+    if tables:
+        fields = ("rule_id", "module", "item", "severity", "result", "basis")
+        return [
+            [row.cells[table.columns[field]] for field in fields]
+            if len(row.cells) == len(table.headers) else [row.cells[table.columns["rule_id"]]]
+            for table in tables for row in table.rows
+        ]
+    # Older stored reports can omit the Markdown header or separator in the named section.
+    section = re.search(r"(?ms)^#{1,2}[ \t]*[^\n]*检查覆盖表[^\n]*\n(.*?)(?=^#{1,6}[ \t]|\Z)", body)
+    if section is None:
+        return None
+    rows = []
+    for block in re.findall(r"(?m)(?:^[ \t]*\|[^\n]*(?:\n|$))+", section[1]):
+        cells = [split_cells(line) for line in block.splitlines()]
+        first = [value.strip("`*_ ") for value in cells[0]]
+        if first and (first[0] in rule_ids or (
+            len(first) == 6 and first[0] in {"#", "规则号", "规则", "编号"}
+            and first[2] in {"检查项", "检查内容"} and first[4] in {"结论", "结果"}
+        )):
+            rows.extend(cells)
+    return rows
+
+
 def _llm_report_metadata(
     markdown: str,
     required_rule_ids: list[str] | tuple[str, ...],
@@ -815,18 +849,16 @@ def _llm_report_metadata(
             raise RuntimeError("LLM report is missing its explicit overall verdict")
         verdict = "待复核（模型未给出结论）"
         warnings.append("overall_verdict_missing")
-    coverage_match = re.search(r"(?ms)^#{1,2}\s*[^\n]*检查覆盖表[^\n]*\n(.*?)(?=^#{1,2}\s|\Z)", main)
-    if not coverage_match:
+    coverage = _main_coverage_cells(main, required_ids)
+    if coverage is None:
         if not allow_incomplete:
             raise RuntimeError("LLM report is missing its main coverage table")
         warnings.append("coverage_table_missing")
     rows: list[dict[str, str]] = []
     observed_rule_ids: list[str] = []
-    for line in coverage_match.group(1).splitlines() if coverage_match else []:
-        if not line.lstrip().startswith("|"):
-            continue
+    for raw_cells in coverage or []:
         cells = [html.unescape(re.sub(r"[`*_]", "", cell.strip()))
-                 for cell in line.strip().strip("|").split("|")]
+                 for cell in raw_cells]
         if not cells or cells[0] not in required_ids:
             continue
         observed_rule_ids.append(cells[0])
@@ -851,7 +883,7 @@ def _llm_report_metadata(
     missing_rules = [rule_id for rule_id in required_ids if rule_id not in set(row_ids)]
     if missing_rules and not allow_incomplete:
         raise RuntimeError(f"LLM report is missing coverage rows: {', '.join(sorted(missing_rules))}")
-    if missing_rules and coverage_match:
+    if missing_rules and coverage is not None:
         warnings.append(f"coverage_rows_missing:{','.join(missing_rules)}")
     for rule_id in missing_rules:
         rows.append({"rule": rule_id, "name": "", "severity": "", "verdict": "REVIEW",
@@ -1160,7 +1192,7 @@ def _llm_report_metadata(
             "warnings": warnings,
             "completeness": {
                 "overall_verdict": overall_verdict_complete,
-                "coverage_table": coverage_match is not None,
+                "coverage_table": coverage is not None,
                 "required_rules": len(required_ids),
                 "reported_rules": len(required_ids) - len(missing_rules),
                 "missing_rules": missing_rules,

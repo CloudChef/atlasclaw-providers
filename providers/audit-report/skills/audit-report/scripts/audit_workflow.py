@@ -166,12 +166,24 @@ def _build_incremental_json_repair_prompt(
     if len(matches) != 1:
         return None
     err_text = "\n".join(f"- {e}" for e in errors) if isinstance(errors, list) else str(errors)
+    if fence_name == "summary_provenance":
+        from audit_project_prompts import _summary_catalog_json
+        from rule_tables import split_cells
+        finding_ids = set(re.findall(rf"finding:({FINDING_ID_PATTERN}):", err_text))
+        rows = [line for line in previous_raw[:matches[0].start()].splitlines()
+                if line.lstrip().startswith("|") and (cells := split_cells(line))
+                and cells[0].strip("`* ") in finding_ids]
+        if rows:
+            err_text += "\n\nMatch the rule and disposition to these accepted main-report rows:\n" + "\n".join(rows)
+        exposure_json = _summary_catalog_json(exposure_payload)
+    else:
+        exposure_json = json.dumps(exposure_payload, ensure_ascii=False, separators=(",", ":"))
     return render_prompt_template(
         "contract-json-repair.md",
         FENCE_NAME=fence_name,
         ERRORS=err_text,
         PREVIOUS_JSON=matches[0].group(1).strip(),
-        EXPOSURE_MAP=json.dumps(exposure_payload, ensure_ascii=False, separators=(",", ":")),
+        EXPOSURE_MAP=exposure_json,
     )
 PAGE_MARKER = re.compile(r"(?m)^## Page (\d+)\s*$")
 FINDING = re.compile(rf"(?m)^###\s+({FINDING_ID_PATTERN})\b.*$")
@@ -704,7 +716,7 @@ def _contract_indices(contract: dict[str, Any] | None) -> tuple[list[dict[str, A
 
 
 def _summary_coverage(coverage: dict[str, Any], records: list[dict[str, Any]],
-                      cross_review: dict[str, Any]) -> dict[str, Any]:
+                      cross_review: dict[str, Any], cross_markdown: str = "") -> dict[str, Any]:
     """Build a compact summary prompt view while full provenance remains persisted."""
     raw_pages = coverage.get("pages") if isinstance(coverage.get("pages"), list) else []
     covered_pages = [
@@ -754,6 +766,12 @@ def _summary_coverage(coverage: dict[str, Any], records: list[dict[str, Any]],
         if isinstance(item, dict)
         and (item.get("status") != "responded" or item.get("result") in {"待复核", "不通过"})
     }
+    cross_rows = set(cross_markdown.partition("\n### 分组核查结果")[0].splitlines())
+    for rule_id, row in flagged_cross_rules.items():
+        basis = row.get("basis")
+        if isinstance(basis, str) and len(basis) > 32 and f"| {rule_id} | {row['result']} | {basis} |" in cross_rows:
+            del row["basis"]
+            row["basis_ref"] = f"跨项目覆盖/{rule_id}"
     raw_plan = coverage.get("cross_group_plan") if isinstance(coverage.get("cross_group_plan"), dict) else {}
     compact_plan = {
         key: raw_plan[key]
@@ -4020,7 +4038,7 @@ async def execute_audit(
             "", validation_materials, page_count, reviews,
             ruleset=active_rules,
             cross_review=cross_markdown,
-            coverage=_summary_coverage(coverage, records, manifest["cross_review"]),
+            coverage=_summary_coverage(coverage, records, manifest["cross_review"], cross_markdown),
             material_catalog=evidence_catalog,
             summary_provenance_catalog=prompt_catalog(inherited_summary_catalog),
             summary_scope_catalog=summary_required_scopes,
@@ -4057,6 +4075,7 @@ async def execute_audit(
             else:
                 name = f"audit-main-retry-{summary_attempt_index:02d}-raw.md"
             entry = {"response_file": name, "status": "pending"}
+            verified_merge_targets: dict[str, str] = {}
             manifest["summary"]["attempts"].append(entry)
             _save_json(manifest_path, manifest)
             provenance_only_retry = bool(
@@ -4138,6 +4157,7 @@ async def execute_audit(
                         upstream_pending_rules=_upstream_pending_rules,
                         upstream_pending_findings=_upstream_pending_findings,
                         required_scopes_by_rule=summary_required_scopes,
+                        verified_merge_targets=verified_merge_targets,
                         report_meta={"file_name": str(report_file_name or "report")}
                         if "report_file_name" in locals() else None,
                     )
@@ -4267,6 +4287,11 @@ async def execute_audit(
                                      unresolved_findings=sorted(unresolved_upstream_findings))
                     else:
                         entry["status"] = "complete"
+                        if verified_merge_targets:
+                            from finding_ids import published_merge_targets
+                            manifest["summary"]["verified_merge_targets"] = published_merge_targets(
+                                clean_summary, verified_merge_targets,
+                            )
                 manifest["summary"]["status"] = "needs_review" if summary_provenance_pending else "complete"
                 manifest["summary"]["completed_response_file"] = name
                 break
