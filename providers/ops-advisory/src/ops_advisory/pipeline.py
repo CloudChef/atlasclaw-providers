@@ -109,7 +109,7 @@ async def run_review(
             rows[key] = _row(identity, "reference", None, None, reference)
 
     def valid(entry: Any) -> bool:
-        return domain.is_fresh(entry.payload, options, today)
+        return domain.is_fresh(entry.payload, options, today, identity=identities.get(entry.key))
 
     misses = [key for key in identities if key not in rows]
     for key, entry in (await cache.lookup(namespace, misses, valid=valid)).items():

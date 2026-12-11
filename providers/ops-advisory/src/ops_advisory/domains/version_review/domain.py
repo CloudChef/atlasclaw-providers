@@ -70,22 +70,48 @@ def _lifecycle_cutoff_dates(report: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
+def _cutoff_in_future(end: str, today: str) -> bool:
+    """Return True when a YYYY-MM or YYYY-MM-DD cutoff date has not passed as of today."""
+    return today[: len(end)] <= end
+
+
 def _has_unexpired_cutoff(report: dict[str, Any], today: str) -> bool:
     """Return True when at least one recorded cutoff date has not passed as of today."""
-    return any(today[: len(end)] <= end for end in _lifecycle_cutoff_dates(report))
+    return any(_cutoff_in_future(end, today) for end in _lifecycle_cutoff_dates(report))
 
 
-def _support_cacheable(report: dict[str, Any], today: str) -> bool:
+def _date_before(first: str, second: str) -> bool:
+    """Return True when first is strictly earlier than second at their common precision."""
+    prefix = min(len(first), len(second))
+    return first[:prefix] < second[:prefix]
+
+
+def _is_contradictory_ended(report: dict[str, Any], today: str, *, has_support_plan: bool = False) -> bool:
+    """Return True when an ended classification contradicts recorded unexpired cutoff dates."""
+    if report.get("support") != "ended":
+        return False
+    if has_support_plan:
+        eos = report.get("eos_date")
+        return isinstance(eos, str) and bool(eos.strip()) and _cutoff_in_future(eos.strip(), today)
+    return _has_unexpired_cutoff(report, today)
+
+
+def _support_cacheable(report: dict[str, Any], today: str, *, has_support_plan: bool = False) -> bool:
     """Cache a support conclusion only when it can expire cleanly on its own.
 
     Active support needs at least one recorded cutoff date (eol_date or eos_date)
     that has not already passed; otherwise storing it would cause immediate cache
-    misses on every read. Ended support needs a date or source evidence.
+    misses on every read. Ended support needs a date or source evidence and must
+    not carry a contradictory unexpired cutoff date.
     """
     dates = _lifecycle_cutoff_dates(report)
     if report["support"] in _ACTIVE_SUPPORT:
         return bool(dates) and _has_unexpired_cutoff(report, today)
-    return report["support"] == "ended" and bool(dates or report.get("support_sources"))
+    return (
+        report["support"] == "ended"
+        and bool(dates or report.get("support_sources"))
+        and not _is_contradictory_ended(report, today, has_support_plan=has_support_plan)
+    )
 
 
 class VersionReview:
@@ -114,11 +140,15 @@ class VersionReview:
     def namespace(self, options: ReviewOptions) -> str:
         return f"{self.name}:{options.mode}"
 
-    def is_fresh(self, payload: dict[str, Any], options: ReviewOptions, today: str) -> bool:
-        """Keep a cached conclusion fresh only when it uses the eol_date/eos_date schema
-        and (for active support) at least one recorded cutoff date has not passed.
+    def is_fresh(self, payload: dict[str, Any], options: ReviewOptions, today: str, *,
+                 identity: Optional[dict[str, str]] = None) -> bool:
+        """Keep a cached conclusion fresh only when it uses the eol_date/eos_date schema,
+        is not a contradictory ended record with future dates, and (for active support)
+        at least one recorded cutoff date has not passed.
         """
         if "eol_date" not in payload or "eos_date" not in payload:
+            return False
+        if _is_contradictory_ended(payload, today, has_support_plan=bool((identity or {}).get("support_plan"))):
             return False
         if payload.get("support") in _ACTIVE_SUPPORT:
             dates = _lifecycle_cutoff_dates(payload)
@@ -162,18 +192,29 @@ class VersionReview:
         if not isinstance(raw, dict):
             raise ValueError("Expected reports keyed by index")
         analyses: dict[int, Analysis | Exception] = {}
-        for index in range(len(identities)):
+        for index, identity in enumerate(identities):
             value = raw.get(str(index))
             try:
                 if not isinstance(value, dict):
                     raise ValueError("missing_item_report")
-                analyses[index] = self._analysis(dict(value), options.mode == CVE_MODE, today=today)
+                analyses[index] = self._analysis(
+                    dict(value),
+                    options.mode == CVE_MODE,
+                    today=today,
+                    has_support_plan=bool(identity.get("support_plan")),
+                )
             except (ValueError, ValidationError) as exc:
                 analyses[index] = exc
         return analyses
 
     @staticmethod
-    def _analysis(fields: dict[str, Any], cve: bool, *, today: str) -> Analysis:
+    def _analysis(
+        fields: dict[str, Any],
+        cve: bool,
+        *,
+        today: str,
+        has_support_plan: bool = False,
+    ) -> Analysis:
         warnings: list[dict[str, str]] = []
         for field in ("support_sources", "security_sources") if cve else ("support_sources",):
             sources = fields.get(field) or []
@@ -205,12 +246,22 @@ class VersionReview:
                 fields["findings"] = []
         result = (Assessment if cve else SupportReport).model_validate(fields)
         report = result.model_dump(mode="json", exclude={"retry_needed"})
+        # Reject contradictory ended classifications carrying unexpired cutoff dates.
+        if _is_contradictory_ended(report, today, has_support_plan=has_support_plan):
+            warnings.append({"field": "support", "rule": "ended_with_future_cutoff"})
+            eos_val = report.get("eos_date")
+            report["support"] = (
+                "supported" if isinstance(eos_val, str) and _cutoff_in_future(eos_val, today) else "conditional"
+            )
+        eol_val, eos_val = report.get("eol_date"), report.get("eos_date")
+        if isinstance(eol_val, str) and isinstance(eos_val, str) and _date_before(eol_val, eos_val):
+            warnings.append({"field": "eol_date", "rule": "eol_before_eos"})
         if warnings:
             report["warnings"] = warnings
         if cve:
             complete = any(report[f] != "unknown" and report[f"{f}_sources"] for f in ("support", "security"))
         else:
-            complete = _support_cacheable(report, today)
+            complete = _support_cacheable(report, today, has_support_plan=has_support_plan)
         return Analysis(report=report, cacheable=complete and not warnings and not result.retry_needed)
 
     def present(self, identity: dict[str, str], report: dict[str, Any], options: ReviewOptions,
@@ -223,7 +274,8 @@ class VersionReview:
     def derived(self, identity: dict[str, str], report: dict[str, Any],
                 options: ReviewOptions, today: str) -> list[DerivedEntry]:
         """Reuse a complete support conclusion from a full review for support-only requests."""
-        if options.mode != CVE_MODE or not _support_cacheable(report, today):
+        has_plan = bool(identity.get("support_plan"))
+        if options.mode != CVE_MODE or not _support_cacheable(report, today, has_support_plan=has_plan):
             return []
         payload = {field: report[field] for field in SUPPORT_FIELDS}
         return [DerivedEntry(namespace=f"{self.name}:{SUPPORT_MODE}", identity=identity, payload=payload)]

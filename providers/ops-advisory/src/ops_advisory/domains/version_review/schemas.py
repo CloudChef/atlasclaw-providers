@@ -66,8 +66,15 @@ lifecycle (including published extended maintenance when applicable). Preserve Y
 Use null when a date is unknown or ambiguous between plans. Do not infer exact dates from typical release
 cadence. Sources are optional: supply only plain HTTP(S) URLs you know.
 Use primary vendor sources. Honor the specified vendor support_plan, architecture and edition, if any; without
-a plan do not assume paid entitlement. For software with a platform, answer for the package shipped by that
-platform when the version is a distribution build, otherwise for the upstream release."""
+a plan do not assume paid entitlement. Consistency rule: unless an explicitly requested support_plan has ended,
+NEVER return support="ended" when eol_date >= date or eos_date >= date; if eos_date < date <= eol_date, use
+supported when standard license/subscription still includes security updates (such as Windows Server Extended
+Support or RHEL Maintenance Support) or conditional when extended security updates require a paid add-on
+(such as ESM, ELS, or ESU). For software with a platform, answer for the package shipped by that platform when
+the version is a distribution build, otherwise for the upstream release. For OS-bundled components whose
+lifecycle follows multiple host OS releases (such as Microsoft IIS 10.0), when no platform is provided do NOT
+collapse to the earliest host OS or mark ended; return conditional with eol_date=null and eos_date=null and
+state in support_basis that lifecycle depends on the host OS release."""
 
 SECURITY_INSTRUCTIONS = """Identify known published High or Critical advisories for the requested product
 release. For a release series, affected means that at least one published affected version overlaps that series,
