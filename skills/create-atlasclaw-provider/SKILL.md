@@ -1,6 +1,12 @@
 ---
 name: create-provider
-description: Create new AtlasClaw providers with proper structure, documentation, and skills. Use when building integrations with external systems like APIs, ITSM, CRM, or custom services.
+description: Author and scaffold new AtlasClaw provider plugin source packages (PROVIDER.md, SKILL.md, and Python handlers). Do not use to invoke, configure, or troubleshoot live external providers or user credentials.
+routing_visibility: "explicit"
+use_when:
+  - Developer explicitly asks to author or scaffold a new AtlasClaw provider plugin package in source code
+avoid_when:
+  - User asks to perform, query, or verify an operation in an external system or provider (such as GitHub, Jira, SmartCMP, or cloud platforms)
+  - Requested provider, permission, or user token is missing, unauthorized, or unavailable
 ---
 
 # Create AtlasClaw Provider
