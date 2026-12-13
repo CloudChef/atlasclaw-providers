@@ -1342,7 +1342,9 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         "id_relation_compare": "样品与报告编号关联",
         "date_chain_check": "日期与时间链核对",
         "excel_standard_lookup": "检测标准库查表",
+        "standard_consistency_check": "检测标准写法一致性",
         "excel_ledger_lookup": "仪器设备台账查表",
+        "equipment_date_conflict_check": "设备有效期与日期冲突",
         "env_format_and_numeric_check": "温湿度与数值精度",
     }
     _TRACK_MAP = {
@@ -1742,9 +1744,9 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         else:
             cg_status = "running"
         cg_durs = [x["duration_seconds"] for x in group_items if isinstance(x["duration_seconds"], (int, float))]
-        cg_parts = [p for p in (f"已完成 {g_done}/{len(group_items)} 组跨项目核查", f"{g_run} 组核查中" if g_run else "", f"{g_warn} 组待复核" if g_warn else "") if p]
+        cg_parts = [p for p in (f"已完成 {g_done}/{len(group_items)} 组核查", f"{g_run} 组核查中" if g_run else "", f"{g_warn} 组待复核" if g_warn else "") if p]
         cg_stage = {
-            "key": "cross_review", "label": "跨项目交叉核查", "status": cg_status,
+            "key": "cross_review", "label": "公共页与跨项目一致性核查", "status": cg_status,
             "completed": g_done, "total": len(group_items),
             "duration_seconds": round(max(cg_durs), 1) if cg_durs else plan_dur,
             "detail": " · ".join(cg_parts), "items": group_items,
@@ -1755,19 +1757,26 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
                 cg_stage["error_hint"] = cg_hint
     elif cg_plan is not None or plan_reqs:
         p_st = _normalize_stage_status((cg_plan or {}).get("status"), "running")
-        cg_stage = {
-            "key": "cross_review", "label": "跨项目交叉核查",
-            "status": "running" if p_st != "failed" else "failed",
-            "completed": 0, "total": 1, "duration_seconds": plan_dur,
-            "detail": "正在梳理跨项目核查项" if p_st != "complete" else "跨项目核查项已就绪，正在核查",
-            "items": [],
-        }
+        if p_st == "complete" and not cg_reqs and not wf_groups:
+            cg_stage = {
+                "key": "cross_review", "label": "公共页与跨项目一致性核查",
+                "status": "skipped", "completed": 0, "total": 0, "duration_seconds": 0.0,
+                "detail": "无需额外跨项目核查", "items": [],
+            }
+        else:
+            cg_stage = {
+                "key": "cross_review", "label": "公共页与跨项目一致性核查",
+                "status": "running" if p_st != "failed" else "failed",
+                "completed": 0, "total": 1, "duration_seconds": plan_dur,
+                "detail": "正在梳理公共页与跨项目核查项" if p_st != "complete" else "核查项已就绪，正在核查",
+                "items": [],
+            }
         if p_st in {"failed", "needs_review"}:
             cg_hint = _collect_stage_error_hint(cg_plan, cr_meta, (cr_meta or {}).get("provenance"))
             if cg_hint:
                 cg_stage["error_hint"] = cg_hint
     else:
-        cg_stage = {"key": "cross_review", "label": "跨项目交叉核查", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": "", "items": []}
+        cg_stage = {"key": "cross_review", "label": "公共页与跨项目一致性核查", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": "", "items": []}
 
     # 9. Global summary & report delivery
     summ_meta = wf.get("summary") if isinstance(wf.get("summary"), dict) else {}

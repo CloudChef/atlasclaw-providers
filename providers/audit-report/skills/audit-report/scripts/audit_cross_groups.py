@@ -626,6 +626,240 @@ def build_single_project_fast_group_plan(
     )
 
 
+_PUBLIC_PAGE_KEYWORDS = (
+    "页码连续", "页码完整", "总页码", "目录", "章节号", "章节序号", "跳号",
+    "报告编号", "样品数量", "分包声明", "认可状态", "oem认可",
+    "中文语法", "英文语法", "中英文内容",
+)
+_CROSS_PROJECT_KEYWORDS = (
+    "日期冲突", "顺序试验", "一天以上的重合", "重复使用", "重合的检测日期",
+    "相同信息一致性", "重复出现的内容", "不同位置写法不一致", "检测标准的一致性",
+    "不同页面", "复用", "误用", "结果评价验证", "目录部分的结果评价",
+    "日期的逻辑性", "签发日期", "到样日期", "收样日期", "标准库",
+)
+_CROSS_ATTACHMENT_KEYWORDS = ("多份文档交叉", "委托单", "试验大纲", "测试计划", "原始记录")
+_PROJECT_ONLY_KEYWORDS = (
+    "单项测试", "单项试验", "校准有效期", "覆盖到检测日期",
+    "散发类", "生产日期大于15天", "要求时长", "时间的有效性",
+    "时间戳", "时钟所示时间", "环境箱的时间",
+    "设备台账", "设备遗漏",
+    "照片比例", "ai生成", "照片内容与测试条件",
+    "曲线", "检测环境", "温湿度", "温度、湿度",
+    "常用单位书写", "结果单位验证", "相同检测项目的样品间",
+    "结论与数据逻辑", "数据计算结果", "色差计算",
+    "极限值", "结果判定验证", "评判要求", "结果的完整性",
+)
+
+
+def classify_rule_cross_scope(
+    rule_meta: dict[str, Any] | None,
+    *,
+    has_report_attachments: bool = False,
+    has_standard_library: bool = True,
+) -> tuple[str, str]:
+    """Dynamically classify ANY rule into `project_only` | `public_page` | `cross`.
+
+    Zero hardcoded rule IDs: inspects the uploaded rule's module/title/fail_when text.
+    Ambiguous or novel custom rules fail-open to `cross` so no rule is ever silently dropped.
+    """
+    meta = rule_meta if isinstance(rule_meta, dict) else {}
+    src_fields = meta.get("source_fields") if isinstance(meta.get("source_fields"), dict) else {}
+    raw_text = " ".join(
+        str(x or "")
+        for x in (
+            src_fields.get("审核模块"),
+            meta.get("module"),
+            meta.get("source_title"),
+            meta.get("title"),
+            meta.get("item"),
+            meta.get("fail_when"),
+            meta.get("requirement"),
+        )
+    )
+    text = raw_text.casefold()
+
+    # Multi-document attachment cross-check (e.g. R46): skip cross-review when no report attachments exist
+    if any(k in text for k in _CROSS_ATTACHMENT_KEYWORDS):
+        if has_report_attachments:
+            return "cross", "已上传补充附件，需执行跨文档交叉核查"
+        return "project_only", "未上传委托单/大纲等补充附件，已在分项审核内标记跳过，无需跨项目核查"
+
+    # Standard-library check (e.g. R07): skip cross-review when no standard library was supplied
+    if "标准库" in text and not has_standard_library:
+        return "project_only", "未提供标准库参考资料，无需跨项目标准库比对"
+
+    # Explicit single-project-only rules (R05, R11, R13-R16, R19, R21, R23, R26, R30-R31, R33-R34, R36-R37, R39-R45)
+    # Check BEFORE generic cross keywords for rules that explicitly say 单项测试/单项试验/设备台账/校准有效期
+    explicit_single_markers = (
+        "单项测试", "单项试验", "设备台账", "覆盖到检测日期", "设备遗漏",
+        "散发类", "生产日期大于15天", "要求时长", "时间的有效性",
+        "时间戳", "时钟所示时间", "环境箱的时间",
+        "照片比例", "ai生成", "照片内容与测试条件", "曲线",
+        "检测环境", "温湿度", "温度、湿度",
+        "常用单位书写", "结果单位验证", "相同检测项目的样品间",
+        "结论与数据逻辑", "数据计算结果", "色差计算",
+        "极限值", "结果判定验证", "结果的完整性",
+    )
+    if any(k in text for k in explicit_single_markers) and not any(
+        c in text for c in ("日期冲突", "重合的检测日期", "重复使用", "复用", "误用", "目录部分的结果评价", "相同信息一致性")
+    ):
+        return "project_only", "单项检测内部规则，已在各分项审核内完整核查，公共页无需重复核验"
+
+    if any(k in text for k in _CROSS_PROJECT_KEYWORDS):
+        return "cross", "涉及跨项目对比或全文一致性，纳入跨项目一致性核查组"
+
+    if any(k in text for k in _PUBLIC_PAGE_KEYWORDS):
+        return "public_page", "涉及封面、目录、汇总页或签发页等公共页核查"
+
+    if any(k in text for k in _PROJECT_ONLY_KEYWORDS):
+        return "project_only", "单项检测内部规则，已在各分项审核内完整核查，公共页无需重复核验"
+
+    # Unknown custom rule: fail-open into cross/public review so dynamic custom rules are never skipped
+    return "cross", "自定义规则默认纳入公共页与跨项目核查以保障全覆盖"
+
+
+def build_lean_cross_group_plan(
+    project_ids: list[str],
+    facts: list[dict[str, Any]],
+    rule_ids: list[str],
+    unassigned_pages: list[int],
+    unavailable_project_scopes: list[dict[str, Any]] | None = None,
+    *,
+    rules_map: dict[str, dict[str, Any]] | None = None,
+    has_report_attachments: bool = False,
+    has_standard_library: bool = True,
+    max_rules_per_group: int = 12,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build a deterministic lean cross-group plan in 0.0s (no LLM planner call).
+
+    Prunes pure single-project rules (`project_only`) from cross-review so they are
+    NOT wasted on cover/TOC pages, and organizes only genuine `public_page` and
+    `cross` rules into 1–2 focused parallel groups.
+    """
+    unavailable = unavailable_project_scopes or []
+    rmap = rules_map or {}
+    fact_by_key: dict[str, dict[str, Any]] = {}
+    fact_ids_by_rule: dict[str, list[str]] = {rid: [] for rid in rule_ids}
+    for fact in facts:
+        pid = str(fact.get("project_id") or "")
+        fid = str(fact.get("id") or "")
+        if not pid or not fid:
+            continue
+        fkey = _fact_key(pid, fid)
+        fact_by_key[fkey] = fact
+        for rid in fact.get("rule_ids") or []:
+            if rid in fact_ids_by_rule and fkey not in fact_ids_by_rule[rid]:
+                fact_ids_by_rule[rid].append(fkey)
+
+    public_rules: list[str] = []
+    cross_rules: list[str] = []
+    dispositions: list[dict[str, str]] = []
+    scopes: list[dict[str, Any]] = []
+    scope_by_rule: dict[str, str] = {}
+    excluded_fact_rules: list[dict[str, str]] = []
+
+    for idx, rid in enumerate(rule_ids, 1):
+        bucket, reason = classify_rule_cross_scope(
+            rmap.get(rid),
+            has_report_attachments=has_report_attachments,
+            has_standard_library=has_standard_library,
+        )
+        rel_facts = list(fact_ids_by_rule.get(rid, []))
+        if bucket == "project_only":
+            dispositions.append({"rule_id": rid, "disposition": "project_only", "reason": reason})
+            for fkey in rel_facts:
+                fact = fact_by_key.get(fkey) or {}
+                excluded_fact_rules.append({
+                    "project_id": str(fact.get("project_id") or ""),
+                    "fact_id": fkey,
+                    "rule_id": rid,
+                    "reason": reason,
+                })
+            continue
+
+        if not rel_facts and not unassigned_pages:
+            dispositions.append({
+                "rule_id": rid,
+                "disposition": "no_cross_relationship",
+                "reason": "无未归属公共页且无跨项目关联事实",
+            })
+            continue
+
+        sid = f"S{idx}"
+        rel_projects = sorted({str(fact_by_key[fk].get("project_id") or "") for fk in rel_facts if fk in fact_by_key} - {""})
+        scopes.append({
+            "id": sid,
+            "rule_id": rid,
+            "fact_ids": sorted(rel_facts),
+            "project_ids": rel_projects,
+            "unassigned_pages": list(unassigned_pages),
+            "reason": reason,
+        })
+        scope_by_rule[rid] = sid
+        dispositions.append({"rule_id": rid, "disposition": "cross", "reason": reason})
+        if bucket == "public_page":
+            public_rules.append(rid)
+        else:
+            cross_rules.append(rid)
+
+    def _split_chunks(items: list[str], limit: int) -> list[list[str]]:
+        if not items:
+            return []
+        cap = max(1, int(limit))
+        if len(items) <= cap:
+            return [items]
+        count = (len(items) + cap - 1) // cap
+        base, rem = divmod(len(items), count)
+        chunks: list[list[str]] = []
+        pos = 0
+        for gi in range(count):
+            sz = base + (1 if gi < rem else 0)
+            chunks.append(items[pos:pos + sz])
+            pos += sz
+        return chunks
+
+    combined_active = public_rules + cross_rules
+    if not combined_active:
+        rule_buckets: list[list[str]] = []
+    elif len(combined_active) <= max_rules_per_group:
+        rule_buckets = [combined_active]
+    else:
+        rule_buckets = _split_chunks(public_rules, max_rules_per_group) + _split_chunks(cross_rules, max_rules_per_group)
+
+    groups: list[dict[str, Any]] = []
+    for gi, chunk in enumerate(rule_buckets, 1):
+        g_scope_ids = [scope_by_rule[rid] for rid in chunk if rid in scope_by_rule]
+        g_facts = sorted({fk for rid in chunk for fk in fact_ids_by_rule.get(rid, [])})
+        g_projects = sorted({str(fact_by_key[fk].get("project_id") or "") for fk in g_facts if fk in fact_by_key} - {""})
+        groups.append({
+            "id": f"G{gi}",
+            "rule_ids": sorted(chunk),
+            "scope_ids": sorted(g_scope_ids),
+            "fact_ids": g_facts,
+            "project_ids": g_projects,
+            "unassigned_pages": sorted(set(unassigned_pages)),
+        })
+
+    ack = [
+        {
+            "project_id": str(item.get("project_id") or ""),
+            "reason": "上游项目未完成，精简分组规划已记录该不可用范围。",
+        }
+        for item in unavailable
+        if isinstance(item, dict) and item.get("project_id")
+    ]
+    normalized_plan = {
+        "schema_version": 2,
+        "groups": groups,
+        "comparison_scopes": sorted(scopes, key=lambda item: item["id"]),
+        "rule_dispositions": sorted(dispositions, key=lambda item: item["rule_id"]),
+        "excluded_fact_rules": sorted(excluded_fact_rules, key=lambda item: (item["fact_id"], item["rule_id"])),
+        "unavailable_project_scopes": unavailable,
+        "unavailable_project_acknowledgements": sorted(ack, key=lambda item: item["project_id"]),
+    }
+    return normalized_plan, []
+
+
 def _fact_key(project_id: str, fact_id: str) -> str:
     """Encode components so the ``::`` separator cannot collide with source IDs."""
     escape = lambda part: part.replace("%", "%25").replace(":", "%3A")

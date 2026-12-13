@@ -174,9 +174,15 @@ def analyze_rules_heuristic_baseline(rules: list[dict[str, Any]]) -> dict[str, A
         if any(k in text for k in ("标准库", "最新版", "检测标准与标准库")):
             ops.append({"name": "excel_standard_lookup", "params": {"check_edition": True, "check_char_diff": True}})
             focus = "核对代码检出的标准号版本号与逐字符差异（含空格/符号/条款后缀）"
-        if any(k in text for k in ("设备台账", "校准有效期")):
+        if any(k in text for k in ("检测标准的一致性", "不同位置写法不一致", "缺少年代号")):
+            ops.append({"name": "standard_consistency_check", "params": {}})
+            focus = "核对代码检出的同一检测标准在报告不同位置的写法/年代号/空格差异"
+        if any(k in text for k in ("设备台账", "与提供的设备台账", "设备信息与设备台账")):
             ops.append({"name": "excel_ledger_lookup", "params": {"check_status": True, "check_validity": True}})
-            focus = "核对代码检出的设备台账4字段差异、停用状态及校准有效期覆盖范围"
+            focus = "核对代码检出的设备台账4字段差异、停用状态及校准有效期覆盖范围（无台账或编号未命中则跳过）"
+        if any(k in text for k in ("覆盖到检测日期", "设备校准有效期核查", "重合的检测日期时段内使用了相同编号的设备", "设备信息的重复性")):
+            ops.append({"name": "equipment_date_conflict_check", "params": {}})
+            focus = "核对代码检出的设备校准有效期是否覆盖检测日期区间及重合日期（>1天）内同编号设备复用冲突"
         if any(k in text for k in ("小数点后一位", "湿度结果取整", "温湿度内容")):
             ops.append({"name": "env_format_and_numeric_check", "params": {}})
             focus = "核对代码抽取的环境温湿度小数位数是否符合规范"
