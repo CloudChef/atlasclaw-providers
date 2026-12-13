@@ -39,8 +39,10 @@ from audit_summary_provenance import (
     validate_summary_provenance,
 )
 from audit_summary_render import (
+    build_local_single_project_decision,
     has_summary_decision_block,
     parse_summary_decision,
+    pre_aggregate_unanimous_rules,
     render_summary_from_decision,
 )
 from finding_ids import FINDING_ID_PATTERN, _explicit_candidate_mappings, normalize_published_finding_ids
@@ -4126,26 +4128,44 @@ async def execute_audit(
             ],
             evidence_store,
         )
-        summary_prompt = summary_builder(
-            "", validation_materials, page_count, reviews,
-            ruleset=active_rules,
-            cross_review=cross_markdown,
-            coverage=_summary_coverage(coverage, records, manifest["cross_review"], cross_markdown),
-            material_catalog=evidence_catalog,
-            summary_provenance_catalog=prompt_catalog(inherited_summary_catalog),
-            summary_scope_catalog=summary_required_scopes,
-            **({"rules_dir": rules_dir} if rules_dir is not None else {}),
-        )
         summary_render_mode = os.environ.get("AUDIT_SUMMARY_RENDER_MODE", "structured_json").strip().lower()
-        if summary_render_mode == "structured_json" and getattr(summary_builder, "__module__", "") == "audit_project_prompts":
-            if precheck_prompt_block:
-                summary_prompt += precheck_prompt_block
-            summary_prompt += "\n\n" + render_prompt_template("summary-decision-instruction.md")
-        if not projects:
-            summary_prompt += "\n\n" + render_prompt_template("no-projects.md", REASON=str(index["no_projects_reason"]))
+        use_structured_summary = (
+            summary_render_mode == "structured_json"
+            and getattr(summary_builder, "__module__", "") == "audit_project_prompts"
+        )
+        upstream_candidate_ids = (
+            {match.group(1) for review in reviews for match in FINDING.finditer(review["markdown"])}
+            | set(cross_ids)
+        )
+        missing_cross_rules_init = {
+            rule_id for rule_id in rule_ids
+            if manifest["cross_review"].get("rule_responses", {}).get(rule_id, {}).get("status") != "responded"
+        }
+        upstream_pending_rules_init = {
+            rule_id for item in [*(record.get("provenance", {}) for record in records),
+                                 manifest["cross_review"].get("provenance", {})]
+            for rule_id in item.get("affected_rule_ids", [])
+        } | missing_cross_rules_init
+        upstream_pending_findings_init = {
+            finding_id for item in [*(record.get("provenance", {}) for record in records),
+                                    manifest["cross_review"].get("provenance", {})]
+            for finding_id in item.get("affected_finding_ids", [])
+        }
+        pre_resolved_rules: dict[str, dict[str, Any]] = {}
+        if use_structured_summary and projects:
+            pre_resolved_rules, _ = pre_aggregate_unanimous_rules(
+                active_rules=active_rules,
+                reviews=reviews,
+                cross_review=cross_markdown,
+                evidence_catalog=inherited_summary_catalog,
+                upstream_pending_rules=upstream_pending_rules_init,
+                required_scopes_by_rule=summary_required_scopes,
+            )
+
         summary_error: Exception | None = None
         previous_summary_raw: str | None = None
         main_markdown: str | None = None
+        local_summary_completed = False
         summary_provenance_pending = False
         summary_attempt_index = 0
         format_corrections = 0
@@ -4159,7 +4179,114 @@ async def execute_audit(
             "rule_definitions"
         ] = summary_rule_definitions
         _save_json(manifest_path, manifest)
-        while True:
+
+        # Plan C: pure-local deterministic summary fast path for clean single-project reports
+        local_single_enabled = (
+            os.environ.get("AUDIT_SUMMARY_LOCAL_SINGLE_PROJECT", "1").strip().lower()
+            not in {"0", "false", "no"}
+        )
+        if use_structured_summary and local_single_enabled and len(projects) == 1:
+            local_report_no = str(
+                (precheck_facts_payload.get("operators") or {})
+                .get("report_id_consistency", {})
+                .get("primary_id") or ""
+            ).strip()
+            local_decision = build_local_single_project_decision(
+                active_rules=active_rules,
+                rule_severities=rule_severities,
+                reviews=reviews,
+                cross_review=cross_markdown,
+                cross_finding_ids=set(cross_ids),
+                evidence_catalog=summary_catalog_state,
+                upstream_pending_rules=upstream_pending_rules_init,
+                upstream_pending_findings=upstream_pending_findings_init,
+                required_scopes_by_rule=summary_required_scopes,
+                report_no=local_report_no,
+            )
+            if local_decision is not None:
+                try:
+                    local_raw = render_summary_from_decision(
+                        local_decision,
+                        active_rules=active_rules,
+                        rule_severities=rule_severities,
+                        reviews=reviews,
+                        cross_review=cross_markdown,
+                        evidence_catalog=summary_catalog_state,
+                        expected_candidate_ids=upstream_candidate_ids,
+                        upstream_pending_rules=upstream_pending_rules_init,
+                        upstream_pending_findings=upstream_pending_findings_init,
+                        required_scopes_by_rule=summary_required_scopes,
+                        report_meta={
+                            "file_name": str(report_file_name or "report"),
+                            **({"report_no": local_report_no} if local_report_no else {}),
+                        } if "report_file_name" in locals() else None,
+                    )
+                    checked_local = _check_global(
+                        _markdown(local_raw, "Global summary"), rule_ids, rule_severities,
+                        project_finding_ids=upstream_candidate_ids,
+                        ruleset=active_rules,
+                    )
+                    local_rule_resps = _extract_rule_responses(checked_local, active_rules, full_report=True)
+                    local_find_disps = extract_final_finding_dispositions(checked_local)
+                    local_expected_findings = upstream_candidate_ids | {
+                        match.group(1) for match in FINDING.finditer(checked_local)
+                    }
+                    clean_local, _lr, _lf, local_prov_errors = validate_summary_provenance(
+                        checked_local, rule_ids, local_expected_findings,
+                        local_rule_resps, local_find_disps, summary_catalog_state,
+                        summary_required_scopes,
+                        upstream_pending_rules_init,
+                        upstream_pending_findings_init,
+                        available_source_ids={
+                            "REPORT", *(item["reference_id"] for item in validation_materials),
+                        },
+                    )
+                    if not local_prov_errors:
+                        _save_json(output_dir / "summary-decision.json", local_decision)
+                        (output_dir / "audit-main-raw.md").write_bytes(local_raw.encode("utf-8"))
+                        main_markdown = clean_local
+                        local_summary_completed = True
+                        manifest["summary"].update({
+                            "status": "complete",
+                            "mode": "local_single_project_fast_path",
+                            "completed_response_file": "audit-main-raw.md",
+                            "attempts": [{
+                                "response_file": "audit-main-raw.md",
+                                "status": "complete",
+                                "mode": "local_single_project_fast_path",
+                            }],
+                        })
+                        _save_json(manifest_path, manifest)
+                except Exception:
+                    # Any unexpected validation edge case cleanly falls back to LLM summary
+                    main_markdown = None
+
+        summary_prompt = ""
+        if main_markdown is None:
+            summary_builder_kwargs: dict[str, Any] = {
+                "ruleset": active_rules,
+                "cross_review": cross_markdown,
+                "coverage": _summary_coverage(coverage, records, manifest["cross_review"], cross_markdown),
+                "material_catalog": evidence_catalog,
+                "summary_provenance_catalog": prompt_catalog(inherited_summary_catalog),
+                "summary_scope_catalog": summary_required_scopes,
+                **({"rules_dir": rules_dir} if rules_dir is not None else {}),
+            }
+            if use_structured_summary:
+                summary_builder_kwargs["compact_decision_mode"] = True
+                summary_builder_kwargs["pre_resolved_rules"] = pre_resolved_rules
+            summary_prompt = summary_builder(
+                "", validation_materials, page_count, reviews,
+                **summary_builder_kwargs,
+            )
+            if use_structured_summary:
+                if precheck_prompt_block:
+                    summary_prompt += precheck_prompt_block
+                summary_prompt += "\n\n" + render_prompt_template("summary-decision-instruction.md")
+            if not projects:
+                summary_prompt += "\n\n" + render_prompt_template("no-projects.md", REASON=str(index["no_projects_reason"]))
+
+        while not local_summary_completed:
             if summary_attempt_index == 0:
                 name = "audit-main-raw.md"
             elif summary_attempt_index == 1:
@@ -4250,6 +4377,7 @@ async def execute_audit(
                         upstream_pending_findings=_upstream_pending_findings,
                         required_scopes_by_rule=summary_required_scopes,
                         verified_merge_targets=verified_merge_targets,
+                        pre_resolved_rules=pre_resolved_rules if use_structured_summary else None,
                         report_meta={"file_name": str(report_file_name or "report")}
                         if "report_file_name" in locals() else None,
                     )

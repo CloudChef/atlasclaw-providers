@@ -1274,6 +1274,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     snapshot_path = run_dir / "library" / "audit-library-snapshot.json" if run_dir else None
     snapshot_data = _safe_read_owned_json(context, snapshot_path) if snapshot_path else None
     exec_plan_data = _safe_read_owned_json(context, run_dir / "library" / "rules" / "selected" / "execution_plan.json") if run_dir else None
+    rules_pack_data = _safe_read_owned_json(context, run_dir / "library" / "rules" / "selected" / "pack.json") if run_dir else None
     prep_folder = Path(str(document.get("desensitized_path") or "")).parent.name
     if not re.fullmatch(r"prepared-v[0-9]+", prep_folder):
         prep_folder = "prepared-v10"  # Legacy records can lack the prepared PDF path.
@@ -1334,26 +1335,123 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             req_by_stage.setdefault(st_name, []).append(req)
 
     # 1. Snapshot & rule execution plan
+    _OPERATOR_LABELS = {
+        "page_continuity_check": "页码连续性核对",
+        "toc_and_section_check": "目录与章节序号核对",
+        "report_id_consistency": "报告编号一致性",
+        "id_relation_compare": "样品与报告编号关联",
+        "date_chain_check": "日期与时间链核对",
+        "excel_standard_lookup": "检测标准库查表",
+        "excel_ledger_lookup": "仪器设备台账查表",
+        "env_format_and_numeric_check": "温湿度与数值精度",
+    }
+    _TRACK_MAP = {
+        "code_precheck_llm_review": ("precheck", "自动预检"),
+        "code_direct": ("direct", "自动直判"),
+        "llm_semantic": ("semantic", "内容审核"),
+        "llm_visual": ("visual", "图像审核"),
+    }
+    plan_rules_raw = [r for r in ((exec_plan_data or {}).get("rules") or []) if isinstance(r, dict)]
+    plan_by_rule: dict[str, dict[str, Any]] = {}
+    op_bound_rules: dict[str, list[str]] = {}
+    for pr in plan_rules_raw:
+        rid = str(pr.get("rule_id") or "").strip()
+        if not rid:
+            continue
+        plan_by_rule[rid] = pr
+        for op_entry in (pr.get("operators") or []):
+            op_name = str(op_entry.get("name") if isinstance(op_entry, dict) else op_entry or "").strip()
+            if op_name and rid not in op_bound_rules.setdefault(op_name, []):
+                op_bound_rules[op_name].append(rid)
+
     exec_plan_summary: dict[str, Any] | None = None
     if isinstance((wf.get("precheck") or {}).get("execution_plan_summary"), dict):
         exec_plan_summary = wf["precheck"]["execution_plan_summary"]
     elif isinstance(exec_plan_data, dict) and isinstance(exec_plan_data.get("summary"), dict):
         exec_plan_summary = exec_plan_data["summary"]
-    elif isinstance(exec_plan_data, dict) and isinstance(exec_plan_data.get("rules"), list):
-        rules_list = [r for r in exec_plan_data["rules"] if isinstance(r, dict)]
+    elif plan_rules_raw:
         exec_plan_summary = {
-            "total_rules": len(rules_list),
-            "code_precheck_llm_review": sum(1 for r in rules_list if r.get("audit_track") == "code_precheck_llm_review"),
-            "code_direct": sum(1 for r in rules_list if r.get("audit_track") == "code_direct"),
-            "llm_semantic": sum(1 for r in rules_list if r.get("audit_track") == "llm_semantic"),
-            "llm_visual": sum(1 for r in rules_list if r.get("audit_track") == "llm_visual"),
+            "total_rules": len(plan_rules_raw),
+            "code_precheck_llm_review": sum(1 for r in plan_rules_raw if r.get("audit_track") == "code_precheck_llm_review"),
+            "code_direct": sum(1 for r in plan_rules_raw if r.get("audit_track") == "code_direct"),
+            "llm_semantic": sum(1 for r in plan_rules_raw if r.get("audit_track") == "llm_semantic"),
+            "llm_visual": sum(1 for r in plan_rules_raw if r.get("audit_track") == "llm_visual"),
         }
 
-    snap_mats = len(snapshot_data.get("materials") or []) if isinstance(snapshot_data, dict) else 0
+    pack_rules_raw = [r for r in ((rules_pack_data or {}).get("rules") or []) if isinstance(r, dict)]
+    parsed_rules: list[dict[str, Any]] = []
+    if pack_rules_raw:
+        for item in pack_rules_raw:
+            rid = str(item.get("id") or "").strip()
+            if not rid:
+                continue
+            src_fields = item.get("source_fields") if isinstance(item.get("source_fields"), dict) else {}
+            module = str(src_fields.get("审核模块") or src_fields.get("模块") or item.get("module") or "").strip()
+            if module == "选中文档规则":
+                module = ""
+            raw_title = str(item.get("source_title") or item.get("title") or rid).strip()
+            clean_title = re.sub(r"[（(]来源[：:][^）)]*[）)]\s*$", "", raw_title).strip() or raw_title
+            pr = plan_by_rule.get(rid, {})
+            track_key, track_label = _TRACK_MAP.get(str(pr.get("audit_track") or ""), ("semantic", "内容审核"))
+            parsed_rules.append({
+                "id": rid,
+                "module": module[:24],
+                "title": clean_title[:80],
+                "severity": str(item.get("severity") or "").strip().upper(),
+                "track": track_key,
+                "track_label": track_label,
+                "source": Path(str(item.get("source_document_name") or "")).name if item.get("source_document_name") else "",
+                "source_no": str(item.get("source_rule_id") or "").strip(),
+            })
+    elif plan_rules_raw:
+        for pr in plan_rules_raw:
+            rid = str(pr.get("rule_id") or "").strip()
+            if not rid:
+                continue
+            raw_title = str(pr.get("title") or rid).strip()
+            clean_title = re.sub(r"[（(]来源[：:][^）)]*[）)]\s*$", "", raw_title).strip() or raw_title
+            track_key, track_label = _TRACK_MAP.get(str(pr.get("audit_track") or ""), ("semantic", "内容审核"))
+            parsed_rules.append({
+                "id": rid,
+                "module": "",
+                "title": clean_title[:80],
+                "severity": "",
+                "track": track_key,
+                "track_label": track_label,
+                "source": "",
+                "source_no": "",
+            })
+
+    snap_materials = [m for m in ((snapshot_data or {}).get("materials") or []) if isinstance(m, dict)]
+    snap_mats = len(snap_materials)
+    rule_files: list[str] = []
+    for m in snap_materials:
+        if str(m.get("kind") or "") == "audit_rules":
+            fname = Path(str(m.get("filename") or m.get("file_name") or "")).name
+            if fname and fname not in rule_files:
+                rule_files.append(fname)
+    if not rule_files:
+        for pr in parsed_rules:
+            if pr.get("source") and pr["source"] not in rule_files:
+                rule_files.append(pr["source"])
     if snapshot_data is not None:
-        total_rules = int((exec_plan_summary or {}).get("total_rules") or len(wf.get("rule_ids") or []) or 0)
-        snap_detail = f"已确认 {snap_mats} 份资料" + (f" · {total_rules} 条审核规则" if total_rules else "")
-        snap_stage = {"key": "snapshot", "label": "审核资料与规则准备", "status": "complete", "completed": 1, "total": 1, "duration_seconds": None, "detail": snap_detail}
+        total_rules = int((exec_plan_summary or {}).get("total_rules") or len(parsed_rules) or len(wf.get("rule_ids") or []) or 0)
+        other_mats = max(0, snap_mats - len(rule_files))
+        if rule_files:
+            rf_txt = "、".join(rule_files[:2]) + (f" 等 {len(rule_files)} 份" if len(rule_files) > 2 else "")
+            snap_detail = f"规则文件：{rf_txt}" + (f"（解析 {total_rules} 条规则）" if total_rules else "")
+            if other_mats:
+                snap_detail += f" · 配套资料 {other_mats} 份"
+        else:
+            snap_detail = f"已确认 {snap_mats} 份资料" + (f" · {total_rules} 条审核规则" if total_rules else "")
+        snap_stage: dict[str, Any] = {
+            "key": "snapshot", "label": "审核资料与规则准备", "status": "complete",
+            "completed": 1, "total": 1, "duration_seconds": None, "detail": snap_detail,
+        }
+        if rule_files:
+            snap_stage["rule_files"] = rule_files
+        if parsed_rules:
+            snap_stage["parsed_rules"] = parsed_rules
     elif doc_status == "running":
         snap_stage = {"key": "snapshot", "label": "审核资料与规则准备", "status": "running", "completed": 0, "total": 1, "duration_seconds": None, "detail": "正在准备审核资料与规则"}
     else:
@@ -1459,23 +1557,61 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         idx_stage = {"key": "index", "label": "目录与检测项目识别", "status": "pending", "completed": 0, "total": 1, "duration_seconds": None, "detail": ""}
 
     # 6. Local deterministic operator precheck
+    pre_ops_payload = (precheck_file_data or {}).get("operators") if isinstance(precheck_file_data, dict) else {}
+    if not isinstance(pre_ops_payload, dict):
+        pre_ops_payload = {}
+
+    def _build_precheck_items(op_names: list[str], stage_status: str) -> tuple[list[dict[str, Any]], int]:
+        items: list[dict[str, Any]] = []
+        covered_rules: set[str] = set()
+        for op_name in op_names:
+            op_key = str(op_name or "").strip()
+            if not op_key:
+                continue
+            bound = list(op_bound_rules.get(op_key) or [])
+            covered_rules.update(bound)
+            op_info = pre_ops_payload.get(op_key) if isinstance(pre_ops_payload.get(op_key), dict) else {}
+            op_summary = str(op_info.get("summary") or "").strip()[:120]
+            tip_parts = []
+            if bound:
+                tip_parts.append(f"对应规则：{'、'.join(bound)}")
+            if op_summary:
+                tip_parts.append(f"预检结果：{op_summary}")
+            items.append({
+                "id": _OPERATOR_LABELS.get(op_key, op_key),
+                "operator": op_key,
+                "status": stage_status,
+                "rule_count": len(bound) if bound else None,
+                "rule_ids": bound,
+                "title": " | ".join(tip_parts),
+            })
+        return items, len(covered_rules)
+
     pre_meta = wf.get("precheck") if isinstance(wf.get("precheck"), dict) else None
     if pre_meta is not None:
-        ops = pre_meta.get("active_operators") if isinstance(pre_meta.get("active_operators"), list) else []
+        ops = [str(x) for x in (pre_meta.get("active_operators") or []) if str(x).strip()]
         p_status = _normalize_stage_status(pre_meta.get("status"), "complete")
         p_dur = pre_meta.get("duration_seconds")
-        p_detail = f"已完成 {len(ops)} 项自动规则核对" if p_status == "complete" else f"正在执行自动规则核对（共 {len(ops)} 项）"
+        pre_items, covered_cnt = _build_precheck_items(ops, p_status)
+        cov_txt = f"（覆盖 {covered_cnt} 条规则）" if covered_cnt else ""
+        p_detail = f"已完成 {len(ops)} 类自动预检{cov_txt}" if p_status == "complete" else f"正在执行自动预检（共 {len(ops)} 类）"
         pre_stage = {
             "key": "precheck", "label": "规则自动预检", "status": p_status,
             "completed": len(ops) if p_status == "complete" else 0, "total": len(ops),
             "duration_seconds": round(float(p_dur), 3) if isinstance(p_dur, (int, float)) else None,
-            "detail": p_detail,
+            "detail": p_detail, "items": pre_items,
         }
-    elif precheck_file_data is not None:
-        ops_count = len(precheck_file_data.get("operators") or {})
-        pre_stage = {"key": "precheck", "label": "规则自动预检", "status": "complete", "completed": ops_count, "total": ops_count, "duration_seconds": None, "detail": f"已完成 {ops_count} 项自动规则核对"}
+    elif pre_ops_payload:
+        ops = list(pre_ops_payload.keys())
+        pre_items, covered_cnt = _build_precheck_items(ops, "complete")
+        cov_txt = f"（覆盖 {covered_cnt} 条规则）" if covered_cnt else ""
+        pre_stage = {
+            "key": "precheck", "label": "规则自动预检", "status": "complete",
+            "completed": len(ops), "total": len(ops), "duration_seconds": None,
+            "detail": f"已完成 {len(ops)} 类自动预检{cov_txt}", "items": pre_items,
+        }
     else:
-        pre_stage = {"key": "precheck", "label": "规则自动预检", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": ""}
+        pre_stage = {"key": "precheck", "label": "规则自动预检", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": "", "items": []}
 
     # 7. Per-project concurrent review
     wf_projects = [p for p in (wf.get("projects") or []) if isinstance(p, dict)]
@@ -1645,7 +1781,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         deliv_findings = len((delivery_data or {}).get("findings") or [])
         with_img = sum(1 for f in ((delivery_data or {}).get("findings") or []) if isinstance(f, dict) and f.get("image"))
         ev_errs = len((delivery_data or {}).get("evidence_errors") or [])
-        d_parts = ["AI 综合复核完成"]
+        d_parts = ["单项目本地快速汇总完成" if summ_meta.get("mode") == "local_single_project_fast_path" else "AI 综合复核完成"]
         if deliv_findings:
             d_parts.append(f"证据截图 {with_img}/{deliv_findings}")
         if ev_errs:

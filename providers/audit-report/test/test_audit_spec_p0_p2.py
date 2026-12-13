@@ -1138,6 +1138,232 @@ def test_provenance_bridges_interior_blank_lines_and_normalizes_missing_rule_evi
     # Progress UI must not render confusing '已修复' badge on project/group chips
     app_js = (Path(__file__).resolve().parents[1] / "ui" / "app.js").read_text(encoding="utf-8")
     assert "progressRepairedTag" not in app_js.split("const repTag =", 1)[1].splitlines()[0]
+    assert "progress-rules-details" in app_js
+
+
+def test_progress_stage1_parsed_rules_and_stage6_individual_precheck_chips(tmp_path) -> None:
+    import importlib
+    from types import SimpleNamespace
+
+    provider_root = Path(__file__).resolve().parents[1]
+    if str(provider_root) not in sys.path:
+        sys.path.insert(0, str(provider_root))
+    handlers = importlib.import_module("api.handlers")
+
+    doc_id = "doc-rules-ui"
+    attempt_id = "att-rules-ui"
+    doc_dir = tmp_path / "reports" / "default" / "u1" / "documents" / doc_id
+    run_dir = doc_dir / "runs" / attempt_id
+    (run_dir / "library" / "rules" / "selected").mkdir(parents=True)
+    (run_dir / "library" / "audit-library-snapshot.json").write_text(json.dumps({
+        "materials": [
+            {"reference_id": "M01", "filename": "AI报告审核规则_final.xlsx", "kind": "audit_rules"},
+            {"reference_id": "M02", "filename": "2026设备台账.xlsx", "kind": "ledger"},
+        ],
+        "audit_started_at": "2026-12-13T10:00:00+00:00",
+    }, ensure_ascii=False), encoding="utf-8")
+    (run_dir / "library" / "rules" / "selected" / "pack.json").write_text(json.dumps({
+        "rules": [
+            {"id": "R01", "title": "页码连续完整（来源：AI报告审核规则_final.xlsx；原编号：1）",
+             "source_title": "页码连续完整", "severity": "C",
+             "source_document_name": "AI报告审核规则_final.xlsx", "source_rule_id": "1",
+             "source_fields": {"审核模块": "页码"}},
+            {"id": "R09", "title": "日期的逻辑性（来源：AI报告审核规则_final.xlsx；原编号：9）",
+             "source_title": "日期的逻辑性", "severity": "B",
+             "source_document_name": "AI报告审核规则_final.xlsx", "source_rule_id": "9",
+             "source_fields": {"审核模块": "时间逻辑"}},
+            {"id": "R05", "title": "样品编号与照片一致", "source_title": "样品编号与照片一致", "severity": "A",
+             "source_document_name": "AI报告审核规则_final.xlsx", "source_rule_id": "5",
+             "source_fields": {"审核模块": "样品编号"}},
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    (run_dir / "library" / "rules" / "selected" / "execution_plan.json").write_text(json.dumps({
+        "summary": {"total_rules": 3, "code_precheck_llm_review": 2, "code_direct": 0, "llm_semantic": 0, "llm_visual": 1},
+        "rules": [
+            {"rule_id": "R01", "audit_track": "code_precheck_llm_review", "operators": [{"name": "page_continuity_check"}]},
+            {"rule_id": "R09", "audit_track": "code_precheck_llm_review", "operators": [{"name": "date_chain_check"}]},
+            {"rule_id": "R05", "audit_track": "llm_visual", "operators": []},
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    (run_dir / "precheck-facts.json").write_text(json.dumps({
+        "operators": {
+            "page_continuity_check": {"summary": "共 10 页连续完整"},
+            "date_chain_check": {"summary": "已抽取 4 个日期，顺序递增"},
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+    (run_dir / "workflow.json").write_text(json.dumps({
+        "status": "complete",
+        "page_count": 10,
+        "precheck": {"status": "complete", "duration_seconds": 0.15, "active_operators": ["page_continuity_check", "date_chain_check"]},
+        "summary": {"status": "complete", "mode": "local_single_project_fast_path"},
+        "projects": [],
+        "requests": [],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    ctx = SimpleNamespace(host=SimpleNamespace(data_dir=tmp_path), user_id="u1", tenant_id="default")
+    orig_dir, orig_root = handlers._document_dir, handlers.report_data_dir
+    orig_exists, orig_read = handlers._owned_file_exists, handlers._read_owned_file
+    try:
+        handlers.report_data_dir = lambda _h: tmp_path
+        handlers._document_dir = lambda _c, _id: doc_dir
+        handlers._owned_file_exists = lambda _c, p: Path(p).is_file()
+        handlers._read_owned_file = lambda _c, p: (Path(p).read_bytes(), Path(p))
+        doc = {
+            "id": doc_id, "file_name": "sample.pdf", "status": "completed", "progress": 100,
+            "pages": 10, "snapshot_attempt_id": attempt_id,
+            "created_at": "2026-12-13T10:00:00+00:00", "updated_at": "2026-12-13T10:01:00+00:00",
+        }
+        payload = handlers._build_document_progress_payload(ctx, doc)
+        by_key = {s["key"]: s for s in payload["stages"]}
+        snap = by_key["snapshot"]
+        assert "AI报告审核规则_final.xlsx" in snap["detail"]
+        assert "解析 3 条规则" in snap["detail"]
+        assert len(snap["parsed_rules"]) == 3
+        assert snap["parsed_rules"][0]["module"] == "页码"
+        assert snap["parsed_rules"][0]["track_label"] == "自动预检"
+        assert snap["parsed_rules"][2]["track_label"] == "图像审核"
+
+        pre = by_key["precheck"]
+        assert "覆盖 2 条规则" in pre["detail"]
+        assert [it["id"] for it in pre["items"]] == ["页码连续性核对", "日期与时间链核对"]
+        assert pre["items"][1]["rule_ids"] == ["R09"]
+        assert "R09" in pre["items"][1]["title"]
+        assert "单项目本地快速汇总完成" in by_key["summary_delivery"]["detail"]
+    finally:
+        handlers._document_dir, handlers.report_data_dir = orig_dir, orig_root
+        handlers._owned_file_exists, handlers._read_owned_file = orig_exists, orig_read
+
+
+def test_summary_plan_a_b_c_delta_preaggregate_compact_and_local_single_project() -> None:
+    import audit_project_prompts
+
+    ruleset = _dummy_ruleset()
+    ruleset.packs = []
+    ruleset.disabled_packs = []
+    ruleset.enabled_packs = []
+    proj1_md = (
+        "## 规则核查\n"
+        "| 规则号 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- |\n"
+        "| R04 | 不通过 | 第3页样品编号前缀与报告编号不符，见 F-001-001 |\n"
+        "| R07 | 通过 | 第3页检测标准 Q/JLY J7110335D-2025 与标准库一致 |\n"
+        "| R09 | 通过 | 第1、3页日期均为 2026 年，无年份笔误 |\n"
+        "| R18 | 不适用 | 本项目未要求温湿度记录 |\n\n"
+        "## 项目问题\n\n"
+        "### F-001-001 [A] 样品编号前7位与报告编号不一致（R04）\n\n"
+        "- **规则号**：`R04`\n"
+        "- **页码**：第 3 页\n"
+        "- **证据类型**：`文字`\n"
+        "- **位置**：第3页样品信息表\n"
+        "- **原文上下文**：\n"
+        "  - 前文：「样品信息」\n"
+        "  - 问题处：「样品编号 2603143A-01001 与报告编号 GDTSQ2602143A01C 不一致」\n"
+        "  - 后文：「检验结果」\n"
+        "- **对照依据**：第1页报告编号 GDTSQ2602143A01C\n"
+        "- **证据区域**：无\n"
+        "- **对照证据区域**：无\n"
+        "- **不规范说明**：样品编号前7位为 2603143，与报告编号数字段 2602143 第4位不同。\n"
+        "- **影响**：样品溯源不一致。\n"
+        "- **整改建议**：核对原始委托单并更正样品编号。\n\n"
+        "## 跨项目核查事实索引\n"
+        "- 超大事实索引内容：此处在汇总阶段应被裁剪避免输入膨胀。\n"
+    )
+    reviews = [{"project_id": "2.1", "project_index": 1, "markdown": proj1_md}]
+    catalog = {
+        "EV-r04": {"reference_id": "REPORT", "content_sha256": "h1", "line_start": 10, "line_end": 12, "rule_ids": ["R04"], "scope": "project"},
+        "EV-r07": {"reference_id": "REPORT", "content_sha256": "h1", "line_start": 20, "line_end": 22, "rule_ids": ["R07"], "scope": "project"},
+        "EV-r09": {"reference_id": "REPORT", "content_sha256": "h1", "line_start": 1, "line_end": 5, "rule_ids": ["R09"], "scope": "project"},
+    }
+
+    # Plan B: unanimous PASS/NA rules pre-aggregated locally; finding rule R04 stays contested
+    pre_resolved, contested = audit_summary_render.pre_aggregate_unanimous_rules(
+        active_rules=ruleset, reviews=reviews, cross_review="", evidence_catalog=catalog,
+    )
+    assert set(pre_resolved.keys()) == {"R07", "R09", "R18"}
+    assert pre_resolved["R07"]["outcome"] == "PASS"
+    assert pre_resolved["R18"]["outcome"] == "NA"
+    assert contested == ["R04"]
+
+    # Plan B: compact_markdown_for_summary strips fact index and collapses unanimous rows, keeps finding verbatim
+    compacted = audit_summary_render.compact_markdown_for_summary(proj1_md, set(pre_resolved.keys()))
+    assert "跨项目核查事实索引" not in compacted
+    assert "### F-001-001" in compacted
+    assert "| R04 |" in compacted
+    assert "| R07 |" not in compacted
+    assert "本表其余 3 条无争议规则已由本地预汇总" in compacted
+
+    # Plan B: compact summary prompt omits full report template & injects pre-resolved summary
+    compact_prompt = audit_project_prompts.build_summary_prompt(
+        "", [], 3, reviews, ruleset=ruleset,
+        compact_decision_mode=True, pre_resolved_rules=pre_resolved,
+    )
+    assert "已由本地预汇总的无争议规则" in compact_prompt
+    assert "跨项目核查事实索引" not in compact_prompt
+    assert "本轮 `rule_verdicts` 必审规则列表（共 1 条）" in compact_prompt
+
+    # Plan A: minimal delta decision (ONLY candidate_id + disposition, omit pre-resolved rules)
+    delta_decision = {
+        "schema_version": 1,
+        "report_no": "GDTSQ2602143A01C",
+        "overall_verdict": "不通过",
+        "candidate_dispositions": [
+            {"candidate_id": "F-001-001", "disposition": "confirmed"},
+        ],
+        "new_global_findings": [],
+        "rule_verdicts": [
+            {"rule_id": "R04", "outcome": "FAIL", "reason": "样品编号前7位与报告编号不一致。"},
+        ],
+    }
+    rendered = audit_summary_render.render_summary_from_decision(
+        delta_decision,
+        active_rules=ruleset,
+        rule_severities={k: v["severity"] for k, v in ruleset.rules.items()},
+        reviews=reviews,
+        cross_review="",
+        evidence_catalog=catalog,
+        expected_candidate_ids={"F-001-001"},
+        pre_resolved_rules=pre_resolved,
+        report_meta={"file_name": "sample.pdf"},
+    )
+    # Full upstream prose & severity & evidence inherited cleanly!
+    assert "### F-001-001 [A] 样品编号前7位与报告编号不一致（R04）" in rendered
+    assert "样品编号前7位为 2603143" in rendered
+    assert "| R07 |" in rendered and "| 通过 |" in rendered
+    assert "| R18 |" in rendered and "| 不适用 |" in rendered
+    assert "EV-r04" in rendered and "EV-r07" in rendered
+
+    # Plan C: clean single-project report builds deterministic local decision without LLM
+    local_dec = audit_summary_render.build_local_single_project_decision(
+        active_rules=ruleset,
+        rule_severities={k: v["severity"] for k, v in ruleset.rules.items()},
+        reviews=reviews,
+        cross_review="",
+        cross_finding_ids=set(),
+        evidence_catalog=catalog,
+        report_no="GDTSQ2602143A01C",
+    )
+    assert local_dec is not None
+    assert local_dec["overall_verdict"] == "不通过"
+    assert len(local_dec["candidate_dispositions"]) == 1
+    assert len(local_dec["rule_verdicts"]) == 4
+
+    # Plan C safety guard: multi-project or cross findings MUST return None (defer to LLM)
+    assert audit_summary_render.build_local_single_project_decision(
+        active_rules=ruleset,
+        rule_severities={k: v["severity"] for k, v in ruleset.rules.items()},
+        reviews=reviews + [{"project_id": "2.2", "project_index": 2, "markdown": proj1_md}],
+        cross_review="",
+        cross_finding_ids=set(),
+        evidence_catalog=catalog,
+    ) is None
+    assert audit_summary_render.build_local_single_project_decision(
+        active_rules=ruleset,
+        rule_severities={k: v["severity"] for k, v in ruleset.rules.items()},
+        reviews=reviews,
+        cross_review="",
+        cross_finding_ids={"F-009-001"},
+        evidence_catalog=catalog,
+    ) is None
 
 
 
