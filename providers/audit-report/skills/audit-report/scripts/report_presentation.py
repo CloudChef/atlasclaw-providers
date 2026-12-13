@@ -88,16 +88,16 @@ def _is_confirmed_decision(decision: str, reason: str = "") -> bool:
 def _display_rule_result(raw: str) -> str:
     """Map canonical or display rule results to customer-facing wording idempotently."""
     cleaned = clean_cell(raw)
-    if cleaned in {"发现问题", "未发现问题", "证据不足（待复核）", "不适用"}:
+    if cleaned in {"发现问题", "未发现问题", "证据不足", "未执行审核"}:
         return cleaned
     if cleaned.startswith("不通过"):
         return "发现问题"
     if cleaned.startswith("通过"):
         return "未发现问题"
     if cleaned.startswith(("待复核", "证据不足")):
-        return "证据不足（待复核）"
+        return "证据不足"
     if cleaned.startswith("不适用") or cleaned.upper() == "NA":
-        return "不适用"
+        return "未执行审核"
     return cleaned
 
 
@@ -274,6 +274,7 @@ def _merge_pending_reasons(
     language: dict,
     *,
     is_pending_row: bool,
+    append_suggestion: bool = False,
 ) -> str:
     """Combine a rule's basis text with deduplicated pending/evidence-insufficient reasons."""
     base = _display_basis_item(raw_basis, language).strip()
@@ -293,6 +294,10 @@ def _merge_pending_reasons(
             continue
         if clean_raw and clean_raw in joined and (not fid or fid in joined):
             continue
+        if fid and fid in joined and any(
+            p and p not in placeholders and p.rstrip("。；; ") != generic_key for p in parts
+        ):
+            continue
         if clean_raw == generic_key and any(
             p and p not in placeholders and p.rstrip("。；; ") != generic_key for p in parts
         ):
@@ -300,12 +305,25 @@ def _merge_pending_reasons(
         parts.append(clean_note)
 
     if is_pending_row and not parts:
-        return generic
-    if not parts:
-        return base
-    if len(parts) == 1:
-        return parts[0]
-    return "；".join([*(p.rstrip("。；; ") for p in parts[:-1]), parts[-1]])
+        result = generic
+    elif not parts:
+        result = base
+    elif len(parts) == 1:
+        result = parts[0]
+    else:
+        result = "；".join([*(p.rstrip("。；; ") for p in parts[:-1]), parts[-1]])
+
+    if append_suggestion:
+        suggestion = str(language.get("insufficient_evidence_suggestion") or "").strip()
+        suggestion_key = suggestion.rstrip("。；; ")
+        if suggestion_key and suggestion_key not in result:
+            if result and not result.endswith(("。", "；", ";", "！", "!", "？", "?")):
+                result = f"{result}。{suggestion}"
+            elif result:
+                result = f"{result}{suggestion}"
+            else:
+                result = suggestion
+    return result
 
 
 def _finding_basis(markdown: str, language: dict) -> list[tuple[str, str]]:
@@ -438,7 +456,7 @@ def _has_usable_coverage_table(lines: list[str], language: dict) -> bool:
         return False
     statuses = {
         "通过", "不通过", "待复核", "证据不足", "不适用", "不适用（NA）", "NA",
-        "发现问题", "未发现问题", "证据不足（待复核）",
+        "发现问题", "未发现问题", "证据不足（待复核）", "未执行审核",
     }
     for table in _publication_rule_tables("\n".join(lines)):
         id_col, result_col = table.columns["rule_id"], table.columns["result"]
@@ -1000,7 +1018,7 @@ def prepare_publication_markdown(markdown: str) -> str:
                         )
                         severity = cells[cols["severity"]].strip()
                         display_result = _display_rule_result(cells[cols["result"]])
-                        is_pending_row = display_result == "证据不足（待复核）"
+                        is_pending_row = display_result == "证据不足"
                         related_ids = list(confirmed_by_rule.get(rule_id, []))
                         if display_result == "发现问题":
                             if not related_ids and related_col is not None and related_col < len(cells):
@@ -1017,7 +1035,8 @@ def prepare_publication_markdown(markdown: str) -> str:
                         extra_pending = pending_reasons_by_rule.get(rule_id, [])
                         if is_pending_row or extra_pending:
                             basis_cell = _merge_pending_reasons(
-                                cells[cols["basis"]], extra_pending, language, is_pending_row=is_pending_row,
+                                cells[cols["basis"]], extra_pending, language,
+                                is_pending_row=is_pending_row, append_suggestion=is_pending_row,
                             )
                             consumed_pending_rules.add(rule_id)
                         else:

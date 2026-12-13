@@ -557,13 +557,16 @@ def test_p0_1_rendered_summary_parses_in_audit_service_and_presentation(tmp_path
     assert "## 3. 检查详情" in prepared
     assert "| 规则号 | 检查项 | 等级 | 检查结果 | 关联问题 | 检查说明 |" in prepared
     assert "| R07 | 检测标准与标准库一致性 | B | 发现问题 | F-R07-0001 |" in prepared
-    assert "| R04 |" in prepared and "| 证据不足（待复核） | 无 |" in prepared
+    assert "| R04 |" in prepared and "| 证据不足 | 无 |" in prepared
+    assert "| R18 | 章节号验证 | B | 未执行审核 | 无 | 无章节问题 |" in prepared
+    assert "建议更新文档之后重新进行审核。" in prepared
+    assert "证据不足（待复核）" not in prepared
     html_out = render_report.build_html("审核报告", render_report.markdown_to_html(prepared, tmp_path), "")
     assert "模型未给出该问题最终处置结论" not in html_out
     assert "F-R07-0001" in html_out
     assert "检测标准号多空格" in html_out
     assert 'class="result result-fail">发现问题</span>' in html_out
-    assert 'class="result result-review">证据不足（待复核）</span>' in html_out
+    assert 'class="result result-review">证据不足</span>' in html_out
 
 
 def test_document_progress_payload_running_completed_failed_and_no_path_leak(tmp_path: Path) -> None:
@@ -889,6 +892,82 @@ def test_interleaved_chunk_project_splits_and_single_pass_docx_prepare(tmp_path,
     assert prep["single_pass_pdf_redaction"] is True
     assert prep["prepared_page_count"] == vis["page_count"] == 3
     assert vis["cached"] is True
+
+
+def test_date_chain_operator_extracts_bilingual_multiline_ranges_and_overlaps() -> None:
+    report_text = (
+        "## Page 1\n"
+        "收样日期\nSamples received date\n2025-01-18\n"
+        "检测日期\nTest date\n2025-01-22~2025-03-20\n"
+        "签发日期/ Issue Date\n2025-03-28\n"
+        "## Page 41\n"
+        "2.4.5 检测日期Test Date:\n2025-01-21~2025-03-17\n"
+        "## Page 54\n"
+        "2.5.5 检测日期Test Date:\n2025-01-22~2025-03-20\n"
+        "## Page 58\n"
+        "2.6.5 检测日期Test Date:\n2025-01-23~2025-03-20\n"
+    )
+    payload, md = audit_operators.run_active_operators(
+        report_text, 58, [], active_operators=["date_chain_check"],
+    )
+    op = payload["operators"]["date_chain_check"]
+    labels = [d["label"] for d in op["dates"]]
+    assert "收样日期" in labels
+    assert "签发日期" in labels
+    assert labels.count("检测日期") == 4
+    assert any("2025-01-21~2025-03-17" in c for c in op["conflicts"])
+    assert any("Page 54" in o and "Page 58" in o for o in op["overlaps"])
+    assert "项目检测日期重合（>1天）" in md
+
+
+def test_summary_render_does_not_duplicate_already_cited_pending_finding_rationale() -> None:
+    import render_report
+
+    ruleset = _dummy_ruleset()
+    decision = {
+        "schema_version": 1,
+        "report_no": "GDTSQ2504004A03",
+        "overall_verdict": "待复核",
+        "candidate_dispositions": [{
+            "candidate_id": "F-009-004",
+            "final_id": "F-009-004",
+            "rule_id": "R04",
+            "disposition": "review",
+            "severity": None,
+            "pages": [58],
+            "summary": "日期区间重合待核实",
+            "rationale": "已核对三项目日期重合超过1天，需补充排程记录。",
+            "evidence_ids": [],
+        }],
+        "new_global_findings": [],
+        "rule_verdicts": [
+            {"rule_id": "R04", "outcome": "REVIEW",
+             "reason": "三项目日期重合超过1天，尚待核实（F-009-004）。", "evidence_ids": []},
+            {"rule_id": "R07", "outcome": "NA", "reason": "不适用", "evidence_ids": []},
+            {"rule_id": "R09", "outcome": "NA", "reason": "不适用", "evidence_ids": []},
+            {"rule_id": "R18", "outcome": "NA", "reason": "不适用", "evidence_ids": []},
+        ],
+    }
+    rendered = audit_summary_render.render_summary_from_decision(
+        decision,
+        active_rules=ruleset,
+        rule_severities={k: v["severity"] for k, v in ruleset.rules.items()},
+        reviews=[],
+        cross_review="",
+        evidence_catalog={},
+        expected_candidate_ids={"F-009-004"},
+        report_meta={"file_name": "sample.pdf", "report_no": "GDTSQ2504004A03"},
+    )
+    sec3 = rendered.split("## 3. 检查详情", 1)[1].split("```summary_provenance", 1)[0]
+    r04_row = next(line for line in sec3.splitlines() if line.startswith("| R04 |"))
+    assert r04_row.count("F-009-004") == 1
+    prepared = render_report.prepare_publication_markdown(rendered.split("```summary_provenance", 1)[0])
+    pub_r04 = next(line for line in prepared.splitlines() if line.startswith("| R04 |"))
+    assert "| 证据不足 | 无 |" in pub_r04
+    assert pub_r04.count("F-009-004") == 1
+    assert pub_r04.endswith("建议更新文档之后重新进行审核。 |")
+    assert render_report.prepare_publication_markdown(prepared) == prepared
+
 
 
 

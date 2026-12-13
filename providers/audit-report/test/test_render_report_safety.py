@@ -289,7 +289,7 @@ def test_complete_publication_has_exactly_four_canonical_sections_and_na_stays_i
     assert headings == ["审核结论", "已确认问题", "检查详情"]
     assert "待复核检查" not in prepared
     assert "| 规则号 | 检查项 | 等级 | 检查结果 | 关联问题 | 检查说明 |" in prepared
-    assert "| R46 | 交叉核查 | A | 不适用 | 无 | 未提交专用附件；规则前提不成立。 |" in prepared
+    assert "| R46 | 交叉核查 | A | 未执行审核 | 无 | 未提交专用附件；规则前提不成立。 |" in prepared
     assert "该理由不可覆盖规则原结论" not in prepared
     assert "这些观察不应另行展示" not in prepared
     assert "结构性缺失说明" not in prepared and "审核记录" not in prepared
@@ -552,7 +552,7 @@ def test_pending_summary_finds_rule_table_under_arbitrary_heading():
 
     prepared = prepare_publication_markdown(source)
 
-    assert "| CUSTOM-A | Signature | B | 证据不足（待复核） | 无 | Missing signed original |" in prepared
+    assert "| CUSTOM-A | Signature | B | 证据不足 | 无 | Missing signed original。建议更新文档之后重新进行审核。 |" in prepared
     assert "Evidence matrix, revised" in prepared
 
 
@@ -567,7 +567,7 @@ def test_pending_rule_reason_survives_finding_reference_in_basis():
 
     prepared = prepare_publication_markdown(source)
 
-    assert "| CUSTOM-B | Signature | B | 证据不足（待复核） | 无 | F-123-456 has no supporting page evidence |" in prepared
+    assert "| CUSTOM-B | Signature | B | 证据不足 | 无 | F-123-456 has no supporting page evidence。建议更新文档之后重新进行审核。 |" in prepared
 
 
 def test_pending_reason_does_not_use_business_comparison_as_missing_cause():
@@ -887,11 +887,12 @@ def test_three_section_publication_links_finding_ids_folds_pending_and_renders_h
     assert "| 规则号 | 检查项 | 等级 | 检查结果 | 关联问题 | 检查说明 |" in sec3
     assert "| R01 | 页码连续完整 | C | 未发现问题 | 无 | 第 1—6 页连续。 |" in sec3
     assert "| R03 | 报告编号唯一性 | A | 发现问题 | F-R03-0001 | 第 2 页页眉编号与封面不一致。 |" in sec3
-    assert "| R19 | 设备信息一致性 | B | 证据不足（待复核） | 无 |" in sec3
+    assert "| R19 | 设备信息一致性 | B | 证据不足 | 无 |" in sec3
     assert "原文未在第 5 页精确定位" in sec3
-    assert "| R21 | 设备校准有效期 | A | 证据不足（待复核） | 无 |" in sec3
+    assert "| R21 | 设备校准有效期 | A | 证据不足 | 无 |" in sec3
     assert "未提供设备校准证书导致无法核验有效期" in sec3
-    assert "| R46 | 多份文档交叉验证 | A | 不适用 | 无 | 未提交报告专用附件。 |" in sec3
+    assert sec3.count("建议更新文档之后重新进行审核。") == 2
+    assert "| R46 | 多份文档交叉验证 | A | 未执行审核 | 无 | 未提交报告专用附件。 |" in sec3
     assert prepare_publication_markdown(prepared) == prepared
 
     # Verify HTML rendering
@@ -901,8 +902,8 @@ def test_three_section_publication_links_finding_ids_folds_pending_and_renders_h
     assert "<h2>3. 检查详情</h2>" in html_body
     assert 'class="result result-fail">发现问题</span>' in html_body
     assert 'class="result result-pass">未发现问题</span>' in html_body
-    assert 'class="result result-review">证据不足（待复核）</span>' in html_body
-    assert 'class="result result-na">不适用</span>' in html_body
+    assert 'class="result result-review">证据不足</span>' in html_body
+    assert 'class="result result-na">未执行审核</span>' in html_body
 
     # Verify Word DOCX rendering
     md_path = tmp_path / "audit-report.enriched.md"
@@ -939,6 +940,6 @@ def test_numbered_legacy_pending_section_splits_per_rule_without_bleeding_across
     prepared = prepare_publication_markdown(source)
     assert "rules.xlsx" not in prepared
     assert "## 3. 待复核检查" not in prepared
-    assert "| R01 | 页码连续完整 | C | 证据不足（待复核） | 无 | 第17–25页页脚未完整提交。 |" in prepared
-    assert "| R02 | 目录页码一致 | C | 证据不足（待复核） | 无 | 目录第3页页码与正文存在重排差异。 |" in prepared
+    assert "| R01 | 页码连续完整 | C | 证据不足 | 无 | 第17–25页页脚未完整提交。建议更新文档之后重新进行审核。 |" in prepared
+    assert "| R02 | 目录页码一致 | C | 证据不足 | 无 | 目录第3页页码与正文存在重排差异。建议更新文档之后重新进行审核。 |" in prepared
     assert prepare_publication_markdown(prepared) == prepared

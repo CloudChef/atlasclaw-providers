@@ -96,6 +96,7 @@
   "summary_details_section_title": "检查详情",
   "pending_supplement_heading": "**证据不足 / 待复核补充说明**",
   "no_confirmed_findings_text": "无已确认问题。",
+  "insufficient_evidence_suggestion": "建议更新文档之后重新进行审核。",
   "summary_no_pending_text": "无待复核项。",
   "pending_empty_aliases": ["无待复核项", "待复核原因：无", "无待复核事项"],
   "pending_detail_line_labels": ["前文", "问题处", "后文", "页码", "规则号", "位置", "对照依据", "判定依据", "问题说明", "不规范说明", "影响", "整改建议", "关联问题", "证据截图", "证据区域", "证据类型", "需要对照截图", "对照证据区域"],
