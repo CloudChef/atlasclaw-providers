@@ -354,18 +354,48 @@ def test_rule_references_prevent_inconsistent_material_exclusion_but_na_may_cite
     assert not any("NA outcome must not claim evidence" in error for error in na_errors)
 
 
-def test_unavailable_material_requires_traceable_resolution_and_accepts_no_match():
+def test_unused_unavailable_or_omitted_material_does_not_block_while_used_stays_strict():
     store = EvidenceStore([{"reference_id": "M02", "content": "no matching line"}], "", 0)
     stage = StageEvidence("project-A", store)
-    markdown = _contract(rule_evidence=[], material_status="unavailable", material_evidence=[],
-                         facts=[], facts_reason="No facts apply.")
 
-    _, _, unexplained_errors = stage.validate_contract(markdown, ["R1"], ["M02"], {"R1": "REVIEW"})
-    stage.record_resolution(store.resolve({"reference_id": "M02", "operation": "search", "terms": ["missing"]}))
-    _, _, traceable_errors = stage.validate_contract(markdown, ["R1"], ["M02"], {"R1": "REVIEW"})
+    # Unused/unavailable material without retrieval trace must not block the stage.
+    untraced_unavailable = _contract(
+        rule_evidence=[], material_status="unavailable", material_evidence=[],
+        facts=[], facts_reason="No facts apply.",
+    )
+    _, _, untraced_errors = stage.validate_contract(untraced_unavailable, ["R1"], ["M02"], {"R1": "REVIEW"})
+    assert not untraced_errors
 
-    assert any("material:M02: unavailable requires recorded exposure, read failure, or no-match" in error
-               for error in unexplained_errors)
+    # Omitting an unused material from `materials` must not block the stage either.
+    omitted_data = _contract_data(rule_evidence=[], facts=[], facts_reason="No facts apply.")
+    omitted_data["materials"] = []
+    _, _, omitted_errors = stage.validate_contract(_markdown(omitted_data), ["R1"], ["M02"], {"R1": "N/A"})
+    assert not omitted_errors
+
+    # Claiming `used` without exposed line ranges must still fail strictly.
+    fake_used = _contract(
+        rule_evidence=[], material_status="used", material_evidence=[],
+        facts=[], facts_reason="No facts apply.",
+    )
+    _, _, used_errors = stage.validate_contract(fake_used, ["R1"], ["M02"], {"R1": "REVIEW"})
+    assert any("material:M02: used requires exposed evidence" in error for error in used_errors)
+
+    # Omitting a material that IS cited by a rule must still fail strictly.
+    stage.expose("M02", 1, 1, "read")
+    cited_omitted = _contract_data(
+        rule_evidence=[_citation("M02", 1, 1)], facts=[], facts_reason="No facts apply.",
+    )
+    cited_omitted["materials"] = []
+    _, _, cited_omitted_errors = stage.validate_contract(_markdown(cited_omitted), ["R1"], ["M02"], {"R1": "PASS"})
+    assert any(
+        "material:M02: evidence is used by a rule/fact but disposition is not used" in error
+        for error in cited_omitted_errors
+    )
+
+    # Traced search no_match continues to pass cleanly as well.
+    traced_stage = StageEvidence("project-B", store)
+    traced_stage.record_resolution(store.resolve({"reference_id": "M02", "operation": "search", "terms": ["missing"]}))
+    _, _, traceable_errors = traced_stage.validate_contract(untraced_unavailable, ["R1"], ["M02"], {"R1": "REVIEW"})
     assert not traceable_errors
 
 
@@ -547,21 +577,25 @@ def _contract_data(
     return data
 
 
-def test_material_no_match_alias_and_omitted_evidence_require_valid_trace():
+def test_material_unavailable_aliases_do_not_block_unused_while_used_still_requires_evidence():
     store = EvidenceStore([{"reference_id": "M02", "content": "source text"}], "", 0)
     untraced = StageEvidence("project-A", store)
-    data = _contract_data(rule_evidence=[], material_status="no_match", material_evidence=[], facts=[], facts_reason="No facts.")
-    del data["materials"][0]["evidence"]
-    _, _, untraced_errors = untraced.validate_contract(_markdown(data), ["R1"], ["M02"], {"R1": "REVIEW"})
-    assert any("unavailable requires recorded exposure" in err for err in untraced_errors)
-    assert not any("evidence must be a list" in err for err in untraced_errors)
-    assert not any("invalid status" in err for err in untraced_errors)
+    for alias in ("no_match", "no_matches", "read_failure", "unreadable"):
+        data = _contract_data(rule_evidence=[], material_status=alias, material_evidence=[], facts=[], facts_reason="No facts.")
+        del data["materials"][0]["evidence"]
+        _, _, errors = untraced.validate_contract(_markdown(data), ["R1"], ["M02"], {"R1": "REVIEW"})
+        assert not errors
 
-    traced = StageEvidence("project-A", store)
+    # Citing an unexposed line under an unavailable alias must still be rejected.
+    bad_citation = _contract_data(
+        rule_evidence=[], material_status="no_match", material_evidence=[_citation("M02", 1, 1)],
+        facts=[], facts_reason="No facts.",
+    )
+    _, _, unexposed_errors = untraced.validate_contract(_markdown(bad_citation), ["R1"], ["M02"], {"R1": "REVIEW"})
+    assert any("not exposed to stage" in err for err in unexposed_errors)
+
+    traced = StageEvidence("project-B", store)
     traced.record_resolution(store.resolve({"reference_id": "M02", "operation": "search", "terms": ["absent"]}))
-    _, _, traced_errors = traced.validate_contract(_markdown(data), ["R1"], ["M02"], {"R1": "REVIEW"})
-    assert not traced_errors
-
     used_missing_ev = _contract_data(rule_evidence=[], material_status="used", facts=[], facts_reason="No facts.")
     del used_missing_ev["materials"][0]["evidence"]
     _, _, used_errors = traced.validate_contract(_markdown(used_missing_ev), ["R1"], ["M02"], {"R1": "REVIEW"})
@@ -585,4 +619,37 @@ def test_review_rule_may_cite_exposed_unavailable_material_but_pass_cannot():
 
     _, _, pass_errors = stage.validate_contract(_markdown(data), ["R1"], ["M06"], {"R1": "PASS"})
     assert any("material:M06: evidence is used by a rule/fact but disposition is not used" in err for err in pass_errors)
+
+
+def test_ledger_lookup_operator_only_audits_when_ledger_and_matched_code_exist():
+    from audit_operators import _op_excel_ledger_lookup
+
+    pages_with_code = {12: [(100, "设备编号：DTS-SM-001 校准有效期：2026-12-31")]}
+    pages_without_code = {12: [(100, "高温运行试验，未列出具体设备编号")]}
+    ledger = {
+        "reference_id": "M03",
+        "kind": "ledger",
+        "filename": "ledger.xlsx",
+        "content": "[计量设备SM!A2:E2] A2=DTS-SM-999 | B2=烘箱 | C2=X1 | D2=2027-01-01 | E2=正常\n",
+    }
+
+    no_ledger = _op_excel_ledger_lookup(pages_with_code, [])
+    assert no_ledger["matches"] == []
+    assert "未提供设备台账" in no_ledger["summary"]
+
+    no_code = _op_excel_ledger_lookup(pages_without_code, [ledger])
+    assert no_code["matches"] == []
+    assert "跳过台账比对" in no_code["summary"]
+
+    unmatched = _op_excel_ledger_lookup(pages_with_code, [ledger])
+    assert unmatched["matches"] == []
+    assert "跳过台账比对" in unmatched["summary"]
+
+    matched_ledger = dict(
+        ledger,
+        content="[计量设备SM!A2:E2] A2=DTS-SM-001 | B2=烘箱 | C2=X1 | D2=2027-06-30 | E2=正常\n",
+    )
+    matched = _op_excel_ledger_lookup(pages_with_code, [matched_ledger])
+    assert len(matched["matches"]) == 1
+    assert matched["matches"][0]["device_code"] == "DTS-SM-001"
 

@@ -621,7 +621,11 @@ def _op_excel_ledger_lookup(
                 for m in matches[:10]
             )
             if matches
-            else f"报告检出 {len(report_devices)} 台设备，台账未命中。"
+            else (
+                f"报告检出 {len(report_devices)} 台设备，无编号命中台账，仅对编号命中台账的设备进行审核，未命中设备跳过台账比对。"
+                if report_devices
+                else "未检出可匹配设备编号，跳过台账比对。"
+            )
         ),
     }
 

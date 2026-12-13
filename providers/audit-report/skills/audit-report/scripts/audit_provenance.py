@@ -13,6 +13,7 @@ from audit_evidence import EvidenceStore
 _CONTRACT_BLOCK = re.compile(r"```audit_contract\s*\n(.*?)\n```", re.DOTALL)
 _CONTRACT_OPENING = re.compile(r"```audit_contract[ \t]*(?:\r?\n|$)")
 _NA_VALUES = {"na", "n/a", "not_applicable", "not applicable", "不适用"}
+_UNAVAILABLE_STATUS_ALIASES = frozenset({"no_match", "no_matches", "read_failure", "unreadable"})
 
 
 class StageEvidence:
@@ -241,7 +242,8 @@ class StageEvidence:
                             "line_end": citation.get("line_end"),
                         })
         self._check_coverage(rules_by_id, known_rules, "rule", errors)
-        self._check_coverage(materials_by_id, known_materials, "material", errors)
+        for identifier in sorted(materials_by_id.keys() - known_materials):
+            errors.append(f"material:{identifier}: unexpected material ID")
         if not facts and not self._reason(contract.get("facts_reason")):
             errors.append("contract: facts=[] requires an explicit facts_reason")
 
@@ -273,7 +275,7 @@ class StageEvidence:
             if material_id not in known_materials:
                 errors.append(f"material:{material_id}: unknown material ID")
             raw_status = entry.get("status")
-            status = "unavailable" if isinstance(raw_status, str) and raw_status in {"no_match", "no_matches"} else raw_status
+            status = "unavailable" if isinstance(raw_status, str) and raw_status in _UNAVAILABLE_STATUS_ALIASES else raw_status
             if not isinstance(status, str) or status not in {"used", "not_applicable", "unavailable"}:
                 errors.append(f"material:{material_id}: invalid status {raw_status!r}")
             if not self._reason(entry.get("reason")):
@@ -294,8 +296,6 @@ class StageEvidence:
                         used_spans.append((citation["line_start"], citation["line_end"]))
                 if not used_spans:
                     errors.append(f"material:{material_id}: used requires exposed evidence")
-            elif status == "unavailable" and not self._has_unavailable_trace(material_id):
-                errors.append(f"material:{material_id}: unavailable requires recorded exposure, read failure, or no-match")
             self._validate_evidence(evidence, f"material:{material_id}", errors)
             if (status == "used" and material_id in unique_material_ids
                     and material_declarations_valid.get(material_id)
@@ -336,7 +336,7 @@ class StageEvidence:
         dispositions = {
             material_id: (
                 "unavailable"
-                if isinstance(entry.get("status"), str) and entry.get("status") in {"no_match", "no_matches"}
+                if isinstance(entry.get("status"), str) and entry.get("status") in _UNAVAILABLE_STATUS_ALIASES
                 else entry.get("status")
             )
             for material_id, entry in materials_by_id.items()

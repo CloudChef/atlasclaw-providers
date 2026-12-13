@@ -550,19 +550,17 @@ def _validate_scope_resolutions(
                 errors.append(f"rule:{rule_id}: scope {scope_id} duplicate material disposition {ref}")
             material_rows[ref] = material
         expected_materials = set(scope.get("material_ids", []))
-        for missing in expected_materials - material_rows.keys():
-            errors.append(f"rule:{rule_id}: scope {scope_id} missing disposition for material {missing}")
         for extra in material_rows.keys() - expected_materials:
             errors.append(f"rule:{rule_id}: scope {scope_id} unexpected material {extra}")
         for ref in expected_materials & material_rows.keys():
             material = material_rows[ref]
             status = material.get("status")
-            if status == "not_applicable":
+            if status in {"not_applicable", "unavailable"}:
                 if not isinstance(material.get("reason"), str) or not material["reason"].strip():
-                    errors.append(f"rule:{rule_id}: scope {scope_id} material {ref} requires a not_applicable reason")
+                    errors.append(f"rule:{rule_id}: scope {scope_id} material {ref} requires a {status} reason")
                 continue
             if status != "read":
-                errors.append(f"rule:{rule_id}: scope {scope_id} material {ref} status must be read or not_applicable")
+                errors.append(f"rule:{rule_id}: scope {scope_id} material {ref} status must be read, not_applicable, or unavailable")
                 continue
             evidence_ids = material.get("evidence_ids")
             if (not isinstance(evidence_ids, list) or not evidence_ids
