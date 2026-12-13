@@ -2413,7 +2413,7 @@ function renderProgressPayload(payload) {
           const idTxt = escapeHtml(it.id || '');
           const rCnt = it.rule_count != null ? ` (${Number(it.rule_count)})` : '';
           const dTxt = it.duration_seconds != null ? ` · ${escapeHtml(formatDurationHuman(it.duration_seconds))}` : '';
-          const repTag = it.reused || it.repaired ? `<span class="progress-chip-tag">${escapeHtml(t(it.reused ? 'progressReusedTag' : 'progressRepairedTag'))}</span>` : '';
+          const repTag = it.reused ? `<span class="progress-chip-tag">${escapeHtml(t('progressReusedTag'))}</span>` : '';
           const evTag = it.evidence_rounds > 0 ? `<span class="progress-chip-tag">${escapeHtml(t('progressEvidenceTag', { count: it.evidence_rounds }))}</span>` : '';
           const tip = it.title ? `${it.id} ${it.title} (${stageStatusLabel(it.status)})` : `${it.id} (${stageStatusLabel(it.status)})`;
           return `<span class="progress-chip chip-${cSt}" title="${escapeHtml(tip)}"><span>${idTxt}${rCnt}${dTxt}</span>${repTag}${evTag}</span>`;

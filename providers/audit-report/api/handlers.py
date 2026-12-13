@@ -1531,7 +1531,6 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         p_done = sum(1 for x in proj_items if x["status"] in {"complete", "needs_review"})
         p_fail = sum(1 for x in proj_items if x["status"] == "failed")
         p_run = sum(1 for x in proj_items if x["status"] == "running")
-        p_rep = sum(1 for x in proj_items if x["repaired"])
         if p_done + p_fail == len(proj_items):
             p_overall = "needs_review" if (p_fail or any(x["status"] == "needs_review" for x in proj_items)) else "complete"
         elif p_run or p_done or p_fail:
@@ -1542,8 +1541,6 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         p_detail = f"{p_done}/{len(proj_items)} 个项目完成"
         if p_run:
             p_detail += f" · {p_run} 个并发中"
-        if p_rep:
-            p_detail += f" · 增量修复 {p_rep} 次"
         if p_fail:
             p_detail += f" · 失败 {p_fail}"
         proj_stage = {
