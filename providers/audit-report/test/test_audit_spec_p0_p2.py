@@ -915,9 +915,95 @@ def test_date_chain_operator_extracts_bilingual_multiline_ranges_and_overlaps() 
     assert "收样日期" in labels
     assert "签发日期" in labels
     assert labels.count("检测日期") == 4
+    assert op["has_project_dates"] is True
+    assert op["project_date_count"] == 3
     assert any("2025-01-21~2025-03-17" in c for c in op["conflicts"])
     assert any("Page 54" in o and "Page 58" in o for o in op["overlaps"])
     assert "项目检测日期重合（>1天）" in md
+    assert "已检出 3 处分项检测日期" in md
+
+
+def test_date_chain_operator_handles_no_project_dates_layouts_inversions_and_exact_overlaps() -> None:
+    # 1. Report with NO project test dates -> has_project_dates is False & markdown states skip/not-executed
+    no_proj_text = (
+        "## Page 1\n收样日期 2026-05-01\n签发日期 2026-05-10\n"
+        "## Page 5\n3.1 检测项目：外观检查\n结果：合格\n"
+    )
+    payload_no, md_no = audit_operators.run_active_operators(
+        no_proj_text, 5, [], active_operators=["date_chain_check"],
+    )
+    op_no = payload_no["operators"]["date_chain_check"]
+    assert op_no["has_project_dates"] is False
+    assert op_no["project_date_count"] == 0
+    assert op_no["conflicts"] == []
+    assert op_no["overlaps"] == []
+    assert "未在检测项目正文中检出分项检测日期" in md_no
+
+    # 2. Clean 3-project report with single-day boundary handoff (<=1 day) -> ZERO false conflicts/overlaps
+    clean_text = (
+        "## Page 1\n收样日期 2026-10-13\n检测日期 2026-10-22~2026-11-21\n"
+        "## Page 8\n检测日期 2026-10-22~2026-10-24\n"
+        "## Page 15\n检测日期 2026-10-24~2026-10-26\n"
+        "## Page 22\n检测日期 2026-10-30~2026-11-21\n"
+    )
+    payload_clean, _ = audit_operators.run_active_operators(
+        clean_text, 22, [], active_operators=["date_chain_check"],
+    )
+    op_clean = payload_clean["operators"]["date_chain_check"]
+    assert op_clean["has_project_dates"] is True
+    assert op_clean["project_date_count"] == 3
+    assert op_clean["conflicts"] == []
+    assert op_clean["inversions"] == []
+    assert op_clean["overlaps"] == []
+
+    # 3. 2-calendar-day overlap (10-24 and 10-25) & end_date > sign_date inversion
+    overlap_inv_text = (
+        "## Page 1\n收样日期 2024-11-19\n检测日期 2024-11-20~2025-03-07\n签发日期 2025-03-13\n"
+        "## Page 10\n检测日期 2024-11-20~2024-11-25\n"
+        "## Page 20\n检测日期 2024-11-24~2025-12-22\n"
+    )
+    payload_ov, _ = audit_operators.run_active_operators(
+        overlap_inv_text, 20, [], active_operators=["date_chain_check"],
+    )
+    op_ov = payload_ov["operators"]["date_chain_check"]
+    assert any("重合 2 天" in o for o in op_ov["overlaps"])
+    assert any("2025-12-22" in inv and "2025-03-13" in inv for inv in op_ov["inversions"])
+
+    # 4. Side-by-side 2-column cover + wrapped spaced label with line-above value (GDTS-RD-038-07)
+    layout_text = (
+        "## Page 1\n"
+        "生产日期                                      2026-04-20\n"
+        "                                          2026-05-11\n"
+        "来样日期\n"
+        "                                          2026-05-12\n"
+        "检测日期\n"
+        "收样日期                                                        签发日期\n"
+        "                  2026-05-11                                        2026-05-15\n"
+        "## Page 5\n"
+        "                      2025-05-12\n"
+        "3.1.5   检   测    日\n"
+        "        期：\n"
+    )
+    payload_ly, _ = audit_operators.run_active_operators(
+        layout_text, 5, [], active_operators=["date_chain_check"],
+    )
+    op_ly = payload_ly["operators"]["date_chain_check"]
+    by_pair = {(d["page"], d["label"]): d["date"] for d in op_ly["dates"]}
+    assert by_pair[(1, "生产日期")] == "2026-04-20"
+    assert by_pair[(1, "来样日期")] == "2026-05-11"
+    assert by_pair[(1, "检测日期")] == "2026-05-12"
+    assert by_pair[(1, "签发日期")] == "2026-05-15"
+    assert by_pair[(5, "检测日期")] == "2025-05-12"
+    assert op_ly["has_project_dates"] is True
+    assert op_ly["conflicts"]
+    assert op_ly["inversions"]
+
+    # 5. Prompts explicitly enforce project-date presence rule
+    refs_dir = Path(__file__).resolve().parents[1] / "skills" / "audit-report" / "references"
+    for rel in ("prompts/project.md", "audit-cross-review.md", "prompts/summary.md"):
+        txt = (refs_dir / rel).read_text(encoding="utf-8")
+        assert "未执行审核" in txt
+        assert "重合自然日数≥2天" in txt or "重合超过一天" in txt
 
 
 def test_summary_render_does_not_duplicate_already_cited_pending_finding_rationale() -> None:
