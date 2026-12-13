@@ -400,11 +400,30 @@ class StageEvidence:
             if span["line_end"] < cursor:
                 continue
             if span["line_start"] > cursor:
-                return False
+                if (
+                    cursor > start
+                    and span["line_start"] <= end
+                    and self._is_blank_gap(reference_id, cursor, span["line_start"] - 1)
+                ):
+                    cursor = span["line_start"]
+                else:
+                    return False
             cursor = max(cursor, span["line_end"] + 1)
             if cursor > end:
                 return True
         return False
+
+    def _is_blank_gap(self, reference_id: str, gap_start: int, gap_end: int) -> bool:
+        """Return True only when every canonical line in [gap_start, gap_end] is whitespace-only."""
+        if gap_start > gap_end:
+            return True
+        try:
+            lines = self.store.source_text(reference_id).splitlines()
+        except KeyError:
+            return False
+        if gap_start < 1 or gap_end > len(lines):
+            return False
+        return all(not line.strip() for line in lines[gap_start - 1:gap_end])
 
     def _has_unavailable_trace(self, reference_id: str) -> bool:
         if self._exposures.get(reference_id):

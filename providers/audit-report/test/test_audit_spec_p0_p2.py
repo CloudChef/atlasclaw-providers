@@ -648,6 +648,7 @@ def test_document_progress_payload_running_completed_failed_and_no_path_leak(tmp
         assert by_key["precheck"]["duration_seconds"] == 0.272
         assert by_key["projects"]["status"] == "complete"
         assert by_key["projects"]["items"][1]["repaired"] is True
+        assert "增量修复" not in by_key["projects"]["detail"]
         # Live cross-group chips synthesized from running requests while cross_groups is still empty
         assert by_key["cross_review"]["status"] == "running"
         assert [(c["id"], c["status"]) for c in by_key["cross_review"]["items"]] == [("G1", "complete"), ("G2", "running")]
@@ -1053,6 +1054,84 @@ def test_summary_render_does_not_duplicate_already_cited_pending_finding_rationa
     assert pub_r04.count("F-009-004") == 1
     assert pub_r04.endswith("建议更新文档之后重新进行审核。 |")
     assert render_report.prepare_publication_markdown(prepared) == prepared
+
+
+def test_provenance_bridges_interior_blank_lines_and_normalizes_missing_rule_evidence() -> None:
+    from audit_evidence import EvidenceStore
+    from audit_provenance import StageEvidence
+
+    m07_text = "\n".join([
+        "### Page 22",             # L1 (exposed)
+        "",                        # L2 (blank interior gap)
+        "- 照片下标与结果表一致",  # L3 (exposed)
+        "   ",                     # L4 (whitespace interior gap)
+        "- 未见时间戳水印",        # L5 (exposed)
+        "UNEXPOSED SECRET LINE",   # L6 (non-blank unexposed)
+        "- Page 23 观察",          # L7 (exposed)
+        "",                        # L8 (trailing unexposed blank)
+    ])
+    store = EvidenceStore(
+        report_text="## Page 1\n报告编号 GDTSQ2504004A03\n",
+        page_count=1,
+        materials=[{"reference_id": "M07", "filename": "visual.md", "kind": "visual", "content": m07_text}],
+    )
+    stage = StageEvidence("project-review:2.2", store)
+    stage.expose("REPORT", 1, 2, "eager")
+    stage.expose("M07", 1, 1, "eager")
+    stage.expose("M07", 3, 3, "eager")
+    stage.expose("M07", 5, 5, "eager")
+    stage.expose("M07", 7, 7, "eager")
+
+    # Bridges interior blank/whitespace-only lines (L2, L4) between exposed lines
+    assert stage._is_exposed("M07", 1, 5) is True
+    assert stage._is_exposed("M07", 1, 3) is True
+    assert stage._is_exposed("M07", 3, 5) is True
+    # Strictly rejects non-blank unexposed gap (L6), leading blank (L2), trailing unexposed blank (L8)
+    assert stage._is_exposed("M07", 5, 7) is False
+    assert stage._is_exposed("M07", 1, 7) is False
+    assert stage._is_exposed("M07", 2, 3) is False
+    assert stage._is_exposed("M07", 7, 8) is False
+
+    # Safe normalization fixes omitted evidence on N/A rule & single-dict evidence without weakening PASS/FAIL
+    raw_contract = (
+        "正文内容\n\n```audit_contract\n"
+        + json.dumps({
+            "schema_version": 1,
+            "rules": [
+                {"rule_id": "R31", "evidence": {"reference_id": "M07", "line_start": 1, "line_end": 5}, "reason": "未见AI水印"},
+                {"rule_id": "R46", "reason": "未提交项目附件，规则前提不成立"},
+            ],
+            "materials": [
+                {"reference_id": "M07", "status": "used", "rule_ids": "R31",
+                 "evidence": {"reference_id": "M07", "line_start": 1, "line_end": 5}, "reason": "视觉记录核对"},
+            ],
+            "facts": [],
+            "facts_reason": "无跨项目事实",
+        }, ensure_ascii=False)
+        + "\n```"
+    )
+    normalized = audit_workflow._normalize_contract_json_safe(raw_contract, "audit_contract")
+    _, contract, errors = stage.validate_contract(
+        normalized,
+        rule_ids=["R31", "R46"],
+        material_ids=["M07"],
+        rule_results={"R31": "通过", "R46": "不适用"},
+    )
+    assert contract is not None
+    assert errors == []
+
+    # PASS rule with omitted evidence MUST still fail validate_contract
+    _, _, pass_errors = stage.validate_contract(
+        normalized,
+        rule_ids=["R31", "R46"],
+        material_ids=["M07"],
+        rule_results={"R31": "通过", "R46": "通过"},
+    )
+    assert any("rule:R46: PASS requires evidence" in e for e in pass_errors)
+
+    # Progress UI must not render confusing '已修复' badge on project/group chips
+    app_js = (Path(__file__).resolve().parents[1] / "ui" / "app.js").read_text(encoding="utf-8")
+    assert "progressRepairedTag" not in app_js.split("const repTag =", 1)[1].splitlines()[0]
 
 
 

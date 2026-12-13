@@ -127,16 +127,44 @@ def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") 
         if parsed.get("facts") is None and "facts" in parsed:
             parsed["facts"] = []
             changed = True
+        for item in parsed.get("rules") if isinstance(parsed.get("rules"), list) else []:
+            if not isinstance(item, dict):
+                continue
+            ev = item.get("evidence")
+            if "evidence" not in item or ev in (None, ""):
+                item["evidence"] = []
+                changed = True
+            elif isinstance(ev, dict):
+                item["evidence"] = [ev]
+                changed = True
         for item in parsed.get("materials") if isinstance(parsed.get("materials"), list) else []:
             if not isinstance(item, dict):
                 continue
-            if item.get("status") in {"not_applicable", "unreadable"}:
-                if item.get("evidence") in (None, ""):
+            ev = item.get("evidence")
+            if isinstance(ev, dict):
+                item["evidence"] = [ev]
+                changed = True
+            rids = item.get("rule_ids")
+            if isinstance(rids, str) and rids.strip():
+                item["rule_ids"] = [rids.strip()]
+                changed = True
+            if item.get("status") in {"not_applicable", "unreadable", "unavailable", "no_match", "no_matches", "read_failure"}:
+                if "evidence" not in item or item.get("evidence") in (None, ""):
                     item["evidence"] = []
                     changed = True
-                if item.get("rule_ids") in (None, ""):
+                if "rule_ids" not in item or item.get("rule_ids") in (None, ""):
                     item["rule_ids"] = []
                     changed = True
+        for item in parsed.get("facts") if isinstance(parsed.get("facts"), list) else []:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("evidence"), dict):
+                item["evidence"] = [item["evidence"]]
+                changed = True
+            rids = item.get("rule_ids")
+            if isinstance(rids, str) and rids.strip():
+                item["rule_ids"] = [rids.strip()]
+                changed = True
     elif fence_name == "summary_provenance":
         for section, status_key, optional_values in (
             ("rules", "outcome", {"待复核", "不适用", "REVIEW", "NA", "review", "na"}),
@@ -145,7 +173,11 @@ def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") 
             for item in parsed.get(section) if isinstance(parsed.get(section), list) else []:
                 if not isinstance(item, dict):
                     continue
-                if item.get(status_key) in optional_values and item.get("evidence_ids") in (None, ""):
+                eids = item.get("evidence_ids")
+                if isinstance(eids, str) and eids.strip():
+                    item["evidence_ids"] = [eids.strip()]
+                    changed = True
+                elif item.get(status_key) in optional_values and eids in (None, ""):
                     item["evidence_ids"] = []
                     changed = True
     if not changed:
