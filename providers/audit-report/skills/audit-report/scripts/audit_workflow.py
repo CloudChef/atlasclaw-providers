@@ -3075,15 +3075,26 @@ async def execute_audit(
                         )
                         normalized = normalize_review_reasons(normalized)
                         declared_contract_materials: set[str] = set()
-                        if isinstance(parsed_contract, dict) and isinstance(parsed_contract.get("materials"), list):
-                            for item in parsed_contract["materials"]:
-                                if (
-                                    isinstance(item, dict)
-                                    and isinstance(item.get("reference_id"), str)
-                                    and item.get("status") in {"used", "not_applicable", "unreadable"}
-                                    and str(item.get("reason") or "").strip()
-                                ):
-                                    declared_contract_materials.add(item["reference_id"])
+                        if isinstance(parsed_contract, dict):
+                            used_contract_materials: set[str] = set()
+                            if isinstance(parsed_contract.get("materials"), list):
+                                for item in parsed_contract["materials"]:
+                                    if (
+                                        isinstance(item, dict)
+                                        and isinstance(item.get("reference_id"), str)
+                                        and item.get("status") in {
+                                            "used", "not_applicable", "unavailable",
+                                            "no_match", "no_matches", "read_failure", "unreadable",
+                                        }
+                                        and str(item.get("reason") or "").strip()
+                                    ):
+                                        declared_contract_materials.add(item["reference_id"])
+                                        if item.get("status") == "used":
+                                            used_contract_materials.add(item["reference_id"])
+                            # Unused materials do not require forced prose mention in project Markdown.
+                            for material_id in material_ids:
+                                if material_id not in used_contract_materials:
+                                    declared_contract_materials.add(material_id)
                         identifiers = _check_project(
                             normalized, project_index, validation_materials, rule_severities,
                             selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
