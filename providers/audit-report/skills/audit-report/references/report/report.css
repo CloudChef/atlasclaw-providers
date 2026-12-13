@@ -84,11 +84,12 @@ blockquote p { margin: 4px 0; }
 .verdict-note { margin: -14px 0 22px; color: #475467; font-size: 12px; }
 .table-wrap { width: 100%; margin: 14px 0 22px; overflow-x: auto; }
 .coverage-table { table-layout: fixed; }
-.coverage-table th:nth-child(1), .coverage-table td:nth-child(1) { width: 9%; }
-.coverage-table th:nth-child(2), .coverage-table td:nth-child(2) { width: 29%; }
-.coverage-table th:nth-child(3), .coverage-table td:nth-child(3) { width: 8%; }
-.coverage-table th:nth-child(4), .coverage-table td:nth-child(4) { width: 12%; }
-.coverage-table th:nth-child(5), .coverage-table td:nth-child(5) { width: 42%; }
+.coverage-table th:nth-child(1), .coverage-table td:nth-child(1) { width: 7%; text-align: center; }
+.coverage-table th:nth-child(2), .coverage-table td:nth-child(2) { width: 22%; }
+.coverage-table th:nth-child(3), .coverage-table td:nth-child(3) { width: 6%; text-align: center; }
+.coverage-table th:nth-child(4), .coverage-table td:nth-child(4) { width: 15%; text-align: center; }
+.coverage-table th:nth-child(5), .coverage-table td:nth-child(5) { width: 14%; text-align: center; }
+.coverage-table th:nth-child(6), .coverage-table td:nth-child(6) { width: 36%; }
 table {
   width: 100%;
   border-collapse: collapse;
@@ -117,6 +118,7 @@ tbody tr:hover { background: #f8fafc; }
 .sev-c { background: #d1e9ff; color: #175cd3; }
 .result-pass { background: #dcfae6; color: #067647; }
 .result-fail { background: #fee4e2; color: #b42318; }
+.result-review { background: #fef0c7; color: #b54708; }
 .result-unknown { background: #f2f4f7; color: #475467; }
 .result-na { background: #f2f4f7; color: #667085; }
 ul, ol { margin: 8px 0 14px; padding-left: 24px; }

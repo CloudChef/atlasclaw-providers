@@ -555,6 +555,31 @@ def render_summary_from_decision(
             "disposition": disp, "reason": rationale, "evidence_ids": ev_ids,
         }
 
+    # Deduplicate authoritative final rows by final_id (prefer 成立 > 待复核 > 撤回)
+    _disp_rank = {"成立": 0, "待复核": 1, "撤回": 2}
+    authoritative_by_id: dict[str, dict[str, Any]] = {}
+    authoritative_order: list[str] = []
+    for row in table_rows:
+        fid = row["final_id"]
+        if fid not in authoritative_by_id:
+            authoritative_by_id[fid] = row
+            authoritative_order.append(fid)
+        elif _disp_rank.get(row["disposition"], 9) < _disp_rank.get(authoritative_by_id[fid]["disposition"], 9):
+            authoritative_by_id[fid] = row
+    authoritative_rows = [authoritative_by_id[fid] for fid in authoritative_order]
+
+    confirmed_rows = [r for r in authoritative_rows if r["disposition"] == "成立"]
+    review_finding_rows = [r for r in authoritative_rows if r["disposition"] == "待复核"]
+    withdrawn_rows = [r for r in authoritative_rows if r["disposition"] == "撤回"]
+    confirmed_by_rule: dict[str, list[str]] = {}
+    for row in confirmed_rows:
+        confirmed_by_rule.setdefault(row["rule_id"], []).append(row["final_id"])
+    review_reasons_by_rule: dict[str, list[str]] = {}
+    for row in review_finding_rows:
+        page_note = f"（{row['pages']}）" if row.get("pages") and row["pages"] != "—" else ""
+        detail_note = f"{row['final_id']}{page_note}：{row['rationale']}"
+        review_reasons_by_rule.setdefault(row["rule_id"], []).append(detail_note)
+
     # 2. Normalize rule verdicts (100% coverage of active_rules.ids)
     raw_rules = decision.get("rule_verdicts")
     verdict_by_rule: dict[str, dict[str, Any]] = {}
@@ -564,7 +589,6 @@ def render_summary_from_decision(
                 verdict_by_rule[item["rule_id"].strip()] = item
 
     rendered_rule_rows: list[str] = []
-    review_items: list[str] = []
     provenance_rules: list[dict[str, Any]] = []
     review_rule_count = 0
 
@@ -601,9 +625,13 @@ def render_summary_from_decision(
             reason = f"{reason}（上游阶段存在未完成核对范围且本轮未新取证，暂列待复核。）"
         if outcome == "待复核":
             review_rule_count += 1
-            review_items.append(f"{len(review_items) + 1}. **{rule_id} {title}**：{reason}")
+            for detail_note in review_reasons_by_rule.get(rule_id, []):
+                if detail_note not in reason:
+                    reason = f"{reason.rstrip('。；; ')}；{detail_note}"
+        related_ids = confirmed_by_rule.get(rule_id, []) if outcome == "不通过" else []
+        related_cell = "、".join(related_ids) if related_ids else "无"
         rendered_rule_rows.append(
-            f"| {rule_id} | {module} | {title} | {sev} | {outcome} | {_clean_cell(reason)} |"
+            f"| {rule_id} | {module} | {title} | {sev} | {outcome} | {related_cell} | {_clean_cell(reason)} |"
         )
         prov_entry: dict[str, Any] = {
             "rule_id": rule_id,
@@ -626,23 +654,7 @@ def render_summary_from_decision(
                 ]
         provenance_rules.append(prov_entry)
 
-    # Deduplicate authoritative final rows by final_id (prefer 成立 > 待复核 > 撤回)
-    _disp_rank = {"成立": 0, "待复核": 1, "撤回": 2}
-    authoritative_by_id: dict[str, dict[str, Any]] = {}
-    authoritative_order: list[str] = []
-    for row in table_rows:
-        fid = row["final_id"]
-        if fid not in authoritative_by_id:
-            authoritative_by_id[fid] = row
-            authoritative_order.append(fid)
-        elif _disp_rank.get(row["disposition"], 9) < _disp_rank.get(authoritative_by_id[fid]["disposition"], 9):
-            authoritative_by_id[fid] = row
-    authoritative_rows = [authoritative_by_id[fid] for fid in authoritative_order]
-
     # 3. Compute exact grade summary & overall verdict (from deduplicated authoritative rows)
-    confirmed_rows = [r for r in authoritative_rows if r["disposition"] == "成立"]
-    review_finding_rows = [r for r in authoritative_rows if r["disposition"] == "待复核"]
-    withdrawn_rows = [r for r in authoritative_rows if r["disposition"] == "撤回"]
     by_grade = {g: [r["final_id"] for r in confirmed_rows if r["severity"] == g] for g in ("A", "B", "C")}
     if confirmed_rows:
         overall = "不通过"
@@ -750,20 +762,12 @@ def render_summary_from_decision(
                 "",
             ])
 
-    parts.extend(["## 3. 待复核检查", ""])
-    if review_items:
-        parts.append("以下规则因证据不足或存在待确认事项需进一步核实（仅列真正待复核项，不含已通过/不适用项）：")
-        parts.append("")
-        parts.extend(review_items)
-    else:
-        parts.append("无待复核规则。")
-
     parts.extend([
         "",
-        "## 4. 检查覆盖表（全部已启用规则）",
+        "## 3. 检查详情",
         "",
-        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| # | 模块 | 检查项 | 等级 | 结果 | 关联问题 | 证据位置/说明 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
         *rendered_rule_rows,
         "",
     ])

@@ -8,13 +8,14 @@ import tempfile
 import unicodedata
 from collections import Counter
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZIP_STORED, ZipFile
 
 import pymupdf
 from lxml import etree
 
 SUPPLEMENT_FILENAME = "docx-table-supplement.txt"
 SUPPLEMENT_MAX_BYTES = 65536
+SUPPLEMENT_RENDER_TIMEOUT_SECONDS = 300
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _WORD = re.compile(r"[A-Za-z]{5,}|\d+(?:[.,]\d+)+(?:[A-Za-z%]+)?|[\u3400-\u9fff]{3,}")
 _COMPARISON = re.compile(r"(?:\d+(?:\.\d+)?[a-zA-Z%]*[<>≤≥~]+)(?:[a-zA-Z]+[<>≤≥~]+)?\d+(?:\.\d+)?")
@@ -195,14 +196,15 @@ def write_table_supplement(sanitized: Path, audit_pdf: Path, output_dir: Path) -
         with tempfile.TemporaryDirectory(prefix="table-check-", dir=output_dir) as tmp:
             stage = Path(tmp)
             edited = stage / "inline.docx"
-            with ZipFile(sanitized) as original, ZipFile(edited, "w") as retry:
+            with ZipFile(sanitized) as original, ZipFile(edited, "w", compression=ZIP_STORED) as retry:
                 for member in original.infolist():
                     data = (etree.tostring(xml, encoding="UTF-8", xml_declaration=True, standalone=True)
                             if member.filename == "word/document.xml" else original.read(member))
-                    retry.writestr(member, data)
+                    retry.writestr(member.filename, data, compress_type=ZIP_STORED)
             subprocess.run([exe, "-env:UserInstallation=" + (stage / "profile").as_uri(), "--headless",
                             "--convert-to", "pdf", "--outdir", str(stage), str(edited)], check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=SUPPLEMENT_RENDER_TIMEOUT_SECONDS)
             accepted = set()
             painted_rows = set()
             with pymupdf.open(stage / "inline.pdf") as proof:

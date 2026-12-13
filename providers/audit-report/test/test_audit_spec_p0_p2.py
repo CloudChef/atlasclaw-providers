@@ -119,15 +119,14 @@ def test_p0_1_structured_summary_renderer_inherits_evidence_and_passes_provenanc
         expected_candidate_ids={"F-001-001"},
         report_meta={"file_name": "sample.pdf", "report_no": "GDTSQ2602143A01C"},
     )
-    # Section 3 only includes truly REVIEW rules (R04), not PASS (R09) or NA (R18)
-    sec3 = rendered.split("## 3. 待复核检查", 1)[1].split("## 4.", 1)[0]
-    assert "R04" in sec3
-    assert "R09" not in sec3
-    assert "R18" not in sec3
-
-    # Section 4 coverage table must not expose internal EV- hashes while summary_provenance keeps them
-    sec4 = rendered.split("## 4. 检查覆盖表", 1)[1].split("```summary_provenance", 1)[0]
-    assert "EV-" not in sec4
+    # Section 3 ("检查详情") covers all enabled rules, lists confirmed finding IDs in 关联问题,
+    # and keeps detailed pending reasons without a separate "待复核检查" section or internal EV- hashes.
+    assert "## 3. 待复核检查" not in rendered
+    sec3 = rendered.split("## 3. 检查详情", 1)[1].split("```summary_provenance", 1)[0]
+    assert "| # | 模块 | 检查项 | 等级 | 结果 | 关联问题 | 证据位置/说明 |" in sec3
+    assert "| R04 |" in sec3 and "待复核" in sec3
+    assert "| R07 |" in sec3 and "F-001-001" in sec3
+    assert "EV-" not in sec3
     assert "EV-rep0000000000001" in rendered.split("```summary_provenance", 1)[1]
 
     # Provenance must validate cleanly AND inherit M01 evidence_id automatically!
@@ -521,7 +520,8 @@ def test_p0_1_rendered_summary_parses_in_audit_service_and_presentation(tmp_path
         report_meta={"file_name": "sample.pdf", "report_no": "GDTSQ2602143A01C"},
     )
     assert rendered.count("## 1.") == 1
-    assert "## 4. 检查覆盖表（全部已启用规则）" in rendered
+    assert "## 3. 检查详情" in rendered
+    assert "## 3. 待复核检查" not in rendered
 
     combined = (
         rendered.split("```summary_provenance", 1)[0].rstrip()
@@ -545,7 +545,7 @@ def test_p0_1_rendered_summary_parses_in_audit_service_and_presentation(tmp_path
     import evidence_publication
     published = evidence_publication.apply_evidence_publication_gate(
         combined,
-        [{"id": "F-R07-0001", "page": 5, "image": "evidence/F-R07-0001.png"}],
+        [{"id": "F-R07-0001", "page": 5, "image": "evidence/F-R07-0001.png", "evidence_verified": True}],
     )
     assert "模型未给出该问题最终处置结论" not in published
     prepared = render_report.prepare_publication_markdown(published)
@@ -554,11 +554,16 @@ def test_p0_1_rendered_summary_parses_in_audit_service_and_presentation(tmp_path
     assert "F-R07-0001" in prepared
     assert "检测标准号多空格" in prepared
     assert "成立" in prepared
-    assert "审核规则检查结果" in prepared
+    assert "## 3. 检查详情" in prepared
+    assert "| 规则号 | 检查项 | 等级 | 检查结果 | 关联问题 | 检查说明 |" in prepared
+    assert "| R07 | 检测标准与标准库一致性 | B | 发现问题 | F-R07-0001 |" in prepared
+    assert "| R04 |" in prepared and "| 证据不足（待复核） | 无 |" in prepared
     html_out = render_report.build_html("审核报告", render_report.markdown_to_html(prepared, tmp_path), "")
     assert "模型未给出该问题最终处置结论" not in html_out
     assert "F-R07-0001" in html_out
     assert "检测标准号多空格" in html_out
+    assert 'class="result result-fail">发现问题</span>' in html_out
+    assert 'class="result result-review">证据不足（待复核）</span>' in html_out
 
 
 def test_document_progress_payload_running_completed_failed_and_no_path_leak(tmp_path: Path) -> None:
