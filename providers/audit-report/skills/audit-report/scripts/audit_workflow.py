@@ -3345,9 +3345,11 @@ async def execute_audit(
 
         from audit_cross_groups import (
             _fact_key,
+            build_lean_cross_group_plan,
             build_single_project_fast_group_plan,
             parse_and_validate_group_plan,
         )
+        from audit_operators import run_post_project_cross_checks
 
         project_pages_owned = {
             page for project in projects
@@ -3443,21 +3445,53 @@ async def execute_audit(
                 active_rules, payload_format="compact_rule_list",
             ),
         }
+        post_project_cross_payload: dict[str, Any] = {}
+        post_project_cross_md = ""
+        try:
+            post_project_cross_payload, post_project_cross_md = run_post_project_cross_checks(
+                records, reviews, precheck_facts_payload, report_text,
+            )
+            _save_json(output_dir / "post-project-cross-facts.json", post_project_cross_payload)
+        except Exception:
+            post_project_cross_md = ""
+
         plan_started = time.perf_counter()
         group_plan: dict[str, Any] | None = None
         plan_errors: list[str] = []
         planner_request_failed = False
         prior_plan_raw = ""
+        lean_cross_enabled = os.environ.get("AUDIT_LEAN_CROSS_PLANNER", "1").strip().lower() not in {"0", "false", "no"}
         fast_path_enabled = os.environ.get("AUDIT_SINGLE_PROJECT_FAST_PATH", "1").strip().lower() not in {"0", "false", "no"}
         has_report_attachments = any(m.get("source") == "report_attachment" for m in validation_materials)
+        has_standard_library = any(m.get("kind") == "standard" for m in validation_materials)
+        use_lean_cross_planner = (
+            lean_cross_enabled
+            and getattr(project_builder, "__module__", "") == "audit_project_prompts"
+        )
         use_single_project_fast_path = (
-            fast_path_enabled
+            not use_lean_cross_planner
+            and fast_path_enabled
             and getattr(project_builder, "__module__", "") == "audit_project_prompts"
             and len(projects) <= 1
             and page_count <= 12
             and not has_report_attachments
         )
-        if use_single_project_fast_path:
+        if use_lean_cross_planner:
+            group_plan, plan_errors = build_lean_cross_group_plan(
+                [str(item["id"]) for item in projects],
+                planner_facts, rule_ids, unassigned_pages,
+                manifest.get("unavailable_project_scopes", []),
+                rules_map=active_rules.rules,
+                has_report_attachments=has_report_attachments,
+                has_standard_library=has_standard_library,
+            )
+            plan_mode_name = "single_project_fast_path" if len(projects) <= 1 else "deterministic_lean_plan"
+            manifest["cross_group_plan"]["mode"] = plan_mode_name
+            manifest["cross_group_plan"]["attempts"].append({
+                "attempt": 1, "response_file": None, "status": "complete",
+                "mode": plan_mode_name, "duration_seconds": 0.0,
+            })
+        elif use_single_project_fast_path:
             group_plan, plan_errors = build_single_project_fast_group_plan(
                 [str(item["id"]) for item in projects],
                 planner_facts, rule_ids, unassigned_pages,
@@ -3471,7 +3505,7 @@ async def execute_audit(
                 })
             else:
                 use_single_project_fast_path = False
-        if not use_single_project_fast_path:
+        if not use_lean_cross_planner and not use_single_project_fast_path:
             repairable_scope_ids: list[str] = []
             for attempt in range(2):
                 prompt = planner_prompt
@@ -3691,6 +3725,8 @@ async def execute_audit(
                 )
                 if precheck_prompt_block:
                     base_prompt += precheck_prompt_block
+                if post_project_cross_md:
+                    base_prompt += "\n\n---\n\n" + post_project_cross_md
                 if group_part_rows:
                     base_prompt = build_evidence_continuation_prompt(
                         base_prompt, _model_evidence(group_part_rows), stage_evidence.catalog(),
@@ -4282,6 +4318,8 @@ async def execute_audit(
             if use_structured_summary:
                 if precheck_prompt_block:
                     summary_prompt += precheck_prompt_block
+                if post_project_cross_md:
+                    summary_prompt += "\n\n---\n\n" + post_project_cross_md
                 summary_prompt += "\n\n" + render_prompt_template("summary-decision-instruction.md")
             if not projects:
                 summary_prompt += "\n\n" + render_prompt_template("no-projects.md", REASON=str(index["no_projects_reason"]))

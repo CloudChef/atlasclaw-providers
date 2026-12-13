@@ -477,16 +477,16 @@ def pre_aggregate_unanimous_rules(
 def compact_markdown_for_summary(markdown: str, pre_resolved_rule_ids: set[str] | None = None) -> str:
     """Slim an upstream project/cross-review Markdown for compact summary prompts (Plan B).
 
-    - Strips `## 跨项目核查事实索引` (already consumed in cross-review).
+    - Strips `## / ### 跨项目核查事实索引` and verbose `### 核查依据` scratchpads.
     - Keeps ALL finding cards (`### F-...`) and ALL contested rule table rows 100% verbatim.
     - Collapses already pre-resolved unanimous rule rows into a single summary line.
     """
     text = str(markdown or "")
     if not text.strip():
         return text
-    # 1. Strip the verbose cross-project fact index section (consumed by cross-review stage)
+    # 1. Strip verbose cross-project fact index and scratchpad `核查依据` sections (supports ## and ### headings)
     text = re.sub(
-        r"(?ms)^##\s+跨项目核查事实索引\b.*?(?=^##\s+|\Z)",
+        r"(?ms)^#{2,4}\s+(?:跨项目核查事实索引|核查依据)\b.*?(?=^#{2,3}\s+(?!F-)|\Z)",
         "",
         text,
     ).strip()

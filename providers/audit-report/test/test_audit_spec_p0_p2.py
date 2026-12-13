@@ -1366,6 +1366,89 @@ def test_summary_plan_a_b_c_delta_preaggregate_compact_and_local_single_project(
     ) is None
 
 
+def test_deterministic_standard_equipment_cross_checks_and_lean_cross_planner() -> None:
+    import audit_cross_groups
+
+    report_text = (
+        "## Page 1\n报告编号 GDTSQ2611001A01C\n收样日期 2026-10-28\n检测日期 2026-11-01~2026-11-20\n"
+        "## Page 6\n2.1 湿热试验\n检测标准：Q/JLY J7110192F-2024\n检测日期 2026-11-01~2026-11-20\n"
+        "DTS-SM-033 高低温箱 RTH-100 2026-11-10\nDTS-SM-115 恒温箱 2027-06-01\n"
+        "## Page 15\n2.2 热老化试验\n检测标准：Q/JLY J7110192F\n检测日期 2026-11-05~2026-11-18\n"
+        "DTS-SM-115 恒温箱 2027-06-01\n"
+    )
+    payload, md = audit_operators.run_active_operators(
+        report_text, 15, [],
+        active_operators=["date_chain_check", "standard_consistency_check", "equipment_date_conflict_check"],
+    )
+    std_op = payload["operators"]["standard_consistency_check"]
+    assert len(std_op["inconsistencies"]) == 1
+    assert "Q/JLY J7110192F-2024" in std_op["summary"] and "Q/JLY J7110192F" in std_op["summary"]
+
+    eq_op = payload["operators"]["equipment_date_conflict_check"]
+    assert any("DTS-SM-033" in v and "2026-11-10" in v for v in eq_op["validity_violations"])
+    assert any("DTS-SM-115" in c and "重合 14 天" in c for c in eq_op["overlap_conflicts"])
+
+    records = [
+        {"id": "2.1", "page_start": 6, "page_end": 14},
+        {"id": "2.2", "page_start": 15, "page_end": 15},
+    ]
+    post_payload, post_md = audit_operators.run_post_project_cross_checks(records, [], payload, report_text)
+    assert any("项目 2.1" in x and "项目 2.2" in x and "重合 14 天" in x for x in post_payload["date_overlaps"])
+    assert any("DTS-SM-115" in x and "项目 2.1" in x and "项目 2.2" in x for x in post_payload["equipment_overlaps"])
+    assert any("DTS-SM-033" in x and "2026-11-10" in x for x in post_payload["calibration_violations"])
+    assert "跨项目检测日期重合" in post_md and "重合日期重复使用同编号设备" in post_md
+
+    # Dynamic rule scope classification & lean cross-group planner (no hardcoded rule IDs)
+    sample_rules = {
+        "R01": {"title": "页码连续完整", "fail_when": "页码不连续，页眉或页脚总页码不一致"},
+        "R03": {"title": "报告编号唯一性", "fail_when": "页眉正文各部分报告编号不一致"},
+        "R08": {"title": "检测标准的一致性", "fail_when": "相同检测标准在正文不同位置写法不一致"},
+        "R12": {"title": "日期冲突", "fail_when": "顺序试验中相同测试序列检测日期出现了一天以上的重合"},
+        "R19": {"title": "设备信息与设备台账的一致性", "fail_when": "与提供的设备台账信息一致"},
+        "R21": {"title": "设备校准有效期核查", "fail_when": "单项测试中的设备校准有效期不能覆盖到检测日期范围"},
+        "R22": {"title": "设备信息的重复性检查", "fail_when": "在有重合的检测日期时段内使用了相同编号的设备"},
+        "R35": {"title": "相同信息一致性核查", "fail_when": "报告中重复出现的内容信息需一致"},
+        "R43": {"title": "数据计算结果验证", "fail_when": "色差计算错误"},
+        "R46": {"title": "多份文档交叉验证", "fail_when": "同时上传的试验大纲、委托单等交叉比对"},
+        "C99": {"title": "客户自定义特殊条款", "fail_when": "需符合客户自定义质量要求"},
+    }
+    facts = [
+        {"project_id": "2.1", "id": "F1", "rule_ids": ["R12", "R21"]},
+        {"project_id": "2.2", "id": "F2", "rule_ids": ["R12", "R22"]},
+    ]
+    plan, errs = audit_cross_groups.build_lean_cross_group_plan(
+        ["2.1", "2.2"], facts, list(sample_rules.keys()), [1, 2, 3],
+        rules_map=sample_rules, has_report_attachments=False, has_standard_library=True,
+    )
+    assert errs == []
+    disp_map = {d["rule_id"]: d["disposition"] for d in plan["rule_dispositions"]}
+    # Pure single-project rules (R19, R21, R43) and no-attachment R46 are pruned to project_only!
+    for rid in ("R19", "R21", "R43", "R46"):
+        assert disp_map[rid] == "project_only"
+    # Public/cross rules + unknown custom C99 stay in active groups
+    for rid in ("R01", "R03", "R08", "R12", "R22", "R35", "C99"):
+        assert disp_map[rid] == "cross"
+    grouped_rules = {rid for g in plan["groups"] for rid in g["rule_ids"]}
+    assert grouped_rules == {"R01", "R03", "R08", "R12", "R22", "R35", "C99"}
+    assert len(plan["groups"]) == 1  # <= 12 active rules -> 1 lean group!
+    # Fact link to pruned project_only R21 is cleanly recorded in excluded_fact_rules
+    assert any(e["rule_id"] == "R21" for e in plan["excluded_fact_rules"])
+
+    # Also verify compact_markdown_for_summary strips ### 核查依据 and ### 跨项目核查事实索引
+    md_with_h3 = (
+        "## 项目 2.1\n\n### 核查依据\n超长核查依据草稿...\n\n"
+        "### 规则核查\n| 规则号 | 结果 | 证据位置/说明 |\n| --- | --- | --- |\n"
+        "| R01 | 通过 | ok |\n| R12 | 不通过 | 重合 |\n\n"
+        "### 项目问题\n\n### F-001-001 [A] 日期重合（R12）\n正文保留。\n\n"
+        "### 跨项目核查事实索引\n超长事实索引...\n"
+    )
+    slim = audit_summary_render.compact_markdown_for_summary(md_with_h3, {"R01"})
+    assert "超长核查依据草稿" not in slim
+    assert "超长事实索引" not in slim
+    assert "### F-001-001 [A] 日期重合（R12）" in slim
+    assert "| R12 |" in slim and "| R01 |" not in slim
+
+
 
 
 
