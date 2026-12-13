@@ -36,20 +36,20 @@ const MESSAGES = {
     progressElapsed: '已耗时',
     progressTotalTime: '总耗时',
     progressPages: '页数',
-    progressCalls: '文本模型调用',
-    progressModelTime: '模型耗时',
-    progressTextModelTime: '文本模型耗时',
-    progressModelTimeHint: '至少有一个模型请求在途的时间，并发重叠只计一次。',
+    progressCalls: 'AI 审核次数',
+    progressModelTime: 'AI 审核耗时',
+    progressTextModelTime: 'AI 文本审核耗时',
+    progressModelTimeHint: 'AI 审核处理耗时（并发处理重叠时间仅计一次）。',
     progressModelTimeUnknown: '暂无耗时记录',
-    progressEvidenceIncomplete: '部分证据截图需要复核',
+    progressEvidenceIncomplete: '部分证据截图需要人工核对',
     progressIncompleteProjects: '未完成的检测项目',
-    progressReason_model_quota: '模型配额不足',
-    progressReason_evidence_protocol: '模型取证请求格式错误',
+    progressReason_model_quota: 'AI 服务配额不足',
+    progressReason_evidence_protocol: '资料核对格式异常',
     progressReason_cancelled: '审核已取消',
     progressReason_audit_incomplete: '未取得有效审核结果',
     progressRetryIncomplete: '重试未完成项目',
-    progressRetryIncompleteHint: '复用输入一致且已完成的项目结果，再汇总报告。',
-    progressTrackSummary: '规则分轨',
+    progressRetryIncompleteHint: '复用已完成项目的审核结果，仅重审未完成项目并重新汇总报告。',
+    progressTrackSummary: '审核方式',
     progressStagePending: '等待中',
     progressStageRunning: '进行中',
     progressStageComplete: '已完成',
@@ -58,7 +58,7 @@ const MESSAGES = {
     progressStageSkipped: '已跳过',
     progressRepairedTag: '已修复',
     progressReusedTag: '已复用',
-    progressEvidenceTag: '取证×{count}',
+    progressEvidenceTag: '补充核对×{count}',
     progressNoRunData: '暂无阶段运行明细记录（可能是较早的历史任务）。',
     reaudit: '重新审核',
     delete: '删除',
@@ -2377,8 +2377,8 @@ function renderProgressPayload(payload) {
   }
   const ep = payload.execution_plan_summary;
   if (ep && ep.total_rules) {
-    const directTxt = ep.code_direct ? ` / 直判 ${ep.code_direct}` : '';
-    stats.push(`<span class="progress-stat-pill">${escapeHtml(t('progressTrackSummary'))}：<strong>预检 ${Number(ep.code_precheck_llm_review || 0)} / 语义 ${Number(ep.llm_semantic || 0)} / 视觉 ${Number(ep.llm_visual || 0)}${escapeHtml(directTxt)}</strong></span>`);
+    const directTxt = ep.code_direct ? ` / 自动直判 ${ep.code_direct}` : '';
+    stats.push(`<span class="progress-stat-pill">${escapeHtml(t('progressTrackSummary'))}：<strong>自动预检 ${Number(ep.code_precheck_llm_review || 0)} / 内容审核 ${Number(ep.llm_semantic || 0)} / 图像审核 ${Number(ep.llm_visual || 0)}${escapeHtml(directTxt)}</strong></span>`);
   }
 
   let alerts = '';
