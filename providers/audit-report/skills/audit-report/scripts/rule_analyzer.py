@@ -168,9 +168,9 @@ def analyze_rules_heuristic_baseline(rules: list[dict[str, Any]]) -> dict[str, A
         if "样品编号" in text and "报告编号" in text:
             ops.append({"name": "id_relation_compare", "params": {"prefix_digits": 7}})
             focus = "核对代码逐位比对的报告编号数字段与样品编号前缀差异"
-        if any(k in text for k in ("日期", "时间逻辑", "生产日期", "来样日期", "签发日期", "笔误")) and "时间戳" not in text and "曲线" not in text and "校准" not in text:
+        if any(k in text for k in ("日期", "时间逻辑", "生产日期", "来样日期", "签发日期", "笔误", "时间的有效性", "时长")) and "时间戳" not in text and "曲线" not in text and "校准" not in text:
             ops.append({"name": "date_chain_check", "params": {}})
-            focus = "核对代码检出的跨页同名日期冲突与日期链逆序，确认是否存在偏离说明"
+            focus = "先确认检测项目正文是否载明日期：无项目日期则无需检查并记不适用（未执行审核）；只要项目载明了日期，须核对笔误、日期链逆序、封面与分项越界冲突、日期/时长有效性及>1天重合冲突，确认即直接判不通过"
         if any(k in text for k in ("标准库", "最新版", "检测标准与标准库")):
             ops.append({"name": "excel_standard_lookup", "params": {"check_edition": True, "check_char_diff": True}})
             focus = "核对代码检出的标准号版本号与逐字符差异（含空格/符号/条款后缀）"
