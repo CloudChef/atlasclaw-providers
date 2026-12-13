@@ -66,17 +66,20 @@ _REPORT_NO_INLINE_RE = re.compile(r"报告编号[^\n]{0,40}?\r?\n?[^\n]{0,40}?\b
 _TEMPLATE_DOC_NO_RE = re.compile(r"^GDTS-RD-", re.I)
 _SAMPLE_NO_RE = re.compile(r"\b(\d{6,8}[A-Z]?-\d{3,6}(?:~\d{3,6})?)\b")
 _DATE_VALUE_RE = re.compile(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})")
+_DATE_RANGE_SEP_RE = re.compile(r"(?:~|～|至|到|—|–|\s+-\s+)")
 _DATE_LABELS = (
     ("生产日期", 1),
     ("包装日期", 2),
     ("送样日期", 3),
     ("来样日期", 4),
     ("到样日期", 4),
+    ("收样日期", 4),
     ("预处理日期", 5),
     ("检测日期", 6),
     ("测试日期", 6),
     ("分析日期", 7),
     ("报告日期", 8),
+    ("发送日期", 8),
     ("签发日期", 9),
 )
 _EXCEL_ROW_RE = re.compile(r"^\[([^!]+)!([A-Z]+)(\d+):[A-Z]+\d+\]\s*(.*)$")
@@ -417,35 +420,86 @@ def _op_id_relation_compare(pages: dict[int, list[tuple[int, str]]], prefix_digi
     }
 
 
+def _parse_date_range(text: str) -> tuple[date, date, bool] | None:
+    """Parse a single date or `start~end` date range from a line snippet."""
+    matches = list(_DATE_VALUE_RE.finditer(str(text or "")))
+    if not matches:
+        return None
+    try:
+        start_dt = date(int(matches[0].group(1)), int(matches[0].group(2)), int(matches[0].group(3)))
+    except ValueError:
+        return None
+    if len(matches) >= 2:
+        between = str(text or "")[matches[0].end():matches[1].start()]
+        if _DATE_RANGE_SEP_RE.search(between):
+            try:
+                end_dt = date(int(matches[1].group(1)), int(matches[1].group(2)), int(matches[1].group(3)))
+                return start_dt, end_dt, True
+            except ValueError:
+                pass
+    return start_dt, start_dt, False
+
+
 def _op_date_chain_check(pages: dict[int, list[tuple[int, str]]]) -> dict[str, Any]:
+    all_label_names = tuple(label for label, _ in _DATE_LABELS)
     extracted: list[dict[str, Any]] = []
+    seen_entries: set[tuple[str, int, int, str, str]] = set()
     for pno, page_lines in sorted(pages.items()):
         for idx, (line_no, text) in enumerate(page_lines):
             for label, order in _DATE_LABELS:
                 if label not in text:
                     continue
-                window = text[text.index(label):]
-                dt = _parse_date(window)
+                window = text[text.index(label) + len(label):]
+                parsed = _parse_date_range(window)
                 dt_line = line_no
-                if dt is None and idx + 1 < len(page_lines):
-                    dt = _parse_date(page_lines[idx + 1][1])
-                    dt_line = page_lines[idx + 1][0]
-                if dt is not None:
+                if parsed is None:
+                    # Scan up to 3 subsequent lines for bilingual vertical PDF table cells
+                    # (e.g. "收样日期\nSamples received date\n2025-01-18").
+                    for offset in range(1, 4):
+                        if idx + offset >= len(page_lines):
+                            break
+                        nxt_line_no, nxt_text = page_lines[idx + offset]
+                        if any(other in nxt_text for other in all_label_names if other != label):
+                            break
+                        parsed = _parse_date_range(nxt_text)
+                        if parsed is not None:
+                            dt_line = nxt_line_no
+                            break
+                if parsed is not None:
+                    start_dt, end_dt, is_range = parsed
+                    entry_key = (label, pno, dt_line, start_dt.isoformat(), end_dt.isoformat())
+                    if entry_key in seen_entries:
+                        continue
+                    seen_entries.add(entry_key)
                     extracted.append({
-                        "label": label, "order": order, "date": dt.isoformat(),
-                        "page": pno, "line_no": dt_line,
+                        "label": label,
+                        "order": order,
+                        "date": start_dt.isoformat(),
+                        "end_date": end_dt.isoformat(),
+                        "is_range": is_range,
+                        "page": pno,
+                        "line_no": dt_line,
                     })
-    # Detect same-label cross-page conflicts & chronological inversions
+    # Detect same-label cross-page conflicts, chronological inversions, and >1-day test-date overlaps
     by_label: dict[str, list[dict[str, Any]]] = {}
     for item in extracted:
         by_label.setdefault(item["label"], []).append(item)
     conflicts: list[str] = []
     for label, items in by_label.items():
-        distinct = sorted({i["date"] for i in items})
+        distinct = sorted({(i["date"], i["end_date"]) for i in items})
         if len(distinct) > 1:
-            locs = ", ".join(f"Page {i['page']}(L{i['line_no']}):{i['date']}" for i in items)
+            locs = ", ".join(
+                f"Page {i['page']}(L{i['line_no']}):{i['date']}"
+                + (f"~{i['end_date']}" if i["is_range"] else "")
+                for i in items
+            )
             conflicts.append(f"同名日期「{label}」跨页不一致：{locs}")
     inversions: list[str] = []
+    for item in extracted:
+        if item["is_range"] and item["date"] > item["end_date"]:
+            inversions.append(
+                f"{item['label']}({item['date']}~{item['end_date']}, Page {item['page']} L{item['line_no']}) 起始日晚于结束日"
+            )
     for i, a in enumerate(extracted):
         for b in extracted[i + 1:]:
             if a["order"] < b["order"] and a["date"] > b["date"]:
@@ -459,14 +513,37 @@ def _op_date_chain_check(pages: dict[int, list[tuple[int, str]]]) -> dict[str, A
                     f"{a['label']}({a['date']}, Page {a['page']} L{a['line_no']})"
                 )
     inversions = list(dict.fromkeys(inversions))
+    # Detect >1-day overlaps among project-level test date intervals (exclude Page 1 cover total range)
+    project_test_dates = [
+        item for item in extracted
+        if item["order"] == 6 and item["page"] > 1
+    ]
+    overlaps: list[str] = []
+    for i, a in enumerate(project_test_dates):
+        a_start, a_end = date.fromisoformat(a["date"]), date.fromisoformat(a["end_date"])
+        for b in project_test_dates[i + 1:]:
+            if a["page"] == b["page"]:
+                continue
+            b_start, b_end = date.fromisoformat(b["date"]), date.fromisoformat(b["end_date"])
+            ov_start = max(a_start, b_start)
+            ov_end = min(a_end, b_end)
+            overlap_days = (ov_end - ov_start).days
+            if overlap_days > 1:
+                overlaps.append(
+                    f"Page {a['page']}(L{a['line_no']}, {a['date']}~{a['end_date']}) 与 "
+                    f"Page {b['page']}(L{b['line_no']}, {b['date']}~{b['end_date']}) 重合 {overlap_days} 天"
+                )
+    overlaps = list(dict.fromkeys(overlaps))
+    all_anomalies = conflicts + inversions + overlaps
     return {
         "operator": "date_chain_check",
         "dates": extracted,
         "conflicts": conflicts,
         "inversions": inversions,
+        "overlaps": overlaps,
         "summary": (
-            "；".join(conflicts + inversions)
-            if (conflicts or inversions)
+            "；".join(all_anomalies[:8])
+            if all_anomalies
             else f"已抽取 {len(extracted)} 个带标签日期，时间顺序递增且跨页一致。"
         ),
     }
@@ -707,9 +784,12 @@ def run_active_operators(
         elif op == "date_chain_check" and payload.get("dates"):
             date_str = "；".join(
                 f"Page {d['page']} L{d['line_no']} {d['label']}={d['date']}"
-                for d in payload["dates"][:20]
+                + (f"~{d['end_date']}" if d.get("is_range") else "")
+                for d in payload["dates"][:30]
             )
             md_lines.append(f"- **全文带标签日期**：{date_str}")
+            if payload.get("overlaps"):
+                md_lines.append(f"- **项目检测日期重合（>1天）**：{'；'.join(payload['overlaps'][:15])}")
         elif op == "excel_standard_lookup" and payload.get("matches"):
             for m in payload["matches"][:10]:
                 md_lines.append(

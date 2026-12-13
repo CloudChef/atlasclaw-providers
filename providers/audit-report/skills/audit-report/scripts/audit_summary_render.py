@@ -574,11 +574,13 @@ def render_summary_from_decision(
     confirmed_by_rule: dict[str, list[str]] = {}
     for row in confirmed_rows:
         confirmed_by_rule.setdefault(row["rule_id"], []).append(row["final_id"])
-    review_reasons_by_rule: dict[str, list[str]] = {}
+    review_reasons_by_rule: dict[str, list[tuple[str, str, str, str]]] = {}
     for row in review_finding_rows:
         page_note = f"（{row['pages']}）" if row.get("pages") and row["pages"] != "—" else ""
         detail_note = f"{row['final_id']}{page_note}：{row['rationale']}"
-        review_reasons_by_rule.setdefault(row["rule_id"], []).append(detail_note)
+        review_reasons_by_rule.setdefault(row["rule_id"], []).append(
+            (row["final_id"], row.get("candidate_id", ""), row["rationale"].rstrip("。；; "), detail_note)
+        )
 
     # 2. Normalize rule verdicts (100% coverage of active_rules.ids)
     raw_rules = decision.get("rule_verdicts")
@@ -625,8 +627,14 @@ def render_summary_from_decision(
             reason = f"{reason}（上游阶段存在未完成核对范围且本轮未新取证，暂列待复核。）"
         if outcome == "待复核":
             review_rule_count += 1
-            for detail_note in review_reasons_by_rule.get(rule_id, []):
-                if detail_note not in reason:
+            for fid, cand_id, raw_rationale, detail_note in review_reasons_by_rule.get(rule_id, []):
+                already_cited = (
+                    detail_note in reason
+                    or (raw_rationale and raw_rationale in reason)
+                    or (fid and fid in reason and len(reason) >= 20)
+                    or (cand_id and cand_id != "—" and cand_id in reason and len(reason) >= 20)
+                )
+                if not already_cited:
                     reason = f"{reason.rstrip('。；; ')}；{detail_note}"
         related_ids = confirmed_by_rule.get(rule_id, []) if outcome == "不通过" else []
         related_cell = "、".join(related_ids) if related_ids else "无"

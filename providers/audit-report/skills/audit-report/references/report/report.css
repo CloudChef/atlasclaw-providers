@@ -87,9 +87,9 @@ blockquote p { margin: 4px 0; }
 .coverage-table th:nth-child(1), .coverage-table td:nth-child(1) { width: 7%; text-align: center; }
 .coverage-table th:nth-child(2), .coverage-table td:nth-child(2) { width: 22%; }
 .coverage-table th:nth-child(3), .coverage-table td:nth-child(3) { width: 6%; text-align: center; }
-.coverage-table th:nth-child(4), .coverage-table td:nth-child(4) { width: 15%; text-align: center; }
+.coverage-table th:nth-child(4), .coverage-table td:nth-child(4) { width: 12%; text-align: center; }
 .coverage-table th:nth-child(5), .coverage-table td:nth-child(5) { width: 14%; text-align: center; }
-.coverage-table th:nth-child(6), .coverage-table td:nth-child(6) { width: 36%; }
+.coverage-table th:nth-child(6), .coverage-table td:nth-child(6) { width: 39%; }
 table {
   width: 100%;
   border-collapse: collapse;

@@ -65,7 +65,7 @@ def cell_html(cell: str) -> str:
         css = "result result-fail"
     elif text in {"待复核", "证据不足", "证据不足（待复核）"}:
         css = "result result-review"
-    elif text == "不适用":
+    elif text in {"不适用", "未执行审核"}:
         css = "result result-na"
     inner = inline(text)
     return f'<span class="{css}">{inner}</span>' if css else inner

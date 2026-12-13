@@ -44,8 +44,8 @@ def test_publishable_report_marks_missing_conclusions_without_inventing_passes()
     from render_report import markdown_to_html
     rendered = markdown_to_html(normalized, str(Path.cwd()))
     assert "<table" in rendered
-    assert 'class="result result-review">证据不足（待复核）</span>' in rendered
-    assert "模型未说明具体原因，尚不能确定缺少哪项证据。" in rendered
+    assert 'class="result result-review">证据不足</span>' in rendered
+    assert "模型未说明具体原因，尚不能确定缺少哪项证据。建议更新文档之后重新进行审核。" in rendered
 
 
 def test_publishable_report_keeps_complete_legacy_conclusion_header_unchanged() -> None:
