@@ -649,6 +649,12 @@ def test_document_progress_payload_running_completed_failed_and_no_path_leak(tmp
         assert by_key["projects"]["status"] == "complete"
         assert by_key["projects"]["items"][1]["repaired"] is True
         assert "增量修复" not in by_key["projects"]["detail"]
+        all_stage_text = " ".join(f"{s.get('label', '')} {s.get('detail', '')}" for s in payload["stages"])
+        for jargon in ("资料快照", "规则分轨", "确定性算子", "预索引", "嵌图视觉", "对照告警", "分段扫描", "汇总 1 轮"):
+            assert jargon not in all_stage_text
+        assert by_key["snapshot"]["label"] == "审核资料与规则准备"
+        assert by_key["precheck"]["label"] == "规则自动预检"
+        assert by_key["summary_delivery"]["label"] == "综合复核与报告生成"
         # Live cross-group chips synthesized from running requests while cross_groups is still empty
         assert by_key["cross_review"]["status"] == "running"
         assert [(c["id"], c["status"]) for c in by_key["cross_review"]["items"]] == [("G1", "complete"), ("G2", "running")]

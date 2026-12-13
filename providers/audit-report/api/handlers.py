@@ -1352,12 +1352,12 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     snap_mats = len(snapshot_data.get("materials") or []) if isinstance(snapshot_data, dict) else 0
     if snapshot_data is not None:
         total_rules = int((exec_plan_summary or {}).get("total_rules") or len(wf.get("rule_ids") or []) or 0)
-        snap_detail = f"已冻结 {snap_mats} 份资料" + (f" · {total_rules} 条规则" if total_rules else "")
-        snap_stage = {"key": "snapshot", "label": "资料快照与规则分轨", "status": "complete", "completed": 1, "total": 1, "duration_seconds": None, "detail": snap_detail}
+        snap_detail = f"已确认 {snap_mats} 份资料" + (f" · {total_rules} 条审核规则" if total_rules else "")
+        snap_stage = {"key": "snapshot", "label": "审核资料与规则准备", "status": "complete", "completed": 1, "total": 1, "duration_seconds": None, "detail": snap_detail}
     elif doc_status == "running":
-        snap_stage = {"key": "snapshot", "label": "资料快照与规则分轨", "status": "running", "completed": 0, "total": 1, "duration_seconds": None, "detail": "正在冻结资料快照"}
+        snap_stage = {"key": "snapshot", "label": "审核资料与规则准备", "status": "running", "completed": 0, "total": 1, "duration_seconds": None, "detail": "正在准备审核资料与规则"}
     else:
-        snap_stage = {"key": "snapshot", "label": "资料快照与规则分轨", "status": "pending", "completed": 0, "total": 1, "duration_seconds": None, "detail": ""}
+        snap_stage = {"key": "snapshot", "label": "审核资料与规则准备", "status": "pending", "completed": 0, "total": 1, "duration_seconds": None, "detail": ""}
 
     # 2. PDF desensitization / preparation
     has_desens = bool(document.get("desensitized_path")) or prep_data is not None
@@ -1365,15 +1365,15 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     if has_desens:
         prep_dur = (prep_data or {}).get("duration_seconds")
         prep_stage = {
-            "key": "prepare", "label": "PDF 脱敏与文本准备", "status": "complete",
+            "key": "prepare", "label": "文档脱敏与内容解析", "status": "complete",
             "completed": page_count or 1, "total": page_count or 1,
             "duration_seconds": round(float(prep_dur), 2) if isinstance(prep_dur, (int, float)) else None,
-            "detail": f"{page_count} 页脱敏就绪" if page_count else "脱敏 PDF 已就绪",
+            "detail": f"已完成 {page_count} 页脱敏与解析" if page_count else "脱敏文档已就绪",
         }
     elif doc_status == "running" and snap_stage["status"] == "complete":
-        prep_stage = {"key": "prepare", "label": "PDF 脱敏与文本准备", "status": "running", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": "正在本地脱敏并提取文本"}
+        prep_stage = {"key": "prepare", "label": "文档脱敏与内容解析", "status": "running", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": "正在本地脱敏并解析文档内容"}
     else:
-        prep_stage = {"key": "prepare", "label": "PDF 脱敏与文本准备", "status": "pending", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": ""}
+        prep_stage = {"key": "prepare", "label": "文档脱敏与内容解析", "status": "pending", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": ""}
 
     # 3. Material embedded image visual
     if mat_vis_data is not None:
@@ -1382,27 +1382,21 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         mv_done = len(mv_imgs) if mv_status == "complete" else sum(
             1 for item in mv_imgs if isinstance(item, dict) and _normalize_stage_status(item.get("status")) == "complete"
         )
-        cache_hits = int(mat_vis_data.get("cache_hits") or 0)
-        deduped = int(mat_vis_data.get("deduped_count") or 0)
-        mv_parts = [f"{len(mv_imgs)} 张嵌图"] if mv_imgs else ["无材料嵌图"]
-        if cache_hits:
-            mv_parts.append(f"缓存命中 {cache_hits}")
-        if deduped:
-            mv_parts.append(f"去重 {deduped}")
+        mv_detail = f"已识别 {len(mv_imgs)} 张资料图片" if mv_imgs else "无参考资料图片"
         mv_stage = {
-            "key": "material_visual", "label": "材料嵌图视觉识别",
+            "key": "material_visual", "label": "参考资料图片识别",
             "status": "skipped" if (mv_status == "complete" and not mv_imgs) else mv_status,
             "completed": mv_done if mv_imgs else 1, "total": len(mv_imgs) or 1,
-            "duration_seconds": None, "detail": " · ".join(mv_parts),
+            "duration_seconds": None, "detail": mv_detail,
         }
         if mv_status in {"failed", "needs_review"}:
             mv_hint = _collect_stage_error_hint(mat_vis_data, is_visual=True)
             if mv_hint:
                 mv_stage["error_hint"] = mv_hint
     elif vis_data is not None or wf_data is not None or doc_status == "completed":
-        mv_stage = {"key": "material_visual", "label": "材料嵌图视觉识别", "status": "skipped", "completed": 0, "total": 0, "duration_seconds": None, "detail": "无内嵌图片"}
+        mv_stage = {"key": "material_visual", "label": "参考资料图片识别", "status": "skipped", "completed": 0, "total": 0, "duration_seconds": None, "detail": "无参考资料图片"}
     else:
-        mv_stage = {"key": "material_visual", "label": "材料嵌图视觉识别", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": ""}
+        mv_stage = {"key": "material_visual", "label": "参考资料图片识别", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": ""}
 
     # 4. Report page visual review
     if vis_data is not None:
@@ -1410,18 +1404,15 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         v_groups = [g for g in (vis_data.get("groups") or []) if isinstance(g, dict)]
         v_total = int(vis_data.get("page_count") or len(v_pages) or page_count or 0)
         v_done = sum(1 for p in v_pages if _normalize_stage_status(p.get("status")) == "complete")
-        g_done = sum(1 for g in v_groups if _normalize_stage_status(g.get("status")) == "complete")
         v_errs = len(vis_data.get("errors") or [])
         v_status = _normalize_stage_status(vis_data.get("status"), "running")
         if v_status == "complete" and v_total and v_done == 0:
             v_done = v_total
-        detail_parts = [f"{v_done}/{v_total} 页"] if v_total else []
-        if v_groups:
-            detail_parts.append(f"{g_done}/{len(v_groups)} 组并发")
+        detail_parts = [f"已核查 {v_done}/{v_total} 页"] if v_total else []
         if v_errs:
-            detail_parts.append(f"{v_errs} 项异常")
+            detail_parts.append(f"{v_errs} 页识别异常")
         vis_stage = {
-            "key": "visual", "label": "报告页面视觉评审", "status": v_status,
+            "key": "visual", "label": "报告页面图像核查", "status": v_status,
             "completed": v_done, "total": v_total,
             "duration_seconds": None, "detail": " · ".join(detail_parts),
         }
@@ -1430,11 +1421,11 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             if v_hint:
                 vis_stage["error_hint"] = v_hint
     elif wf_data is not None or doc_status == "completed":
-        vis_stage = {"key": "visual", "label": "报告页面视觉评审", "status": "complete" if doc_status == "completed" else "skipped", "completed": page_count, "total": page_count, "duration_seconds": None, "detail": ""}
+        vis_stage = {"key": "visual", "label": "报告页面图像核查", "status": "complete" if doc_status == "completed" else "skipped", "completed": page_count, "total": page_count, "duration_seconds": None, "detail": ""}
     elif doc_status == "running" and prep_stage["status"] == "complete":
-        vis_stage = {"key": "visual", "label": "报告页面视觉评审", "status": "running", "completed": 0, "total": page_count, "duration_seconds": None, "detail": "准备渲染页面图像"}
+        vis_stage = {"key": "visual", "label": "报告页面图像核查", "status": "running", "completed": 0, "total": page_count, "duration_seconds": None, "detail": "正在准备页面图像"}
     else:
-        vis_stage = {"key": "visual", "label": "报告页面视觉评审", "status": "pending", "completed": 0, "total": page_count, "duration_seconds": None, "detail": ""}
+        vis_stage = {"key": "visual", "label": "报告页面图像核查", "status": "pending", "completed": 0, "total": page_count, "duration_seconds": None, "detail": ""}
 
     # 5. Directory & project index
     idx_meta = (idx_stage_data.get("index") if isinstance(idx_stage_data, dict) and isinstance(idx_stage_data.get("index"), dict) else None) or (wf.get("index") if isinstance(wf.get("index"), dict) else None)
@@ -1444,29 +1435,28 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     if idx_meta is not None:
         chunks = [c for c in (idx_meta.get("chunks") or []) if isinstance(c, dict)]
         idx_status = _normalize_stage_status(idx_meta.get("status"), "running")
-        mode = str(idx_meta.get("mode") or ("chunked" if chunks else "single"))
-        mode_label = {"skeleton": "目录骨架压缩", "chunked": "分段扫描", "single": "单次识别", "full": "全文识别"}.get(mode, mode)
-        parts_idx = [mode_label]
         if chunks:
             c_done = sum(1 for c in chunks if _normalize_stage_status(c.get("status")) == "complete")
-            parts_idx.append(f"{c_done}/{len(chunks)} 段")
             c_total = len(chunks)
         else:
             c_done, c_total = (1, 1) if idx_status == "complete" else (0, 1)
-        if discovered_projects:
-            parts_idx.append(f"识别 {len(discovered_projects)} 个项目")
+        idx_detail = (
+            f"已识别 {len(discovered_projects)} 个检测项目"
+            if discovered_projects
+            else ("已完成目录与项目识别" if idx_status == "complete" else "正在识别目录与检测项目")
+        )
         idx_stage = {
-            "key": "index", "label": "目录与项目识别", "status": idx_status,
+            "key": "index", "label": "目录与检测项目识别", "status": idx_status,
             "completed": c_done, "total": c_total,
-            "duration_seconds": idx_dur, "detail": " · ".join(parts_idx),
+            "duration_seconds": idx_dur, "detail": idx_detail,
         }
     elif idx_reqs:
         done_ir = sum(1 for r in idx_reqs if r.get("status") == "received")
-        idx_stage = {"key": "index", "label": "目录与项目识别", "status": "complete" if done_ir == len(idx_reqs) else "running", "completed": done_ir, "total": len(idx_reqs), "duration_seconds": idx_dur, "detail": "扫描报告目录"}
+        idx_stage = {"key": "index", "label": "目录与检测项目识别", "status": "complete" if done_ir == len(idx_reqs) else "running", "completed": done_ir, "total": len(idx_reqs), "duration_seconds": idx_dur, "detail": "正在识别目录与检测项目"}
     elif doc_status == "running" and prep_stage["status"] == "complete":
-        idx_stage = {"key": "index", "label": "目录与项目识别", "status": "running", "completed": 0, "total": 1, "duration_seconds": None, "detail": "等待目录识别"}
+        idx_stage = {"key": "index", "label": "目录与检测项目识别", "status": "running", "completed": 0, "total": 1, "duration_seconds": None, "detail": "准备识别报告目录"}
     else:
-        idx_stage = {"key": "index", "label": "目录与项目识别", "status": "pending", "completed": 0, "total": 1, "duration_seconds": None, "detail": ""}
+        idx_stage = {"key": "index", "label": "目录与检测项目识别", "status": "pending", "completed": 0, "total": 1, "duration_seconds": None, "detail": ""}
 
     # 6. Local deterministic operator precheck
     pre_meta = wf.get("precheck") if isinstance(wf.get("precheck"), dict) else None
@@ -1474,19 +1464,18 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         ops = pre_meta.get("active_operators") if isinstance(pre_meta.get("active_operators"), list) else []
         p_status = _normalize_stage_status(pre_meta.get("status"), "complete")
         p_dur = pre_meta.get("duration_seconds")
-        reused = int(pre_meta.get("reused_preprocessed_indices") or 0)
-        p_detail = f"{len(ops)} 个确定性算子" + (f" · 复用 {reused} 个预索引" if reused else "")
+        p_detail = f"已完成 {len(ops)} 项自动规则核对" if p_status == "complete" else f"正在执行自动规则核对（共 {len(ops)} 项）"
         pre_stage = {
-            "key": "precheck", "label": "本地算子预检", "status": p_status,
+            "key": "precheck", "label": "规则自动预检", "status": p_status,
             "completed": len(ops) if p_status == "complete" else 0, "total": len(ops),
             "duration_seconds": round(float(p_dur), 3) if isinstance(p_dur, (int, float)) else None,
             "detail": p_detail,
         }
     elif precheck_file_data is not None:
         ops_count = len(precheck_file_data.get("operators") or {})
-        pre_stage = {"key": "precheck", "label": "本地算子预检", "status": "complete", "completed": ops_count, "total": ops_count, "duration_seconds": None, "detail": f"{ops_count} 个确定性算子"}
+        pre_stage = {"key": "precheck", "label": "规则自动预检", "status": "complete", "completed": ops_count, "total": ops_count, "duration_seconds": None, "detail": f"已完成 {ops_count} 项自动规则核对"}
     else:
-        pre_stage = {"key": "precheck", "label": "本地算子预检", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": ""}
+        pre_stage = {"key": "precheck", "label": "规则自动预检", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": ""}
 
     # 7. Per-project concurrent review
     wf_projects = [p for p in (wf.get("projects") or []) if isinstance(p, dict)]
@@ -1538,13 +1527,13 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         else:
             p_overall = "pending"
         p_durs = [x["duration_seconds"] for x in proj_items if isinstance(x["duration_seconds"], (int, float))]
-        p_detail = f"{p_done}/{len(proj_items)} 个项目完成"
+        p_detail = f"已完成 {p_done}/{len(proj_items)} 个检测项目"
         if p_run:
-            p_detail += f" · {p_run} 个并发中"
+            p_detail += f" · {p_run} 项审核中"
         if p_fail:
-            p_detail += f" · 失败 {p_fail}"
+            p_detail += f" · {p_fail} 项未完成"
         proj_stage = {
-            "key": "projects", "label": "分项目并发审核", "status": p_overall,
+            "key": "projects", "label": "分项检测审核", "status": p_overall,
             "completed": p_done, "total": len(proj_items),
             "duration_seconds": round(max(p_durs), 1) if (p_durs and p_overall != "pending") else None,
             "detail": p_detail, "items": proj_items,
@@ -1557,7 +1546,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             if p_hint:
                 proj_stage["error_hint"] = p_hint
     else:
-        proj_stage = {"key": "projects", "label": "分项目并发审核", "status": "pending", "completed": 0, "total": len(discovered_projects), "duration_seconds": None, "detail": "", "items": []}
+        proj_stage = {"key": "projects", "label": "分项检测审核", "status": "pending", "completed": 0, "total": len(discovered_projects), "duration_seconds": None, "detail": "", "items": []}
 
     # 8. Cross-group planning & concurrent verification
     cg_plan = wf.get("cross_group_plan") if isinstance(wf.get("cross_group_plan"), dict) else None
@@ -1617,10 +1606,9 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         else:
             cg_status = "running"
         cg_durs = [x["duration_seconds"] for x in group_items if isinstance(x["duration_seconds"], (int, float))]
-        mode_txt = "单项目快路径（跳过规划）" if plan_mode == "single_project_fast_path" else (f"规划 {plan_dur}s" if plan_dur is not None else "")
-        cg_parts = [p for p in (mode_txt, f"{g_done}/{len(group_items)} 组完成", f"{g_run} 组并发中" if g_run else "", f"{g_warn} 组待复核" if g_warn else "") if p]
+        cg_parts = [p for p in (f"已完成 {g_done}/{len(group_items)} 组跨项目核查", f"{g_run} 组核查中" if g_run else "", f"{g_warn} 组待复核" if g_warn else "") if p]
         cg_stage = {
-            "key": "cross_review", "label": "跨项目规划与核查", "status": cg_status,
+            "key": "cross_review", "label": "跨项目交叉核查", "status": cg_status,
             "completed": g_done, "total": len(group_items),
             "duration_seconds": round(max(cg_durs), 1) if cg_durs else plan_dur,
             "detail": " · ".join(cg_parts), "items": group_items,
@@ -1632,10 +1620,10 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     elif cg_plan is not None or plan_reqs:
         p_st = _normalize_stage_status((cg_plan or {}).get("status"), "running")
         cg_stage = {
-            "key": "cross_review", "label": "跨项目规划与核查",
+            "key": "cross_review", "label": "跨项目交叉核查",
             "status": "running" if p_st != "failed" else "failed",
             "completed": 0, "total": 1, "duration_seconds": plan_dur,
-            "detail": "正在规划跨项目核查分组" if p_st != "complete" else "分组规划已完成，启动并发核查",
+            "detail": "正在梳理跨项目核查项" if p_st != "complete" else "跨项目核查项已就绪，正在核查",
             "items": [],
         }
         if p_st in {"failed", "needs_review"}:
@@ -1643,12 +1631,11 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             if cg_hint:
                 cg_stage["error_hint"] = cg_hint
     else:
-        cg_stage = {"key": "cross_review", "label": "跨项目规划与核查", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": "", "items": []}
+        cg_stage = {"key": "cross_review", "label": "跨项目交叉核查", "status": "pending", "completed": 0, "total": 0, "duration_seconds": None, "detail": "", "items": []}
 
     # 9. Global summary & report delivery
     summ_meta = wf.get("summary") if isinstance(wf.get("summary"), dict) else {}
     summ_reqs = [r for r in reqs if str(r.get("stage") or "").startswith("summary")]
-    summ_atts = [a for a in (summ_meta.get("attempts") or []) if isinstance(a, dict)]
     summ_st = _normalize_stage_status(summ_meta.get("status"), "pending")
     if summ_st == "pending" and any(r.get("status") != "received" for r in summ_reqs):
         summ_st = "running"
@@ -1658,24 +1645,24 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         deliv_findings = len((delivery_data or {}).get("findings") or [])
         with_img = sum(1 for f in ((delivery_data or {}).get("findings") or []) if isinstance(f, dict) and f.get("image"))
         ev_errs = len((delivery_data or {}).get("evidence_errors") or [])
-        d_parts = [f"汇总 {max(1, len(summ_atts) or len(summ_reqs))} 轮" if (summ_atts or summ_reqs) else "汇总完成"]
+        d_parts = ["AI 综合复核完成"]
         if deliv_findings:
-            d_parts.append(f"截图 {with_img}/{deliv_findings}")
+            d_parts.append(f"证据截图 {with_img}/{deliv_findings}")
         if ev_errs:
-            d_parts.append(f"{ev_errs} 项对照告警")
-        d_parts.append("Word / HTML 已生成")
+            d_parts.append("部分证据定位待人工核对")
+        d_parts.append("Word / HTML 报告已生成")
         sd_status = "needs_review" if (ev_errs or (completion_data or {}).get("completion_status") == "needs_review") else "complete"
-        sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": sd_status, "completed": 2, "total": 2, "duration_seconds": summ_dur, "detail": " · ".join(d_parts)}
+        sd_stage = {"key": "summary_delivery", "label": "综合复核与报告生成", "status": sd_status, "completed": 2, "total": 2, "duration_seconds": summ_dur, "detail": " · ".join(d_parts)}
         if sd_status in {"failed", "needs_review"}:
             sd_hint = _collect_stage_error_hint(summ_meta)
             if sd_hint:
                 sd_stage["error_hint"] = sd_hint
     elif summ_st in {"complete", "needs_review"}:
-        sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": "running", "completed": 1, "total": 2, "duration_seconds": summ_dur, "detail": f"汇总完成（{max(1, len(summ_atts) or len(summ_reqs))} 轮），正在生成红框截图与 Word/HTML"}
+        sd_stage = {"key": "summary_delivery", "label": "综合复核与报告生成", "status": "running", "completed": 1, "total": 2, "duration_seconds": summ_dur, "detail": "AI 综合复核已完成，正在本地生成证据截图与 Word / HTML 报告"}
     elif summ_st == "running":
-        sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": "running", "completed": 0, "total": 2, "duration_seconds": summ_dur, "detail": f"正在执行全局汇总（第 {max(1, len(summ_atts) or len(summ_reqs))} 轮）"}
+        sd_stage = {"key": "summary_delivery", "label": "综合复核与报告生成", "status": "running", "completed": 0, "total": 2, "duration_seconds": summ_dur, "detail": "正在进行 AI 综合复核与结论汇总"}
     else:
-        sd_stage = {"key": "summary_delivery", "label": "全局汇总与报告交付", "status": "pending", "completed": 0, "total": 2, "duration_seconds": None, "detail": ""}
+        sd_stage = {"key": "summary_delivery", "label": "综合复核与报告生成", "status": "pending", "completed": 0, "total": 2, "duration_seconds": None, "detail": ""}
 
     stages = [snap_stage, prep_stage, mv_stage, vis_stage, idx_stage, pre_stage, proj_stage, cg_stage, sd_stage]
     if doc_status == "failed":
