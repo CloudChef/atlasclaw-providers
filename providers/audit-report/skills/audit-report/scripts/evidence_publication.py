@@ -412,12 +412,28 @@ def _update_rule_tables(
                 finding_id for finding_id, record in decisions.items()
                 if finding_id in project_ids and record.get("evidence_verified") is True
             }
+            local_confirmed_by_rule: dict[str, list[str]] = {}
+            for finding_id, record in decisions.items():
+                if (finding_id in project_ids and _starts_with(record["decision"], "成立")
+                        and not record.get("duplicate") and record["has_detail"]
+                        and record.get("evidence_verified") is True):
+                    rec_rule = record["rule"].strip("`*_ ")
+                    if rec_rule:
+                        local_confirmed_by_rule.setdefault(rec_rule, []).append(finding_id)
         else:
             local_confirmed_rules = confirmed_rules
             local_confirmed_findings = {
                 finding_id for finding_id, record in decisions.items()
                 if record.get("evidence_verified") is True
             }
+            local_confirmed_by_rule = {}
+            for finding_id, record in decisions.items():
+                if (_starts_with(record["decision"], "成立") and not record.get("duplicate")
+                        and record["has_detail"] and record.get("evidence_verified") is True):
+                    rec_rule = record["rule"].strip("`*_ ")
+                    if rec_rule:
+                        local_confirmed_by_rule.setdefault(rec_rule, []).append(finding_id)
+        related_col = columns.get("related_findings")
         for row in table.rows:
             index = source.count("\n", 0, row.start)
             cells = list(row.cells)
@@ -429,25 +445,34 @@ def _update_rule_tables(
                 finding_id in local_confirmed_findings
                 for finding_id in FINDING_ID_RE.findall(" | ".join(cells))
             )
-            if (status_col is None or rule in local_confirmed_rules or referenced_confirmed_finding
-                    or not _starts_with(cells[status_col], "不通过")):
-                continue
-            cells[status_col] = "待复核"
-            reason_col = basis_col
-            note = resource["coverage_review_note"]
-            if reason_col < len(cells):
-                referenced_ids = FINDING_ID_RE.findall(" | ".join(cells))
-                details = []
-                for finding_id in referenced_ids:
-                    details.extend((review_details or {}).get(finding_id, []))
-                details.extend((review_details or {}).get(rule, []))
-                note_parts = list(dict.fromkeys(details)) if details else [note]
-                existing = cells[reason_col].rstrip("。；; ")
-                for note_part in note_parts:
-                    if note_part not in cells[reason_col]:
-                        existing += "；" + note_part
-                cells[reason_col] = existing
-            lines[index] = _replace_row(cells)
+            row_modified = False
+            if (status_col is not None and rule not in local_confirmed_rules
+                    and not referenced_confirmed_finding
+                    and _starts_with(cells[status_col], "不通过")):
+                cells[status_col] = "待复核"
+                reason_col = basis_col
+                note = resource["coverage_review_note"]
+                if reason_col < len(cells):
+                    referenced_ids = FINDING_ID_RE.findall(" | ".join(cells))
+                    details = []
+                    for finding_id in referenced_ids:
+                        details.extend((review_details or {}).get(finding_id, []))
+                    details.extend((review_details or {}).get(rule, []))
+                    note_parts = list(dict.fromkeys(details)) if details else [note]
+                    existing = cells[reason_col].rstrip("。；; ")
+                    for note_part in note_parts:
+                        if note_part not in cells[reason_col]:
+                            existing += "；" + note_part
+                    cells[reason_col] = existing
+                row_modified = True
+            if related_col is not None and related_col < len(cells):
+                verified_ids = local_confirmed_by_rule.get(rule, [])
+                expected_related = "、".join(verified_ids) if (_starts_with(cells[status_col], "不通过") and verified_ids) else "无"
+                if clean_cell(cells[related_col]) != expected_related:
+                    cells[related_col] = expected_related
+                    row_modified = True
+            if row_modified:
+                lines[index] = _replace_row(cells)
         changed = True
     return changed
 

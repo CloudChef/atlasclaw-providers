@@ -77,13 +77,12 @@ def test_authorized_document_prompts_use_only_selected_rules_and_visual_includes
     assert "项目阶段 FID" in project
     assert "**原文上下文**" in project and "**证据类型**" in project
     assert "### 规则核查" in project and "### 项目问题" in project
-    assert "**需要对照截图**" in summary and "## 4. 检查覆盖表" in summary
+    assert "**需要对照截图**" in summary and "## 3. 检查详情" in summary
     assert "| R02 |" in summary and "{{DYNAMIC_RULE_TABLE}}" not in summary
     assert "结构性缺失说明" not in summary
     assert "## 7. 审核记录" not in summary
-    assert "## 3. 待复核检查" in summary and "## 4. 检查覆盖表" in summary
+    assert "## 3. 待复核检查" not in summary and "## 3. 检查详情" in summary
     assert "明确绑定规则的真实缺失及其他额外原因可补充到对应规则行" in summary
-    assert "无待复核项" in summary
     assert "正常执行记录不面向客户输出" in summary
     for prompt in (project, summary, visual):
         assert "已核对事实" in prompt
@@ -482,9 +481,9 @@ def test_summary_prompt_uses_project_results_catalog_and_cross_review_without_fu
     report_template = (REFERENCES / "report-template.md").read_text(encoding="utf-8")
     assert "结构性缺失说明" not in report_template
     assert "审核记录" not in report_template
-    assert "## 3. 待复核检查" in report_template
-    assert "## 4. 检查覆盖表" in report_template
-    assert "## 4. 检查覆盖表" in report_template
+    assert "## 3. 待复核检查" not in report_template
+    assert "## 3. 检查详情" in report_template
+    assert "| # | 模块 | 检查项 | 等级 | 结果 | 关联问题 | 证据位置/说明 |" in report_template
     assert "结构性缺失说明" not in prompt
     assert "资料完整性或审核记录章节" in prompt
     assert "具体未决原因及需补充/处理内容" in prompt
@@ -636,7 +635,7 @@ def test_evidence_routing_prompts_render_actual_dynamic_builders_and_request_sch
         assert finding_field in project
     assert '"id": "R02"' in summary and "A selected condition is false" in summary
     assert "## 1. 审核结论" in summary and "**问题总表**" in summary
-    assert "**问题详情**" in summary and "## 4. 检查覆盖表（全部已启用规则）" in summary
+    assert "**问题详情**" in summary and "## 3. 检查详情" in summary
     assert "每一条“待复核”的规则、候选处置或 Finding" in summary
     assert "具体无法判定原因" in summary and "需要补充或处理的内容" in summary
     assert "覆盖表“结果”仅使用“通过”“不通过”“不适用（NA）”或“待复核”" in summary

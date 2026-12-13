@@ -65,7 +65,7 @@ def check_report(path: Path, ruleset: RuleSet) -> list[str]:
         result = cells[4].replace("`", "").strip()
         coverage[rule] = RESULT_ALIASES.get(result, result)
         if coverage[rule] == "不适用":
-            reason = cells[5] if len(cells) > 5 else ""
+            reason = cells[-1] if len(cells) > 5 else ""
             if not reason or reason in {"略", "—", "-", "无"}:
                 problems.append(f"{rule}: {coverage[rule]} requires a reason in the last column")
 

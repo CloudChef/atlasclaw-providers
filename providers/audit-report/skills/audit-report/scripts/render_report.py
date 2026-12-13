@@ -59,10 +59,12 @@ def cell_html(cell: str) -> str:
         css = f"sev sev-{text.lower()}"
     elif re.match(r"^[ABC] · ", text):
         css = f"sev sev-{text[0].lower()}"
-    elif text == "通过":
+    elif text in {"通过", "未发现问题"}:
         css = "result result-pass"
-    elif text == "不通过":
+    elif text in {"不通过", "发现问题"}:
         css = "result result-fail"
+    elif text in {"待复核", "证据不足", "证据不足（待复核）"}:
+        css = "result result-review"
     elif text == "不适用":
         css = "result result-na"
     inner = inline(text)
@@ -81,7 +83,10 @@ def render_table(lines: list[str], base_dir: Path | None = None) -> str:
         return ""
     header, body = rows[0], rows[2:]
     finding_table = "复核结果" in header and any(label in header for label in ("问题摘要", "问题标题"))
-    rule_table = all(label in header for label in ("检查项", "结果", "证据位置/说明"))
+    rule_table = (
+        all(label in header for label in ("检查项", "结果", "证据位置/说明"))
+        or all(label in header for label in ("检查项", "检查结果", "检查说明"))
+    )
     if finding_table:
         # Keep the overview scannable; canonical ### FID sections own detail and evidence.
         index = {name: header.index(name) for name in header}

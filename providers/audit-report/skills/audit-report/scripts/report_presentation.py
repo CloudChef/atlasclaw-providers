@@ -70,34 +70,242 @@ def _language() -> dict:
     return json.loads(LANGUAGE_PATH.read_text(encoding="utf-8"))
 
 
-def _finding_dispositions(markdown: str) -> dict[str, tuple[str, str]]:
-    """Read authoritative result and reason cells from the main finding table."""
+def _is_confirmed_decision(decision: str, reason: str = "") -> bool:
+    """Return whether a finding disposition cell represents a confirmed finding."""
+    normalized = re.sub(r"[`*_]", "", decision).strip()
+    if not re.match(r"^(?:成立|不通过)(?:$|[\s/／（(，,。；;：:])", normalized):
+        return False
+    if re.fullmatch(
+        r"成立[（(](?:与\s*F-[A-Za-z0-9-]+\s*)?(?:重复|并入[^）)]*)(?:，|,)?(?:不另计|不再计|不重复计)?[）)]",
+        normalized,
+    ):
+        return False
+    if reason and re.search(r"(?:本行|本条|该候选|该项)(?:不另计|不再计|不重复计|合并计)", reason):
+        return False
+    return True
+
+
+def _display_rule_result(raw: str) -> str:
+    """Map canonical or display rule results to customer-facing wording idempotently."""
+    cleaned = clean_cell(raw)
+    if cleaned in {"发现问题", "未发现问题", "证据不足（待复核）", "不适用"}:
+        return cleaned
+    if cleaned.startswith("不通过"):
+        return "发现问题"
+    if cleaned.startswith("通过"):
+        return "未发现问题"
+    if cleaned.startswith(("待复核", "证据不足")):
+        return "证据不足（待复核）"
+    if cleaned.startswith("不适用") or cleaned.upper() == "NA":
+        return "不适用"
+    return cleaned
+
+
+def _finding_disposition_records(markdown: str) -> dict[str, dict[str, str]]:
+    """Read authoritative disposition records from the main finding table."""
     lines = markdown.splitlines()
     for pos, item in list(enumerate(lines)):
         marker = re.search(r"(?<!\S)#\s*附录：分项目审核原文", item)
         if marker and marker.start() > 0:
             lines[pos:pos + 1] = [item[:marker.start()].rstrip(), item[marker.start():]]
-    for index, line in enumerate(lines):
+    appendix_pos = next((pos for pos, item in enumerate(lines)
+                         if re.match(r"^#\s+附录：分项目审核原文\s*$", item)), len(lines))
+    scan = lines[:appendix_pos]
+    for index, line in enumerate(scan):
         header = _table_cells(line) if line.lstrip().startswith("|") else []
-        if "问题编号" not in header or "复核结果" not in header:
+        id_header = next((label for label in ("问题编号", "序号/FID", "FID", "问题ID") if label in header), None)
+        if not id_header or "复核结果" not in header:
             continue
         end = index + 1
-        while end < len(lines) and lines[end].lstrip().startswith("|"):
+        while end < len(scan) and scan[end].lstrip().startswith("|"):
             end += 1
-        fid_index = header.index("问题编号")
+        fid_index = header.index(id_header)
         result_index = header.index("复核结果")
-        reason_index = next((header.index(label) for label in ("理由/依据", "判定依据") if label in header), None)
-        result: dict[str, tuple[str, str]] = {}
-        for row_line in lines[index + 2:end]:
+        rule_index = next((header.index(label) for label in ("最终规则号", "规则号") if label in header), None)
+        page_index = next((header.index(label) for label in ("页码", "PDF页码") if label in header), None)
+        reason_index = next((header.index(label) for label in ("理由/依据", "判定依据", "复核依据", "复核理由")
+                             if label in header), None)
+        records: dict[str, dict[str, str]] = {}
+        for row_line in scan[index + 2:end]:
             row = _table_cells(row_line)
             if len(row) <= max(fid_index, result_index):
                 continue
             fid = row[fid_index].strip("` ")
             if re.fullmatch(r"F-[A-Za-z0-9-]+", fid):
-                reason = row[reason_index].strip() if reason_index is not None and len(row) > reason_index else ""
-                result[fid] = (row[result_index].strip(), reason)
-        return result
+                records[fid] = {
+                    "decision": row[result_index].strip(),
+                    "rule": clean_cell(row[rule_index]) if rule_index is not None and len(row) > rule_index else "",
+                    "page": row[page_index].strip() if page_index is not None and len(row) > page_index else "",
+                    "reason": row[reason_index].strip() if reason_index is not None and len(row) > reason_index else "",
+                }
+        if records:
+            return records
     return {}
+
+
+def _finding_dispositions(markdown: str) -> dict[str, tuple[str, str]]:
+    """Read authoritative result and reason cells from the main finding table."""
+    return {
+        fid: (rec["decision"], rec["reason"])
+        for fid, rec in _finding_disposition_records(markdown).items()
+    }
+
+
+def _collect_finding_metadata(
+    markdown: str,
+    language: dict,
+    withdrawn_fids: set[str],
+) -> tuple[
+    dict[str, list[str]],
+    set[str],
+    set[str],
+    dict[str, list[tuple[str, str, str]]],
+    list[str],
+    dict[str, str],
+]:
+    """Classify findings into confirmed, pending, and excluded with per-rule details."""
+    appendix = re.search(
+        r"^#\s+" + re.escape(language["original_appendix_heading"]) + r"\s*$",
+        markdown,
+        re.MULTILINE,
+    )
+    source = markdown[:appendix.start()] if appendix else markdown
+    disp_records = _finding_disposition_records(source)
+    confirmed_by_rule: dict[str, list[str]] = {}
+    pending_finding_ids: set[str] = set()
+    excluded_finding_ids: set[str] = set(withdrawn_fids)
+    pending_reasons_by_rule: dict[str, list[tuple[str, str, str]]] = {}
+    unscoped_pending_reasons: list[str] = []
+    fid_to_rule: dict[str, str] = {}
+    seen_fids: set[str] = set()
+    empty_values = {"", "无", "—", "-", "未提供", "待复核"}
+
+    def _add_confirmed(rule: str, fid: str) -> None:
+        if rule:
+            bucket = confirmed_by_rule.setdefault(rule, [])
+            if fid not in bucket:
+                bucket.append(fid)
+
+    def _add_pending(fid: str, rule: str, page: str, raw_reason: str) -> None:
+        pending_finding_ids.add(fid)
+        cleaned_reason = raw_reason.strip()
+        if cleaned_reason in empty_values:
+            cleaned_reason = language["summary_generic_review_reason"]
+        page_clean = page.strip()
+        location = f"，{page_clean}" if page_clean and page_clean not in {"—", "-", "无"} else ""
+        rule_label = rule or language["summary_unknown_rule"]
+        note = f"{fid}（{rule_label}{location}）：{cleaned_reason.rstrip('。')}。"
+        if rule:
+            pending_reasons_by_rule.setdefault(rule, []).append(
+                (fid, note, cleaned_reason.rstrip("。；; "))
+            )
+        else:
+            unscoped_pending_reasons.append(note)
+
+    pattern = re.compile(r"^###\s+(F-[A-Za-z0-9-]+)([^\n]*)(.*?)(?=^###\s+|^##\s+|\Z)", re.MULTILINE | re.DOTALL)
+    for match in pattern.finditer(source):
+        fid = match.group(1)
+        heading_rest = match.group(2) or ""
+        body = match.group(3) or ""
+        seen_fids.add(fid)
+        disp = disp_records.get(fid, {})
+        status_match = re.search(r"^[-*]\s*\*\*(?:审核状态|复核状态)\*\*[：:]\s*([^\n]+)$", body, re.MULTILINE)
+        state = status_match.group(1).strip() if status_match else disp.get("decision", "")
+        rule_match = re.search(r"^[-*]\s*\*\*规则号\*\*[：:]\s*`?([^`\s]+)", body, re.MULTILINE)
+        heading_rule = re.search(r"[（(]\s*`?([A-Za-z][A-Za-z0-9_-]*)`?\s*[）)]\s*$", heading_rest.strip())
+        rule = (
+            clean_cell(rule_match.group(1))
+            if rule_match
+            else disp.get("rule", "")
+            or (heading_rule.group(1) if heading_rule else "")
+        )
+        if rule in {"—", "-"}:
+            rule = ""
+        if rule:
+            fid_to_rule[fid] = rule
+        page_match = re.search(r"^[-*]\s*\*\*页码\*\*[：:]\s*(.+)$", body, re.MULTILINE)
+        page = page_match.group(1).strip() if page_match else disp.get("page", "")
+        reason_match = re.search(r"^[-*]\s*\*\*判定依据\*\*[：:]\s*(.+)$", body, re.MULTILINE)
+        raw_reason = reason_match.group(1).strip() if reason_match else disp.get("reason", "")
+
+        if fid in withdrawn_fids or state.startswith("撤回"):
+            excluded_finding_ids.add(fid)
+        elif state.startswith("待复核"):
+            _add_pending(fid, rule, page, raw_reason)
+        elif state:
+            if _is_confirmed_decision(state, disp.get("reason", "")):
+                _add_confirmed(rule, fid)
+            else:
+                excluded_finding_ids.add(fid)
+        else:
+            _add_confirmed(rule, fid)
+
+    for fid, disp in disp_records.items():
+        if fid in seen_fids:
+            continue
+        rule = disp.get("rule", "")
+        if rule in {"—", "-"}:
+            rule = ""
+        if rule:
+            fid_to_rule[fid] = rule
+        decision = disp.get("decision", "")
+        if fid in withdrawn_fids or decision.startswith("撤回"):
+            excluded_finding_ids.add(fid)
+        elif decision.startswith("待复核"):
+            _add_pending(fid, rule, disp.get("page", ""), disp.get("reason", ""))
+        elif _is_confirmed_decision(decision, disp.get("reason", "")):
+            _add_confirmed(rule, fid)
+        else:
+            excluded_finding_ids.add(fid)
+
+    return (
+        confirmed_by_rule,
+        pending_finding_ids,
+        excluded_finding_ids,
+        pending_reasons_by_rule,
+        unscoped_pending_reasons,
+        fid_to_rule,
+    )
+
+
+def _merge_pending_reasons(
+    raw_basis: str,
+    extra_items: list[tuple[str, str, str]],
+    language: dict,
+    *,
+    is_pending_row: bool,
+) -> str:
+    """Combine a rule's basis text with deduplicated pending/evidence-insufficient reasons."""
+    base = _display_basis_item(raw_basis, language).strip()
+    placeholders = {"", "无", "—", "-", "待复核", "证据不足", "模型未提供此规则结论", "待人工复核"}
+    generic = language["summary_generic_review_reason"]
+    generic_key = generic.rstrip("。；; ")
+    parts: list[str] = [] if (is_pending_row and base in placeholders) else ([base] if base else [])
+
+    for fid, display_note, raw_reason in extra_items:
+        clean_note = _display_basis_item(display_note, language).strip()
+        clean_raw = _display_basis_item(raw_reason, language).strip().rstrip("。；; ")
+        if not clean_note:
+            continue
+        joined = "；".join(parts)
+        note_key = clean_note.rstrip("。；; ")
+        if note_key and note_key in joined:
+            continue
+        if clean_raw and clean_raw in joined and (not fid or fid in joined):
+            continue
+        if clean_raw == generic_key and any(
+            p and p not in placeholders and p.rstrip("。；; ") != generic_key for p in parts
+        ):
+            continue
+        parts.append(clean_note)
+
+    if is_pending_row and not parts:
+        return generic
+    if not parts:
+        return base
+    if len(parts) == 1:
+        return parts[0]
+    return "；".join([*(p.rstrip("。；; ") for p in parts[:-1]), parts[-1]])
 
 
 def _finding_basis(markdown: str, language: dict) -> list[tuple[str, str]]:
@@ -204,7 +412,7 @@ def _existing_pending_reasons(markdown: str, language: dict) -> list[str]:
             if not line.strip():
                 flush()
                 continue
-            bullet = re.match(r"^\s*[-*+]\s+(.+)$", line)
+            bullet = re.match(r"^\s*(?:[-*+]|\d+[.)])\s+(.+)$", line)
             if bullet:
                 flush()
             reason = bullet.group(1).strip() if bullet else line.strip()
@@ -228,7 +436,10 @@ def _has_usable_coverage_table(lines: list[str], language: dict) -> bool:
         return False
     if not any(title in {"问题清单", "已确认问题"} for title in titles):
         return False
-    statuses = {"通过", "不通过", "待复核", "不适用", "不适用（NA）", "NA"}
+    statuses = {
+        "通过", "不通过", "待复核", "证据不足", "不适用", "不适用（NA）", "NA",
+        "发现问题", "未发现问题", "证据不足（待复核）",
+    }
     for table in _publication_rule_tables("\n".join(lines)):
         id_col, result_col = table.columns["rule_id"], table.columns["result"]
         for row in table.rows:
@@ -495,16 +706,79 @@ def prepare_publication_markdown(markdown: str) -> str:
                                if re.match(r"^\*\*分项问题复核：\s*F-[A-Za-z0-9-]+", item)), None)
     main_lines = lines[:appendix_index] if appendix_index is not None else lines
     complete_report = _has_usable_coverage_table(main_lines, language)
-    main_text = "\n".join(lines[:appendix_index]) if appendix_index is not None else markdown
+    main_text = "\n".join(lines[:appendix_index]) if appendix_index is not None else publication_source
     main_fids = set(re.findall(r"^###\s+(F-[A-Za-z0-9-]+)\b", main_text, re.MULTILINE))
     withdrawn_fids = _explicit_withdrawn_fids(main_text)
+    (
+        confirmed_by_rule,
+        pending_finding_ids,
+        excluded_finding_ids,
+        pending_reasons_by_rule,
+        unscoped_pending_reasons,
+        fid_to_rule,
+    ) = _collect_finding_metadata(main_text, language, withdrawn_fids)
+    hidden_fids = withdrawn_fids | excluded_finding_ids | (pending_finding_ids if complete_report else set())
+
+    known_table_rules: set[str] = set()
+    for rule_table in _publication_rule_tables(main_text):
+        id_col = rule_table.columns["rule_id"]
+        for row in rule_table.rows:
+            if id_col < len(row.cells):
+                known_table_rules.add(clean_cell(row.cells[id_col]))
+
+    unattached_pending: list[str] = []
+    for existing_item in _existing_pending_reasons(markdown, language):
+        cleaned_item = _display_basis_item(existing_item, language).strip()
+        if (not cleaned_item
+                or cleaned_item == language["summary_no_pending_text"]
+                or cleaned_item in language["pending_empty_aliases"]
+                or cleaned_item.startswith("以下规则因证据不足")):
+            continue
+        fid_prefix = re.match(
+            rf"^({FINDING_ID_PATTERN})（([^，,）]+)(?:[，,][^）]*)?）[：:]\s*(.+)$",
+            cleaned_item,
+        )
+        if fid_prefix and fid_prefix.group(2).strip() in known_table_rules:
+            rule_key = fid_prefix.group(2).strip()
+            pending_reasons_by_rule.setdefault(rule_key, []).append(
+                (fid_prefix.group(1), cleaned_item, fid_prefix.group(3).strip().rstrip("。；; "))
+            )
+            continue
+        bold_rule_prefix = re.match(
+            r"^(?:\d+\.\s*)?\*\*([A-Za-z][A-Za-z0-9_-]*(?:、[A-Za-z][A-Za-z0-9_-]*)*)[^*]*\*\*[：:]\s*(.+)$",
+            cleaned_item,
+        )
+        rule_prefix = bold_rule_prefix or re.match(
+            r"^(?:\d+\.\s*)?([A-Za-z][A-Za-z0-9_-]*(?:、[A-Za-z][A-Za-z0-9_-]*)*)"
+            r"(?:\s+[^：:（(]+(?:[（(][^）)]*[）)])?)?[：:]\s*(.+)$",
+            cleaned_item,
+        )
+        if rule_prefix:
+            matched_rules = [token.strip() for token in rule_prefix.group(1).split("、") if token.strip()]
+            if matched_rules and all(token in known_table_rules for token in matched_rules):
+                body_text = rule_prefix.group(2).strip()
+                for rule_key in matched_rules:
+                    pending_reasons_by_rule.setdefault(rule_key, []).append(
+                        ("", body_text, body_text.rstrip("。；; "))
+                    )
+                continue
+        mentioned_fids = re.findall(rf"(?<![A-Za-z0-9-])({FINDING_ID_PATTERN})(?![A-Za-z0-9-])", cleaned_item)
+        matched_fid_rules = [fid_to_rule[fid] for fid in mentioned_fids if fid_to_rule.get(fid) in known_table_rules]
+        if matched_fid_rules:
+            for rule_key in dict.fromkeys(matched_fid_rules):
+                pending_reasons_by_rule.setdefault(rule_key, []).append(
+                    (mentioned_fids[0], cleaned_item, cleaned_item.rstrip("。；; "))
+                )
+            continue
+        unattached_pending.append(cleaned_item)
+
     appendix_fallback: list[str] = []
     fallback_fids: set[str] = set()
     if appendix_index is not None:
         appendix_lines = lines[appendix_index + 1:]
         for pos, item in enumerate(appendix_lines):
             match = re.match(r"^###\s+(F-[A-Za-z0-9-]+)\b", item)
-            if (not match or match.group(1) in main_fids or match.group(1) in withdrawn_fids
+            if (not match or match.group(1) in main_fids or match.group(1) in hidden_fids
                     or match.group(1) in fallback_fids):
                 continue
             end = next((offset for offset in range(pos + 1, len(appendix_lines))
@@ -514,7 +788,7 @@ def prepare_publication_markdown(markdown: str) -> str:
             fallback_fids.add(match.group(1))
         for pos, item in enumerate(lines[appendix_index:], start=appendix_index):
             marker = re.match(r"^\*\*分项问题复核：\s*(F-[A-Za-z0-9-]+)", item)
-            if (not marker or marker.group(1) in main_fids or marker.group(1) in withdrawn_fids
+            if (not marker or marker.group(1) in main_fids or marker.group(1) in hidden_fids
                     or marker.group(1) in fallback_fids):
                 continue
             end = next((offset for offset in range(pos + 1, len(lines))
@@ -523,6 +797,7 @@ def prepare_publication_markdown(markdown: str) -> str:
             appendix_fallback.extend(lines[pos:end])
             fallback_fids.add(marker.group(1))
     output: list[str] = []
+    consumed_pending_rules: set[str] = set()
     index = 0
     in_original_appendix = False
     in_audit_record = False
@@ -574,7 +849,7 @@ def prepare_publication_markdown(markdown: str) -> str:
         if heading:
             title = heading.group(2)
             detail_match = re.match(r"^(F-[A-Za-z0-9-]+)\b", title.strip())
-            if detail_match and detail_match.group(1) in withdrawn_fids:
+            if detail_match and detail_match.group(1) in hidden_fids:
                 index += 1
                 while index < len(lines) and not re.match(r"^#{1,3}\s+", lines[index]):
                     index += 1
@@ -605,7 +880,7 @@ def prepare_publication_markdown(markdown: str) -> str:
                 while index < len(lines) and not re.match(r"^#{1,2}\s+", lines[index]):
                     index += 1
                 continue
-            if (complete_report and heading.group(1) == "##"
+            if (heading.group(1) == "##"
                     and normalized_title == language["summary_pending_section_title"]):
                 index += 1
                 while index < len(lines) and not re.match(r"^#{1,2}\s+", lines[index]):
@@ -680,34 +955,102 @@ def prepare_publication_markdown(markdown: str) -> str:
             if {"原候选编号", "最终问题编号"}.issubset(header_cells):
                 # Candidate disposition is internal history; canonical details follow below.
                 continue
-            if "复核结果" in header_cells and any(label in header_cells for label in ("问题摘要", "问题标题")):
+            is_disposition_table = "复核结果" in header_cells and (
+                any(label in header_cells for label in ("问题摘要", "问题标题"))
+                or (complete_report and any(
+                    label in header_cells for label in ("问题编号", "序号/FID", "FID", "问题ID")
+                ))
+            )
+            if is_disposition_table:
                 result_index = header_cells.index("复核结果")
+                reason_index = next(
+                    (header_cells.index(label) for label in ("理由/依据", "判定依据", "复核依据", "复核理由")
+                     if label in header_cells),
+                    None,
+                )
                 filtered = [table_lines[0], table_lines[1]]
                 for row in table_lines[2:]:
                     cells = _table_cells(row)
                     if len(cells) != len(header_cells):
                         raise ValueError("A report table has mismatched header and cell counts")
-                    if re.match(r"^(?:成立|不通过)(?:$|[\s/／（(，,。；;：:])", cells[result_index].strip("* ")):
+                    reason_text = cells[reason_index] if reason_index is not None and reason_index < len(cells) else ""
+                    if _is_confirmed_decision(cells[result_index], reason_text):
                         filtered.append(row)
+                if len(filtered) <= 2:
+                    continue
                 table_lines = filtered
-            if {"#", "模块", "检查项", "等级", "结果", "证据位置/说明"}.issubset(header_cells):
-                module_index = header_cells.index("模块")
-                cleaned_tables = []
+            parsed_rule_table = next(iter(find_rule_tables("\n".join(table_lines))), None)
+            if parsed_rule_table is not None:
+                cols = parsed_rule_table.columns
+                if {"rule_id", "item", "severity", "result", "basis"}.issubset(cols):
+                    projected = [
+                        "| 规则号 | 检查项 | 等级 | 检查结果 | 关联问题 | 检查说明 |",
+                        "| --- | --- | --- | --- | --- | --- |",
+                    ]
+                    related_col = cols.get("related_findings")
+                    for row in table_lines[2:]:
+                        cells = _table_cells(row)
+                        if len(cells) <= max(cols["rule_id"], cols["item"], cols["severity"], cols["result"], cols["basis"]):
+                            projected.append(_display_basis_item(row, language))
+                            continue
+                        rule_id = clean_cell(cells[cols["rule_id"]])
+                        item_text = _display_basis_item(
+                            SOURCE_SUFFIX_RE.sub("", cells[cols["item"]]).strip(),
+                            language,
+                        )
+                        severity = cells[cols["severity"]].strip()
+                        display_result = _display_rule_result(cells[cols["result"]])
+                        is_pending_row = display_result == "证据不足（待复核）"
+                        related_ids = list(confirmed_by_rule.get(rule_id, []))
+                        if display_result == "发现问题":
+                            if not related_ids and related_col is not None and related_col < len(cells):
+                                related_ids = [
+                                    fid for fid in re.findall(
+                                        rf"(?<![A-Za-z0-9-])({FINDING_ID_PATTERN})(?![A-Za-z0-9-])",
+                                        cells[related_col],
+                                    )
+                                    if fid not in hidden_fids
+                                ]
+                            related_cell = "、".join(dict.fromkeys(related_ids)) if related_ids else "无"
+                        else:
+                            related_cell = "无"
+                        extra_pending = pending_reasons_by_rule.get(rule_id, [])
+                        if is_pending_row or extra_pending:
+                            basis_cell = _merge_pending_reasons(
+                                cells[cols["basis"]], extra_pending, language, is_pending_row=is_pending_row,
+                            )
+                            consumed_pending_rules.add(rule_id)
+                        else:
+                            basis_cell = _display_basis_item(cells[cols["basis"]], language).strip()
+                        projected.append(
+                            _table_row([rule_id, item_text, severity, display_result, related_cell, basis_cell])
+                        )
+                    output.extend(projected)
+                    continue
+                # Minimal rule table (e.g. 3-column legacy/test fixture): fold pending reasons into basis.
+                id_col, result_col, basis_col = cols["rule_id"], cols["result"], cols["basis"]
+                minimal_placeholders = {"", "无", "—", "-", "待复核", "证据不足", "模型未提供此规则结论", "待人工复核"}
                 for row_number, row in enumerate(table_lines):
-                    cells = _table_cells(row)
-                    if module_index < len(cells):
-                        cells.pop(module_index)
                     if row_number == 0:
-                        cleaned_tables.append(_table_row(cells))
-                    elif row_number == 1:
-                        cleaned_tables.append(_table_row(["---"] * len(cells)))
-                    elif len(cells) >= 2:
-                        cells[1] = SOURCE_SUFFIX_RE.sub("", cells[1]).strip()
-                        cleaned_tables.append(_table_row(cells))
-                    else:
-                        cleaned_tables.append(row)
-                table_lines = cleaned_tables
-                output.extend(_display_basis_item(row, language) for row in table_lines)
+                        for old, new in language["table_header_replacements"].items():
+                            row = re.sub(rf"(?<=\|)([ \t]*){re.escape(old)}([ \t]*)(?=\|)", rf"\g<1>{new}\g<2>", row)
+                        output.append(_display_basis_item(row, language))
+                        continue
+                    if row_number == 1:
+                        output.append(row)
+                        continue
+                    cells = _table_cells(row)
+                    if len(cells) > max(id_col, result_col, basis_col):
+                        rule_id = clean_cell(cells[id_col])
+                        is_pending_row = clean_cell(cells[result_col]).startswith(("待复核", "证据不足"))
+                        extra_pending = pending_reasons_by_rule.get(rule_id, [])
+                        if extra_pending or (is_pending_row and clean_cell(cells[basis_col]) in minimal_placeholders):
+                            cells[basis_col] = _merge_pending_reasons(
+                                cells[basis_col], extra_pending, language, is_pending_row=is_pending_row,
+                            )
+                            consumed_pending_rules.add(rule_id)
+                            row = _table_row(cells)
+                    output.append(_display_basis_item(row, language))
                 continue
             if in_audit_record:
                 table_lines = [row for row in table_lines if not any(
@@ -715,7 +1058,7 @@ def prepare_publication_markdown(markdown: str) -> str:
                     for label in language["record_rows_to_remove"]
                 )]
             source_clean_indices = [
-                index for index, cell in enumerate(header_cells)
+                col_pos for col_pos, cell in enumerate(header_cells)
                 if cell in {"规则名称", "检查项"}
             ]
             for row_number, row in enumerate(table_lines):
@@ -795,101 +1138,103 @@ def prepare_publication_markdown(markdown: str) -> str:
             clean = _clean_narrative(paragraph_text, language)
         if clean:
             output.append(clean)
-    if complete_report:
-        pending_basis = _finding_basis(markdown, language)
-        finding_reasons: dict[str, set[str]] = {}
-        for state, text in pending_basis:
-            if not state.startswith("待复核"):
-                continue
-            rule_match = re.search(r"（([^，,）]+)[，,]", text)
-            reason_match = re.search(r"）：(.+)$", text)
-            if rule_match and reason_match:
-                finding_reasons.setdefault(rule_match.group(1), set()).add(
-                    reason_match.group(1).strip().rstrip("。； ")
-                )
-        coverage_basis = _pending_coverage_basis(publication_source, language, set())
-        for state, text in coverage_basis:
-            prefix, separator, reason = text.partition("：")
-            normalized_reason = reason.strip().rstrip("。； ")
-            remaining = [rule for rule in prefix.split("、")
-                         if normalized_reason not in finding_reasons.get(rule, set())]
-            if remaining:
-                pending_basis.append((state, f"{'、'.join(remaining)}{separator}{reason}"))
-        pending = [_display_basis_item(item, language) for state, item in pending_basis
-                   if state.startswith("待复核")]
-        pending_keys = {item.strip().lstrip("-* ").rstrip("。； ") for item in pending}
-        for item in _existing_pending_reasons(markdown, language):
-            key = item.strip().lstrip("-* ").rstrip("。； ")
-            if key not in pending_keys:
-                pending.append(item)
-                pending_keys.add(key)
-        if not pending:
-            pending = [language["summary_no_pending_text"]]
-        pending_finding_ids = {
-            match.group(1) for state, item in pending_basis if state.startswith("待复核")
-            for match in [re.search(rf"\b({FINDING_ID_PATTERN})\b", item)] if match
-        }
-        pending_detail_blocks: list[str] = []
-        emitted_pending_ids: set[str] = set()
-        if pending_finding_ids:
-            cleaned_output: list[str] = []
-            index = 0
-            while index < len(output):
-                match = re.match(rf"^###\s+({FINDING_ID_PATTERN})(?![A-Za-z0-9-])", output[index])
-                if match and match.group(1) in pending_finding_ids:
-                    finding_id = match.group(1)
-                    block: list[str] = [output[index]]
-                    index += 1
-                    while index < len(output) and not re.match(r"^#{1,3}\s+", output[index]):
-                        block.append(output[index])
-                        index += 1
-                    pending_detail_blocks.extend(["", *block])
-                    emitted_pending_ids.add(finding_id)
-                    continue
-                cleaned_output.append(output[index])
-                index += 1
-            output = cleaned_output
-        missing_detail_ids = pending_finding_ids - emitted_pending_ids
-        pending_detail_blocks.extend(_pending_finding_details(markdown, missing_detail_ids, language))
-        insert_at = _coverage_section_index(output)
-        while insert_at > 0 and not output[insert_at - 1].strip():
-            del output[insert_at - 1]
-            insert_at -= 1
-        target_heading = re.match(r"^##\s+(\d+)\.\s+", output[insert_at]) if insert_at < len(output) else None
-        next_number = int(target_heading.group(1)) if target_heading else 3
-        pending_heading = language["summary_pending_section_heading"].replace("{number}", str(next_number))
-        pending_block = ["", pending_heading, ""]
-        pending_block.extend(f"- {item}" for item in pending)
-        pending_block.extend(pending_detail_blocks)
-        output[insert_at:insert_at] = pending_block + [""]
-        for pos in range(insert_at + len(pending_block) + 1, len(output)):
-            match = re.match(r"^(##\s+)(\d+)\.\s+(.*)$", output[pos])
-            if match and int(match.group(2)) >= next_number:
-                output[pos] = f"{match.group(1)}{int(match.group(2)) + 1}. {match.group(3)}"
-    else:
-        pending_basis = _finding_basis(markdown, language)
-        coverage_basis = _pending_coverage_basis(publication_source, language, set())
-        existing_reasons = {item.partition("：")[2].strip().rstrip("。； ")
-                            for state, item in pending_basis if state.startswith("待复核")}
-        for state, item in coverage_basis:
-            prefix, separator, reason = item.partition("：")
-            if reason.strip().rstrip("。； ") not in existing_reasons:
-                pending_basis.append((state, item))
-        pending = [_display_basis_item(item, language) for state, item in pending_basis
-                   if state.startswith("待复核")]
-        if pending:
-            pending_template = language["summary_pending_section_heading"]
-            pending_prefix, pending_suffix = pending_template.split("{number}", 1)
-            pending_re = re.compile(rf"^{re.escape(pending_prefix)}\d+{re.escape(pending_suffix)}$")
-            if not any(pending_re.match(line) for line in output):
-                insert_at = _coverage_section_index(output)
-                target = re.match(r"^##\s+(\d+)\.\s+", output[insert_at]) if insert_at < len(output) else None
-                next_number = int(target.group(1)) if target else 1 + max(
-                    (int(match.group(1)) for line in output
-                     if (match := re.match(r"^##\s+(\d+)\.\s+", line))), default=0
-                )
-                pending_heading = pending_template.replace("{number}", str(next_number))
-                output[insert_at:insert_at] = ["", pending_heading, "", *[f"- {item}" for item in pending], ""]
+
+    # Clean up Section 2 ("已确认问题" / "问题清单") when no confirmed findings remain.
+    sec2_start = next(
+        (pos for pos, item in enumerate(output)
+         if (m := re.match(r"^##\s+(?:\d+\.\s*)?(.+)$", item))
+         and m.group(1).strip() in {"已确认问题", "问题清单"}),
+        None,
+    )
+    if sec2_start is not None:
+        sec2_end = next(
+            (pos for pos in range(sec2_start + 1, len(output)) if re.match(r"^#{1,2}\s+", output[pos])),
+            len(output),
+        )
+        sec2_body = output[sec2_start + 1:sec2_end]
+        has_confirmed_content = any(
+            re.match(rf"^###\s+{FINDING_ID_PATTERN}\b", item) or item.lstrip().startswith("|")
+            for item in sec2_body
+        )
+        if not has_confirmed_content:
+            filtered_body = [
+                item for item in sec2_body
+                if item.strip().strip("#* ").strip() not in {"问题详情", "问题总表", "问题总览", "问题复核处置"}
+            ]
+            if not any(item.strip() for item in filtered_body):
+                filtered_body = ["", language["no_confirmed_findings_text"], ""]
+            output[sec2_start + 1:sec2_end] = filtered_body
+
+    # Fold any unattached/unconsumed pending explanations into Section 3 ("检查详情")
+    # without introducing a separate top-level pending section.
+    remaining_pending: list[str] = []
+    seen_pending_keys: set[str] = set()
+    output_text = "\n".join(output)
+
+    def _add_remaining(note: str) -> None:
+        clean_note = _display_basis_item(note, language).strip()
+        key = clean_note.lstrip("-* ").rstrip("。；; ")
+        if not key or key in seen_pending_keys or key in output_text:
+            return
+        seen_pending_keys.add(key)
+        remaining_pending.append(clean_note)
+
+    for rule_id, items in pending_reasons_by_rule.items():
+        if rule_id in consumed_pending_rules:
+            continue
+        for _, display_note, _ in items:
+            _add_remaining(display_note)
+    for note in unscoped_pending_reasons:
+        _add_remaining(note)
+    for note in unattached_pending:
+        _add_remaining(note)
+
+    if remaining_pending:
+        details_start = _coverage_section_index(output)
+        if details_start >= len(output):
+            details_title = language["summary_details_section_title"]
+            details_start = next(
+                (pos for pos, item in enumerate(output)
+                 if (m := re.match(r"^##\s+(?:\d+\.\s*)?(.+)$", item))
+                 and m.group(1).strip() in set(language["coverage_headings"]) | {details_title}),
+                len(output),
+            )
+        if details_start < len(output):
+            details_end = next(
+                (pos for pos in range(details_start + 1, len(output)) if re.match(r"^#{1,2}\s+", output[pos])),
+                len(output),
+            )
+            while details_end > details_start + 1 and not output[details_end - 1].strip():
+                del output[details_end - 1]
+                details_end -= 1
+            supplement_heading = language["pending_supplement_heading"]
+            has_supplement_heading = any(
+                item.strip() == supplement_heading for item in output[details_start:details_end]
+            )
+            block = (
+                [*(f"- {item}" for item in remaining_pending), ""]
+                if has_supplement_heading
+                else ["", supplement_heading, "", *(f"- {item}" for item in remaining_pending), ""]
+            )
+            output[details_end:details_end] = block
+        else:
+            numbered_h2 = [
+                int(m.group(1)) for item in output if (m := re.match(r"^##\s+(\d+)\.\s+", item))
+            ]
+            details_title = language["summary_details_section_title"]
+            heading_line = (
+                f"## {max(numbered_h2) + 1}. {details_title}" if numbered_h2 else f"## {details_title}"
+            )
+            while output and not output[-1].strip():
+                output.pop()
+            output.extend([
+                "",
+                heading_line,
+                "",
+                language["pending_supplement_heading"],
+                "",
+                *(f"- {item}" for item in remaining_pending),
+            ])
     return "\n".join(output).rstrip("\n")
 
 

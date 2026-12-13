@@ -120,6 +120,55 @@ def test_prepare_report_reuses_deterministic_unavailable_supplement(
     assert called["count"] == 1
 
 
+def test_docx_table_supplement_uses_extended_timeout_and_stored_repack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import docx_table_supplement as dts
+
+    assert dts.SUPPLEMENT_RENDER_TIMEOUT_SECONDS >= 300
+    assert audit_preparation.PREPARATION_VERSION >= 14
+
+    src_docx = tmp_path / "sanitized.docx"
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:tbl><w:tblPr><w:tblpPr/></w:tblPr>"
+        "<w:tr><w:tc><w:p><w:r><w:t>MissingTokenAlpha</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>MissingTokenBeta</w:t></w:r></w:p></w:tc></w:tr>"
+        "</w:tbl></w:body></w:document>"
+    )
+    import zipfile
+    with zipfile.ZipFile(src_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", doc_xml)
+        zf.writestr("word/media/photo.bin", b"0" * 4096)
+
+    audit_pdf = tmp_path / "audit.pdf"
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Header only")
+    doc.save(str(audit_pdf))
+    doc.close()
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        edited = Path(cmd[-1])
+        with zipfile.ZipFile(edited) as zf:
+            captured["compress_types"] = {info.filename: info.compress_type for info in zf.infolist()}
+        raise dts.subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 0))
+
+    monkeypatch.setattr("extract_report.find_soffice", lambda: "soffice")
+    monkeypatch.setattr(dts.subprocess, "run", _fake_run)
+
+    result = dts.write_table_supplement(src_docx, audit_pdf, tmp_path)
+    assert result == {"status": "unavailable", "reason": "TimeoutExpired"}
+    assert captured["timeout"] == dts.SUPPLEMENT_RENDER_TIMEOUT_SECONDS
+    assert captured["compress_types"] == {
+        "word/document.xml": zipfile.ZIP_STORED,
+        "word/media/photo.bin": zipfile.ZIP_STORED,
+    }
+
+
 def test_attachment_finding_pages_timeout_kills_subprocess(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

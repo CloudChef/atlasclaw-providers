@@ -40,7 +40,7 @@
   "publication_notice": "未能确认的问题列为待复核，不计入成立问题统计。",
   "one_sentence_summary": "**一句话结论**：经核实成立的问题 {total} 项（A {A}、B {B}、C {C}）；待复核问题 {review} 项、待复核规则 {review_rules} 条，撤回 {withdrawn} 项。{overall_sentence}",
   "summary_fail": "仍有已确认的问题，总评为不通过。",
-  "summary_review": "当前事项待复核，具体原因详见各条问题及规则取证说明。",
+  "summary_review": "当前事项待复核，具体原因详见检查详情中的各条规则说明。",
   "summary_unchanged": "总评沿用原审核结论：{verdict}。",
   "final_summary": "**最终处置**：经核实成立的问题 {total} 项（A {A}、B {B}、C {C}），待复核问题 {review} 项、待复核规则 {review_rules} 条，撤回 {withdrawn} 项；总评“{verdict}”。",
   "conclusion_section": "**总评：{verdict}**\n\n| 等级 | 数量 | 问题编号 |\n| --- | --- | --- |\n| A · 严重 | {A} | {A_ids} |\n| B · 主要 | {B} | {B_ids} |\n| C · 次要 | {C} | {C_ids} |\n\n经核实成立的问题 {total} 项；待复核问题 {review} 项、待复核规则 {review_rules} 条；撤回 {withdrawn} 项。{summary_text}\n"

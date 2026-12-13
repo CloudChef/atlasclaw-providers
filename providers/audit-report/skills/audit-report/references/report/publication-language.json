@@ -4,7 +4,11 @@
     "附录：分项目审核原文": "检测项目审核明细",
     "项目候选复核索引": "检测项目问题索引",
     "问题清单": "已确认问题",
-    "检查覆盖表（全部已启用规则）": "审核规则检查结果"
+    "检查覆盖表": "检查详情",
+    "检查覆盖表（全部已启用规则）": "检查详情",
+    "审核规则检查结果": "检查详情",
+    "审核规则检查结果（全部已启用规则）": "检查详情",
+    "检查详情（全部已启用规则）": "检查详情"
   },
   "label_replacements": {
     "一句话结论": "审核结论",
@@ -45,7 +49,7 @@
   },
   "record_heading": "审核记录",
   "not_applicable_headings": ["不适用项"],
-  "coverage_headings": ["检查覆盖表", "审核规则检查结果"],
+  "coverage_headings": ["检查覆盖表", "审核规则检查结果", "检查详情"],
   "record_headings": ["审核记录", "资料完整性与核查限制"],
   "structural_section_headings": ["结构性缺失说明", "结构性缺失"],
   "structural_empty_values": ["无", "无。", "没有", "不适用"],
@@ -89,6 +93,9 @@
   "summary_basis_pending_heading": "**待复核原因**",
   "summary_pending_section_heading": "## {number}. 待复核检查",
   "summary_pending_section_title": "待复核检查",
+  "summary_details_section_title": "检查详情",
+  "pending_supplement_heading": "**证据不足 / 待复核补充说明**",
+  "no_confirmed_findings_text": "无已确认问题。",
   "summary_no_pending_text": "无待复核项。",
   "pending_empty_aliases": ["无待复核项", "待复核原因：无", "无待复核事项"],
   "pending_detail_line_labels": ["前文", "问题处", "后文", "页码", "规则号", "位置", "对照依据", "判定依据", "问题说明", "不规范说明", "影响", "整改建议", "关联问题", "证据截图", "证据区域", "证据类型", "需要对照截图", "对照证据区域"],

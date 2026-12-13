@@ -1566,8 +1566,9 @@ def test_r46_template_documents_report_only_attachment_statuses():
     assert "R46 仅比较当前报告与明确提供给该报告" in rules
     assert "不跨报告比对" in rules
     assert "报告侧和附件侧的可核实来源位置与原文" in rules
-    assert "## 3. 待复核检查" in template
-    assert "## 4. 检查覆盖表" in template
+    assert "## 3. 待复核检查" not in template
+    assert "## 3. 检查详情" in template
+    assert "| # | 模块 | 检查项 | 等级 | 结果 | 关联问题 | 证据位置/说明 |" in template
     assert "无可用附件时记不适用" in rules
     assert "附件缺失、无法读取或不足以核实时记待复核" in rules
     assert "不通过（不合格，缺材料）" not in template

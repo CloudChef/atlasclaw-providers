@@ -286,9 +286,10 @@ def test_complete_publication_has_exactly_four_canonical_sections_and_na_stays_i
     headings = re.findall(r"^##\s+\d+\.\s+(.+)$", prepared, re.MULTILINE)
 
     assert source == original
-    assert headings == ["审核结论", "已确认问题", "待复核检查", "审核规则检查结果"]
-    assert "无待复核项" in prepared
-    assert "不适用（NA）" in prepared and "未提交专用附件；规则前提不成立。" in prepared
+    assert headings == ["审核结论", "已确认问题", "检查详情"]
+    assert "待复核检查" not in prepared
+    assert "| 规则号 | 检查项 | 等级 | 检查结果 | 关联问题 | 检查说明 |" in prepared
+    assert "| R46 | 交叉核查 | A | 不适用 | 无 | 未提交专用附件；规则前提不成立。 |" in prepared
     assert "该理由不可覆盖规则原结论" not in prepared
     assert "这些观察不应另行展示" not in prepared
     assert "结构性缺失说明" not in prepared and "审核记录" not in prepared
@@ -488,7 +489,8 @@ def test_pending_summary_names_traceable_reasons_and_removes_empty_overviews():
     )
     prepared = prepare_publication_markdown(source)
 
-    assert re.search(r"## \d+\. 待复核检查", prepared)
+    assert "## 3. 待复核检查" not in prepared
+    assert re.search(r"## \d+\. 检查详情", prepared)
     assert "F-R10-0001（R10，第 3 页）：模型未说明具体原因，尚不能确定缺少哪项证据" in prepared
     assert "候选处置表" not in prepared
     assert "问题总表" not in prepared
@@ -504,8 +506,9 @@ def test_coverage_display_removes_constant_module_and_repeated_source_suffix():
         "| R01 | 选中文档规则 | 页码连续完整（来源：rules.xlsx；工作表：Sheet1；原编号：1） | C | 通过 | 页脚 |\n"
     )
     prepared = prepare_publication_markdown(source)
-    assert "| # | 检查项 | 等级 | 结果 | 证据位置/说明 |" in prepared
-    assert "| R01 | 页码连续完整 | C | 通过 | 页脚 |" in prepared
+    assert "## 检查详情" in prepared
+    assert "| 规则号 | 检查项 | 等级 | 检查结果 | 关联问题 | 检查说明 |" in prepared
+    assert "| R01 | 页码连续完整 | C | 未发现问题 | 无 | 页脚 |" in prepared
     assert "规则来源" not in prepared
     assert "rules.xlsx" not in prepared
 
@@ -518,7 +521,7 @@ def test_coverage_projection_preserves_escaped_pipes_and_non_excel_sources():
         "| R01 | 选中文档规则 | 条件 A\\|B（来源：manual rules；原编号：M-1） | C | 通过 | 已核对 |\n"
     )
     prepared = prepare_publication_markdown(source)
-    assert "| --- | --- | --- | --- | --- |" in prepared
+    assert "| --- | --- | --- | --- | --- | --- |" in prepared
     assert "条件 A\\|B" in prepared
     assert "规则来源" not in prepared
     assert "manual rules" not in prepared
@@ -533,8 +536,9 @@ def test_pending_summary_adds_coverage_reason_when_no_finding_exists():
         "| R43 | 待复核 | 模型未提供此规则结论 |\n"
     )
     prepared = prepare_publication_markdown(source)
-    assert re.search(r"## \d+\. 待复核检查", prepared)
-    assert "R43：模型未说明具体原因，尚不能确定缺少哪项证据" in prepared
+    assert "待复核检查" not in prepared
+    assert re.search(r"## \d+\. 检查详情", prepared)
+    assert "| R43 | 待复核 | 模型未说明具体原因，尚不能确定缺少哪项证据。 |" in prepared
 
 
 def test_pending_summary_finds_rule_table_under_arbitrary_heading():
@@ -548,7 +552,7 @@ def test_pending_summary_finds_rule_table_under_arbitrary_heading():
 
     prepared = prepare_publication_markdown(source)
 
-    assert "CUSTOM-A：Missing signed original" in prepared
+    assert "| CUSTOM-A | Signature | B | 证据不足（待复核） | 无 | Missing signed original |" in prepared
     assert "Evidence matrix, revised" in prepared
 
 
@@ -563,7 +567,7 @@ def test_pending_rule_reason_survives_finding_reference_in_basis():
 
     prepared = prepare_publication_markdown(source)
 
-    assert "CUSTOM-B：F-123-456 has no supporting page evidence" in prepared
+    assert "| CUSTOM-B | Signature | B | 证据不足（待复核） | 无 | F-123-456 has no supporting page evidence |" in prepared
 
 
 def test_pending_reason_does_not_use_business_comparison_as_missing_cause():
@@ -576,7 +580,7 @@ def test_pending_reason_does_not_use_business_comparison_as_missing_cause():
     )
     prepared = prepare_publication_markdown(source)
     assert "模型未说明具体原因，尚不能确定缺少哪项证据" in prepared
-    basis = re.split(r"## \d+\. 待复核检查", prepared, maxsplit=1)[1].split("###", 1)[0]
+    basis = re.split(r"## 检查详情", prepared, maxsplit=1)[1]
     assert "第 7 页样品编号与第 8 页照片下标一致" not in basis
 
 
@@ -592,10 +596,11 @@ def test_confirmed_overview_precedes_separate_pending_checks():
     )
     prepared = prepare_publication_markdown(source)
     assert "| F-R02-0001 |" not in prepared
-    pending_match = re.search(r"## \d+\. 待复核检查", prepared)
-    assert pending_match is not None
-    assert prepared.index("F-R01-0001") < pending_match.start()
-    assert re.search(r"## (?:\d+\. )?检查覆盖表", prepared[pending_match.end():])
+    assert "待复核检查" not in prepared
+    details_match = re.search(r"## (?:\d+\. )?检查详情", prepared)
+    assert details_match is not None
+    assert prepared.index("F-R01-0001") < details_match.start()
+    assert "缺少具体页码证据" in prepared[details_match.end():]
 
 
 def test_rule_name_source_suffix_is_hidden_in_customer_tables():
@@ -705,7 +710,7 @@ def test_final_problem_table_withdrawal_hides_appendix_detail_but_keeps_coverage
     prepared = prepare_publication_markdown(source)
     assert "### F-R38-0001" not in prepared
     assert "旧依据" not in prepared
-    assert "| R38 | 检查项 | A | 撤回 | 最终处置 |" in prepared
+    assert "| R38 | 检查项 | A | 撤回 | 无 | 最终处置 |" in prepared
 
 
 def test_conflicting_withdrawal_and_confirmed_dispositions_keep_detail_visible():
@@ -745,11 +750,12 @@ def test_confirmed_first_presentation_preserves_table_details_and_is_idempotent(
     assert "| F-R01-0001 | 已确认问题 | 成立 | 第1页 |" in prepared
     assert "| F-R02-0001 |" not in prepared and "| F-R03-0001 |" not in prepared
     assert "### 问题总表" not in prepared
-    assert prepared.index("### F-R01-0001") < prepared.index("## 3. 待复核检查") < prepared.index("### F-R02-0001")
+    assert "## 3. 待复核检查" not in prepared
+    assert "### F-R02-0001" not in prepared
+    assert prepared.index("### F-R01-0001") < prepared.index("## 3. 检查详情")
     assert "照片数值无法辨认" in prepared and "未提供原始记录" in prepared
-    assert "![保留截图](evidence/F-R02-0001.png)" in prepared
     assert "页码与正文不一致" in prepared
-    assert "## 4. 检查覆盖表" in prepared
+    assert "## 3. 检查详情" in prepared
     assert prepare_publication_markdown(prepared) == prepared
 
 
@@ -789,5 +795,150 @@ def test_empty_pending_section_is_rebuilt_from_actual_rule_causes():
         "| CUSTOM-7 | 待复核 | 未提供引用标准的限值条款。 |\n"
     )
     prepared = prepare_publication_markdown(source)
-    assert "CUSTOM-7：未提供引用标准的限值条款。" in prepared
+    assert "## 3. 待复核检查" not in prepared
+    assert "## 3. 检查详情" in prepared
+    assert "| CUSTOM-7 | 待复核 | 未提供引用标准的限值条款。 |" in prepared
     assert "无待复核项" not in prepared
+    assert prepare_publication_markdown(prepared) == prepared
+
+
+def test_three_section_publication_links_finding_ids_folds_pending_and_renders_html_and_docx(tmp_path: Path):
+    from docx import Document
+    from PIL import Image
+    from evidence_publication import apply_evidence_publication_gate
+    from render_docx import render_docx
+
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    Image.new("RGB", (60, 40), (240, 240, 240)).save(evidence_dir / "F-R03-0001.png")
+
+    raw = (
+        "# 检测报告审核报告\n\n"
+        "文件名：`demo.pdf`　报告编号：`JC-2026-001`\n\n"
+        "## 1. 审核结论\n\n"
+        "**总评：不通过**\n\n"
+        "| 等级 | 数量 | 问题编号 |\n| --- | --- | --- |\n"
+        "| A · 严重 | 1 | F-R03-0001 |\n"
+        "| B · 主要 | 1 | F-R19-0001 |\n"
+        "| C · 次要 | 0 | — |\n\n"
+        "摘要说明。\n\n"
+        "## 2. 已确认问题\n\n"
+        "**问题总表**\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 位置 | 问题摘要 | 对照依据 | 理由/依据 | 规则来源 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F-R03-0001 | R03 | 成立 | A | 第 2 页 | 页眉 | 报告编号不一致 | 封面 JC-2026-001 | 与封面编号不同 | 内置 |\n"
+        "| F-R19-0001 | R19 | 成立 | B | 第 5 页 | 设备表 | 设备型号待确认 | 台账无匹配 | 未完成取证 | 内置 |\n"
+        "| F-R21-0001 | R21 | 待复核 | — | 第 6 页 | 设备表 | 校准日期缺失 | 无 | 未提供设备校准证书导致无法核验有效期 | 内置 |\n\n"
+        "**问题详情**\n\n"
+        "### F-R03-0001 [A] 报告编号不一致（R03）\n\n"
+        "- **规则号**：`R03`\n"
+        "- **等级**：`A`\n"
+        "- **页码**：第 2 页\n"
+        "- **证据类型**：`文字`\n"
+        "- **位置**：页眉\n"
+        "- **原文上下文**：\n  - 问题处：「JC-2026-002」\n"
+        "- **判定依据**：与封面编号不一致。\n"
+        "- **证据截图**：\n\n"
+        "![F-R03-0001 证据](evidence/F-R03-0001.png)\n\n"
+        "### F-R19-0001 [B] 设备型号待确认（R19）\n\n"
+        "- **规则号**：`R19`\n"
+        "- **等级**：`B`\n"
+        "- **页码**：第 5 页\n"
+        "- **证据类型**：`文字`\n"
+        "- **判定依据**：设备型号与台账存在差异。\n\n"
+        "### F-R21-0001 校准日期缺失（R21）\n\n"
+        "- **审核状态**：待复核\n"
+        "- **规则号**：`R21`\n"
+        "- **页码**：第 6 页\n"
+        "- **判定依据**：未提供设备校准证书导致无法核验有效期。\n\n"
+        "## 3. 检查详情\n\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 关联问题 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | 页码 | 页码连续完整（来源：rules.xlsx；工作表：Sheet1；原编号：1） | C | 通过 | 无 | 第 1—6 页连续。 |\n"
+        "| R03 | 报告编号 | 报告编号唯一性 | A | 不通过 | F-R03-0001 | 第 2 页页眉编号与封面不一致。 |\n"
+        "| R19 | 设备信息 | 设备信息一致性 | B | 不通过 | F-R19-0001 | 第 5 页设备表与台账存在差异。 |\n"
+        "| R21 | 设备信息 | 设备校准有效期 | A | 待复核 | 无 | 第 6 页缺校准有效期。 |\n"
+        "| R46 | 交叉验证 | 多份文档交叉验证 | A | 不适用 | 无 | 未提交报告专用附件。 |\n"
+    )
+    gated = apply_evidence_publication_gate(
+        raw,
+        [
+            {"id": "F-R03-0001", "status": "captured", "evidence_verified": True,
+             "images": [{"reference": "evidence/F-R03-0001.png"}]},
+            {"id": "F-R19-0001", "status": "error", "evidence_verified": False,
+             "verification_reason": "原文未在第 5 页精确定位，待复核。"},
+        ],
+    )
+    # R19 was downgraded from 不通过 -> 待复核 and its 关联问题 cleared to 无
+    assert "| R19 | 设备信息 | 设备信息一致性 | B | 待复核 | 无 |" in gated
+    assert "| R03 | 报告编号 | 报告编号唯一性 | A | 不通过 | F-R03-0001 |" in gated
+
+    prepared = prepare_publication_markdown(gated)
+    headings = re.findall(r"^##\s+\d+\.\s+(.+)$", prepared, re.MULTILINE)
+    assert headings == ["审核结论", "已确认问题", "检查详情"]
+    assert "待复核检查" not in prepared
+    # Section 2 keeps only confirmed F-R03-0001; pending F-R19-0001 & F-R21-0001 are absent from Section 2
+    sec2 = prepared.split("## 2. 已确认问题", 1)[1].split("## 3. 检查详情", 1)[0]
+    assert "### F-R03-0001" in sec2
+    assert "### F-R19-0001" not in sec2
+    assert "### F-R21-0001" not in sec2
+    # Section 3 shows all 5 rules with 6 customer columns, confirmed finding IDs, and detailed pending reasons
+    sec3 = prepared.split("## 3. 检查详情", 1)[1]
+    assert "| 规则号 | 检查项 | 等级 | 检查结果 | 关联问题 | 检查说明 |" in sec3
+    assert "| R01 | 页码连续完整 | C | 未发现问题 | 无 | 第 1—6 页连续。 |" in sec3
+    assert "| R03 | 报告编号唯一性 | A | 发现问题 | F-R03-0001 | 第 2 页页眉编号与封面不一致。 |" in sec3
+    assert "| R19 | 设备信息一致性 | B | 证据不足（待复核） | 无 |" in sec3
+    assert "原文未在第 5 页精确定位" in sec3
+    assert "| R21 | 设备校准有效期 | A | 证据不足（待复核） | 无 |" in sec3
+    assert "未提供设备校准证书导致无法核验有效期" in sec3
+    assert "| R46 | 多份文档交叉验证 | A | 不适用 | 无 | 未提交报告专用附件。 |" in sec3
+    assert prepare_publication_markdown(prepared) == prepared
+
+    # Verify HTML rendering
+    html_body = markdown_to_html(gated, tmp_path)
+    assert "<h2>1. 审核结论</h2>" in html_body
+    assert "<h2>2. 已确认问题</h2>" in html_body
+    assert "<h2>3. 检查详情</h2>" in html_body
+    assert 'class="result result-fail">发现问题</span>' in html_body
+    assert 'class="result result-pass">未发现问题</span>' in html_body
+    assert 'class="result result-review">证据不足（待复核）</span>' in html_body
+    assert 'class="result result-na">不适用</span>' in html_body
+
+    # Verify Word DOCX rendering
+    md_path = tmp_path / "audit-report.enriched.md"
+    md_path.write_text(gated, encoding="utf-8")
+    docx_path = render_docx(md_path, tmp_path / "audit-report.docx")
+    doc = Document(docx_path)
+    h2_texts = [p.text for p in doc.paragraphs if p.style and p.style.name == "Heading 2"]
+    assert h2_texts == ["1. 审核结论", "2. 已确认问题", "3. 检查详情"]
+    coverage_tables = [
+        t for t in doc.tables
+        if t.rows and [c.text.strip() for c in t.rows[0].cells]
+        == ["规则号", "检查项", "等级", "检查结果", "关联问题", "检查说明"]
+    ]
+    assert len(coverage_tables) == 1
+    assert len(coverage_tables[0].rows) == 6
+    assert len(doc.inline_shapes) == 1
+
+
+def test_numbered_legacy_pending_section_splits_per_rule_without_bleeding_across_rules():
+    source = (
+        "# 检测报告审核报告\n\n"
+        "## 1. 审核结论\n**总评：待复核**\n\n"
+        "## 2. 已确认问题\n无已确认问题。\n\n"
+        "## 3. 待复核检查\n\n"
+        "以下规则因证据不足或存在待确认事项需进一步核实：\n\n"
+        "1. **R01 页码连续完整（来源：rules.xlsx；原编号：1）**：第17–25页页脚未完整提交。\n"
+        "2. **R02 目录页码一致（来源：rules.xlsx；原编号：2）**：目录第3页页码与正文存在重排差异。\n\n"
+        "## 4. 检查覆盖表（全部已启用规则）\n\n"
+        "| # | 模块 | 检查项 | 等级 | 结果 | 证据位置/说明 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| R01 | 页码 | 页码连续完整（来源：rules.xlsx；原编号：1） | C | 待复核 | 第17–25页页脚未完整提交。 |\n"
+        "| R02 | 页码 | 目录页码一致（来源：rules.xlsx；原编号：2） | C | 待复核 | 待人工复核 |\n"
+    )
+    prepared = prepare_publication_markdown(source)
+    assert "rules.xlsx" not in prepared
+    assert "## 3. 待复核检查" not in prepared
+    assert "| R01 | 页码连续完整 | C | 证据不足（待复核） | 无 | 第17–25页页脚未完整提交。 |" in prepared
+    assert "| R02 | 目录页码一致 | C | 证据不足（待复核） | 无 | 目录第3页页码与正文存在重排差异。 |" in prepared
+    assert prepare_publication_markdown(prepared) == prepared

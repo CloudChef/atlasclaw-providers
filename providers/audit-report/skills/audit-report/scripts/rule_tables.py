@@ -31,11 +31,12 @@ class RuleTable:
 
 _HEADER_ALIASES = {
     "rule_id": {"#", "规则号", "规则id", "规则", "编号", "rule id", "rule", "rule no."},
-    "result": {"结果", "结论", "已有结论", "复核结果", "result", "outcome", "status"},
-    "basis": {"证据位置/说明", "证据/限制", "依据/限制", "依据/说明", "复核依据", "理由/依据", "理由", "依据", "说明", "证据", "basis", "evidence", "reason", "evidence location", "evidence / basis"},
+    "result": {"结果", "检查结果", "结论", "已有结论", "复核结果", "result", "outcome", "status"},
+    "basis": {"证据位置/说明", "检查说明", "证据/限制", "依据/限制", "依据/说明", "复核依据", "理由/依据", "理由", "依据", "说明", "证据", "basis", "evidence", "reason", "evidence location", "evidence / basis"},
     "module": {"模块", "module"},
     "item": {"检查项", "检查内容", "规则项", "check item", "rule item", "check"},
     "severity": {"等级", "级别", "severity", "grade"},
+    "related_findings": {"关联问题", "关联问题编号", "related findings"},
 }
 _APPENDIX = re.compile(r"(?m)^#\s+附录：分项目审核原文\s*$")
 _FINDING_ID_HEADERS = {

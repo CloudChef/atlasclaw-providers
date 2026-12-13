@@ -221,7 +221,7 @@ def _dynamic_rule_table(ruleset: Any) -> str:
         module = str(rule.get("module") or "未分类").replace("|", "&#124;")
         title = str(rule.get("title", rule.get("name", "规则"))).replace("|", "&#124;")
         severity = str(rule.get("severity", "未定义")).replace("|", "&#124;")
-        rows.append(f"| {rule_id} | {module} | {title} | {severity} | <结果> | <证据位置/说明> |")
+        rows.append(f"| {rule_id} | {module} | {title} | {severity} | <结果> | <问题编号或无> | <证据位置/说明> |")
     return "\n".join(rows)
 
 

@@ -876,7 +876,7 @@ def _main_coverage_cells(markdown: str, rule_ids: list[str]) -> list[list[str]] 
             for table in tables for row in table.rows
         ]
     # Older stored reports can omit the Markdown header or separator in the named section.
-    section = re.search(r"(?ms)^#{1,2}[ \t]*[^\n]*检查覆盖表[^\n]*\n(.*?)(?=^#{1,6}[ \t]|\Z)", body)
+    section = re.search(r"(?ms)^#{1,2}[ \t]*[^\n]*(?:检查覆盖表|审核规则检查结果|检查详情)[^\n]*\n(.*?)(?=^#{1,6}[ \t]|\Z)", body)
     if section is None:
         return None
     rows = []

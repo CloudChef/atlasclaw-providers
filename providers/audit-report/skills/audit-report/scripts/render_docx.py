@@ -193,7 +193,9 @@ def _add_markdown_table(document: Document, lines: list[str], style: dict[str, A
         widths = [0.22, 0.78]
     elif header == ["问题编号", "问题摘要", "页码", "结论"]:
         widths = [0.15, 0.55, 0.10, 0.20]
-    elif {"#", "检查项", "等级", "结果", "证据位置/说明"}.issubset(header):
+    elif len(header) == 6 and {"规则号", "检查项", "等级", "检查结果", "关联问题", "检查说明"}.issubset(header):
+        widths = [0.07, 0.22, 0.06, 0.15, 0.14, 0.36]
+    elif len(header) == 5 and {"#", "检查项", "等级", "结果", "证据位置/说明"}.issubset(header):
         widths = [0.08, 0.28, 0.10, 0.14, 0.40]
     elif len(header) == 4 and any("理由" in cell or "依据" in cell for cell in header):
         widths = [0.08, 0.10, 0.26, 0.56]
@@ -221,7 +223,7 @@ def _add_markdown_table(document: Document, lines: list[str], style: dict[str, A
             paragraph = cell.paragraphs[0]
             paragraph.paragraph_format.space_after = Pt(style["table_paragraph_after_pt"])
             paragraph.paragraph_format.line_spacing = style["table_line_spacing"]
-            if column < len(header) and header[column] in {"#", "问题编号", "规则号", "页码", "等级", "结果", "数量", "结论"}:
+            if column < len(header) and header[column] in {"#", "问题编号", "规则号", "页码", "等级", "结果", "检查结果", "关联问题", "数量", "结论"}:
                 paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
             _append_inline(paragraph, value, style)
             if row_index == 0:
