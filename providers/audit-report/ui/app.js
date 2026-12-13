@@ -2411,13 +2411,16 @@ function renderProgressPayload(payload) {
       ? `<div class="progress-chip-grid">${st.items.map(it => {
           const cSt = escapeHtml(it.status || 'pending');
           const idTxt = escapeHtml(it.id || '');
-          const rCnt = it.rule_count != null ? ` (${Number(it.rule_count)})` : '';
+          const rCnt = it.rule_count != null ? (st.key === 'precheck' ? ` (${Number(it.rule_count)}条)` : ` (${Number(it.rule_count)})`) : '';
           const dTxt = it.duration_seconds != null ? ` · ${escapeHtml(formatDurationHuman(it.duration_seconds))}` : '';
           const repTag = it.reused ? `<span class="progress-chip-tag">${escapeHtml(t('progressReusedTag'))}</span>` : '';
           const evTag = it.evidence_rounds > 0 ? `<span class="progress-chip-tag">${escapeHtml(t('progressEvidenceTag', { count: it.evidence_rounds }))}</span>` : '';
           const tip = it.title ? `${it.id} ${it.title} (${stageStatusLabel(it.status)})` : `${it.id} (${stageStatusLabel(it.status)})`;
           return `<span class="progress-chip chip-${cSt}" title="${escapeHtml(tip)}"><span>${idTxt}${rCnt}${dTxt}</span>${repTag}${evTag}</span>`;
         }).join('')}</div>`
+      : '';
+    const parsedRulesHtml = Array.isArray(st.parsed_rules) && st.parsed_rules.length
+      ? `<details class="progress-rules-details"><summary>查看已解析的 ${st.parsed_rules.length} 条审核规则${Array.isArray(st.rule_files) && st.rule_files.length ? `（来源：${escapeHtml(st.rule_files.join('、'))}）` : ''}</summary><div class="progress-rules-scroll"><table class="progress-rules-table"><thead><tr><th>编号</th><th>分类</th><th>检查项</th><th>等级</th><th>审核方式</th></tr></thead><tbody>${st.parsed_rules.map(r => `<tr><td class="pr-id">${escapeHtml(r.id || '')}</td><td>${escapeHtml(r.module || '—')}</td><td>${escapeHtml(r.title || '')}</td><td class="pr-sev">${escapeHtml(r.severity || '—')}</td><td><span class="progress-track-badge track-${escapeHtml(r.track || 'semantic')}">${escapeHtml(r.track_label || '内容审核')}</span></td></tr>`).join('')}</tbody></table></div></details>`
       : '';
     return `
       <li class="progress-stage stage-${stKey}">
@@ -2437,6 +2440,7 @@ function renderProgressPayload(payload) {
           </div>
         </div>
         ${chips}
+        ${parsedRulesHtml}
       </li>`;
   }).join('');
 

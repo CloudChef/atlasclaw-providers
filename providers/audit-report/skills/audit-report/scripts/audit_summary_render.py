@@ -120,11 +120,15 @@ def extract_upstream_finding_cards(
                 rule_id = rule_match.group(1)
             title_clean = re.sub(r"^#{3,6}\s+", "", heading_line)
             title_clean = re.sub(rf"\b{re.escape(fid)}\b", "", title_clean).strip()
+            sev_match = re.search(r"\[([ABC])\]", heading_line)
+            sev_field = _extract_field(body, ("等级", "风险等级")).strip("`* ").upper()
+            severity = sev_field if sev_field in {"A", "B", "C"} else (sev_match.group(1) if sev_match else "")
             title_clean = re.sub(r"^\[[ABC]\]\s*", "", title_clean).strip()
             cards[fid] = {
                 "candidate_id": fid,
                 "title": title_clean,
                 "rule_id": rule_id,
+                "severity": severity,
                 "pages": _extract_field(body, ("页码",)),
                 "evidence_type": _extract_field(body, ("证据类型",)),
                 "location": _extract_field(body, ("位置",)),
@@ -332,6 +336,313 @@ def _same_fact_links(candidates: list, cards: dict, evidence_catalog: dict, rule
     return links
 
 
+def _normalize_upstream_outcome(raw_value: str) -> str:
+    cleaned = re.sub(r"[（(][^）)]*[）)]", "", str(raw_value or "").strip().strip("`*_ ")).strip()
+    upper = cleaned.upper()
+    if upper in {"PASS", "OK"} or cleaned in {"通过", "符合", "合格", "未发现问题"}:
+        return "通过"
+    if upper in {"FAIL"} or cleaned in {"不通过", "不符合", "不合格", "发现问题"}:
+        return "不通过"
+    if upper in {"NA", "N/A", "NOT_APPLICABLE"} or cleaned in {"不适用", "未执行审核"}:
+        return "不适用"
+    if upper in {"REVIEW", "PENDING"} or cleaned in {"待复核", "证据不足"}:
+        return "待复核"
+    return ""
+
+
+def _collect_upstream_rule_observations(
+    active_rules: Any,
+    reviews: list[dict[str, Any]],
+    cross_review: str = "",
+) -> dict[str, list[tuple[str, str, str]]]:
+    """Extract `(stage_label, canonical_outcome, basis)` observations per rule across upstream stages."""
+    from rule_tables import clean_cell, find_rule_tables
+
+    ordered_ids = list(getattr(active_rules, "ids", []) or getattr(active_rules, "rules", {}).keys())
+    authorized = set(ordered_ids)
+    observations: dict[str, list[tuple[str, str, str]]] = {rid: [] for rid in ordered_ids}
+    sources: list[tuple[str, str]] = [
+        (f"项目 {r.get('project_id') or idx}", str(r.get("markdown") or ""))
+        for idx, r in enumerate(reviews, 1)
+    ]
+    if cross_review:
+        sources.append(("跨项目核查", str(cross_review)))
+    for stage_label, md in sources:
+        if not md.strip():
+            continue
+        for table in find_rule_tables(md, authorized, full_report=False):
+            id_col = table.columns["rule_id"]
+            res_col = table.columns["result"]
+            basis_col = table.columns["basis"]
+            for row in table.rows:
+                if max(id_col, res_col, basis_col) >= len(row.cells):
+                    continue
+                rid = clean_cell(row.cells[id_col])
+                if rid not in observations:
+                    continue
+                outcome = _normalize_upstream_outcome(row.cells[res_col])
+                basis = clean_cell(row.cells[basis_col])
+                if outcome:
+                    observations[rid].append((stage_label, outcome, basis))
+    return observations
+
+
+def _synthesize_rule_reason(entries: list[tuple[str, str, str]], preferred_outcome: str) -> str:
+    """Build a concise, deduplicated summary reason from upstream rule table observations."""
+    chosen = [b for _, o, b in entries if o == preferred_outcome and b and b not in {"—", "-", "无"}]
+    if not chosen:
+        chosen = [b for _, _, b in entries if b and b not in {"—", "-", "无"}]
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for text in chosen:
+        norm = re.sub(r"\s+", "", text)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        deduped.append(text.rstrip("。；; "))
+        if len("；".join(deduped)) >= 220 or len(deduped) >= 3:
+            break
+    if not deduped:
+        return "各项目及跨项目核查一致通过，未发现异常。" if preferred_outcome == "通过" else "报告不涉及该规则适用前提，未执行审核。"
+    joined = "；".join(deduped)
+    if len(joined) > 260:
+        joined = joined[:257].rstrip("；;，, ") + "…"
+    return joined + "。"
+
+
+def pre_aggregate_unanimous_rules(
+    *,
+    active_rules: Any,
+    reviews: list[dict[str, Any]],
+    cross_review: str,
+    evidence_catalog: dict[str, dict[str, Any]],
+    upstream_pending_rules: set[str] | None = None,
+    required_scopes_by_rule: dict[str, list[dict[str, Any]]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Deterministically pre-resolve unanimous uncontested PASS/NA rules (Plan B).
+
+    A rule is pre-resolved locally ONLY when:
+    - It has zero upstream candidate findings;
+    - It has zero upstream provenance gaps or unresolved unavailable scopes;
+    - Every observed upstream verdict is strictly `通过` or `不适用` (never `不通过`/`待复核`);
+    - For `通过`, at least one verified `EV-xxxx` entry exists in `evidence_catalog`.
+    """
+    ordered_ids = list(getattr(active_rules, "ids", []) or getattr(active_rules, "rules", {}).keys())
+    pending = set(upstream_pending_rules or ())
+    req_scopes = required_scopes_by_rule or {}
+    upstream_cards = extract_upstream_finding_cards(reviews, cross_review)
+    finding_rules = {c.get("rule_id") for c in upstream_cards.values() if c.get("rule_id")}
+    observations = _collect_upstream_rule_observations(active_rules, reviews, cross_review)
+
+    pre_resolved: dict[str, dict[str, Any]] = {}
+    contested: list[str] = []
+    for rid in ordered_ids:
+        obs = observations.get(rid) or []
+        if (
+            rid in pending
+            or bool(req_scopes.get(rid))
+            or rid in finding_rules
+            or not obs
+        ):
+            contested.append(rid)
+            continue
+        outcomes = {o for _, o, _ in obs}
+        if not outcomes.issubset({"通过", "不适用"}):
+            contested.append(rid)
+            continue
+        if outcomes == {"不适用"}:
+            ev_ids = inherit_valid_evidence_ids(rid, [], evidence_catalog)
+            pre_resolved[rid] = {
+                "rule_id": rid,
+                "outcome": "NA",
+                "reason": _synthesize_rule_reason(obs, "不适用"),
+                "evidence_ids": ev_ids,
+                "resolved_scopes": [],
+            }
+        else:
+            ev_ids = inherit_valid_evidence_ids(rid, [], evidence_catalog)
+            if not ev_ids:
+                contested.append(rid)
+                continue
+            pre_resolved[rid] = {
+                "rule_id": rid,
+                "outcome": "PASS",
+                "reason": _synthesize_rule_reason(obs, "通过"),
+                "evidence_ids": ev_ids,
+                "resolved_scopes": [],
+            }
+    return pre_resolved, contested
+
+
+def compact_markdown_for_summary(markdown: str, pre_resolved_rule_ids: set[str] | None = None) -> str:
+    """Slim an upstream project/cross-review Markdown for compact summary prompts (Plan B).
+
+    - Strips `## 跨项目核查事实索引` (already consumed in cross-review).
+    - Keeps ALL finding cards (`### F-...`) and ALL contested rule table rows 100% verbatim.
+    - Collapses already pre-resolved unanimous rule rows into a single summary line.
+    """
+    text = str(markdown or "")
+    if not text.strip():
+        return text
+    # 1. Strip the verbose cross-project fact index section (consumed by cross-review stage)
+    text = re.sub(
+        r"(?ms)^##\s+跨项目核查事实索引\b.*?(?=^##\s+|\Z)",
+        "",
+        text,
+    ).strip()
+    skip_ids = set(pre_resolved_rule_ids or ())
+    if not skip_ids:
+        return text
+    # 2. Collapse pre-resolved unanimous rows in rule tables while keeping contested rows intact
+    from rule_tables import clean_cell, find_rule_tables
+
+    tables = find_rule_tables(text, full_report=False)
+    if not tables:
+        return text
+    out_parts: list[str] = []
+    cursor = 0
+    for table in tables:
+        id_col = table.columns["rule_id"]
+        dropped_ids: list[str] = []
+        drop_spans: list[tuple[int, int]] = []
+        for row in table.rows:
+            if id_col < len(row.cells):
+                rid = clean_cell(row.cells[id_col])
+                if rid in skip_ids:
+                    dropped_ids.append(rid)
+                    drop_spans.append((row.start, row.end))
+        if not drop_spans:
+            continue
+        out_parts.append(text[cursor:table.start])
+        seg_cursor = table.start
+        for r_start, r_end in drop_spans:
+            out_parts.append(text[seg_cursor:r_start])
+            # Consume trailing newline after removed row
+            nxt = r_end
+            if nxt < len(text) and text[nxt] == "\r":
+                nxt += 1
+            if nxt < len(text) and text[nxt] == "\n":
+                nxt += 1
+            seg_cursor = nxt
+        out_parts.append(text[seg_cursor:table.end])
+        out_parts.append(f"\n（本表其余 {len(dropped_ids)} 条无争议规则已由本地预汇总：{', '.join(dropped_ids)}）")
+        cursor = table.end
+    out_parts.append(text[cursor:])
+    return re.sub(r"\n{3,}", "\n\n", "".join(out_parts)).strip()
+
+
+def build_local_single_project_decision(
+    *,
+    active_rules: Any,
+    rule_severities: dict[str, str],
+    reviews: list[dict[str, Any]],
+    cross_review: str,
+    cross_finding_ids: set[str],
+    evidence_catalog: dict[str, dict[str, Any]],
+    upstream_pending_rules: set[str] | None = None,
+    upstream_pending_findings: set[str] | None = None,
+    required_scopes_by_rule: dict[str, list[dict[str, Any]]] | None = None,
+    report_no: str = "",
+) -> dict[str, Any] | None:
+    """Build a complete deterministic `summary_decision` locally for clean single-project reports (Plan C).
+
+    Returns `None` whenever ANY strict safety guard fails so the workflow seamlessly
+    falls back to the LLM global review.
+    """
+    if len(reviews) != 1 or cross_finding_ids:
+        return None
+    if upstream_pending_rules or upstream_pending_findings:
+        return None
+    if required_scopes_by_rule and any(required_scopes_by_rule.values()):
+        return None
+
+    rules_map: dict[str, dict[str, Any]] = getattr(active_rules, "rules", {}) or {}
+    ordered_ids = list(getattr(active_rules, "ids", []) or rules_map.keys())
+    if not ordered_ids:
+        return None
+
+    upstream_cards = extract_upstream_finding_cards(reviews, cross_review)
+    # Guard: every candidate finding must have valid rule_id, verified evidence, and no same-(rule,page) collision
+    seen_rule_pages: set[tuple[str, str]] = set()
+    candidate_dispositions: list[dict[str, Any]] = []
+    finding_rules: set[str] = set()
+    for cand_id, card in upstream_cards.items():
+        rid = str(card.get("rule_id") or "").strip()
+        if not rid or rid not in rules_map:
+            return None
+        ev_ids = inherit_valid_evidence_ids(rid, [], evidence_catalog)
+        if not ev_ids:
+            return None
+        norm_page = re.sub(r"\s+", "", str(card.get("pages") or ""))
+        if norm_page and (rid, norm_page) in seen_rule_pages:
+            # Potential duplicate findings on same rule & page -> defer to LLM semantic dedup
+            return None
+        if norm_page:
+            seen_rule_pages.add((rid, norm_page))
+        sev = str(card.get("severity") or rule_severities.get(rid) or "B").strip().upper()
+        if sev not in {"A", "B", "C"}:
+            sev = rule_severities.get(rid, "B")
+        candidate_dispositions.append({
+            "candidate_id": cand_id,
+            "rule_id": rid,
+            "disposition": "confirmed",
+            "severity": sev,
+            "evidence_ids": ev_ids,
+        })
+        finding_rules.add(rid)
+
+    observations = _collect_upstream_rule_observations(active_rules, reviews, cross_review)
+    outcome_rank = {"不通过": 3, "待复核": 2, "通过": 1, "不适用": 0}
+    to_code = {"不通过": "FAIL", "待复核": "REVIEW", "通过": "PASS", "不适用": "NA"}
+    rule_verdicts: list[dict[str, Any]] = []
+    has_fail = False
+    has_review = False
+
+    for rid in ordered_ids:
+        obs = observations.get(rid) or []
+        if not obs:
+            return None
+        worst_outcome = max((o for _, o, _ in obs), key=lambda o: outcome_rank.get(o, -1))
+        if worst_outcome == "不通过":
+            if rid not in finding_rules:
+                return None
+            ev_ids = inherit_valid_evidence_ids(rid, [], evidence_catalog)
+            if not ev_ids:
+                return None
+            has_fail = True
+        elif worst_outcome == "通过":
+            if rid in finding_rules:
+                # Contradiction between finding and PASS -> defer to LLM
+                return None
+            ev_ids = inherit_valid_evidence_ids(rid, [], evidence_catalog)
+            if not ev_ids:
+                return None
+        elif worst_outcome == "待复核":
+            ev_ids = inherit_valid_evidence_ids(rid, [], evidence_catalog)
+            has_review = True
+        else:
+            if rid in finding_rules:
+                return None
+            ev_ids = inherit_valid_evidence_ids(rid, [], evidence_catalog)
+        rule_verdicts.append({
+            "rule_id": rid,
+            "outcome": to_code[worst_outcome],
+            "reason": _synthesize_rule_reason(obs, worst_outcome),
+            "evidence_ids": ev_ids,
+            "resolved_scopes": [],
+        })
+
+    overall = "不通过" if has_fail else ("待复核" if has_review else "通过")
+    return {
+        "schema_version": 1,
+        "report_no": report_no or "—",
+        "overall_verdict": overall,
+        "candidate_dispositions": candidate_dispositions,
+        "new_global_findings": [],
+        "rule_verdicts": rule_verdicts,
+    }
+
+
 def render_summary_from_decision(
     decision: dict[str, Any],
     *,
@@ -346,6 +657,7 @@ def render_summary_from_decision(
     required_scopes_by_rule: dict[str, list[dict[str, Any]]] | None = None,
     report_meta: dict[str, Any] | None = None,
     verified_merge_targets: dict[str, str] | None = None,
+    pre_resolved_rules: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Deterministically render full `audit.md` + `summary_provenance` from `decision` JSON."""
     upstream_cards = extract_upstream_finding_cards(reviews, cross_review)
@@ -379,6 +691,7 @@ def render_summary_from_decision(
     raw_candidates = decision.get("candidate_dispositions")
     if not isinstance(raw_candidates, list):
         raw_candidates = []
+    normalized_candidates: list[dict[str, Any]] = []
     for item in raw_candidates:
         if not isinstance(item, dict):
             continue
@@ -407,7 +720,7 @@ def render_summary_from_decision(
                 else item.get("final_id")
             )
             final_id = _next_final_id(rule_id, preferred_id)
-        sev = str(item.get("severity") or rule_severities.get(rule_id) or "B").strip().upper()
+        sev = str(item.get("severity") or card.get("severity") or rule_severities.get(rule_id) or "B").strip().upper()
         if sev not in {"A", "B", "C"}:
             sev = rule_severities.get(rule_id, "B")
         summary_text = str(item.get("summary") or card.get("title") or f"{rule_id} 核查发现").strip()
@@ -423,6 +736,12 @@ def render_summary_from_decision(
             referenced_sources=cited_sources,
             prefer_summary_scope=(cand_id in pending_findings or final_id in pending_findings),
         )
+        normalized_candidates.append({
+            **item,
+            "candidate_id": cand_id,
+            "rule_id": rule_id,
+            "evidence_ids": ev_ids,
+        })
         row = {
             "candidate_id": cand_id or "—",
             "final_id": final_id,
@@ -582,13 +901,14 @@ def render_summary_from_decision(
             (row["final_id"], row.get("candidate_id", ""), row["rationale"].rstrip("。；; "), detail_note)
         )
 
-    # 2. Normalize rule verdicts (100% coverage of active_rules.ids)
+    # 2. Normalize rule verdicts (100% coverage of active_rules.ids; inherit pre-resolved unanimous rules)
     raw_rules = decision.get("rule_verdicts")
     verdict_by_rule: dict[str, dict[str, Any]] = {}
     if isinstance(raw_rules, list):
         for item in raw_rules:
             if isinstance(item, dict) and isinstance(item.get("rule_id"), str):
                 verdict_by_rule[item["rule_id"].strip()] = item
+    pre_resolved_map = pre_resolved_rules or {}
 
     rendered_rule_rows: list[str] = []
     provenance_rules: list[dict[str, Any]] = []
@@ -599,7 +919,16 @@ def render_summary_from_decision(
         module = _clean_cell(meta.get("module") or meta.get("category") or "通用")
         title = _clean_cell(meta.get("title") or meta.get("item") or rule_id)
         sev = _clean_cell(rule_severities.get(rule_id) or meta.get("severity") or "B")
-        item = verdict_by_rule.get(rule_id, {})
+        item = verdict_by_rule.get(rule_id)
+        if item is None:
+            if rule_id in confirmed_by_rule:
+                item = {"rule_id": rule_id, "outcome": "FAIL", "reason": f"全局复核确认问题：{'、'.join(confirmed_by_rule[rule_id])}。", "evidence_ids": []}
+            elif rule_id in review_reasons_by_rule:
+                item = {"rule_id": rule_id, "outcome": "REVIEW", "reason": "", "evidence_ids": []}
+            elif rule_id in pre_resolved_map:
+                item = pre_resolved_map[rule_id]
+            else:
+                item = {}
         raw_outcome = str(item.get("outcome") or "REVIEW").strip()
         outcome = _OUTCOME_LABELS.get(raw_outcome.upper(), _OUTCOME_LABELS.get(raw_outcome, "待复核"))
         reason = str(item.get("reason") or "").strip() or (
@@ -723,7 +1052,7 @@ def render_summary_from_decision(
         parts.append("")
     if verified_merge_targets is not None:
         verified_merge_targets.update(_same_fact_links(
-            raw_candidates, upstream_cards, evidence_catalog, rules_map,
+            normalized_candidates, upstream_cards, evidence_catalog, rules_map,
         ))
 
     parts.extend([

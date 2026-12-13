@@ -567,6 +567,8 @@ def build_summary_prompt(
     material_catalog: list[dict] | None = None,
     summary_provenance_catalog: list[dict] | None = None,
     summary_scope_catalog: dict[str, Any] | None = None,
+    compact_decision_mode: bool = False,
+    pre_resolved_rules: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Build a text-only global review prompt with complete source and project responses."""
     active_rules = ruleset or _load_rules(rules_dir)
@@ -574,16 +576,38 @@ def build_summary_prompt(
     dynamic = active_rules.selection_mode == "authorized_documents"
     summary_contract = (REFERENCE_DIR / ("dynamic-project-summary.md" if dynamic else "audit-project-summary.md")).read_text(encoding="utf-8")
     materials_contract = (REFERENCE_DIR / "summary-material-evidence.md").read_text(encoding="utf-8")
-    template = (REFERENCE_DIR / ("dynamic-report-template.md" if dynamic else "report-template.md")).read_text(encoding="utf-8")
-    if dynamic:
-        template = template.replace("{{DYNAMIC_RULE_TABLE}}", _dynamic_rule_table(active_rules))
+    if compact_decision_mode:
+        template = "（已启用结构化增量裁决快速模式，下游将自动渲染完整报告模板，本阶段只需输出 `summary_decision` JSON 代码块。）"
+    else:
+        template = (REFERENCE_DIR / ("dynamic-report-template.md" if dynamic else "report-template.md")).read_text(encoding="utf-8")
+        if dynamic:
+            template = template.replace("{{DYNAMIC_RULE_TABLE}}", _dynamic_rule_table(active_rules))
     text_evidence_contract = (REFERENCE_DIR / "prompts" / "summary-text-evidence.md").read_text(encoding="utf-8")
     runtime_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    review_sections = [
-        render_prompt_template("review.md", INDEX=str(index), PROJECT_ID=str(review["project_id"]),
-                               PROJECT_INDEX=str(review["project_index"]), MARKDOWN=review["markdown"])
-        for index, review in enumerate(reviews, start=1)
-    ]
+    pre_resolved_map = pre_resolved_rules or {}
+    pre_resolved_ids = set(pre_resolved_map.keys())
+    if compact_decision_mode:
+        from audit_summary_render import compact_markdown_for_summary
+        review_sections = [
+            render_prompt_template(
+                "review.md", INDEX=str(index), PROJECT_ID=str(review["project_id"]),
+                PROJECT_INDEX=str(review["project_index"]),
+                MARKDOWN=compact_markdown_for_summary(review["markdown"], pre_resolved_ids),
+            )
+            for index, review in enumerate(reviews, start=1)
+        ]
+        rendered_cross_review = (
+            compact_markdown_for_summary(cross_review, pre_resolved_ids)
+            if cross_review
+            else "（未提供独立跨项目核查结果。）"
+        )
+    else:
+        review_sections = [
+            render_prompt_template("review.md", INDEX=str(index), PROJECT_ID=str(review["project_id"]),
+                                   PROJECT_INDEX=str(review["project_index"]), MARKDOWN=review["markdown"])
+            for index, review in enumerate(reviews, start=1)
+        ]
+        rendered_cross_review = cross_review or "（未提供独立跨项目核查结果。）"
     accepted_finding_index = [
         {
             "project_id": review["project_id"],
@@ -602,11 +626,11 @@ def build_summary_prompt(
                 rf"(?m)^#{{3,6}}\s+.*?\b({FINDING_ID_PATTERN})\b", cross_review
             ),
         })
-    return render_prompt_template("summary.md", SYSTEM=_system_text(active_rules), PAGE_COUNT=str(page_count),
+    rendered = render_prompt_template("summary.md", SYSTEM=_system_text(active_rules), PAGE_COUNT=str(page_count),
         RUNTIME_TIMESTAMP=render_prompt_template("runtime_timestamp.md", TIMESTAMP=runtime_timestamp),
         RULES=rules, RULE_CHECKLIST=_rule_checklist(active_rules), REPORT_TEMPLATE=template,
         REVIEWS="\n\n---\n\n".join(review_sections) if review_sections else render_prompt_template("no-reviews.md"),
-        CROSS_REVIEW=cross_review or "（未提供独立跨项目核查结果。）",
+        CROSS_REVIEW=rendered_cross_review,
         COVERAGE=json.dumps(coverage or {}, ensure_ascii=False, separators=(", ", ": ")),
         TEXT_EVIDENCE=text_evidence_contract, SUMMARY_CONTRACT=summary_contract,
         MATERIALS_CONTRACT=materials_contract,
@@ -620,6 +644,18 @@ def build_summary_prompt(
         SUMMARY_SCOPE_CATALOG=json.dumps(
             summary_scope_catalog or {}, ensure_ascii=False, separators=(",", ":"),
         ))
+    if compact_decision_mode and pre_resolved_map:
+        pre_lines = [
+            f"- `{rid}`: {info.get('outcome')}（{str(info.get('reason') or '')[:80]}）"
+            for rid, info in pre_resolved_map.items()
+        ]
+        contested_ids = [rid for rid in getattr(active_rules, "ids", []) if rid not in pre_resolved_ids]
+        rendered += (
+            "\n\n## 已由本地预汇总的无争议规则（无须在 rule_verdicts 中重复输出，仅发现跨项目新异常时覆盖）\n"
+            + "\n".join(pre_lines)
+            + f"\n\n**本轮 `rule_verdicts` 必审规则列表（共 {len(contested_ids)} 条）**：`{', '.join(contested_ids) or '无'}`\n"
+        )
+    return rendered
 
 
 def _load_rules(rules_dir: Path | None) -> Any:
