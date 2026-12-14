@@ -143,6 +143,26 @@ def _validate_delivery_result(result: Any, report_dir: Path, *, allow_incomplete
                     isinstance(finding, dict) and finding.get("status") == "captured"
                     and finding.get("images") for finding in result.get("findings", [])
                 )
+                if require_images:
+                    md_ref = (
+                        result.get("published_markdown")
+                        or result.get("enriched_markdown")
+                        or result.get("markdown")
+                    )
+                    if isinstance(md_ref, str) and md_ref.strip():
+                        md_path = Path(md_ref)
+                        if not md_path.is_absolute():
+                            md_path = report_dir / md_path
+                        if md_path.is_file():
+                            try:
+                                from report_presentation import prepare_publication_markdown
+                                pub_md = prepare_publication_markdown(
+                                    md_path.read_text(encoding="utf-8", errors="replace")
+                                )
+                                if not re.search(r"!\[[^\]]*\]\([^)]+\)", pub_md):
+                                    require_images = False
+                            except Exception:
+                                pass
                 try:
                     validate_docx(docx_path, require_images=require_images)
                 except (OSError, RuntimeError, ValueError):

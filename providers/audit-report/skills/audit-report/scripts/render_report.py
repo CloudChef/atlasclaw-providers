@@ -454,8 +454,14 @@ def render_markdown_file(
         markdown = strip_sections(markdown, ["补充观察", "审核记录"], strip_rule_tables=True)
         markdown = renumber_h2(markdown)
     body = markdown_to_html(markdown, source_path.parent)
-    resolved_title = title or source_path.stem
-    footer = publication_footer(f"{datetime.now():%Y-%m-%d %H:%M}")
+    now = datetime.now()
+    if title:
+        resolved_title = title
+    elif source_path.stem in {"audit-report", "audit-report.enriched", "audit"}:
+        resolved_title = f"文件审核_{now:%Y%m%d_%H%M%S}"
+    else:
+        resolved_title = source_path.stem
+    footer = publication_footer(f"{now:%Y-%m-%d %H:%M}")
     output = Path(out) if out else source_path.with_suffix(".html")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(build_html(resolved_title, body, footer), encoding="utf-8")

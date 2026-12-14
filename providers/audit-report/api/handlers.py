@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import json
 import math
 import mimetypes
@@ -53,8 +54,8 @@ def _user_id(context: Any) -> str:
     return str(getattr(context, "user_id", "") or getattr(context.host.user, "user_id", "") or "")
 
 
-def _report_download_filename(document: dict[str, Any], report_path: Path, output_path: Path) -> str:
-    """Build a stable user-facing name from the source name and report file time."""
+def _report_stem_and_timestamp(document: dict[str, Any], report_path: Path) -> tuple[str, str]:
+    """Return sanitized source stem and local YYYYMMDD_HHMMSS report timestamp."""
     source_name = str(document.get("file_name") or "report")
     stem = re.sub(r"\.[^.]*$", "", source_name)
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", stem).strip(" .") or "report"
@@ -66,7 +67,44 @@ def _report_download_filename(document: dict[str, Any], report_path: Path, outpu
         timestamp = timestamp_dt.astimezone().strftime("%Y%m%d_%H%M%S")
     except ValueError:
         timestamp = datetime.fromtimestamp(report_path.stat().st_mtime).strftime("%Y%m%d_%H%M%S")
+    return stem, timestamp
+
+
+def _report_download_filename(document: dict[str, Any], report_path: Path, output_path: Path) -> str:
+    """Build a stable user-facing name from the source name and report file time."""
+    stem, timestamp = _report_stem_and_timestamp(document, report_path)
     return f"{stem}_审核报告_{timestamp}{output_path.suffix}"
+
+
+def _report_preview_title(document: dict[str, Any], report_path: Path) -> str:
+    """Build the browser tab title for HTML report previews."""
+    stem, timestamp = _report_stem_and_timestamp(document, report_path)
+    return f"文件审核_{stem}_{timestamp}"
+
+
+def _replace_html_title(data: bytes, title: str) -> bytes:
+    """Replace or inject the HTML <title> tag for browser preview tabs."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    escaped = html.escape(title, quote=False)
+    updated, count = re.subn(
+        r"<title\b[^>]*>.*?</title>",
+        lambda _m: f"<title>{escaped}</title>",
+        text,
+        count=1,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if count == 0:
+        updated, count = re.subn(
+            r"(<head\b[^>]*>)",
+            lambda m: f"{m.group(1)}<title>{escaped}</title>",
+            text,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    return updated.encode("utf-8") if count else data
 
 
 def _document_dir(context: Any, document_id: str) -> Path:
@@ -959,6 +997,7 @@ async def download_report(request: Any, context: Any) -> Response:
                 "img-src data: blob:; style-src 'unsafe-inline'; font-src data:; "
                 "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
             )
+    data = _replace_html_title(data, _report_preview_title(document, stored_path))
     filename = quote(_report_download_filename(document, stored_path, path), safe="")
     headers["Content-Disposition"] = f"inline; filename*=utf-8''{filename}"
     return Response(content=data, media_type="text/html; charset=utf-8", headers=headers)
