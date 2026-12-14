@@ -188,3 +188,78 @@ async def test_index_artifact_records_cancellation_and_reraises(tmp_path: Path) 
     stage = json.loads((tmp_path / "index" / "index-stage.json").read_text(encoding="utf-8"))
     assert stage["index"]["status"] == "cancelled"
     assert stage["requests"][0]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_local_toc_fast_path_parses_long_bilingual_and_wrapped_toc_with_zero_llm_calls(
+    tmp_path: Path,
+) -> None:
+    pages: list[str] = []
+    pages.append("## Page 1\n检测报告 封面")
+    pages.append(
+        "## Page 2\n"
+        "目录Catalogue\n"
+        "1. 来样照片             Samples as-received....................................................3\n"
+        "2. 结论汇总&试验项目信息   Conclusion summary&Test item information.............................4\n"
+        "       6.1 检测项目   Test Item: K-01 高低温存储   High/low temperature storage\n"
+        "       .........................................................................................6\n"
+        "       6.2 检测项目   Test Item: K-02 温度阶梯试验   Temperature step test......................25\n"
+        "       6.3 检测项目   Test Item: M-01 自由跌落   Free fall......................................45\n"
+        "7. 检测报告声明Test reports statement：.........................................................60\n"
+    )
+    pages.append("## Page 3\n1. 来样照片 Samples as-received")
+    pages.append("## Page 4\n2. 结论汇总&试验项目信息 Conclusion summary")
+    pages.append("## Page 5\n结论汇总续页")
+    for pno in range(6, 25):
+        head = "6.1 检测项目 Test Item: K-01 高低温存储 High/low temperature storage\n检测结果 样品编号" if pno == 6 else f"6.1 正文第 {pno} 页"
+        pages.append(f"## Page {pno}\n{head}")
+    for pno in range(25, 45):
+        head = "6.2 检测项目 Test Item: K-02 温度阶梯试验 Temperature step test\n检测结果 样品编号" if pno == 25 else f"6.2 正文第 {pno} 页"
+        pages.append(f"## Page {pno}\n{head}")
+    for pno in range(45, 60):
+        head = "6.3 检测项目 Test Item: M-01 自由跌落 Free fall\n检测结果 样品编号" if pno == 45 else f"6.3 正文第 {pno} 页"
+        pages.append(f"## Page {pno}\n{head}")
+    pages.append("## Page 60\n7. 检测报告声明Test reports statement")
+
+    report = "\n\n".join(pages)
+    llm_calls = 0
+
+    async def fail_if_called(_prompt: str) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        raise AssertionError("LLM should not be called when verified local TOC succeeds")
+
+    ruleset = load_rules()
+    artifact = await build_index_artifact(report, 60, fail_if_called, tmp_path, ruleset=ruleset)
+
+    assert llm_calls == 0
+    assert artifact.index_manifest["mode"] == "local_toc_fast_path"
+    assert artifact.index == {
+        "projects": [
+            {"id": "6.1", "title": "K-01 高低温存储 High/low temperature storage", "page_start": 6, "page_end": 24},
+            {"id": "6.2", "title": "K-02 温度阶梯试验 Temperature step test", "page_start": 25, "page_end": 44},
+            {"id": "6.3", "title": "M-01 自由跌落 Free fall", "page_start": 45, "page_end": 59},
+        ]
+    }
+    assert validate_index_artifact(artifact, report, 60, ruleset, tmp_path) == artifact.index
+
+
+def test_toc_anchored_skeleton_stays_compact_on_large_reports() -> None:
+    import audit_index
+
+    page_map = {1: "## Page 1\n封面"}
+    page_map[2] = (
+        "## Page 2\n目录\n"
+        "1. 章节甲........................................5\n"
+        "2. 章节乙........................................200\n"
+        "3. 声明..........................................400\n"
+    )
+    for pno in range(3, 401):
+        extra = "1. 章节甲 正文" if pno == 5 else ("2. 章节乙 正文" if pno == 200 else ("3. 声明" if pno == 400 else "数据行 " * 30))
+        page_map[pno] = f"## Page {pno}\n{extra}\n" + ("附注内容\n" * 15)
+
+    tocs = audit_index.detect_toc_pages(page_map, 400)
+    assert tocs == [2]
+    compact = audit_index.build_toc_anchored_skeleton(page_map, 400, tocs)
+    assert len(compact) <= 28000
+    assert "章节甲" in compact and "章节乙" in compact

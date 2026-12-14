@@ -621,3 +621,157 @@ def test_local_multi_project_dedup_never_merges_same_project_and_precisely_merge
     assert sum(1 for c in decision["candidate_dispositions"] if c["disposition"] == "confirmed") == 10
     assert sum(1 for c in decision["candidate_dispositions"] if c["disposition"] == "withdrawn") == 3
     assert all(rv["outcome"] == "FAIL" for rv in decision["rule_verdicts"])
+
+
+def test_extract_upstream_finding_cards_strips_trailing_audit_contract_json() -> None:
+    """Last finding card in a project/cross review must never absorb trailing audit_contract JSON."""
+    import audit_summary_render as asr
+
+    cross_md = (
+        "| 规则号 | 结果 | 说明 |\n| --- | --- | --- |\n"
+        "| R27 | 不通过 | 页眉“编号编号：”重复。 |\n\n"
+        "### F-017-003 [B] 页眉“编号编号：”重复\n"
+        "- **规则号**：`R27`\n"
+        "- **等级**：`B · 主要`\n"
+        "- **页码**：第 5 页\n"
+        "- **证据类型**：文字\n"
+        "- **问题位置**：第5页页眉左侧报告编号标签\n"
+        "- **原文上下文**：\n  - 问题处：「编号编号：」\n"
+        "- **对照依据**：第4页同一模板页眉同样写为“编号编号：”。\n"
+        "- **不规范说明**：R27禁止同一段落内容重复。结论：成立。\n\n"
+        "```audit_contract\n"
+        '{"schema_version":1,"rules":[{"rule_id":"R07","evidence":[{"reference_id":"M05","line_start":1,"line_end":2}]},'
+        '{"rule_id":"R27","evidence":[{"reference_id":"REPORT","line_start":1,"line_end":5}]}],'
+        '"materials":[{"reference_id":"M01","status":"not_used"},{"reference_id":"M07","status":"not_used"}]}\n'
+        "```\n"
+    )
+    cards = asr.extract_upstream_finding_cards([], cross_md)
+    assert "F-017-003" in cards
+    desc = cards["F-017-003"]["description"]
+    assert "R27禁止同一段落内容重复" in desc
+    assert "audit_contract" not in desc
+    assert "M05" not in desc
+    assert "M07" not in desc
+    assert "schema_version" not in desc
+
+
+def test_execute_audit_multi_project_runs_local_deterministic_summary_without_llm(
+    tmp_path: Path,
+) -> None:
+    """End-to-end execute_audit() must run multi-project local summary with 0 summary LLM calls."""
+    import asyncio
+    import audit_workflow
+    from audit_workflow import CURRENT_AUDIT_STAGE
+
+    report_text = (
+        "## Page 1\n报告封面 编号编号：GDTSQ-TEST-001\n\n"
+        "## Page 2\n2.1 湿热试验\n试验条件：75℃\n页眉 编号编号：GDTSQ-TEST-001\n\n"
+        "## Page 3\n2.2 热老化试验\n试验条件：85℃\n结论：合格\n"
+    )
+    rules = {
+        "R27": {
+            "id": "R27", "title": "文字重复与错别字", "severity": "B", "module": "文字规范",
+            "stage": "project", "scope": "single", "requires": ["text"],
+            "check": {"type": "manual"}, "fail_when": "存在明显文字重复",
+        },
+        "R35": {
+            "id": "R35", "title": "前后一致性", "severity": "B", "module": "一致性",
+            "stage": "global", "scope": "single", "requires": ["text"],
+            "check": {"type": "manual"}, "fail_when": "前后内容矛盾",
+        },
+    }
+    ruleset = SimpleNamespace(
+        selection_mode="authorized_documents",
+        rules=rules,
+        ids=["R27", "R35"],
+        severity={"R27": "B", "R35": "B"},
+        packs=[],
+        skipped_drafts=[],
+        builtin_ids=[],
+    )
+
+    stages_called: list[str] = []
+
+    async def submit(prompt: str) -> str:
+        stage = CURRENT_AUDIT_STAGE.get("")
+        stages_called.append(stage)
+        if stage.startswith("index"):
+            return json.dumps({
+                "projects": [
+                    {"id": "2.1", "title": "湿热试验", "page_start": 2, "page_end": 2},
+                    {"id": "2.2", "title": "热老化试验", "page_start": 3, "page_end": 3},
+                ],
+                "no_projects_reason": "",
+            }, ensure_ascii=False)
+        if stage.startswith("project-review:2.1"):
+            return (
+                "## 项目 2.1 湿热试验\n\n"
+                "### 核查依据\n| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n"
+                "| R27 | 不通过 | 第1页封面存在“编号编号：”重复。 |\n"
+                "| R35 | 通过 | 项目内信息一致。 |\n\n"
+                "### 规则核查\n已核对第2页。\n\n"
+                "### 项目问题\n"
+                "#### F-001-001 [B] 页眉“编号编号：”重复\n"
+                "- **规则号**：`R27`\n- **等级**：`B · 主要`\n- **页码**：第 1 页\n"
+                "- **证据类型**：文字\n- **问题位置**：第1页封面页眉\n"
+                "- **原文上下文**：\n  - 问题处：「编号编号：」\n"
+                "- **不规范说明**：字段名“编号”连续重复。\n\n"
+                "### 跨项目核查事实索引\n无。\n\n"
+                "```audit_contract\n"
+                '{"schema_version":1,"rules":['
+                '{"rule_id":"R27","reason":"第2页页眉存在编号编号重复","evidence":[{"reference_id":"REPORT","line_start":4,"line_end":6}]},'
+                '{"rule_id":"R35","reason":"项目内信息一致","evidence":[{"reference_id":"REPORT","line_start":4,"line_end":6}]}'
+                '],"materials":[],"facts":[],"facts_reason":"无需跨项目事实"}\n'
+                "```\n"
+            )
+        if stage.startswith("project-review:2.2"):
+            return (
+                "## 项目 2.2 热老化试验\n\n"
+                "### 核查依据\n| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n"
+                "| R27 | 通过 | 未见文字重复。 |\n"
+                "| R35 | 通过 | 项目内信息一致。 |\n\n"
+                "### 规则核查\n已核对第3页。\n\n"
+                "### 项目问题\n无成立问题。\n\n"
+                "### 跨项目核查事实索引\n无。\n\n"
+                "```audit_contract\n"
+                '{"schema_version":1,"rules":['
+                '{"rule_id":"R27","reason":"第3页未见文字重复","evidence":[{"reference_id":"REPORT","line_start":8,"line_end":9}]},'
+                '{"rule_id":"R35","reason":"项目内信息一致","evidence":[{"reference_id":"REPORT","line_start":8,"line_end":9}]}'
+                '],"materials":[],"facts":[],"facts_reason":"无需跨项目事实"}\n'
+                "```\n"
+            )
+        if stage.startswith("cross"):
+            return (
+                "## 公共页与跨项目核查\n\n"
+                "| 规则号 | 结果 | 依据/限制 |\n| --- | --- | --- |\n"
+                "| R27 | 不通过 | 第1页封面存在“编号编号：”重复。 |\n"
+                "| R35 | 通过 | 封面与正文一致。 |\n\n"
+                "### F-003-001 [B] 页眉“编号编号：”重复\n"
+                "- **规则号**：`R27`\n- **等级**：`B · 主要`\n- **页码**：第 1 页\n"
+                "- **证据类型**：文字\n- **问题位置**：第1页封面页眉\n"
+                "- **原文上下文**：\n  - 问题处：「编号编号：」\n"
+                "- **不规范说明**：页眉字段名“编号”连续重复。\n\n"
+                "```audit_contract\n"
+                '{"schema_version":1,"rules":['
+                '{"rule_id":"R27","reason":"第1页封面存在编号编号重复","evidence":[{"reference_id":"REPORT","line_start":1,"line_end":2}]},'
+                '{"rule_id":"R35","reason":"封面与正文一致","evidence":[{"reference_id":"REPORT","line_start":1,"line_end":2}]}'
+                '],"materials":[],"facts":[],"facts_reason":"公共页核查无需额外事实"}\n'
+                "```\n"
+            )
+        raise AssertionError(f"Unexpected LLM stage called (summary must run locally!): {stage!r}")
+
+    result = asyncio.run(
+        audit_workflow.execute_audit(
+            report_text, [], 3, submit, tmp_path, ruleset=ruleset,
+        )
+    )
+    assert not any(s.startswith("summary") for s in stages_called), stages_called
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    summ = manifest["summary"]
+    assert summ["mode"] == "local_deterministic_summary"
+    assert summ["status"] == "complete"
+    assert "local_summary_fallback_reason" not in summ
+    assert summ["dedup_merged_count"] == 1
+    assert isinstance(summ.get("duration_seconds"), (int, float)) and summ["duration_seconds"] >= 0
+    assert "audit_contract" not in result
+    assert "编号编号" in result

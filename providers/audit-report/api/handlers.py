@@ -1570,6 +1570,8 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     idx_meta = (idx_stage_data.get("index") if isinstance(idx_stage_data, dict) and isinstance(idx_stage_data.get("index"), dict) else None) or (wf.get("index") if isinstance(wf.get("index"), dict) else None)
     idx_reqs = [r for r in reqs if str(r.get("stage") or "").startswith("index")]
     idx_dur = round(sum(float(r.get("duration_seconds") or 0.0) for r in idx_reqs), 1) if any(r.get("duration_seconds") for r in idx_reqs) else None
+    if idx_dur is None and isinstance(idx_meta, dict) and isinstance(idx_meta.get("duration_seconds"), (int, float)):
+        idx_dur = round(float(idx_meta["duration_seconds"]), 2)
     discovered_projects = [p for p in ((idx_json_data or {}).get("projects") or wf.get("projects") or []) if isinstance(p, dict)]
     if idx_meta is not None:
         chunks = [c for c in (idx_meta.get("chunks") or []) if isinstance(c, dict)]
@@ -1579,11 +1581,15 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             c_total = len(chunks)
         else:
             c_done, c_total = (1, 1) if idx_status == "complete" else (0, 1)
-        idx_detail = (
-            f"已识别 {len(discovered_projects)} 个检测项目"
-            if discovered_projects
-            else ("已完成目录与项目识别" if idx_status == "complete" else "正在识别目录与检测项目")
-        )
+        idx_mode = str(idx_meta.get("mode") or "")
+        if discovered_projects:
+            idx_detail = (
+                f"目录快速识别 · 已识别 {len(discovered_projects)} 个检测项目"
+                if idx_mode == "local_toc_fast_path"
+                else f"已识别 {len(discovered_projects)} 个检测项目"
+            )
+        else:
+            idx_detail = "已完成目录与项目识别" if idx_status == "complete" else "正在识别目录与检测项目"
         idx_stage = {
             "key": "index", "label": "目录与检测项目识别", "status": idx_status,
             "completed": c_done, "total": c_total,
@@ -1824,6 +1830,8 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     if summ_st == "pending" and any(r.get("status") != "received" for r in summ_reqs):
         summ_st = "running"
     summ_dur = round(sum(float(r.get("duration_seconds") or 0.0) for r in summ_reqs if isinstance(r.get("duration_seconds"), (int, float))), 1) if any(r.get("duration_seconds") for r in summ_reqs) else None
+    if summ_dur is None and isinstance(summ_meta.get("duration_seconds"), (int, float)):
+        summ_dur = round(float(summ_meta["duration_seconds"]), 1)
 
     if doc_status == "completed" or delivery_data is not None:
         deliv_findings = len((delivery_data or {}).get("findings") or [])

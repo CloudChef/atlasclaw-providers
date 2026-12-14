@@ -93,10 +93,16 @@ def _strip_trailing_rule_suffix(text: str, known_rule_ids: set[str] | None = Non
     return pattern.sub("", cleaned).strip()
 
 
+_UPSTREAM_CONTRACT_FENCE_RE = re.compile(
+    r"```(?:audit_contract|summary_provenance|summary_decision|evidence_requests)\b.*?```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
 def _extract_field(body: str, names: tuple[str, ...]) -> str:
     for name in names:
         pattern = re.compile(
-            rf"(?m)^-\s*\*\*{re.escape(name)}\*\*[：:]\s*(.+?)(?=\n-\s*\*\*|\n###|\n##|\Z)",
+            rf"(?m)^-\s*\*\*{re.escape(name)}\*\*[：:]\s*(.+?)(?=\n-\s*\*\*|\n###|\n##|\n```|\Z)",
             re.DOTALL,
         )
         match = pattern.search(body)
@@ -114,7 +120,10 @@ def extract_upstream_finding_cards(
     sources = [str(item.get("markdown") or "") for item in reviews]
     if cross_review:
         sources.append(str(cross_review))
-    for markdown in sources:
+    for raw_markdown in sources:
+        # Strip embedded contract/provenance JSON blocks before slicing finding bodies so the
+        # last finding in a project/cross review never absorbs raw audit_contract JSON.
+        markdown = _UPSTREAM_CONTRACT_FENCE_RE.sub("", raw_markdown)
         matches = list(_HEADING_FID.finditer(markdown))
         for index, match in enumerate(matches):
             fid = match.group(2)
