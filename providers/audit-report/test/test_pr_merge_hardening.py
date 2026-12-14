@@ -504,3 +504,120 @@ def test_report_preview_title_and_ui_subtitle_copy(tmp_path: Path) -> None:
     assert expected_copy in app_js
     assert expected_copy in index_html
     assert "app.js?v=36" in index_html
+
+
+def test_local_multi_project_dedup_never_merges_same_project_and_precisely_merges_cross() -> None:
+    import audit_summary_render as asr
+
+    reviews = [
+        {
+            "project_id": "2.2",
+            "markdown": (
+                "| 规则号 | 结果 | 说明 |\n| --- | --- | --- |\n"
+                "| R19 | 不通过 | 第381页2台设备校准有效期不一致。 |\n"
+                "| R45 | 不通过 | 第20页2个样品缺附着力结果。 |\n"
+                "| R10 | 通过 | 日期逻辑正常。 |\n"
+                "| R32 | 通过 | 照片正常。 |\n"
+                "| R35 | 通过 | 一致性正常。 |\n\n"
+                "### F-002-001 [B] 设备DTS-SM-260校准有效期与设备台账不一致\n"
+                "- **规则号**：`R19`\n- **等级**：`B · 主要`\n- **页码**：第 381 页\n"
+                "- **问题位置**：6.21.9 检测设备表第1行\n- **原文上下文**：DTS-SM-260 有效期 2025-05-01\n\n"
+                "### F-002-002 [B] 设备DTS-SM-614校准有效期与设备台账不一致\n"
+                "- **规则号**：`R19`\n- **等级**：`B · 主要`\n- **页码**：第 381 页\n"
+                "- **问题位置**：6.21.9 检测设备表第2行\n- **原文上下文**：DTS-SM-614 有效期 2025-06-01\n\n"
+                "### F-002-003 [A] 样品 2504004A-02007 检测结果缺少附着力项\n"
+                "- **规则号**：`R45`\n- **等级**：`A · 严重`\n- **页码**：第 20 页\n"
+                "- **问题位置**：第20页 2.2.7 检测结果表，样品 2504004A-02007\n- **原文上下文**：02007 结果4项\n\n"
+                "### F-002-004 [A] 样品 2504004A-02008 检测结果缺少附着力项\n"
+                "- **规则号**：`R45`\n- **等级**：`A · 严重`\n- **页码**：第 20 页\n"
+                "- **问题位置**：第20页 2.2.7 检测结果表，样品 2504004A-02008\n- **原文上下文**：02008 结果4项\n"
+            ),
+        },
+        {
+            "project_id": "2.4",
+            "markdown": (
+                "| 规则号 | 结果 | 说明 |\n| --- | --- | --- |\n"
+                "| R19 | 通过 | 设备台账一致。 |\n"
+                "| R45 | 通过 | 结果完整。 |\n"
+                "| R10 | 不通过 | 第41页2.4检测日期早于封面。 |\n"
+                "| R32 | 不通过 | 第53页冲击照片复用。 |\n"
+                "| R35 | 不通过 | 第4页2.5行与第62页2.7.2/2.7.6存在不一致。 |\n\n"
+                "### F-004-001 [A] 分项检测日期起始早于封面总检测日期\n"
+                "- **规则号**：`R10`\n- **等级**：`A · 严重`\n- **页码**：第 41 页\n"
+                "- **问题位置**：2.4.5 检测日期 Test Date\n- **原文上下文**：2025-01-21\n\n"
+                "### F-004-005 [A] 冲击试验照片跨页完全复用\n"
+                "- **规则号**：`R32`\n- **等级**：`A · 严重`\n- **页码**：第 53 页\n"
+                "- **问题位置**：第 53 页上方“冲击试验中 Impact testing”照片\n- **原文上下文**：图像哈希相同\n\n"
+                "### F-005-001 [B] 2.5项目名称在结论汇总表与目录不一致\n"
+                "- **规则号**：`R35`\n- **等级**：`B · 主要`\n- **页码**：第 4 页\n"
+                "- **问题位置**：第4页“2. 结论汇总&试验项目信息”表序号2.5行\n- **原文上下文**：2.5 温度交变\n\n"
+                "### F-007-002 [B] 方法第2条老化类型写为湿热老化\n"
+                "- **规则号**：`R35`\n- **等级**：`B · 主要`\n- **页码**：第 62 页\n"
+                "- **问题位置**：2.7.2 检测方法第2条\n- **原文上下文**：湿热老化\n\n"
+                "### F-007-003 [B] 检测地点英文写法与封面地址不一致\n"
+                "- **规则号**：`R35`\n- **等级**：`B · 主要`\n- **页码**：第 62 页\n"
+                "- **问题位置**：2.7.6 检测地点栏英文地址\n- **原文上下文**：XinSiping Road\n"
+            ),
+        },
+    ]
+    cross_review = (
+        "| 规则号 | 结果 | 说明 |\n| --- | --- | --- |\n"
+        "| R10 | 不通过 | 第41页2.4检测日期起点早于封面。 |\n"
+        "| R32 | 不通过 | 第53页冲击试验中照片跨页复用。 |\n"
+        "| R35 | 不通过 | 第4页2.6/2.7/2.8行及第62页2.7.2不一致。 |\n\n"
+        "### F-009-002 [A] 2.4检测日期起点早于封面总检测日期\n"
+        "- **规则号**：`R10`\n- **等级**：`A · 严重`\n- **页码**：第 41 页\n"
+        "- **问题位置**：第41页 2.4 检测日期行\n- **原文上下文**：2025-01-21\n\n"
+        "### F-009-009 [A] 2.4项目内冲击试验中照片跨页完全复用\n"
+        "- **规则号**：`R32`\n- **等级**：`A · 严重`\n- **页码**：第 53 页\n"
+        "- **问题位置**：第53页上方“冲击试验中 Impact testing”照片\n- **原文上下文**：完全复用\n\n"
+        "### F-009-010 [B] 结论汇总中剥离测试项目名称与编号不一致\n"
+        "- **规则号**：`R35`\n- **等级**：`B · 主要`\n- **页码**：第 4 页\n"
+        "- **问题位置**：第4页“结论汇总&试验项目信息”表 2.6、2.7、2.8 行\n- **原文上下文**：2.6 剥离\n\n"
+        "### F-009-012 [B] 2.7长周期热老化项目方法第2条仍描述湿热老化\n"
+        "- **规则号**：`R35`\n- **等级**：`B · 主要`\n- **页码**：第 62 页\n"
+        "- **问题位置**：第62页 2.7.2 检测方法第2条\n- **原文上下文**：湿热老化\n"
+    )
+
+    merges = asr.deduplicate_cross_project_candidates(reviews, cross_review)
+    # 1. Exact cross-vs-project duplicates are merged into their project findings
+    assert merges == {
+        "F-009-002": "F-004-001",
+        "F-009-009": "F-004-005",
+        "F-009-012": "F-007-002",
+    }
+    # 2. Same-project multi-findings (R19 p381 x2, R45 p20 x2) and distinct p4 rows (2.5 vs 2.6-2.8) & p62 2.7.6 are NEVER merged
+    for kept in ("F-002-001", "F-002-002", "F-002-003", "F-002-004", "F-005-001", "F-007-003", "F-009-010"):
+        assert kept not in merges
+
+    # 3. Full local multi-project summary decision builds cleanly with 0 LLM calls
+    ruleset = SimpleNamespace(
+        ids=["R10", "R19", "R32", "R35", "R45"],
+        rules={
+            rid: {"id": rid, "module": "审核", "title": f"规则{rid}", "severity": "A" if rid in {"R10", "R32", "R45"} else "B"}
+            for rid in ("R10", "R19", "R32", "R35", "R45")
+        },
+        selection_mode="authorized",
+    )
+    ev_catalog = {
+        f"EV-{rid}": {"reference_id": "REPORT", "rule_ids": [rid], "scope": "project"}
+        for rid in ("R10", "R19", "R32", "R35", "R45")
+    }
+    decision, dec_merges = asr.build_local_summary_decision(
+        active_rules=ruleset,
+        rule_severities={rid: ruleset.rules[rid]["severity"] for rid in ruleset.ids},
+        reviews=reviews,
+        cross_review=cross_review,
+        evidence_catalog=ev_catalog,
+        report_no="GDTSQ2504004A03",
+    )
+    assert decision is not None
+    assert dec_merges == merges
+    assert decision["overall_verdict"] == "不通过"
+    by_cid = {c["candidate_id"]: c for c in decision["candidate_dispositions"]}
+    assert by_cid["F-009-002"]["disposition"] == "withdrawn"
+    assert by_cid["F-009-002"]["merged_into"] == "F-004-001"
+    assert by_cid["F-009-010"]["disposition"] == "confirmed"
+    assert sum(1 for c in decision["candidate_dispositions"] if c["disposition"] == "confirmed") == 10
+    assert sum(1 for c in decision["candidate_dispositions"] if c["disposition"] == "withdrawn") == 3
+    assert all(rv["outcome"] == "FAIL" for rv in decision["rule_verdicts"])

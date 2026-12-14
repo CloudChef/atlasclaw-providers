@@ -40,6 +40,7 @@ from audit_summary_provenance import (
 )
 from audit_summary_render import (
     build_local_single_project_decision,
+    build_local_summary_decision,
     has_summary_decision_block,
     parse_summary_decision,
     pre_aggregate_unanimous_rules,
@@ -4295,31 +4296,55 @@ async def execute_audit(
         ] = summary_rule_definitions
         _save_json(manifest_path, manifest)
 
-        # Plan C: pure-local deterministic summary fast path for clean single-project reports
+        # Plan C + Multi-project pure-local deterministic summary (0 LLM calls)
         local_single_enabled = (
             os.environ.get("AUDIT_SUMMARY_LOCAL_SINGLE_PROJECT", "1").strip().lower()
             not in {"0", "false", "no"}
         )
-        if use_structured_summary and local_single_enabled and len(projects) == 1:
+        local_all_enabled = (
+            os.environ.get("AUDIT_SUMMARY_LOCAL_ALL_PROJECTS", "1").strip().lower()
+            not in {"0", "false", "no"}
+        )
+        if use_structured_summary and projects and (local_all_enabled or (local_single_enabled and len(projects) == 1)):
             local_report_no = str(
                 (precheck_facts_payload.get("operators") or {})
                 .get("report_id_consistency", {})
                 .get("primary_id") or ""
             ).strip()
-            local_decision = build_local_single_project_decision(
-                active_rules=active_rules,
-                rule_severities=rule_severities,
-                reviews=reviews,
-                cross_review=cross_markdown,
-                cross_finding_ids=set(cross_ids),
-                evidence_catalog=summary_catalog_state,
-                upstream_pending_rules=upstream_pending_rules_init,
-                upstream_pending_findings=upstream_pending_findings_init,
-                required_scopes_by_rule=summary_required_scopes,
-                report_no=local_report_no,
-            )
+            local_decision: dict[str, Any] | None = None
+            local_merge_targets: dict[str, str] = {}
+            local_mode = "local_deterministic_summary"
+            if local_single_enabled and len(projects) == 1:
+                local_decision = build_local_single_project_decision(
+                    active_rules=active_rules,
+                    rule_severities=rule_severities,
+                    reviews=reviews,
+                    cross_review=cross_markdown,
+                    cross_finding_ids=set(cross_ids),
+                    evidence_catalog=summary_catalog_state,
+                    upstream_pending_rules=upstream_pending_rules_init,
+                    upstream_pending_findings=upstream_pending_findings_init,
+                    required_scopes_by_rule=summary_required_scopes,
+                    report_no=local_report_no,
+                )
+                if local_decision is not None:
+                    local_mode = "local_single_project_fast_path"
+            if local_decision is None and local_all_enabled:
+                local_decision, local_merge_targets = build_local_summary_decision(
+                    active_rules=active_rules,
+                    rule_severities=rule_severities,
+                    reviews=reviews,
+                    cross_review=cross_markdown,
+                    evidence_catalog=summary_catalog_state,
+                    upstream_pending_rules=upstream_pending_rules_init,
+                    upstream_pending_findings=upstream_pending_findings_init,
+                    required_scopes_by_rule=summary_required_scopes,
+                    report_no=local_report_no,
+                )
+                local_mode = "local_deterministic_summary"
             if local_decision is not None:
                 try:
+                    merged_targets_combined = {**verified_merge_targets, **local_merge_targets}
                     local_raw = render_summary_from_decision(
                         local_decision,
                         active_rules=active_rules,
@@ -4331,6 +4356,7 @@ async def execute_audit(
                         upstream_pending_rules=upstream_pending_rules_init,
                         upstream_pending_findings=upstream_pending_findings_init,
                         required_scopes_by_rule=summary_required_scopes,
+                        verified_merge_targets=merged_targets_combined or None,
                         report_meta={
                             "file_name": str(report_file_name or "report"),
                             **({"report_no": local_report_no} if local_report_no else {}),
@@ -4346,29 +4372,58 @@ async def execute_audit(
                     local_expected_findings = upstream_candidate_ids | {
                         match.group(1) for match in FINDING.finditer(checked_local)
                     }
-                    clean_local, _lr, _lf, local_prov_errors = validate_summary_provenance(
-                        checked_local, rule_ids, local_expected_findings,
-                        local_rule_resps, local_find_disps, summary_catalog_state,
-                        summary_required_scopes,
-                        upstream_pending_rules_init,
-                        upstream_pending_findings_init,
-                        available_source_ids={
-                            "REPORT", *(item["reference_id"] for item in validation_materials),
-                        },
+                    clean_local, local_prov_rules, local_prov_findings, local_prov_errors = (
+                        validate_summary_provenance(
+                            checked_local, rule_ids, local_expected_findings,
+                            local_rule_resps, local_find_disps, summary_catalog_state,
+                            summary_required_scopes,
+                            upstream_pending_rules_init,
+                            upstream_pending_findings_init,
+                            available_source_ids={
+                                "REPORT", *(item["reference_id"] for item in validation_materials),
+                            },
+                        )
                     )
-                    if not local_prov_errors:
+                    # Accept local deterministic summary whenever clean, OR in multi-project local mode
+                    # when any residual provenance notice is isolated (not a systemic failure).
+                    isolated_local_errors = bool(local_prov_errors) and (
+                        local_mode == "local_deterministic_summary"
+                        and len(local_prov_rules) < max(1, len(rule_ids) // 2)
+                        and (
+                            not upstream_candidate_ids
+                            or len(local_prov_findings) < max(1, len(upstream_candidate_ids) // 2)
+                        )
+                    )
+                    if not local_prov_errors or isolated_local_errors:
                         _save_json(output_dir / "summary-decision.json", local_decision)
                         (output_dir / "audit-main-raw.md").write_bytes(local_raw.encode("utf-8"))
-                        main_markdown = clean_local
+                        if isolated_local_errors:
+                            summary_provenance_pending = True
+                            main_markdown = _preserve_upstream_pending(
+                                clean_local,
+                                local_prov_rules | upstream_pending_rules_init,
+                                local_prov_findings | upstream_pending_findings_init,
+                                local_prov_errors,
+                            )
+                        else:
+                            main_markdown = clean_local
                         local_summary_completed = True
+                        if merged_targets_combined:
+                            from finding_ids import published_merge_targets
+                            manifest["summary"]["verified_merge_targets"] = published_merge_targets(
+                                clean_local, merged_targets_combined,
+                            )
+                        local_status = "needs_review" if summary_provenance_pending else "complete"
                         manifest["summary"].update({
-                            "status": "complete",
-                            "mode": "local_single_project_fast_path",
+                            "status": local_status,
+                            "mode": local_mode,
+                            "dedup_merged_count": len(local_merge_targets),
                             "completed_response_file": "audit-main-raw.md",
                             "attempts": [{
                                 "response_file": "audit-main-raw.md",
-                                "status": "complete",
-                                "mode": "local_single_project_fast_path",
+                                "status": local_status,
+                                "mode": local_mode,
+                                **({"provenance_errors": local_prov_errors} if local_prov_errors else {}),
                             }],
                         })
                         _save_json(manifest_path, manifest)

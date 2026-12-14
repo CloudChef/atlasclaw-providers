@@ -147,7 +147,7 @@ def extract_upstream_finding_cards(
                 "severity": severity,
                 "pages": _extract_field(body, ("页码",)),
                 "evidence_type": _extract_field(body, ("证据类型",)),
-                "location": _extract_field(body, ("位置",)),
+                "location": _extract_field(body, ("位置", "问题位置", "章节/位置")),
                 "context": _extract_field(body, ("原文上下文",)),
                 "comparison_basis": _extract_field(body, ("对照依据",)),
                 "evidence_region": _extract_field(body, ("证据区域",)),
@@ -659,6 +659,324 @@ def build_local_single_project_decision(
     }
 
 
+_DEDUP_EQUIP_RE = re.compile(r"\b[A-Z]{2,6}-[A-Z0-9]{1,6}-[A-Z0-9-]{2,}\b")
+_DEDUP_SAMPLE_RE = re.compile(
+    r"\b(?:\d{5,}[A-Z]?-\d{3,}|[A-Z]-\d{4,}|020\d{2}|010\d{2})\b"
+)
+_DEDUP_SUBSEC_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(\d+\.\d+(?:\.\d+)?)(?![A-Za-z0-9.℃°%])"
+)
+_DEDUP_UNIT_FOLLOW_RE = re.compile(r"^\s*(?:℃|°C|V|mV|A|mA|uA|μA|kPa|MPa|Pa|mm|cm|m|h|min|s|%|kg|g|N|Hz|kHz|MHz)\b", re.IGNORECASE)
+_DEDUP_ROW_RE = re.compile(r"第\s*(\d+)\s*行")
+_DEDUP_CJK_STOP = frozenset({"第", "页", "项", "目", "的", "与", "和", "在", "中", "及", "为", "有", "无", "不", "是", "了", "对", "表", "栏"})
+
+
+def _dedup_extract_subsecs(text: str) -> set[str]:
+    found: set[str] = set()
+    for match in _DEDUP_SUBSEC_RE.finditer(text):
+        tail = text[match.end():match.end() + 10]
+        if _DEDUP_UNIT_FOLLOW_RE.match(tail):
+            continue
+        found.add(match.group(1))
+    return found
+
+
+def _dedup_subsec_relation(s1: set[str], s2: set[str]) -> tuple[bool, bool]:
+    """Return `(has_conflict, has_shared_anchor)` for two subsection sets."""
+    if not s1 or not s2:
+        return False, False
+    depth1 = max(tok.count(".") for tok in s1)
+    depth2 = max(tok.count(".") for tok in s2)
+    cmp_depth = min(depth1, depth2)
+    d1 = {tok for tok in s1 if tok.count(".") >= cmp_depth}
+    d2 = {tok for tok in s2 if tok.count(".") >= cmp_depth}
+    if d1 and d2:
+        matched = False
+        for a in d1:
+            for b in d2:
+                if a == b or a.startswith(b + ".") or b.startswith(a + "."):
+                    matched = True
+                    break
+            if matched:
+                break
+        if not matched:
+            return True, False
+        return False, True
+    return False, False
+
+
+def _dedup_tokens(text: str) -> set[str]:
+    low = re.sub(r"\s+", " ", text or "").strip().casefold()
+    tokens: set[str] = set()
+    for word in re.findall(r"[a-z0-9][a-z0-9._-]{1,}", low):
+        if len(word) >= 2 and not word.isdigit():
+            tokens.add(word)
+    cjk_runs = re.findall(r"[\u4e00-\u9fff]+", low)
+    for run in cjk_runs:
+        if len(run) == 1:
+            continue
+        for idx in range(len(run) - 1):
+            bg = run[idx:idx + 2]
+            if not (bg[0] in _DEDUP_CJK_STOP and bg[1] in _DEDUP_CJK_STOP):
+                tokens.add(bg)
+    return tokens
+
+
+def _dedup_anchors(card: dict[str, Any]) -> dict[str, Any]:
+    pages_str = str(card.get("pages") or "")
+    pages = {int(num) for num in re.findall(r"\d+", pages_str)}
+    loc = str(card.get("location") or "")
+    title = str(card.get("title") or "")
+    ctx = str(card.get("context") or "")
+    desc = str(card.get("description") or "")
+    loc_title = f"{loc} {title}"
+    full = f"{loc_title} {ctx} {desc}"
+    return {
+        "rule_id": str(card.get("rule_id") or "").strip(),
+        "pages": pages,
+        "equip_ids": set(_DEDUP_EQUIP_RE.findall(full)),
+        "sample_ids": set(_DEDUP_SAMPLE_RE.findall(full)),
+        "subsecs": _dedup_extract_subsecs(loc_title),
+        "rows": set(_DEDUP_ROW_RE.findall(loc_title)),
+        "tokens": _dedup_tokens(loc_title),
+        "full_tokens": _dedup_tokens(f"{loc_title} {ctx}"),
+    }
+
+
+def _cards_are_cross_project_duplicate(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Return True iff two candidates from DIFFERENT upstream stages describe the same finding."""
+    if not a["rule_id"] or a["rule_id"] != b["rule_id"]:
+        return False
+    if not (a["pages"] and b["pages"] and (a["pages"] & b["pages"])):
+        return False
+    # Disjoint explicit identifiers mean distinct rows/equipment/samples on the same page
+    if a["equip_ids"] and b["equip_ids"] and not (a["equip_ids"] & b["equip_ids"]):
+        return False
+    if a["sample_ids"] and b["sample_ids"] and not (a["sample_ids"] & b["sample_ids"]):
+        return False
+    if a["rows"] and b["rows"] and not (a["rows"] & b["rows"]):
+        return False
+    subsec_conflict, subsec_shared = _dedup_subsec_relation(a["subsecs"], b["subsecs"])
+    if subsec_conflict:
+        return False
+
+    # Positive anchor confirmation
+    if a["equip_ids"] and b["equip_ids"] and (a["equip_ids"] & b["equip_ids"]):
+        return True
+    if a["sample_ids"] and b["sample_ids"] and (a["sample_ids"] & b["sample_ids"]):
+        return True
+    if subsec_shared:
+        return True
+    tok_a, tok_b = a["tokens"], b["tokens"]
+    if tok_a and tok_b:
+        containment = len(tok_a & tok_b) / min(len(tok_a), len(tok_b))
+        if containment >= 0.35:
+            return True
+    ft_a, ft_b = a["full_tokens"], b["full_tokens"]
+    if ft_a and ft_b:
+        full_containment = len(ft_a & ft_b) / min(len(ft_a), len(ft_b))
+        if full_containment >= 0.45:
+            return True
+    return False
+
+
+def deduplicate_cross_project_candidates(
+    reviews: list[dict[str, Any]],
+    cross_review: str,
+) -> dict[str, str]:
+    """Identify cross-stage duplicate candidates without ever merging findings within the same project.
+
+    Returns `{withdrawn_candidate_id: kept_candidate_id}` (preferring project-level cards
+    over cross-review cards when they represent the same `(rule_id, overlapping_page)` issue).
+    """
+    project_cards: list[tuple[str, str, dict[str, Any]]] = []
+    for idx, review in enumerate(reviews):
+        origin = f"project:{review.get('project_id') or idx}"
+        for fid, card in extract_upstream_finding_cards([review], "").items():
+            project_cards.append((fid, origin, _dedup_anchors(card)))
+
+    cross_cards: list[tuple[str, str, dict[str, Any]]] = []
+    for fid, card in extract_upstream_finding_cards([], cross_review).items():
+        cross_cards.append((fid, "cross", _dedup_anchors(card)))
+
+    merges: dict[str, str] = {}
+    # 1. Cross-review vs project-review: withdraw cross duplicate into matching project finding
+    for cross_fid, _c_origin, c_anchor in cross_cards:
+        for proj_fid, _p_origin, p_anchor in project_cards:
+            if _cards_are_cross_project_duplicate(c_anchor, p_anchor):
+                merges[cross_fid] = proj_fid
+                break
+
+    # 2. Different project reviews overlapping on a shared page (rare boundary overlap)
+    kept_projects: list[tuple[str, str, dict[str, Any]]] = []
+    for proj_fid, p_origin, p_anchor in project_cards:
+        matched_target = None
+        for prev_fid, prev_origin, prev_anchor in kept_projects:
+            if prev_origin == p_origin:
+                continue  # Never merge two findings emitted by the same project review
+            if _cards_are_cross_project_duplicate(p_anchor, prev_anchor):
+                matched_target = prev_fid
+                break
+        if matched_target is not None:
+            merges[proj_fid] = matched_target
+        else:
+            kept_projects.append((proj_fid, p_origin, p_anchor))
+
+    return merges
+
+
+def build_local_summary_decision(
+    *,
+    active_rules: Any,
+    rule_severities: dict[str, str],
+    reviews: list[dict[str, Any]],
+    cross_review: str,
+    evidence_catalog: dict[str, dict[str, Any]],
+    upstream_pending_rules: set[str] | None = None,
+    upstream_pending_findings: set[str] | None = None,
+    required_scopes_by_rule: dict[str, list[dict[str, Any]]] | None = None,
+    report_no: str = "",
+) -> tuple[dict[str, Any] | None, dict[str, str]]:
+    """Build a complete deterministic `summary_decision` locally for both single- and multi-project reports.
+
+    Uses zero LLM calls:
+    - Never merges distinct findings produced within the same project review.
+    - Deterministically deduplicates cross-vs-project `(rule_id, overlapping_page)` duplicates
+      anchored by subsection/equipment/sample/text similarity.
+    - Aggregates all active rule verdicts directly from validated upstream observations.
+
+    Returns `(decision, merge_targets)` or `(None, {})` if upstream observations are incomplete
+    (for example in minimal synthetic unit-test fixtures lacking full rule tables).
+    """
+    rules_map: dict[str, dict[str, Any]] = getattr(active_rules, "rules", {}) or {}
+    ordered_ids = list(getattr(active_rules, "ids", []) or rules_map.keys())
+    if not ordered_ids or not reviews:
+        return None, {}
+
+    observations = _collect_upstream_rule_observations(active_rules, reviews, cross_review)
+    # Require upstream rule observations to cover active rules; synthetic fixtures without rule tables
+    # return None so legacy LLM summary tests keep their expected code path.
+    if any(not observations.get(rid) for rid in ordered_ids):
+        return None, {}
+
+    pending_rules = set(upstream_pending_rules or ())
+    pending_findings = set(upstream_pending_findings or ())
+    req_scopes = required_scopes_by_rule or {}
+
+    upstream_cards = extract_upstream_finding_cards(reviews, cross_review)
+    merge_targets = deduplicate_cross_project_candidates(reviews, cross_review)
+
+    candidate_dispositions: list[dict[str, Any]] = []
+    confirmed_by_rule: dict[str, list[str]] = {}
+    review_by_rule: dict[str, list[str]] = {}
+
+    for cand_id, card in upstream_cards.items():
+        rid = str(card.get("rule_id") or "").strip()
+        if not rid or rid not in rules_map:
+            rid = ordered_ids[0]
+        sev = str(card.get("severity") or rule_severities.get(rid) or "B").strip().upper()
+        if sev not in {"A", "B", "C"}:
+            sev = rule_severities.get(rid, "B")
+        text_for_refs = " ".join(
+            str(card.get(k) or "")
+            for k in ("title", "comparison_basis", "description", "context", "impact", "remediation")
+        )
+        cited_sources = set(_SOURCE_REF_TOKEN.findall(text_for_refs))
+        ev_ids = inherit_valid_evidence_ids(
+            rid, [], evidence_catalog, referenced_sources=cited_sources,
+        )
+
+        if cand_id in merge_targets:
+            target_id = merge_targets[cand_id]
+            candidate_dispositions.append({
+                "candidate_id": cand_id,
+                "rule_id": rid,
+                "disposition": "withdrawn",
+                "merged_into": target_id,
+                "rationale": f"与问题 {target_id}（同规则 {rid}、同页重叠）指向同一事实，已本地自动合并去重。",
+                "evidence_ids": ev_ids,
+            })
+            continue
+
+        if cand_id in pending_findings:
+            candidate_dispositions.append({
+                "candidate_id": cand_id,
+                "rule_id": rid,
+                "disposition": "review",
+                "severity": sev,
+                "evidence_ids": ev_ids,
+            })
+            review_by_rule.setdefault(rid, []).append(cand_id)
+        else:
+            candidate_dispositions.append({
+                "candidate_id": cand_id,
+                "rule_id": rid,
+                "disposition": "confirmed",
+                "severity": sev,
+                "evidence_ids": ev_ids,
+            })
+            confirmed_by_rule.setdefault(rid, []).append(cand_id)
+
+    outcome_rank = {"不通过": 3, "待复核": 2, "通过": 1, "不适用": 0}
+    to_code = {"不通过": "FAIL", "待复核": "REVIEW", "通过": "PASS", "不适用": "NA"}
+    rule_verdicts: list[dict[str, Any]] = []
+    has_fail = False
+    has_review = False
+
+    for rid in ordered_ids:
+        obs = observations.get(rid) or []
+        worst_obs = max((o for _, o, _ in obs), key=lambda o: outcome_rank.get(o, -1))
+        has_confirmed = bool(confirmed_by_rule.get(rid))
+        has_pending_scope = bool(req_scopes.get(rid))
+
+        if has_confirmed:
+            verdict_label = "不通过"
+            has_fail = True
+            fids_text = "、".join(confirmed_by_rule[rid][:8])
+            if len(confirmed_by_rule[rid]) > 8:
+                fids_text += f" 等 {len(confirmed_by_rule[rid])} 项"
+            base_reason = _synthesize_rule_reason(obs, "不通过")
+            reason = base_reason if base_reason and base_reason != "已核查。" else f"已确认问题：{fids_text}。"
+        elif (
+            rid in pending_rules
+            or has_pending_scope
+            or review_by_rule.get(rid)
+            or worst_obs in {"待复核", "不通过"}
+        ):
+            verdict_label = "待复核"
+            has_review = True
+            reason = _synthesize_rule_reason(obs, "待复核")
+        elif any(o == "通过" for _, o, _ in obs):
+            verdict_label = "通过"
+            reason = _synthesize_rule_reason(obs, "通过")
+        else:
+            verdict_label = "不适用"
+            reason = _synthesize_rule_reason(obs, "不适用")
+
+        reason_refs = set(_SOURCE_REF_TOKEN.findall(reason))
+        ev_ids = inherit_valid_evidence_ids(
+            rid, [], evidence_catalog, referenced_sources=reason_refs,
+        )
+        rule_verdicts.append({
+            "rule_id": rid,
+            "outcome": to_code[verdict_label],
+            "reason": reason,
+            "evidence_ids": ev_ids,
+            "resolved_scopes": [],
+        })
+
+    overall = "不通过" if has_fail else ("待复核" if has_review else "通过")
+    decision = {
+        "schema_version": 1,
+        "report_no": report_no or "—",
+        "overall_verdict": overall,
+        "candidate_dispositions": candidate_dispositions,
+        "new_global_findings": [],
+        "rule_verdicts": rule_verdicts,
+    }
+    return decision, merge_targets
+
+
 def render_summary_from_decision(
     decision: dict[str, Any],
     *,
@@ -748,7 +1066,15 @@ def render_summary_from_decision(
         rationale = str(item.get("rationale") or card.get("description") or "依据项目核查证据综合判定。").strip()
         pages_text = _format_pages(item.get("pages"), card.get("pages", ""))
         location = str(item.get("location") or card.get("location") or "—").strip()
-        cited_sources = set(_SOURCE_REF_TOKEN.findall(f"{summary_text} {comparison} {rationale}"))
+        context_text = _format_context(item.get("context"), card.get("context", ""))
+        description_text = str(item.get("description") or rationale).strip()
+        impact_text = str(item.get("impact") or card.get("impact") or "影响检测报告合规性与可追溯性。").strip()
+        remediation_text = str(item.get("remediation") or card.get("remediation") or "核对原始记录并按规范整改。").strip()
+        cited_sources = set(
+            _SOURCE_REF_TOKEN.findall(
+                f"{summary_text} {comparison} {rationale} {context_text} {description_text} {impact_text} {remediation_text}"
+            )
+        )
         ev_ids = inherit_valid_evidence_ids(
             rule_id,
             item.get("evidence_ids") if isinstance(item.get("evidence_ids"), list) else [],
@@ -781,12 +1107,12 @@ def render_summary_from_decision(
             detail_cards.append({
                 **row,
                 "evidence_type": str(item.get("evidence_type") or card.get("evidence_type") or "文字").strip(),
-                "context": _format_context(item.get("context"), card.get("context", "")),
+                "context": context_text,
                 "evidence_region": str(item.get("evidence_region") or card.get("evidence_region") or "无").strip(),
                 "control_region": str(item.get("control_region") or card.get("control_region") or "无").strip(),
-                "description": str(item.get("description") or rationale).strip(),
-                "impact": str(item.get("impact") or card.get("impact") or "影响检测报告合规性与可追溯性。").strip(),
-                "remediation": str(item.get("remediation") or card.get("remediation") or "核对原始记录并按规范整改。").strip(),
+                "description": description_text,
+                "impact": impact_text,
+                "remediation": remediation_text,
             })
         provenance_findings[final_id] = {
             "finding_id": final_id,
