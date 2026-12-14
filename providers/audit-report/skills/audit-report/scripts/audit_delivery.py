@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import html
 import math
@@ -78,8 +79,9 @@ def _run_render_html_command(
 
 FINDING_RE = re.compile(rf"^###\s+({FINDING_ID_PATTERN})\b.*$", re.M)
 SECTION_RE = re.compile(
-    rf"^(?:#{{1,2}}\s+|###(?!\s+{FINDING_ID_PATTERN}\b)\s+)", re.M,
+    rf"^(?:#{{1,2}}\s+|###(?!\s+{FINDING_ID_PATTERN}\b)\s+|\*\*分项问题复核[：:])", re.M,
 )
+AUDIT_STATUS_RE = re.compile(r"(?m)^\s*-\s+\*\*审核状态\*\*[：:]\s*(.+?)\s*$")
 PAGE_RE = re.compile(r"^-\s+\*\*页码\*\*[：:]\s*(.+)$", re.M)
 IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 PAGE_RANGE_RE = re.compile(r"第\s*([\d\s,，;；、\-–—~～至到]+?)\s*页")
@@ -270,7 +272,10 @@ def _comparison_evidence_areas(
     block: str, source_doc: pymupdf.Document | None = None,
 ) -> tuple[bool, list[tuple[int | None, tuple[float, float, float, float] | None]], bool]:
     """Read page-bound comparison rectangles from new fields or legacy comparison text."""
-    fields = list(COMPARISON_AREA_RE.finditer(block))
+    fields = [
+        field for field in COMPARISON_AREA_RE.finditer(block)
+        if not _comparison_not_applicable(field[1])
+    ]
     if fields:
         areas = []
         valid = True
@@ -354,10 +359,20 @@ def _cited_measurements(block: str) -> list[tuple[int, str, list[str]]]:
     return result
 
 
+@functools.lru_cache(maxsize=4)
+def _load_evidence_publication_resource(path_str: str, mtime_ns: int) -> dict[str, str]:
+    del mtime_ns
+    return json.loads(Path(path_str).read_text(encoding="utf-8"))
+
+
 def _evidence_verification_reason(key: str) -> str:
     """Read publication-safe evidence-verification wording from the report resource."""
-    resource = json.loads(EVIDENCE_PUBLICATION_RESOURCE.read_text(encoding="utf-8"))
-    return resource[key]
+    path = EVIDENCE_PUBLICATION_RESOURCE
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return _load_evidence_publication_resource(str(path), mtime_ns)[key]
 
 
 def _sidecar_annotation_is_valid(
@@ -1053,9 +1068,30 @@ def _subset_and_validate_pdf(path: Path) -> None:
     optimized.replace(path)
 
 
+_COMPARISON_NA_RE = re.compile(
+    r"^(?:无|不适用|n/a|na|none|—|-)"
+    r"(?:\s*(?:[（(][^（）()\n]*[）)]|[，,：:\-—]\s*[^\[\]\n]+))?$",
+    re.IGNORECASE,
+)
+_COMPARISON_COORD_HINT_RE = re.compile(r"坐标|\[|\]")
+
+
 def _comparison_not_applicable(value: str) -> bool:
     normalized = value.strip(" `*_").strip("。.;；，,").casefold()
-    return normalized in {"无", "不适用", "n/a", "na", "none", "—", "-"}
+    if not normalized:
+        return False
+    if _REFERENCE_PAGE.search(normalized) or _COMPARISON_COORD_HINT_RE.search(normalized):
+        return False
+    return bool(_COMPARISON_NA_RE.fullmatch(normalized))
+
+
+def _is_withdrawn_finding(block: str) -> bool:
+    """Return True when a finding block explicitly declares itself withdrawn (撤回)."""
+    match = AUDIT_STATUS_RE.search(block)
+    if not match:
+        return False
+    status = re.sub(r"[`*_]", "", match.group(1)).strip()
+    return bool(re.match(r"^撤回(?:$|[（(：:。，,\s])", status))
 
 
 def _requires_comparison(block: str, finding_id: str, *, selected_rules: bool) -> bool:
@@ -1159,61 +1195,103 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                 _, quote = resolve_context(reference.group(1), visited)
         return page_intervals, quote
 
-    for index in range(len(matches) - 1, -1, -1):
-        heading = matches[index]
-        end = _finding_block_end(
-            markdown, heading, matches[index + 1].start() if index + 1 < len(matches) else len(markdown),
-        )
-        block = markdown[heading.start():end]
-        finding_id = heading.group(1)
-        page_intervals, quote = resolve_context(heading.group(1), set())
-        page = page_intervals[0][0] if page_intervals else None
-        evidence_type_match = EVIDENCE_TYPE_RE.search(block)
-        evidence_type = _normalize_evidence_type(
-            evidence_type_match.group(1) if evidence_type_match else None
-        )
-        evidence_area_present, normalized_area = _evidence_area(block)
-        is_r32 = _requires_comparison(block, finding_id, selected_rules=selected_rules)
-        comparison_regions_present, comparison_regions, comparison_regions_valid = False, [], True
-        area_declared = any(
-            not _comparison_not_applicable(field[1])
-            for field in COMPARISON_AREA_RE.finditer(block)
-        )
-        measured_rows = _cited_measurements(block) if evidence_type == "文字" and not area_declared else []
-        page_table_refs = _page_table_citations(block, page) if evidence_type == "文字" and not area_declared else []
-        if page_table_refs:
-            is_r32 = True
-        if measured_rows:
-            is_r32 = True
-            # A model note after a quoted result (e.g. how many samples passed)
-            # is not printed in the PDF. Keep the literal problem quotation.
-            literal = re.search(r"(?m)^\s*[-*]?\s*问题处[：:]\s*「([^「」\n]+)」\s*（[^（）\n]*）\s*$", block)
-            if literal:
-                quote = literal[1]
-        text_search_allowed = evidence_type in {None, "文字"}
-        image_path = evidence_dir / f"{finding_id}.png"
-        for stale in evidence_dir.glob(f"{finding_id}-p*.png"):
-            stale.unlink(missing_ok=True)
-            stale.with_suffix(stale.suffix + ".json").unlink(missing_ok=True)
-        image_path.unlink(missing_ok=True)
-        image_path.with_suffix(image_path.suffix + ".json").unlink(missing_ok=True)
-        for stale in evidence_dir.glob(f"{finding_id}-compare*-p*.png"):
-            stale.unlink(missing_ok=True)
-            stale.with_suffix(stale.suffix + ".json").unlink(missing_ok=True)
-        capture_errors: list[str] = []
-        captures: list[dict[str, Any]] = []
-        comparison_errors: list[str] = []
-        comparison_images: list[dict[str, Any]] = []
-        issue_capture_areas: list[tuple[float, float, float, float]] = []
-        page_bounds: dict[int, tuple[float, float, float, float]] = {}
-        requested_pages: list[int] = []
-        if not page_intervals:
-            capture_errors.append("缺少可解析的页码")
-        elif not source_pdf.is_file():
-            capture_errors.append(f"脱敏 PDF 不存在：{source_pdf.name}")
-        else:
-            try:
-                with pymupdf.open(source_pdf) as source_doc:
+    from evidence_publication import (
+        _parse_dispositions,
+        _starts_with,
+        apply_evidence_publication_gate,
+        read_verified_merge_targets,
+    )
+    verified_merge_targets = read_verified_merge_targets(report_dir)
+    md_lines = markdown.splitlines()
+    appendix_start = next(
+        (i for i, line in enumerate(md_lines) if re.match(r"^#\s+附录：分项目审核原文\s*$", line)),
+        len(md_lines),
+    )
+    main_decisions, _ = _parse_dispositions(md_lines, appendix_start, len(md_lines))
+    withdrawn_ids = {
+        fid for fid, rec in main_decisions.items()
+        if not rec.get("conflict") and _starts_with(rec.get("decision", ""), "撤回")
+        and not (fid in verified_merge_targets and rec.get("decision") == "撤回（重复合并）")
+    }
+    skipped_withdrawn_ids: set[str] = set()
+
+    shared_source_doc: pymupdf.Document | None = None
+    try:
+        for index in range(len(matches) - 1, -1, -1):
+            heading = matches[index]
+            end = _finding_block_end(
+                markdown, heading, matches[index + 1].start() if index + 1 < len(matches) else len(markdown),
+            )
+            block = markdown[heading.start():end]
+            finding_id = heading.group(1)
+            is_merge_fallback_candidate = (
+                finding_id in verified_merge_targets
+                and main_decisions.get(finding_id, {}).get("decision") == "撤回（重复合并）"
+            )
+            if not is_merge_fallback_candidate and (
+                finding_id in withdrawn_ids or _is_withdrawn_finding(block)
+            ):
+                skipped_withdrawn_ids.add(finding_id)
+                for stale in evidence_dir.glob(f"{finding_id}-p*.png"):
+                    stale.unlink(missing_ok=True)
+                    stale.with_suffix(stale.suffix + ".json").unlink(missing_ok=True)
+                stale_main = evidence_dir / f"{finding_id}.png"
+                stale_main.unlink(missing_ok=True)
+                stale_main.with_suffix(stale_main.suffix + ".json").unlink(missing_ok=True)
+                for stale in evidence_dir.glob(f"{finding_id}-compare*-p*.png"):
+                    stale.unlink(missing_ok=True)
+                    stale.with_suffix(stale.suffix + ".json").unlink(missing_ok=True)
+                continue
+            page_intervals, quote = resolve_context(heading.group(1), set())
+            page = page_intervals[0][0] if page_intervals else None
+            evidence_type_match = EVIDENCE_TYPE_RE.search(block)
+            evidence_type = _normalize_evidence_type(
+                evidence_type_match.group(1) if evidence_type_match else None
+            )
+            evidence_area_present, normalized_area = _evidence_area(block)
+            is_r32 = _requires_comparison(block, finding_id, selected_rules=selected_rules)
+            comparison_regions_present, comparison_regions, comparison_regions_valid = False, [], True
+            area_declared = any(
+                not _comparison_not_applicable(field[1])
+                for field in COMPARISON_AREA_RE.finditer(block)
+            )
+            measured_rows = _cited_measurements(block) if evidence_type == "文字" and not area_declared else []
+            page_table_refs = _page_table_citations(block, page) if evidence_type == "文字" and not area_declared else []
+            if page_table_refs:
+                is_r32 = True
+            if measured_rows:
+                is_r32 = True
+                # A model note after a quoted result (e.g. how many samples passed)
+                # is not printed in the PDF. Keep the literal problem quotation.
+                literal = re.search(r"(?m)^\s*[-*]?\s*问题处[：:]\s*「([^「」\n]+)」\s*（[^（）\n]*）\s*$", block)
+                if literal:
+                    quote = literal[1]
+            text_search_allowed = evidence_type in {None, "文字"}
+            image_path = evidence_dir / f"{finding_id}.png"
+            for stale in evidence_dir.glob(f"{finding_id}-p*.png"):
+                stale.unlink(missing_ok=True)
+                stale.with_suffix(stale.suffix + ".json").unlink(missing_ok=True)
+            image_path.unlink(missing_ok=True)
+            image_path.with_suffix(image_path.suffix + ".json").unlink(missing_ok=True)
+            for stale in evidence_dir.glob(f"{finding_id}-compare*-p*.png"):
+                stale.unlink(missing_ok=True)
+                stale.with_suffix(stale.suffix + ".json").unlink(missing_ok=True)
+            capture_errors: list[str] = []
+            captures: list[dict[str, Any]] = []
+            comparison_errors: list[str] = []
+            comparison_images: list[dict[str, Any]] = []
+            issue_capture_areas: list[tuple[float, float, float, float]] = []
+            page_bounds: dict[int, tuple[float, float, float, float]] = {}
+            requested_pages: list[int] = []
+            if not page_intervals:
+                capture_errors.append("缺少可解析的页码")
+            elif not source_pdf.is_file():
+                capture_errors.append(f"脱敏 PDF 不存在：{source_pdf.name}")
+            else:
+                try:
+                    if shared_source_doc is None:
+                        shared_source_doc = pymupdf.open(source_pdf)
+                    source_doc = shared_source_doc
                     page_count = source_doc.page_count
                     if measured_rows or page_table_refs:
                         from capture_evidence import _labeled_row_hits, sample_measurement_row
@@ -1425,78 +1503,91 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                                     comparison_image, comparison_page, "highlight_rect", expected_rect,
                                 ),
                             })
-            except OSError as exc:
-                capture_errors.append(f"无法启动截图脚本：{exc}")
-        if captures:
-            primary_capture = next((item for item in captures if item["page"] == page), captures[0])
-            shutil.copyfile(primary_capture["image"], image_path)
-            # Keep the model-cited page at the legacy path for existing references.
-            capture_references = [f"![{finding_id} 证据：审核 PDF 物理页 {primary_capture['page']}](evidence/{finding_id}.png)"]
-            capture_references.extend(
-                f"![{finding_id} 证据：审核 PDF 物理页 {item['page']}](evidence/{Path(item['image']).name})"
-                for item in captures if item is not primary_capture
-            )
-        else:
-            capture_references = []
-        if is_r32:
-            language = json.loads(EVIDENCE_PUBLICATION_RESOURCE.read_text(encoding="utf-8"))
-            capture_references = [
-                f"![{finding_id} {language['comparison_issue_caption'].format(page=item['page'])}]"
-                f"({item['reference']})"
-                for item in captures
-            ]
-            capture_references.extend(
-                f"![{finding_id} {language['comparison_reference_caption'].format(page=item['page'])}]"
-                f"({item['reference']})"
-                for item in comparison_images
-            )
-        if capture_errors:
-            error = "；".join(capture_errors)
-            errors.append(f"{finding_id}: {error}")
-            block = _technical_note(block, _evidence_verification_reason("delivery_error_reason"))
-            status = "error"
-        else:
-            error = None
-            status = "captured"
-        evidence_verified, verification_reason = _evidence_verification_state(
-            evidence_type, normalized_area, page_intervals, captures, status, quote,
-        )
-        if is_r32:
-            evidence_verified, verification_reason = _comparison_verification_state(
-                evidence_type, evidence_verified, comparison_regions_present,
-                comparison_regions_valid, comparison_regions, comparison_images,
-                comparison_errors, page, normalized_area, issue_capture_areas,
-            )
-        block = re.sub(
-            rf"(?m)^!\[[^\n]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png\)\s*$",
-            "", block,
-        )
-        if capture_references:
-            evidence_header = re.search(r"\*\*证据截图\*\*[^\n]*(?:\n|$)", block)
-            refs = "\n" + "\n".join(capture_references) + "\n"
-            if evidence_header:
-                block = block[:evidence_header.end()] + refs + block[evidence_header.end():]
+                except OSError as exc:
+                    capture_errors.append(f"无法启动截图脚本：{exc}")
+            if captures:
+                primary_capture = next((item for item in captures if item["page"] == page), captures[0])
+                shutil.copyfile(primary_capture["image"], image_path)
+                # Keep the model-cited page at the legacy path for existing references.
+                capture_references = [f"![{finding_id} 证据：审核 PDF 物理页 {primary_capture['page']}](evidence/{finding_id}.png)"]
+                capture_references.extend(
+                    f"![{finding_id} 证据：审核 PDF 物理页 {item['page']}](evidence/{Path(item['image']).name})"
+                    for item in captures if item is not primary_capture
+                )
             else:
-                block = block.rstrip() + "\n\n" + "\n".join(capture_references) + "\n"
-        primary_capture_mode = next(
-            (item["capture_mode"] for item in captures if item["page"] == page),
-            captures[0]["capture_mode"] if captures else None,
-        )
-        findings.append({
-            "id": finding_id,
-            "page": page,
-            "image": str(image_path) if captures else None,
-            "images": captures,
-            "comparison_images": comparison_images,
-            "comparison_errors": comparison_errors,
-            "status": status,
-            "capture_mode": primary_capture_mode,
-            "error": error,
-            "evidence_verified": evidence_verified,
-            "verification_reason": verification_reason,
-        })
-        markdown = markdown[:heading.start()] + block + markdown[end:]
+                capture_references = []
+            if is_r32:
+                language = _load_evidence_publication_resource(
+                    str(EVIDENCE_PUBLICATION_RESOURCE),
+                    EVIDENCE_PUBLICATION_RESOURCE.stat().st_mtime_ns if EVIDENCE_PUBLICATION_RESOURCE.is_file() else 0,
+                )
+                capture_references = [
+                    f"![{finding_id} {language['comparison_issue_caption'].format(page=item['page'])}]"
+                    f"({item['reference']})"
+                    for item in captures
+                ]
+                capture_references.extend(
+                    f"![{finding_id} {language['comparison_reference_caption'].format(page=item['page'])}]"
+                    f"({item['reference']})"
+                    for item in comparison_images
+                )
+            if capture_errors:
+                error = "；".join(capture_errors)
+                errors.append(f"{finding_id}: {error}")
+                block = _technical_note(block, _evidence_verification_reason("delivery_error_reason"))
+                status = "error"
+            else:
+                error = None
+                status = "captured"
+            evidence_verified, verification_reason = _evidence_verification_state(
+                evidence_type, normalized_area, page_intervals, captures, status, quote,
+            )
+            if is_r32:
+                evidence_verified, verification_reason = _comparison_verification_state(
+                    evidence_type, evidence_verified, comparison_regions_present,
+                    comparison_regions_valid, comparison_regions, comparison_images,
+                    comparison_errors, page, normalized_area, issue_capture_areas,
+                )
+            block = re.sub(
+                rf"(?m)^!\[[^\n]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png\)\s*$",
+                "", block,
+            )
+            if capture_references:
+                evidence_header = re.search(r"\*\*证据截图\*\*[^\n]*(?:\n|$)", block)
+                refs = "\n" + "\n".join(capture_references) + "\n"
+                if evidence_header:
+                    block = block[:evidence_header.end()] + refs + block[evidence_header.end():]
+                else:
+                    block = block.rstrip() + "\n\n" + "\n".join(capture_references) + "\n"
+            primary_capture_mode = next(
+                (item["capture_mode"] for item in captures if item["page"] == page),
+                captures[0]["capture_mode"] if captures else None,
+            )
+            findings.append({
+                "id": finding_id,
+                "page": page,
+                "image": str(image_path) if captures else None,
+                "images": captures,
+                "comparison_images": comparison_images,
+                "comparison_errors": comparison_errors,
+                "status": status,
+                "capture_mode": primary_capture_mode,
+                "error": error,
+                "evidence_verified": evidence_verified,
+                "verification_reason": verification_reason,
+            })
+            markdown = markdown[:heading.start()] + block + markdown[end:]
+    finally:
+        if shared_source_doc is not None:
+            shared_source_doc.close()
     findings.reverse()
+    if skipped_withdrawn_ids:
+        withdrawn_ref_pattern = "|".join(re.escape(fid) for fid in sorted(skipped_withdrawn_ids))
+        markdown = re.sub(
+            rf"(?m)^!\[[^\n]*\]\(evidence/(?:{withdrawn_ref_pattern})(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png\)\s*\n?",
+            "",
+            markdown,
+        )
 
     unresolved_image_findings = _missing_evidence_finding_ids(markdown, report_dir)
     for finding in findings:
@@ -1515,8 +1606,6 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
         for finding in findings
         for message in finding.get("comparison_errors", [])
     ]
-    from evidence_publication import apply_evidence_publication_gate, read_verified_merge_targets
-    verified_merge_targets = read_verified_merge_targets(report_dir)
     published_markdown = apply_evidence_publication_gate(
         markdown, findings, verified_merge_targets=verified_merge_targets,
     )

@@ -78,6 +78,21 @@ def _clean_cell(text: Any) -> str:
     return re.sub(r"\s*\r?\n\s*", " ", value).replace("|", "&#124;")
 
 
+def _strip_trailing_rule_suffix(text: str, known_rule_ids: set[str] | None = None) -> str:
+    """Remove trailing `(Rxx)` / `（Rxx）` suffixes so headings never repeat or keep stale rule IDs."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return cleaned
+    tokens = [r"R\d{2,}"]
+    if known_rule_ids:
+        for rid in sorted(known_rule_ids, key=len, reverse=True):
+            rid_s = str(rid or "").strip()
+            if rid_s:
+                tokens.append(re.escape(rid_s))
+    pattern = re.compile(rf"(?:\s*[（(]\s*(?:{'|'.join(tokens)})\s*[）)])+\s*$")
+    return pattern.sub("", cleaned).strip()
+
+
 def _extract_field(body: str, names: tuple[str, ...]) -> str:
     for name in names:
         pattern = re.compile(
@@ -124,6 +139,7 @@ def extract_upstream_finding_cards(
             sev_field = _extract_field(body, ("等级", "风险等级")).strip("`* ").upper()
             severity = sev_field if sev_field in {"A", "B", "C"} else (sev_match.group(1) if sev_match else "")
             title_clean = re.sub(r"^\[[ABC]\]\s*", "", title_clean).strip()
+            title_clean = _strip_trailing_rule_suffix(title_clean, {rule_id} if rule_id else None)
             cards[fid] = {
                 "candidate_id": fid,
                 "title": title_clean,
@@ -723,7 +739,11 @@ def render_summary_from_decision(
         sev = str(item.get("severity") or card.get("severity") or rule_severities.get(rule_id) or "B").strip().upper()
         if sev not in {"A", "B", "C"}:
             sev = rule_severities.get(rule_id, "B")
-        summary_text = str(item.get("summary") or card.get("title") or f"{rule_id} 核查发现").strip()
+        raw_summary_text = str(item.get("summary") or card.get("title") or f"{rule_id} 核查发现").strip()
+        summary_text = _strip_trailing_rule_suffix(
+            raw_summary_text,
+            {rule_id, str(card.get("rule_id") or "").strip(), *rules_map.keys()},
+        ) or raw_summary_text
         comparison = str(item.get("comparison_basis") or card.get("comparison_basis") or "—").strip()
         rationale = str(item.get("rationale") or card.get("description") or "依据项目核查证据综合判定。").strip()
         pages_text = _format_pages(item.get("pages"), card.get("pages", ""))
@@ -785,6 +805,11 @@ def render_summary_from_decision(
         final_id = _next_final_id(rule_id, missing_cand)
         rationale = "上游候选在全局裁决中未明确处置，暂保留待复核。"
         ev_ids = inherit_valid_evidence_ids(rule_id, [], evidence_catalog)
+        raw_missing_summary = str(card.get("title") or f"{rule_id} 待复核候选").strip()
+        missing_summary = _strip_trailing_rule_suffix(
+            raw_missing_summary,
+            {rule_id, str(card.get("rule_id") or "").strip(), *rules_map.keys()},
+        ) or raw_missing_summary
         row = {
             "candidate_id": missing_cand,
             "final_id": final_id,
@@ -793,7 +818,7 @@ def render_summary_from_decision(
             "severity": "—",
             "pages": card.get("pages") or "—",
             "location": card.get("location") or "—",
-            "summary": card.get("title") or f"{rule_id} 待复核候选",
+            "summary": missing_summary,
             "comparison_basis": card.get("comparison_basis") or "—",
             "rationale": rationale,
             "rule_source": "内置" if getattr(active_rules, "selection_mode", "builtin") == "builtin" else "授权规范",
@@ -832,7 +857,11 @@ def render_summary_from_decision(
         sev = str(item.get("severity") or rule_severities.get(rule_id) or "B").strip().upper()
         if sev not in {"A", "B", "C"}:
             sev = rule_severities.get(rule_id, "B")
-        summary_text = str(item.get("summary") or f"{rule_id} 全局核查发现").strip()
+        raw_new_summary = str(item.get("summary") or f"{rule_id} 全局核查发现").strip()
+        summary_text = _strip_trailing_rule_suffix(
+            raw_new_summary,
+            {rule_id, *rules_map.keys()},
+        ) or raw_new_summary
         comparison = str(item.get("comparison_basis") or "—").strip()
         rationale = str(item.get("rationale") or item.get("description") or "全局跨页核查确认。").strip()
         cited_sources = set(_SOURCE_REF_TOKEN.findall(f"{summary_text} {comparison} {rationale}"))
