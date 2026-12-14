@@ -1532,6 +1532,87 @@ def test_summary_render_deduplicates_rule_suffixes_and_project_prompt_guards_cro
     assert "不得仅因缺少区域坐标" in (refs_dir / "dynamic-audit-system.md").read_text(encoding="utf-8")
 
 
+def test_sixteen_audit_criteria_operators_and_prompts() -> None:
+    # 1. R40 majority-decimal check (#4 & #14), spaced N/A check (#5), R08 writing uniformity (#15),
+    #    sample-group exclusion (#7), and same-day equipment conflict (#13 & #16) vs >1d date overlap (#3 & #8)
+    report_text = (
+        "## Page 1\n报告编号 GDTSQ2611001A01C\n收样日期 2026-10-28\n检测日期 2026-11-01~2026-11-10\n"
+        "样品组编号：9999999-001\n样品编号：2611001A-01001\n"
+        "## Page 4\n2.1 剥离测试\n检测标准：Q/JLY J7110192F-2024\n检测日期 2026-11-01~2026-11-05\n"
+        "温度条件 23℃\n备注：N / A\n"
+        "样品1 12.35 N/mm\n样品2 12.40 N/mm\n样品3 12.28 N/mm\n样品4 12.3 N/mm\n"
+        "DTS-SM-115 恒温箱 2027-06-01\n"
+        "## Page 8\n2.2 热老化测试\n检测标准：Q/JLY J7110192F\n检测日期 2026.11.05~2026.11.08\n"
+        "温度条件 75°C\n备注：N/A / /\n"
+        "DTS-SM-115 恒温箱 2027-06-01\n"
+    )
+    payload, md = audit_operators.run_active_operators(
+        report_text, 8, [],
+        active_operators=[
+            "id_relation_compare",
+            "date_chain_check",
+            "standard_consistency_check",
+            "equipment_date_conflict_check",
+            "env_format_and_numeric_check",
+        ],
+    )
+    # #7: Sample group 9999999-001 excluded; real sample 2611001A-01001 matches report ID
+    id_op = payload["operators"]["id_relation_compare"]
+    assert id_op["mismatches"] == []
+    assert [c["sample_id"] for c in id_op["comparisons"]] == ["2611001A-01001"]
+
+    # #4 & #14: Majority decimal precision (3x 2-decimal vs 1x 1-decimal -> outlier 12.3 N/mm flagged)
+    env_op = payload["operators"]["env_format_and_numeric_check"]
+    assert len(env_op["decimal_inconsistencies"]) == 1
+    dec_item = env_op["decimal_inconsistencies"][0]
+    assert dec_item["unit"] == "N/mm"
+    assert dec_item["majority_decimals"] == 2
+    assert any(o["value"] == "12.3" for o in dec_item["outliers"])
+
+    # #5: Spaced "N / A" flagged while clean "N/A" and "/" are accepted
+    assert len(env_op["na_space_anomalies"]) == 1
+    assert env_op["na_space_anomalies"][0]["raw"] == "N / A"
+
+    # #15: R08 standard inconsistency + mixed ℃/°C + mixed YYYY-MM-DD / YYYY.MM.DD
+    std_op = payload["operators"]["standard_consistency_check"]
+    assert len(std_op["inconsistencies"]) == 1
+    kinds = {w["kind"] for w in std_op["writing_inconsistencies"]}
+    assert {"temperature_symbol_mixed", "date_format_mixed"} <= kinds
+
+    # #16: Same-day equipment overlap (2026-11-05 ONLY = 1 day) IS flagged as conflict in R22!
+    # #3 & #8: Date overlap for R12 stays strictly >1 day (so 1-day endpoint touch is NOT an R12 date overlap)
+    eq_op = payload["operators"]["equipment_date_conflict_check"]
+    assert any("DTS-SM-115" in c and "同一天" in c for c in eq_op["overlap_conflicts"])
+    records = [
+        {"id": "2.1", "page_start": 4, "page_end": 7},
+        {"id": "2.2", "page_start": 8, "page_end": 8},
+    ]
+    post_payload, post_md = audit_operators.run_post_project_cross_checks(records, [], payload, report_text)
+    assert post_payload["date_overlaps"] == []  # 1-day touch is <=1 day for R12
+    assert any("DTS-SM-115" in x and "同一天" in x for x in post_payload["equipment_overlaps"])
+    assert "含同一天" in post_md
+
+    # Verify R40 binds env_format_and_numeric_check in rule_analyzer
+    plan = rule_analyzer.analyze_rules_heuristic_baseline([
+        {"id": "R40", "title": "结果验证", "fail_when": "数值修约的小数位数不一致"},
+    ])
+    assert any(op["name"] == "env_format_and_numeric_check" for op in plan["rules"][0]["operators"])
+
+    # Verify prompt pool carries all 16 criteria without old conflicting待复核 lines
+    refs_dir = Path(__file__).resolve().parents[1] / "skills" / "audit-report" / "references"
+    header = (refs_dir / "prompts" / "rule-checklist-header.md").read_text(encoding="utf-8")
+    proj = (refs_dir / "prompts" / "project.md").read_text(encoding="utf-8")
+    summ = (refs_dir / "prompts" / "summary.md").read_text(encoding="utf-8")
+    assert "可先后使用且缺少时段记录时保留待复核" not in header
+    assert "美工刀、划格刀" in header and "胶带、毛刷" in header and "环境温湿度计" in header
+    assert "样品组编号不与报告编号做映射" in header
+    assert "大多数数据决定" in header and "N/A" in header and "前后照片编号不一致" in header
+    assert "含同一天" in header and "含同一天" in summ
+    assert "动态按评判/检查要求逐项核对" in proj
+    assert "所有疑似笔误" in proj and "所有疑似笔误" in summ
+
+
+
 
 
 
