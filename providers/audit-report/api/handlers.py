@@ -1829,7 +1829,15 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         deliv_findings = len((delivery_data or {}).get("findings") or [])
         with_img = sum(1 for f in ((delivery_data or {}).get("findings") or []) if isinstance(f, dict) and f.get("image"))
         ev_errs = len((delivery_data or {}).get("evidence_errors") or [])
-        d_parts = ["单项目本地快速汇总完成" if summ_meta.get("mode") == "local_single_project_fast_path" else "AI 综合复核完成"]
+        summ_mode = str(summ_meta.get("mode") or "")
+        dedup_cnt = int(summ_meta.get("dedup_merged_count") or 0)
+        if summ_mode == "local_single_project_fast_path":
+            summ_label = "单项目本地快速汇总完成"
+        elif summ_mode == "local_deterministic_summary":
+            summ_label = f"本地汇总去重完成（合并 {dedup_cnt} 项重复）" if dedup_cnt > 0 else "本地综合汇总完成"
+        else:
+            summ_label = "AI 综合复核完成"
+        d_parts = [summ_label]
         if deliv_findings:
             d_parts.append(f"证据截图 {with_img}/{deliv_findings}")
         if ev_errs:
@@ -1842,7 +1850,9 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             if sd_hint:
                 sd_stage["error_hint"] = sd_hint
     elif summ_st in {"complete", "needs_review"}:
-        sd_stage = {"key": "summary_delivery", "label": "综合复核与报告生成", "status": "running", "completed": 1, "total": 2, "duration_seconds": summ_dur, "detail": "AI 综合复核已完成，正在本地生成证据截图与 Word / HTML 报告"}
+        summ_mode = str(summ_meta.get("mode") or "")
+        done_prefix = "本地汇总已完成" if summ_mode in {"local_single_project_fast_path", "local_deterministic_summary"} else "AI 综合复核已完成"
+        sd_stage = {"key": "summary_delivery", "label": "综合复核与报告生成", "status": "running", "completed": 1, "total": 2, "duration_seconds": summ_dur, "detail": f"{done_prefix}，正在本地生成证据截图与 Word / HTML 报告"}
     elif summ_st == "running":
         sd_stage = {"key": "summary_delivery", "label": "综合复核与报告生成", "status": "running", "completed": 0, "total": 2, "duration_seconds": summ_dur, "detail": "正在进行 AI 综合复核与结论汇总"}
     else:
