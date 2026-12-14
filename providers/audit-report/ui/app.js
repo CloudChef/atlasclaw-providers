@@ -2677,14 +2677,30 @@ async function retryReportUpload(index) {
   await uploadPending();
 }
 
+function closeUploadModal() {
+  if (state.reportUploading) return;
+  state.uploadQueueIds = [];
+  state.uploadQueueDocs = [];
+  if (els.uploadModal) els.uploadModal.hidden = true;
+}
+
+function closeResultModal() {
+  if (els.resultModal) els.resultModal.hidden = true;
+  state.currentResultId = '';
+  state.resultsRequestedFor = '';
+  state.resultRequestVersion += 1;
+  state.currentMaterialsRequestVersion += 1;
+}
+
 function bindEvents() {
   els.uploadButton.addEventListener('click', openUploadModal);
-  els.cancelUpload.addEventListener('click', () => {
-    if (state.reportUploading) return;
-    state.uploadQueueIds = [];
-    state.uploadQueueDocs = [];
-    els.uploadModal.hidden = true;
-  });
+  els.cancelUpload.addEventListener('click', closeUploadModal);
+  if (els.closeUploadIcon) els.closeUploadIcon.addEventListener('click', closeUploadModal);
+  if (els.uploadModal) {
+    els.uploadModal.addEventListener('click', event => {
+      if (event.target === els.uploadModal) closeUploadModal();
+    });
+  }
   els.confirmUpload.addEventListener('click', uploadPending);
   els.fileInput.addEventListener('change', event => addFiles(event.target.files));
   els.dropzone.addEventListener('click', () => els.fileInput.click());
@@ -2736,7 +2752,10 @@ function bindEvents() {
   if (els.closeProgressIcon) els.closeProgressIcon.addEventListener('click', closeProgressModal);
   if (els.progressModal) {
     els.progressModal.addEventListener('click', event => {
-      if (event.target === els.progressModal) closeProgressModal();
+      if (event.target === els.progressModal || event.target.closest('#closeProgressIcon, #closeProgress')) {
+        closeProgressModal();
+        return;
+      }
       const retryButton = event.target.closest('[data-progress-retry-incomplete]');
       const id = state.currentProgressId;
       if (retryButton && id && !retryButton.disabled) {
@@ -2758,15 +2777,20 @@ function bindEvents() {
     });
   }
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && els.progressModal && !els.progressModal.hidden) closeProgressModal();
+    if (event.key !== 'Escape') return;
+    if (els.progressModal && !els.progressModal.hidden) closeProgressModal();
+    else if (els.resultModal && !els.resultModal.hidden) closeResultModal();
+    else if (els.uploadModal && !els.uploadModal.hidden) closeUploadModal();
   });
-  els.closeResult.addEventListener('click', () => {
-    els.resultModal.hidden = true;
-    state.currentResultId = '';
-    state.resultsRequestedFor = '';
-    state.resultRequestVersion += 1;
-    state.currentMaterialsRequestVersion += 1;
-  });
+  els.closeResult.addEventListener('click', closeResultModal);
+  if (els.closeResultIcon) els.closeResultIcon.addEventListener('click', closeResultModal);
+  if (els.resultModal) {
+    els.resultModal.addEventListener('click', event => {
+      if (event.target === els.resultModal || event.target.closest('#closeResultIcon')) {
+        closeResultModal();
+      }
+    });
+  }
   els.reauditResult.addEventListener('click', () => {
     const documentId = state.currentResultId;
     els.resultModal.hidden = true;
@@ -3034,6 +3058,7 @@ function start() {
     fileInput: document.getElementById('fileInput'),
     uploadList: document.getElementById('uploadList'),
     cancelUpload: document.getElementById('cancelUpload'),
+    closeUploadIcon: document.getElementById('closeUploadIcon'),
     confirmUpload: document.getElementById('confirmUpload'),
     resultModal: document.getElementById('resultModal'),
     resultTitle: document.getElementById('resultTitle'),
@@ -3045,6 +3070,7 @@ function start() {
     reportPreviewSection: document.querySelector('.report-preview-section'),
     reportPreviewTitle: document.getElementById('reportPreviewTitle'),
     closeResult: document.getElementById('closeResult'),
+    closeResultIcon: document.getElementById('closeResultIcon'),
     openReport: document.getElementById('openReport'),
     downloadDesensitized: document.getElementById('downloadDesensitized'),
     progressModal: document.getElementById('progressModal'),

@@ -1612,6 +1612,35 @@ def test_sixteen_audit_criteria_operators_and_prompts() -> None:
     assert "所有疑似笔误" in proj and "所有疑似笔误" in summ
 
 
+def test_clean_conclusion_summary_and_modal_close_buttons() -> None:
+    import report_presentation
+
+    legacy = (
+        "# 检测报告审核报告\n\n## 1. 审核结论\n\n**总评：不通过**\n\n"
+        "经核实成立的问题 56 项；待复核问题 0 项、待复核规则 0 条；撤回 8 项。仍有已确认的问题，总评为不通过。\n\n"
+        "## 2. 已确认问题\n\n"
+        "### F-R29-0001 [A] 中英文冲突（R29）\n- **审核状态**：成立\n- **规则号**：R29\n- **页码**：第 19 页\n"
+    )
+    prepared = report_presentation.prepare_publication_markdown(legacy)
+    assert "待复核问题 0 项" not in prepared
+    assert "待复核规则 0 条" not in prepared
+    assert "撤回 8 项" not in prepared
+    assert "共发现问题 56 项" in prepared
+    assert "人工核实" in prepared
+
+    ui_dir = Path(__file__).resolve().parents[1] / "ui"
+    html_text = (ui_dir / "index.html").read_text(encoding="utf-8")
+    js_text = (ui_dir / "app.js").read_text(encoding="utf-8")
+    for icon_id in ("closeProgressIcon", "closeResultIcon", "closeUploadIcon"):
+        assert f'id="{icon_id}"' in html_text
+        assert icon_id in js_text
+    assert "function closeProgressModal()" in js_text
+    assert "function closeResultModal()" in js_text
+    assert "function closeUploadModal()" in js_text
+    assert "event.target.closest('#closeProgressIcon, #closeProgress')" in js_text
+
+
+
 
 
 

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=25" />
+  <link rel="stylesheet" href="style.css?v=26" />
 </head>
 <body>
   <main class="audit-page">
@@ -201,7 +201,10 @@
 
   <div class="modal" id="uploadModal" hidden>
     <div class="modal-card">
-      <h2 id="uploadTitle">上传文档</h2>
+      <div class="modal-header">
+        <h2 id="uploadTitle">上传文档</h2>
+        <button type="button" class="modal-close-btn" id="closeUploadIcon" aria-label="关闭">&times;</button>
+      </div>
       <input type="file" id="fileInput" accept=".pdf,.doc,.docx,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif" multiple hidden />
       <label class="dropzone" id="dropzone">
         <strong>拖拽支持的文件到此处</strong>
@@ -217,7 +220,10 @@
 
   <div class="modal" id="resultModal" hidden>
     <div class="modal-card result-card">
-      <h2 id="resultTitle">审核结果</h2>
+      <div class="modal-header modal-header-sticky">
+        <h2 id="resultTitle">审核结果</h2>
+        <button type="button" class="modal-close-btn" id="closeResultIcon" aria-label="关闭">&times;</button>
+      </div>
       <div class="result-summary" id="resultSummary"></div>
       <section class="report-preview-section">
         <h3 id="reportPreviewTitle">报告预览</h3>
@@ -237,11 +243,11 @@
   <div class="modal" id="progressModal" hidden>
     <div class="modal-card progress-card" role="dialog" aria-modal="true" aria-labelledby="progressModalTitle">
       <div class="progress-modal-header">
-        <div>
+        <div class="progress-modal-title-group">
           <h2 id="progressModalTitle">审核进度详情</h2>
           <p class="progress-modal-subtitle" id="progressModalFile"></p>
         </div>
-        <button type="button" class="progress-modal-close" id="closeProgressIcon" aria-label="关闭">&times;</button>
+        <button type="button" class="modal-close-btn progress-modal-close" id="closeProgressIcon" aria-label="关闭" title="关闭">&times;</button>
       </div>
       <div class="progress-modal-body" id="progressModalBody"></div>
       <div class="modal-actions progress-modal-footer">
@@ -263,6 +269,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=34"></script>
+  <script type="module" src="app.js?v=35"></script>
 </body>
 </html>

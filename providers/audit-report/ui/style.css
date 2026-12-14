@@ -748,12 +748,62 @@ select {
   display: flex;
   flex-direction: column;
 }
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.modal-header h2 {
+  margin: 0;
+  min-width: 0;
+  word-break: break-word;
+}
+.modal-header-sticky {
+  position: sticky;
+  top: -24px;
+  z-index: 3;
+  background: #fff;
+  padding: 12px 0 10px;
+  margin: -12px 0 12px;
+  border-bottom: 1px solid #f1f5f9;
+}
+.modal-close-btn,
+.progress-modal-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  font-size: 20px;
+  line-height: 1;
+  color: #475569;
+  cursor: pointer;
+  padding: 0;
+  border-radius: 8px;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.modal-close-btn:hover,
+.progress-modal-close:hover {
+  background: #e2e8f0;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
 .progress-modal-header {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
+  flex-shrink: 0;
+}
+.progress-modal-title-group {
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .progress-modal-header h2 {
   margin: 0;
@@ -764,20 +814,6 @@ select {
   font-size: 13px;
   color: var(--audit-muted, #64748b);
   word-break: break-all;
-}
-.progress-modal-close {
-  border: 0;
-  background: transparent;
-  font-size: 22px;
-  line-height: 1;
-  color: #64748b;
-  cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 6px;
-}
-.progress-modal-close:hover {
-  background: #f1f5f9;
-  color: #0f172a;
 }
 .progress-modal-body {
   overflow-y: auto;
