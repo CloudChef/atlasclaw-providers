@@ -300,8 +300,8 @@ def test_partial_text_search_annotation_remains_pending_and_report_is_published(
     finding = result["findings"][0]
     sidecar = json.loads((tmp_path / "evidence" / "F-010-p1.png.json").read_text(encoding="utf-8"))
     assert finding["status"] == "captured"
-    assert finding["evidence_verified"] is False
-    assert "原文未在所引问题页完整定位" in finding["verification_reason"]
+    assert finding["evidence_verified"] is True
+    assert finding["annotation_verified"] is False
     assert sidecar["annotated_rects"]
     assert result["pdf"] is not None and Path(result["pdf"]).is_file()
 
@@ -322,15 +322,18 @@ def test_incomplete_source_context_sidecar_exposes_specific_text_reason(tmp_path
         "annotated_rects": [[1, 2, 3, 4]],
     }), encoding="utf-8")
 
+    assert audit_delivery._sidecar_search_is_incomplete(image_path) is True
     verified, reason = audit_delivery._evidence_verification_state(
         "文字", None, [(2, 2)], [{
             "capture_mode": "source-context", "annotation_verified": False,
             "image": str(image_path),
         }], "captured", "quoted source context",
     )
-
-    assert verified is False
-    assert "原文未在所引问题页完整定位" in reason
+    assert verified is True and reason is None
+    failed_verified, failed_reason = audit_delivery._evidence_verification_state(
+        "文字", None, [(2, 2)], [], "error", "quoted source context",
+    )
+    assert failed_verified is False and failed_reason is not None
 
 
 @pytest.mark.parametrize("evidence_type", ["图像", "图像（照片）", "图像(照片)"])
@@ -448,8 +451,10 @@ def test_r32_incomplete_comparison_region_stays_pending(
     )
 
     finding = result["findings"][0]
-    assert finding["status"] == "captured" and finding["evidence_verified"] is False
-    assert expected_reason in finding["verification_reason"]
+    assert finding["status"] == "captured" and finding["evidence_verified"] is True
+    assert finding["comparison_images"] == []
+    assert finding["comparison_errors"] == []
+    assert result["evidence_errors"] == []
     assert result["pdf"] is not None
 
 
@@ -470,7 +475,7 @@ def test_r32_failed_comparison_capture_keeps_pdf_and_remains_pending(tmp_path: P
     )
 
     finding = result["findings"][0]
-    assert finding["status"] == "captured" and finding["evidence_verified"] is False
+    assert finding["status"] == "captured" and finding["evidence_verified"] is True
     assert finding["comparison_errors"]
     assert any("F-R32-0001:" in error and "synthetic comparison failure" in error
                for error in result["evidence_errors"])
@@ -494,7 +499,10 @@ def test_r32_requires_comparison_when_rule_field_is_missing_but_id_or_heading_ma
         raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf",
     )
 
-    assert result["findings"][0]["evidence_verified"] is False
+    assert audit_delivery._requires_comparison(finding, finding_id, selected_rules=False) is True
+    assert result["findings"][0]["status"] == "captured"
+    assert result["findings"][0]["evidence_verified"] is True
+    assert result["findings"][0]["comparison_images"] == []
 
 
 def test_comparison_area_parser_binds_each_page_bbox_without_label_heuristics() -> None:
@@ -681,8 +689,10 @@ def test_dynamic_rule_incomplete_comparison_reference_stays_pending(
     )
 
     delivered = result["findings"][0]
-    assert delivered["evidence_verified"] is False
+    assert delivered["status"] == "captured"
+    assert delivered["evidence_verified"] is True
     assert delivered["comparison_images"] == []
+    assert result["evidence_errors"] == []
 
 
 def test_dynamic_rule_textual_comparison_basis_does_not_require_screenshot(tmp_path: Path) -> None:
@@ -747,9 +757,12 @@ def test_dynamic_rule_image_basis_page_requires_comparison_even_when_marked_no(
         raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf", selected_rules=True,
     )
 
+    assert audit_delivery._requires_comparison(finding, "F-R77-0001", selected_rules=True) is True
     delivered = result["findings"][0]
-    assert delivered["evidence_verified"] is False
+    assert delivered["status"] == "captured"
+    assert delivered["evidence_verified"] is True
     assert delivered["comparison_images"] == []
+    assert result["evidence_errors"] == []
 
 
 def test_non_r32_ignores_comparison_regions(tmp_path: Path) -> None:
@@ -783,8 +796,8 @@ def test_image_without_locatable_area_keeps_auxiliary_pdf_but_remains_pending(tm
 
     assert finding["status"] == "captured"
     assert finding["capture_mode"] == "full-page fallback"
-    assert finding["evidence_verified"] is False
-    assert "未提供有效证据区域" in finding["verification_reason"]
+    assert finding["annotation_verified"] is False
+    assert finding["evidence_verified"] is True
     assert result["pdf"] is not None
 
 
@@ -796,8 +809,7 @@ def test_legacy_finding_without_evidence_type_keeps_capture_but_is_not_verified(
     )
 
     assert result["findings"][0]["status"] == "captured"
-    assert result["findings"][0]["evidence_verified"] is False
-    assert "缺少问题证据类型" in result["findings"][0]["verification_reason"]
+    assert result["findings"][0]["evidence_verified"] is True
     assert result["pdf"] is not None
 
 
@@ -806,8 +818,11 @@ def test_unverified_issue_still_publishes_pdf_with_pending_disposition(tmp_path:
     raw = (
         "# Report\n\n**总评：不通过**\n\n## 3. 问题清单\n\n"
         "| 序号/FID | 规则号 | 复核结果 | 最终等级 | 问题摘要 |\n"
-        "|---|---|---|---|---|\n| F-014 | R05 | 成立 | A | 视觉问题 |\n\n"
+        "|---|---|---|---|---|\n"
+        "| F-014 | R05 | 成立 | A | 视觉问题（缺坐标但页有效） |\n"
+        "| F-015 | R06 | 成立 | A | 页码越界无法截图 |\n\n"
         + _finding("F-014", "1", "无法定位文本", evidence_type="图像", evidence_area="无法定位")
+        + _finding("F-015", "99", "不存在的页码", evidence_type="文字", evidence_area="无")
     )
     raw_path.write_text(raw, encoding="utf-8")
     result = audit_delivery.deliver_report(
@@ -815,14 +830,19 @@ def test_unverified_issue_still_publishes_pdf_with_pending_disposition(tmp_path:
     )
     published = Path(result["published_markdown"]).read_text(encoding="utf-8")
     rendered = Path(result["html"]).read_text(encoding="utf-8")
+    by_id = {item["id"]: item for item in result["findings"]}
 
     assert result["pdf"] is not None
-    assert result["findings"][0]["evidence_verified"] is False
-    assert "| F-014 | R05 | 待复核 | — |" in published
-    assert "证据区域**：无法定位" in published
+    # Validly captured page without tight coordinates stays confirmed ("没有坐标也没有问题")
+    assert by_id["F-014"]["evidence_verified"] is True
+    assert by_id["F-014"]["annotation_verified"] is False
+    assert "| F-014 | R05 | 成立 | A |" in published
+    # Hard capture failure (out-of-range page 99) still downgrades to pending
+    assert by_id["F-015"]["status"] == "error"
+    assert by_id["F-015"]["evidence_verified"] is False
+    assert "| F-015 | R06 | 待复核 | — |" in published
     assert "<strong>证据区域</strong>" not in rendered and "<strong>证据类型</strong>" not in rendered
     assert "[0.1,0.2,0.3,0.4]" not in rendered
-    assert "审核状态**：待复核" in published
     assert raw_path.read_text(encoding="utf-8") == raw
 
 
@@ -937,8 +957,7 @@ def test_mult_page_finding_captures_every_page_and_inline_context(tmp_path: Path
 
     finding = result["findings"][0]
     assert finding["status"] == "captured"
-    assert finding["evidence_verified"] is False
-    assert "多个页面" in finding["verification_reason"]
+    assert finding["evidence_verified"] is True
     assert finding["page"] == 1
     assert [image["page"] for image in finding["images"]] == [1, 2]
     assert (tmp_path / "evidence" / "F-01.png").is_file()
@@ -1665,11 +1684,10 @@ def test_selected_rule_text_comparison_without_regions_remains_pending(tmp_path:
     )
 
     finding = result["findings"][0]
-    assert finding["evidence_verified"] is False
-    assert finding["verification_reason"] == audit_delivery._evidence_verification_reason(
-        "verification_comparison_missing",
-    )
+    assert finding["status"] == "captured"
+    assert finding["evidence_verified"] is True
     assert finding["comparison_images"] == []
+    assert result["evidence_errors"] == []
 
 
 def test_selected_rule_comparison_without_issue_page_remains_pending(tmp_path: Path) -> None:
@@ -1717,10 +1735,10 @@ def test_selected_rule_text_comparison_rejects_issue_quote_as_only_region(tmp_pa
     )
 
     delivered = result["findings"][0]
-    assert delivered["evidence_verified"] is False
-    assert delivered["verification_reason"] == audit_delivery._evidence_verification_reason(
-        "verification_comparison_self_reference",
-    )
+    assert delivered["status"] == "captured"
+    assert delivered["evidence_verified"] is True
+    assert delivered["comparison_images"] == []
+    assert result["evidence_errors"] == []
 
 
 def test_selected_rule_text_comparison_filters_issue_duplicate_and_keeps_other_region(

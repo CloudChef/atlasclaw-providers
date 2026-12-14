@@ -34,5 +34,6 @@
 2. **`rule_verdicts` 增量输出**：
    - 若上下文已提供「已由本地预汇总的无争议规则」，这些无争议的通过/不适用规则**无需在 `rule_verdicts` 中重复输出**（渲染器会自动采用其本地汇总结论；仅当你发现跨项目新问题需要推翻某条预汇总规则时才输出覆盖项）；
    - 其余存在候选问题、待复核、跨项目分歧或未预汇总的规则，必须全部在 `rule_verdicts` 中给出准确 `outcome` 与简明 `reason`（`evidence_ids` 仅使用目录中真实存在的 `EV-xxxx`，留空时由本地按规则自动继承已验证证据）。
-3. 确需新增上游遗漏的跨项目问题时，在 `new_global_findings` 中提供完整字段（`rule_id`/`severity`/`pages`/`summary`/`comparison_basis`/`rationale`/`evidence_ids`）。
-4. 只输出这一个 ` ```summary_decision ` 代码块，不要重复输出 Markdown 报告正文。
+3. **收口原则**：凡全报告未发现明确违规或冲突的规则（例如照片未拍到可读温湿度/设备面板、照片内实物小标签不可辨认、个别项目未单列实测温湿度或未列日期），直接判 `PASS`（若整份报告均无该类要素则判 `NA`），不要因无害缺省保留 `REVIEW`；事实已明确违规的候选直接判 `confirmed`，不要因缺区域坐标降级为 `review`。
+4. 确需新增上游遗漏的跨项目问题时，在 `new_global_findings` 中提供完整字段（`rule_id`/`severity`/`pages`/`summary`/`comparison_basis`/`rationale`/`evidence_ids`）。
+5. 只输出这一个 ` ```summary_decision ` 代码块，不要重复输出 Markdown 报告正文。
