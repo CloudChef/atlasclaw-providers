@@ -390,3 +390,117 @@ def test_desensitize_pdf_fast_tables_handles_wrapped_labels_and_skips_clean_page
         assert "500" in cleaned[1].get_text()
         assert "12.5V" in cleaned[2].get_text()
         assert "67℃" in cleaned[2].get_text()
+
+
+def test_merge_repaired_provenance_fence_preserves_valid_findings_on_truncation() -> None:
+    import audit_workflow
+
+    prev_prov = {
+        "schema_version": 1,
+        "rules": [
+            {"rule_id": "R01", "outcome": "通过", "reason": "ok", "evidence_ids": ["EV-1"]},
+            {"rule_id": "R27", "outcome": "不通过", "reason": "bad", "evidence_ids": ["EV-2"]},
+        ],
+        "findings": [
+            {"finding_id": "F-001-001", "rule_id": "R01", "disposition": "成立", "reason": "ok", "evidence_ids": ["EV-1"]},
+            {"finding_id": "F-013-002", "rule_id": "R27", "disposition": "成立", "reason": "old", "evidence_ids": ["EV-2"]},
+        ],
+    }
+    prev_raw = "# Report\n\n```summary_provenance\n" + json.dumps(prev_prov, ensure_ascii=False) + "\n```"
+
+    # Case 1: retry truncated and omitted `findings` completely
+    truncated_retry = (
+        "# Report\n\n```summary_provenance\n"
+        + json.dumps({"schema_version": 1, "rules": prev_prov["rules"]}, ensure_ascii=False)
+        + "\n```"
+    )
+    merged = audit_workflow._merge_repaired_provenance_fence(truncated_retry, prev_raw, "summary_provenance")
+    payload = json.loads(merged.split("```summary_provenance\n", 1)[1].rsplit("\n```", 1)[0])
+    assert len(payload["findings"]) == 2
+    assert {f["finding_id"] for f in payload["findings"]} == {"F-001-001", "F-013-002"}
+
+    # Case 2: retry returned only the 1 repaired finding
+    partial_retry = (
+        "# Report\n\n```summary_provenance\n"
+        + json.dumps({
+            "schema_version": 1,
+            "rules": prev_prov["rules"],
+            "findings": [
+                {"finding_id": "F-013-002", "rule_id": "R27", "disposition": "成立", "reason": "fixed", "evidence_ids": ["EV-2", "EV-9"]},
+            ],
+        }, ensure_ascii=False)
+        + "\n```"
+    )
+    merged2 = audit_workflow._merge_repaired_provenance_fence(partial_retry, prev_raw, "summary_provenance")
+    payload2 = json.loads(merged2.split("```summary_provenance\n", 1)[1].rsplit("\n```", 1)[0])
+    by_id = {f["finding_id"]: f for f in payload2["findings"]}
+    assert set(by_id) == {"F-001-001", "F-013-002"}
+    assert by_id["F-013-002"]["reason"] == "fixed"
+    assert audit_workflow._summary_candidate_score(set(), {"F-013-002"}, ["err1"]) < audit_workflow._summary_candidate_score(
+        {"R01"}, {"F-001-001", "F-013-002"}, ["err1", "err2"],
+    )
+
+
+def test_validate_delivery_result_allows_zero_docx_images_when_published_md_has_no_images(
+    tmp_path: Path,
+) -> None:
+    import render_docx
+    import run_document_audit
+
+    md_path = tmp_path / "audit-report.enriched.md"
+    md_path.write_text(
+        "# 检测报告审核报告\n\n## 1. 审核结论\n\n**总评：待复核**\n\n## 2. 已确认问题\n\n无已确认问题。\n",
+        encoding="utf-8",
+    )
+    docx_path = tmp_path / "audit-report.docx"
+    render_docx.render_docx(md_path, docx_path)
+    img_path = tmp_path / "evidence" / "F-R01-0001.png"
+    img_path.parent.mkdir(parents=True)
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+
+    delivery = {
+        "report_format": "docx",
+        "report_file": str(docx_path),
+        "report_docx": str(docx_path),
+        "report_generated_at": "2026-12-14T08:45:56+00:00",
+        "published_markdown": str(md_path),
+        "errors": [],
+        "evidence_errors": [],
+        "findings": [
+            {
+                "id": "F-R01-0001",
+                "status": "captured",
+                "image": str(img_path),
+                "images": [{"image": str(img_path), "reference": "evidence/F-R01-0001.png"}],
+            }
+        ],
+    }
+    problems = run_document_audit._validate_delivery_result(delivery, tmp_path, allow_incomplete=True)
+    assert "report DOCX structure is invalid" not in problems
+
+
+def test_report_preview_title_and_ui_subtitle_copy(tmp_path: Path) -> None:
+    report_file = tmp_path / "audit-report.docx"
+    report_file.write_bytes(b"placeholder")
+    document = {
+        "file_name": "【20250328】GDTSQ2504004A03- 门板总成.pdf",
+        "report_generated_at": "2026-12-14T04:19:21+00:00",
+    }
+    title = handlers._report_preview_title(document, report_file)
+    assert title.startswith("文件审核_【20250328】GDTSQ2504004A03- 门板总成_")
+    assert len(title.rsplit("_", 2)[-2]) == 8  # YYYYMMDD
+
+    raw_html = b"<!DOCTYPE html><html><head><title>audit-report.enriched</title></head><body>ok</body></html>"
+    updated_html = handlers._replace_html_title(raw_html, title).decode("utf-8")
+    assert f"<title>{title}</title>" in updated_html
+    assert "audit-report.enriched" not in updated_html
+
+    expected_copy = (
+        "您可以上传待检查的文档或报告，选择共享规范、标准、台账或其他参考资料进行核查，"
+        "平台会生成包含结论、问题说明及依据的审核报告。"
+    )
+    app_js = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+    index_html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
+    assert expected_copy in app_js
+    assert expected_copy in index_html
+    assert "app.js?v=36" in index_html

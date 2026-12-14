@@ -104,6 +104,85 @@ def _splice_only_fenced_block(raw: str, previous_markdown: str | None, fence_nam
     return raw
 
 
+def _merge_repaired_provenance_fence(
+    raw: str, previous_raw: str | None, fence_name: str = "summary_provenance",
+) -> str:
+    """Merge a partial repaired provenance JSON block onto the previous attempt's block.
+
+    On large reports (e.g. 300+ findings), a provenance-repair LLM reply may omit
+    already-valid `findings` or `rules` entries due to output truncation or incremental
+    repair. Preserving untouched entries from `previous_raw` prevents a single-finding
+    repair from wiping out hundreds of valid findings.
+    """
+    if not previous_raw or not isinstance(raw, str):
+        return raw
+    pattern = re.compile(rf"```{re.escape(fence_name)}\s*\n(.*?)\n```", re.DOTALL)
+    prev_matches = list(pattern.finditer(previous_raw))
+    curr_matches = list(pattern.finditer(raw))
+    if not prev_matches or not curr_matches:
+        return raw
+    try:
+        prev_obj = json.loads(prev_matches[-1].group(1))
+        curr_obj = json.loads(curr_matches[-1].group(1))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return raw
+    if not isinstance(prev_obj, dict) or not isinstance(curr_obj, dict):
+        return raw
+    merged = dict(prev_obj)
+    for k, v in curr_obj.items():
+        if k not in {"rules", "findings"}:
+            merged[k] = v
+    changed = False
+    for list_key, id_key in (("rules", "rule_id"), ("findings", "finding_id")):
+        prev_list = prev_obj.get(list_key)
+        curr_list = curr_obj.get(list_key)
+        if not isinstance(prev_list, list) or not prev_list:
+            if isinstance(curr_list, list):
+                merged[list_key] = curr_list
+            continue
+        if not isinstance(curr_list, list) or not curr_list:
+            merged[list_key] = prev_list
+            changed = True
+            continue
+        curr_by_id: dict[str, dict[str, Any]] = {}
+        curr_extra: list[Any] = []
+        for item in curr_list:
+            if isinstance(item, dict) and isinstance(item.get(id_key), str) and item[id_key].strip():
+                curr_by_id[item[id_key].strip()] = item
+            else:
+                curr_extra.append(item)
+        if len(curr_by_id) < len(prev_list):
+            combined: list[Any] = []
+            seen_ids: set[str] = set()
+            for item in prev_list:
+                if isinstance(item, dict) and isinstance(item.get(id_key), str) and item[id_key].strip():
+                    ident = item[id_key].strip()
+                    seen_ids.add(ident)
+                    combined.append(curr_by_id.get(ident, item))
+                else:
+                    combined.append(item)
+            for ident, item in curr_by_id.items():
+                if ident not in seen_ids:
+                    combined.append(item)
+            combined.extend(curr_extra)
+            merged[list_key] = combined
+            changed = True
+        else:
+            merged[list_key] = curr_list
+    if not changed:
+        return raw
+    target = curr_matches[-1]
+    serialized = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
+    return raw[:target.start()] + f"```{fence_name}\n{serialized}\n```" + raw[target.end():]
+
+
+def _summary_candidate_score(
+    affected_rules: set[str], affected_findings: set[str], errors: list[str],
+) -> tuple[int, int]:
+    """Lower is better: minimize affected rules+findings, then total error count."""
+    return (len(affected_rules) + len(affected_findings), len(errors))
+
+
 def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") -> str:
     """Apply whitelist-only structural type normalization to a fenced JSON contract.
 
@@ -4376,6 +4455,9 @@ async def execute_audit(
                     raw = _splice_only_fenced_block(
                         raw, validated_summary_fallback.get("markdown"), "summary_provenance",
                     )
+                    raw = _merge_repaired_provenance_fence(
+                        raw, previous_summary_raw, "summary_provenance",
+                    )
                     (output_dir / name).write_bytes(raw.encode("utf-8"))
                 raw = _normalize_contract_json_safe(raw, "summary_provenance")
                 summary_evidence_history.extend(summary_evidence)
@@ -4510,7 +4592,7 @@ async def execute_audit(
                     and finding_id not in fresh_findings
                 }
                 if provenance_errors:
-                    validated_summary_fallback = {
+                    current_candidate = {
                         "markdown": clean_summary,
                         "rules": set(provenance_rules),
                         "findings": set(provenance_findings),
@@ -4519,6 +4601,21 @@ async def execute_audit(
                         "errors": list(provenance_errors),
                         "response_file": name,
                     }
+                    curr_score = _summary_candidate_score(
+                        current_candidate["rules"] | current_candidate["unresolved_rules"],
+                        current_candidate["findings"] | current_candidate["unresolved_findings"],
+                        current_candidate["errors"],
+                    )
+                    if validated_summary_fallback is None:
+                        validated_summary_fallback = current_candidate
+                    else:
+                        prev_score = _summary_candidate_score(
+                            validated_summary_fallback["rules"] | validated_summary_fallback["unresolved_rules"],
+                            validated_summary_fallback["findings"] | validated_summary_fallback["unresolved_findings"],
+                            validated_summary_fallback["errors"],
+                        )
+                        if curr_score < prev_score:
+                            validated_summary_fallback = current_candidate
                 if provenance_errors and provenance_corrections == 0:
                     entry.update(status="invalid_provenance", provenance_errors=provenance_errors)
                     summary_error = ValueError("Summary provenance validation failed: "
@@ -4530,11 +4627,27 @@ async def execute_audit(
                     continue
                 if provenance_errors:
                     summary_provenance_pending = True
+                    chosen = validated_summary_fallback or {
+                        "markdown": clean_summary,
+                        "rules": set(provenance_rules),
+                        "findings": set(provenance_findings),
+                        "unresolved_rules": set(unresolved_upstream_rules),
+                        "unresolved_findings": set(unresolved_upstream_findings),
+                        "errors": list(provenance_errors),
+                        "response_file": name,
+                    }
                     main_markdown = _preserve_upstream_pending(
-                        clean_summary, provenance_rules | unresolved_upstream_rules,
-                        provenance_findings | unresolved_upstream_findings, provenance_errors,
+                        chosen["markdown"],
+                        chosen["rules"] | chosen["unresolved_rules"],
+                        chosen["findings"] | chosen["unresolved_findings"],
+                        chosen["errors"],
                     )
-                    entry.update(status="invalid_provenance_pending", provenance_errors=provenance_errors)
+                    entry.update(
+                        status="invalid_provenance_pending",
+                        provenance_errors=chosen["errors"],
+                        selected_response_file=chosen["response_file"],
+                    )
+                    completed_name = chosen["response_file"]
                 else:
                     summary_provenance_pending = bool(unresolved_upstream_rules or unresolved_upstream_findings)
                     main_markdown = _preserve_upstream_pending(
@@ -4550,8 +4663,9 @@ async def execute_audit(
                             manifest["summary"]["verified_merge_targets"] = published_merge_targets(
                                 clean_summary, verified_merge_targets,
                             )
+                    completed_name = name
                 manifest["summary"]["status"] = "needs_review" if summary_provenance_pending else "complete"
-                manifest["summary"]["completed_response_file"] = name
+                manifest["summary"]["completed_response_file"] = completed_name
                 break
             except ValueError as exc:
                 entry["status"] = "invalid_format"
