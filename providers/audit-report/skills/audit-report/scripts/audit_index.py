@@ -18,7 +18,31 @@ Progress = Callable[[dict[str, Any]], Any]
 
 
 _SKELETON_TOC_LINE_RE = re.compile(
-    r"^\s*((?:\d+(?:\.\d+)*)\.?\s*[^\r\n.·…]{2,80}?)\s*(?:[.·…]{2,}|\s{3,})\s*(\d{1,4})\s*$"
+    r"^\s*((?:\d+(?:\.\d+)*)\.?\s*[^\r\n.·…]{2,260}?)\s*(?:[.·…]{2,}|\s{3,})\s*(\d{1,4})\s*$"
+)
+_TOC_ORPHAN_DOTS_RE = re.compile(r"^\s*[.·…]{2,}\s*(\d{1,4})\s*$")
+_TOC_WRAP_TAIL_RE = re.compile(r"^\s*([^\d\s][^\r\n.·…]{0,140}?)\s*[.·…]{2,}\s*(\d{1,4})\s*$")
+_TOC_SECTION_START_RE = re.compile(r"^\s*\d+(?:\.\d+)*[.、\s]+\S")
+_TOC_TRAILING_PAGE_RE = re.compile(r"(?:[.·…]{2,}|\s{3,})\s*\d{1,4}\s*$")
+_TOC_SEC_ID_RE = re.compile(r"^(\d+(?:\.\d+)*)[.、\s]+(.*)$")
+_TOC_EXPLICIT_PROJECT_RE = re.compile(r"(?:检测项目|试验项目|测试项目|Test\s*Item)", re.IGNORECASE)
+_TOC_BOILERPLATE_RE = re.compile(
+    r"(?:^目录$|来样照片|功能参数|工作模式|功能状态|试验顺序|结论汇总|检测报告声明|报告发布和修订|测试样品|样品信息|附录|"
+    r"Samples?\s+as-received|functional\s+parameter|operating\s+mode|test\s+sequence|conclusion\s+summary|"
+    r"test\s+reports?\s+statement|release\s+and\s+revise)",
+    re.IGNORECASE,
+)
+_TOC_PROJECT_PREFIX_STRIP_RE = re.compile(
+    r"^(?:(?:检测项目|试验项目|测试项目)\s*)?(?:Test\s*Item\s*)?[:：]?\s*",
+    re.IGNORECASE,
+)
+_PROJECT_BODY_MARKER_RE = re.compile(
+    r"(?:检测标准|检测方法|检测结果|检测设备|Test\s*Standards?|Test\s*Method|Test\s*Results?|Test\s*Equipment)",
+    re.IGNORECASE,
+)
+_DECLARATION_PAGE_RE = re.compile(
+    r"(?:检测报告声明|报告发布和修订|Test\s*reports?\s*statement|Release\s+and\s+revise)",
+    re.IGNORECASE,
 )
 _SKELETON_HEADING_RE = re.compile(
     r"^\s*(?:\d+(?:\.\d+)*\s*[.、\s]+\S|.*(?:检测项目|试验项目|测试项目|结论汇总|来样照片|测试样品|检测报告声明|Test\s*Item))"
@@ -26,54 +50,238 @@ _SKELETON_HEADING_RE = re.compile(
 _RESULT_TABLE_MARKER_RE = re.compile(r"检测结果|样品编号|评判要求|Test\s*Result")
 
 
+def _normalize_toc_lines(raw: str) -> list[str]:
+    """Rejoin wrapped multi-line TOC entries (e.g. title line + orphan dot-leader/page line)."""
+    out: list[str] = []
+    for line in str(raw or "").splitlines():
+        if line.startswith("## Page "):
+            continue
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if (
+            _TOC_ORPHAN_DOTS_RE.match(stripped)
+            and out
+            and not _TOC_TRAILING_PAGE_RE.search(out[-1])
+        ):
+            out[-1] = out[-1].rstrip() + " " + stripped
+            continue
+        if (
+            _TOC_WRAP_TAIL_RE.match(stripped)
+            and out
+            and _TOC_SECTION_START_RE.match(out[-1])
+            and not _TOC_TRAILING_PAGE_RE.search(out[-1])
+        ):
+            out[-1] = out[-1].rstrip() + " " + stripped
+            continue
+        out.append(line)
+    return out
+
+
+def _extract_toc_entries_from_page(raw: str, page_count: int) -> list[tuple[str, int]]:
+    entries: list[tuple[str, int]] = []
+    for line in _normalize_toc_lines(raw):
+        m = _SKELETON_TOC_LINE_RE.match(line)
+        if not m:
+            continue
+        target = int(m.group(2))
+        if 1 <= target <= page_count:
+            title = re.sub(r"\s+", " ", m.group(1)).strip()
+            entries.append((title, target))
+    return entries
+
+
+def _toc_entries_anchored(entries: list[tuple[str, int]], page_map: dict[int, str], page_count: int) -> bool:
+    if len(entries) < 2:
+        return False
+    if any(b < a for (_t1, a), (_t2, b) in zip(entries, entries[1:])):
+        return False
+    for title, target in entries:
+        core = re.sub(r"^\d+(?:\.\d+)*[.、\s]*", "", title)
+        core = re.sub(r"[\s:：]+", "", core).strip()
+        frag = core[:5]
+        if not frag:
+            continue
+        window = "".join(
+            re.sub(r"[\s:：]+", "", str(page_map.get(adj) or ""))
+            for adj in (target - 1, target, target + 1)
+            if 1 <= adj <= page_count
+        )
+        if frag not in window:
+            return False
+    return True
+
+
 def detect_toc_pages(page_map: dict[int, str], page_count: int) -> list[int]:
-    """Identify verified TOC pages in pages 1..5 using 3 deterministic signals.
+    """Identify verified TOC pages in pages 1..6 using 3 deterministic signals.
 
     A page qualifies only when:
-    1. Normalized text contains a TOC header (目录 / CONTENTS / TABLEOFCONTENTS).
+    1. Normalized text contains a TOC header (目录 / CONTENTS / CATALOGUE / TABLEOFCONTENTS),
+       or immediately follows an already-verified TOC page as a continuation.
     2. At least 2 entries match `<title> <dots/spaces> <page>` with non-decreasing
        valid page numbers in `1..page_count`.
     3. 100% of extracted candidate entries match a title keyword on physical page `p`
        (or adjacent `p±1`), guarding against broken/stale TOC page numbers.
     """
     toc_pages: list[int] = []
-    for pno in range(1, min(6, page_count + 1)):
+    last_toc_target = 0
+    for pno in range(1, min(7, page_count + 1)):
         raw = str(page_map.get(pno) or "")
         compact = re.sub(r"\s+", "", raw).upper()
-        if not any(tok in compact for tok in ("目录", "CONTENTS", "TABLEOFCONTENTS")):
+        has_header = any(tok in compact for tok in ("目录", "CONTENTS", "CATALOGUE", "TABLEOFCONTENTS"))
+        is_continuation = bool(toc_pages and pno == toc_pages[-1] + 1)
+        if not (has_header or is_continuation):
             continue
-        entries: list[tuple[str, int]] = []
-        for line in raw.splitlines():
-            m = _SKELETON_TOC_LINE_RE.match(line)
-            if not m:
-                continue
-            target = int(m.group(2))
-            if 1 <= target <= page_count:
-                entries.append((m.group(1).strip(), target))
-        if len(entries) < 2:
+        entries = _extract_toc_entries_from_page(raw, page_count)
+        if not _toc_entries_anchored(entries, page_map, page_count):
             continue
-        # Non-decreasing target pages
-        if any(b < a for (_t1, a), (_t2, b) in zip(entries, entries[1:])):
+        if is_continuation and not has_header and entries[0][1] < last_toc_target:
             continue
-        # Cross-verify 100% of TOC entries against physical target pages (p or p±1)
-        all_anchored = True
-        for title, target in entries:
-            core = re.sub(r"^\d+(?:\.\d+)*[.、\s]*", "", title)
-            core = re.sub(r"[\s:：]+", "", core).strip()
-            frag = core[:5]
-            if not frag:
-                continue
-            window = "".join(
-                re.sub(r"[\s:：]+", "", str(page_map.get(adj) or ""))
-                for adj in (target - 1, target, target + 1)
-                if 1 <= adj <= page_count
-            )
-            if frag not in window:
-                all_anchored = False
-                break
-        if all_anchored:
-            toc_pages.append(pno)
+        toc_pages.append(pno)
+        last_toc_target = entries[-1][1]
     return toc_pages
+
+
+def parse_local_toc_index(
+    page_map: dict[int, str],
+    page_count: int,
+    *,
+    toc_pages: list[int] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Deterministically build & verify a project index directly from verified TOC pages (0 LLM calls).
+
+    Returns `(index_obj, "")` when every extracted project passes strict physical-page
+    anchoring and unassigned result-table checks; otherwise `(None, reason)` so callers
+    seamlessly fall back to Tier 2 (compact TOC-anchored skeleton) or Tier 3 (chunked scan).
+    """
+    verified_toc = list(toc_pages) if toc_pages is not None else detect_toc_pages(page_map, page_count)
+    if not verified_toc:
+        return None, "no_verified_toc"
+
+    all_entries: list[dict[str, Any]] = []
+    for pno in verified_toc:
+        for raw_title, target in _extract_toc_entries_from_page(str(page_map.get(pno) or ""), page_count):
+            sm = _TOC_SEC_ID_RE.match(raw_title)
+            sec_id = sm.group(1).strip() if sm else ""
+            title_body = sm.group(2).strip() if sm else raw_title
+            all_entries.append({
+                "sec_id": sec_id,
+                "raw_title": title_body,
+                "full_title": raw_title,
+                "page": target,
+            })
+    if len(all_entries) < 2:
+        return None, "insufficient_toc_entries"
+
+    # Pass A: explicit test-item markers (e.g. `检测项目 Test Item: ...`), excluding boilerplate/summary rows
+    project_indices = [
+        idx for idx, entry in enumerate(all_entries)
+        if _TOC_EXPLICIT_PROJECT_RE.search(entry["full_title"])
+        and not _TOC_BOILERPLATE_RE.search(entry["raw_title"])
+    ]
+    # Pass B: child sections (`x.y`) with test body markers on their target pages when no explicit marker exists
+    if not project_indices:
+        for idx, entry in enumerate(all_entries):
+            if "." not in entry["sec_id"] or _TOC_BOILERPLATE_RE.search(entry["raw_title"]):
+                continue
+            pno = entry["page"]
+            body_blob = str(page_map.get(pno) or "") + "\n" + str(page_map.get(min(page_count, pno + 1)) or "")
+            if _PROJECT_BODY_MARKER_RE.search(body_blob):
+                project_indices.append(idx)
+
+    if not project_indices:
+        return None, "no_project_entries_in_toc"
+
+    projects: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    prev_end = 0
+    for seq, idx in enumerate(project_indices, 1):
+        entry = all_entries[idx]
+        page_start = entry["page"]
+        if page_start <= prev_end:
+            return None, f"overlapping_toc_project_start:{entry['sec_id']}@{page_start}"
+        next_page = None
+        for nxt in all_entries[idx + 1:]:
+            if nxt["page"] > page_start:
+                next_page = nxt["page"]
+                break
+        if next_page is not None:
+            page_end = next_page - 1
+        else:
+            page_end = page_count
+            # Exclude a trailing declaration-only final page if it isn't listed as a separate TOC entry
+            if page_end > page_start:
+                last_txt = str(page_map.get(page_end) or "")
+                if _DECLARATION_PAGE_RE.search(last_txt) and not _RESULT_TABLE_MARKER_RE.search(last_txt):
+                    page_end -= 1
+        if not (1 <= page_start <= page_end <= page_count):
+            return None, f"invalid_toc_page_range:{page_start}..{page_end}"
+        pid = entry["sec_id"] or f"P{seq}"
+        if pid in seen_ids:
+            return None, f"duplicate_toc_project_id:{pid}"
+        seen_ids.add(pid)
+        clean_title = _TOC_PROJECT_PREFIX_STRIP_RE.sub("", entry["raw_title"]).strip()
+        clean_title = re.sub(r"\s+", " ", clean_title).strip(" :：") or entry["raw_title"]
+        projects.append({
+            "id": pid,
+            "title": clean_title,
+            "page_start": page_start,
+            "page_end": page_end,
+        })
+        prev_end = page_end
+
+    candidate = {"projects": projects}
+    ok, reason = verify_skeleton_index_result(candidate, page_map, page_count)
+    if not ok:
+        return None, f"verify_failed:{reason}"
+    return candidate, ""
+
+
+def build_toc_anchored_skeleton(
+    page_map: dict[int, str],
+    page_count: int,
+    toc_pages: list[int],
+    *,
+    max_chars: int = 28000,
+) -> str:
+    """Build a compact TOC-anchored skeleton (full TOC pages + heading snippets of referenced pages)."""
+    toc_set = set(toc_pages)
+    target_pages: set[int] = set(range(1, min(7, page_count + 1)))
+    target_pages.update(range(max(1, page_count - 1), page_count + 1))
+    for pno in toc_pages:
+        for _title, target in _extract_toc_entries_from_page(str(page_map.get(pno) or ""), page_count):
+            target_pages.add(target)
+            if target + 1 <= page_count:
+                target_pages.add(target + 1)
+
+    parts: list[str] = []
+    total_len = 0
+    for pno in sorted(target_pages):
+        raw = str(page_map.get(pno) or "")
+        if pno in toc_set:
+            block = raw
+        else:
+            lines = raw.splitlines()
+            kept: list[str] = []
+            non_empty = 0
+            for line in lines:
+                if line.startswith("## Page "):
+                    kept.append(line)
+                    continue
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if non_empty < 5 or _SKELETON_HEADING_RE.match(stripped):
+                    kept.append(re.sub(r"[ \t]{2,}", " ", line))
+                    non_empty += 1
+                    if len(kept) >= 12:
+                        break
+            block = "\n".join(kept)
+        if total_len + len(block) > max_chars and pno not in toc_set:
+            break
+        parts.append(block)
+        total_len += len(block) + 2
+    return "\n\n".join(parts)
 
 
 def build_index_skeleton(
@@ -498,13 +706,55 @@ async def build_index_artifact(
         manifest["index"]["status"] = "running"
         audit_workflow._save_json(manifest_path, manifest)
         index: dict[str, Any] | None = None
-        skeleton_text, verified_toc_pages = build_index_skeleton(page_map, page_count)
-        use_skeleton = (
-            len(report_text) >= 4000
-            and len(skeleton_text) < int(0.65 * len(report_text))
-            and (page_count <= 32 or (bool(verified_toc_pages) and len(skeleton_text) <= 32000))
-        )
-        if use_skeleton:
+
+        # Tier 1: Pure-Python verified TOC parser (0 LLM calls, < 0.2s even on 472+ pages)
+        toc_started = time.perf_counter()
+        verified_toc_pages = detect_toc_pages(page_map, page_count)
+        if verified_toc_pages:
+            local_toc_cand, local_toc_reason = parse_local_toc_index(
+                page_map, page_count, toc_pages=verified_toc_pages,
+            )
+            if local_toc_cand is not None:
+                try:
+                    raw_local_toc = json.dumps(local_toc_cand, ensure_ascii=False, indent=2)
+                    parsed_local_toc = audit_workflow._parse_index(raw_local_toc, page_count)
+                    (index_dir / "index-local-toc.json").write_bytes(raw_local_toc.encode("utf-8"))
+                    toc_elapsed = round(time.perf_counter() - toc_started, 3)
+                    index = parsed_local_toc
+                    manifest["index"].update({
+                        "status": "complete",
+                        "mode": "local_toc_fast_path",
+                        "toc_pages": verified_toc_pages,
+                        "duration_seconds": toc_elapsed,
+                    })
+                    manifest["index"]["attempts"].append({
+                        "response_file": "index-local-toc.json",
+                        "status": "complete",
+                        "mode": "local_toc_fast_path",
+                    })
+                    audit_workflow._save_json(manifest_path, manifest)
+                except ValueError as exc:
+                    manifest["index"]["local_toc_fallback_reason"] = str(exc)
+            elif local_toc_reason:
+                manifest["index"]["local_toc_fallback_reason"] = local_toc_reason
+
+        # Tier 2: Compact skeleton (1 LLM call; TOC-anchored when TOC exists on long reports)
+        if index is None:
+            if verified_toc_pages and page_count > 32:
+                skeleton_text = build_toc_anchored_skeleton(page_map, page_count, verified_toc_pages)
+            else:
+                skeleton_text, verified_toc_pages = build_index_skeleton(
+                    page_map, page_count, toc_pages=verified_toc_pages,
+                )
+            use_skeleton = (
+                len(report_text) >= 4000
+                and len(skeleton_text) < int(0.65 * len(report_text))
+                and (page_count <= 32 or (bool(verified_toc_pages) and len(skeleton_text) <= 32000))
+            )
+        else:
+            skeleton_text = ""
+            use_skeleton = False
+        if index is None and use_skeleton:
             index_builder, _, _ = audit_workflow._load_builders()
             skel_prompt = index_builder(
                 skeleton_text, page_count, ruleset=active_rules,

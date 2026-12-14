@@ -4306,6 +4306,7 @@ async def execute_audit(
             not in {"0", "false", "no"}
         )
         if use_structured_summary and projects and (local_all_enabled or (local_single_enabled and len(projects) == 1)):
+            local_summ_t0 = time.monotonic()
             local_report_no = str(
                 (precheck_facts_payload.get("operators") or {})
                 .get("report_id_consistency", {})
@@ -4344,7 +4345,7 @@ async def execute_audit(
                 local_mode = "local_deterministic_summary"
             if local_decision is not None:
                 try:
-                    merged_targets_combined = {**verified_merge_targets, **local_merge_targets}
+                    merged_targets_combined = dict(local_merge_targets)
                     local_raw = render_summary_from_decision(
                         local_decision,
                         active_rules=active_rules,
@@ -4417,6 +4418,7 @@ async def execute_audit(
                         manifest["summary"].update({
                             "status": local_status,
                             "mode": local_mode,
+                            "duration_seconds": round(time.monotonic() - local_summ_t0, 2),
                             "dedup_merged_count": len(local_merge_targets),
                             "completed_response_file": "audit-main-raw.md",
                             "attempts": [{
@@ -4427,8 +4429,17 @@ async def execute_audit(
                             }],
                         })
                         _save_json(manifest_path, manifest)
-                except Exception:
-                    # Any unexpected validation edge case cleanly falls back to LLM summary
+                    else:
+                        manifest["summary"]["local_summary_fallback_reason"] = (
+                            f"provenance_rejected: rules={len(local_prov_rules)} "
+                            f"findings={len(local_prov_findings)} errors={len(local_prov_errors)}"
+                        )
+                        _save_json(manifest_path, manifest)
+                except Exception as exc:
+                    # Any unexpected validation edge case cleanly falls back to LLM summary,
+                    # while recording the exact cause in workflow.json for diagnostics.
+                    manifest["summary"]["local_summary_fallback_reason"] = f"{type(exc).__name__}: {exc}"
+                    _save_json(manifest_path, manifest)
                     main_markdown = None
 
         summary_prompt = ""
