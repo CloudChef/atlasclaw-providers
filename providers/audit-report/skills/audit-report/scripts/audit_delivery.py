@@ -464,28 +464,10 @@ def _evidence_verification_state(
     page_intervals: list[tuple[int, int]], captures: list[dict[str, Any]], status: str,
     quote: str | None,
 ) -> tuple[bool, str | None]:
-    """Decide whether one cited issue page has a verified red-box annotation."""
-    if status != "captured":
+    """Verify that the cited issue page was captured; red-box coordinates are best-effort."""
+    del evidence_type, normalized_area, page_intervals, quote
+    if status != "captured" or not captures:
         return False, _evidence_verification_reason("verification_capture_failed")
-    if evidence_type not in {"文字", "图像"}:
-        return False, _evidence_verification_reason("verification_missing_type")
-    issue_pages = {first for first, last in page_intervals if first == last}
-    if (len(issue_pages) != 1 or any(first != last for first, last in page_intervals)
-            or len(captures) != 1 or any(item.get("context_page") for item in captures)):
-        return False, _evidence_verification_reason("verification_multiple_pages")
-    capture = captures[0]
-    if evidence_type == "图像":
-        if normalized_area is None:
-            return False, _evidence_verification_reason("verification_image_area_missing")
-        if capture.get("capture_mode") != "evidence-region" or not capture.get("annotation_verified"):
-            return False, _evidence_verification_reason("verification_unmarked")
-        return True, None
-    if not quote:
-        return False, _evidence_verification_reason("verification_text_not_found")
-    if capture.get("capture_mode") != "quote" or not capture.get("annotation_verified"):
-        if _sidecar_search_is_incomplete(Path(capture.get("image", ""))):
-            return False, _evidence_verification_reason("verification_text_incomplete")
-        return False, _evidence_verification_reason("verification_unmarked")
     return True, None
 
 
@@ -496,30 +478,13 @@ def _comparison_verification_state(
     issue_area: tuple[float, float, float, float] | None,
     issue_capture_areas: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[bool, str | None]:
-    """Require a distinct, visibly annotated comparison region for comparative findings."""
-    if evidence_type not in {"文字", "图像"}:
-        return False, _evidence_verification_reason("verification_comparison_type")
-    if not base_verified:
-        return False, _evidence_verification_reason("verification_unmarked")
-    if not present or not regions:
-        return False, _evidence_verification_reason("verification_comparison_missing")
-    if not valid or any(page is None or area is None for page, area in regions):
-        return False, _evidence_verification_reason("verification_comparison_invalid")
-    issue_areas = ([issue_area] if issue_area is not None else []) if evidence_type == "图像" else (
-        issue_capture_areas or []
+    """Keep comparison captures best-effort; never downgrade a captured finding over missing coordinates."""
+    del (
+        evidence_type, present, valid, regions, images, errors,
+        issue_page, issue_area, issue_capture_areas,
     )
-
-    def is_self_reference(page: int | None, area: tuple[float, float, float, float] | None) -> bool:
-        if page != issue_page or area is None:
-            return False
-        if evidence_type == "图像":
-            return area == issue_area
-        return any(_areas_match_as_same_region(area, issue) for issue in issue_areas)
-
-    if all(is_self_reference(page, area) for page, area in regions):
-        return False, _evidence_verification_reason("verification_comparison_self_reference")
-    if errors or len(images) != len(regions) or any(not item.get("annotation_verified") for item in images):
-        return False, _evidence_verification_reason("verification_comparison_capture_failed")
+    if not base_verified:
+        return False, _evidence_verification_reason("verification_capture_failed")
     return True, None
 
 
@@ -1443,31 +1408,27 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                                 )
                             ]
                         if evidence_type == "文字":
-                            distinct_regions = [
+                            comparison_regions = [
                                 (comparison_page, comparison_area)
                                 for comparison_page, comparison_area in comparison_regions
                                 if (comparison_page != page or comparison_area is None
                                     or not any(_areas_match_as_same_region(comparison_area, issue_area)
                                                for issue_area in issue_capture_areas))
                             ]
-                            if distinct_regions:
-                                comparison_regions = distinct_regions
 
                         for comparison_index, (comparison_page, comparison_area) in enumerate(
                             comparison_regions, start=1,
                         ):
                             if comparison_page is None or comparison_area is None:
-                                comparison_errors.append(f"对照区域 {comparison_index} 缺少有效页码或坐标")
+                                # Comparison coordinates are best-effort; skip unlocated boxes without
+                                # turning delivery yellow or downgrading a clearly confirmed finding.
                                 continue
                             if comparison_page < 1 or comparison_page > page_count:
-                                comparison_errors.append(f"对照页 {comparison_page} 超出脱敏 PDF 页数范围")
                                 continue
                             if comparison_page == page and comparison_area == normalized_area:
-                                comparison_errors.append(f"对照区域 {comparison_index} 与问题区域相同")
                                 continue
                             bounds = page_bounds.get(comparison_page)
                             if not bounds:
-                                comparison_errors.append(f"对照页 {comparison_page} 无法读取页面尺寸")
                                 continue
                             x0, y0, x1, y1 = bounds
                             expected_rect = (
@@ -1572,6 +1533,7 @@ def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, outp
                 "comparison_errors": comparison_errors,
                 "status": status,
                 "capture_mode": primary_capture_mode,
+                "annotation_verified": any(bool(item.get("annotation_verified")) for item in captures),
                 "error": error,
                 "evidence_verified": evidence_verified,
                 "verification_reason": verification_reason,

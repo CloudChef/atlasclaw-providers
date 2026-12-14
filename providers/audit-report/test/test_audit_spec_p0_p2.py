@@ -1523,6 +1523,14 @@ def test_summary_render_deduplicates_rule_suffixes_and_project_prompt_guards_cro
     prompt_text = prompt_path.read_text(encoding="utf-8")
     assert "单项目检索边界" in prompt_text
     assert "其他检测项目的 `REPORT` 页码/行号" in prompt_text
+    assert "明确未发现问题直接判“通过”" in prompt_text
+
+    refs_dir = Path(__file__).resolve().parents[1] / "skills" / "audit-report" / "references"
+    assert "未发现异常" in (refs_dir / "prompts" / "visual.md").read_text(encoding="utf-8")
+    assert "明确未发现问题直接判“通过”" in (refs_dir / "prompts" / "summary.md").read_text(encoding="utf-8")
+    assert "不要因无害缺省保留 `REVIEW`" in (refs_dir / "prompts" / "summary-decision-instruction.md").read_text(encoding="utf-8")
+    assert "不得仅因缺少区域坐标" in (refs_dir / "dynamic-audit-system.md").read_text(encoding="utf-8")
+
 
 
 
