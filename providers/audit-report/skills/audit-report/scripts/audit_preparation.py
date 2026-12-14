@@ -256,6 +256,7 @@ def prepare_report(
     desensitize_report_path = stage / "desensitize.json"
     conversion_renderer = "none (source PDF)"
     single_pass_pdf_redaction = False
+    metadata_already_cleared = False
     if subprocess.run is _ORIG_SUBPROCESS_RUN:
         if str(scripts) not in sys.path:
             sys.path.insert(0, str(scripts))
@@ -270,7 +271,10 @@ def prepare_report(
             redaction_input = source
         sanitized = stage / "desensitized.pdf"
         try:
-            summary = _dr.desensitize_pdf(redaction_input, sanitized, tables=True)
+            summary = _dr.desensitize_pdf(
+                redaction_input, sanitized, tables=True, clear_metadata=True,
+            )
+            metadata_already_cleared = bool(summary.get("metadata_cleared"))
             desensitize_report_path.write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
             )
@@ -303,10 +307,13 @@ def prepare_report(
             raise ValueError("Prepared PDF is empty or encrypted")
         pages = document.page_count
         split_regions = 0  # Split label/value handling is part of the shared redactor.
-        document.set_metadata({})
-        document.del_xml_metadata()
-        clean_pdf = stage / "metadata-cleared.pdf"
-        document.save(clean_pdf, garbage=4, deflate=True)
+        if not metadata_already_cleared:
+            document.set_metadata({})
+            document.del_xml_metadata()
+            clean_pdf = stage / "metadata-cleared.pdf"
+            document.save(clean_pdf, garbage=4, deflate=True)
+        else:
+            clean_pdf = pdf
     final = output_dir / "desensitized.pdf"
     clean_pdf.replace(final)
     source_page_count = None

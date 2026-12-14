@@ -268,3 +268,125 @@ def test_add_retry_history_notes_skips_finding_missing_from_details(
     updated = evidence_publication.add_retry_history_notes(current_md, previous, current)
     assert "第 5 页" in updated
     assert "第 2 页" not in updated
+
+
+def test_desensitize_pdf_skips_corrupt_or_missing_xref_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = tmp_path / "sparse-xref.pdf"
+    out = tmp_path / "clean.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((60, 100), "Client Name: SECRET_CO")
+    xref_fig = doc.get_new_xref()
+    doc.update_object(
+        xref_fig,
+        "<< /Type /StructElem /S /Figure /Alt (C:\\\\Users\\\\bob\\\\private.png) >>",
+    )
+    doc.xref_set_key(
+        doc.pdf_catalog(),
+        "StructTreeRoot",
+        f"<< /Type /StructTreeRoot /K [{xref_fig} 0 R] >>",
+    )
+    doc.set_metadata({"author": "Secret Author", "title": "Private Report"})
+    doc.save(str(src))
+    doc.close()
+
+    real_open = pymupdf.open
+    broken_xref = 2
+
+    def _patched_open(*args, **kwargs):
+        opened = real_open(*args, **kwargs)
+        orig_get_key = opened.xref_get_key
+
+        def _flaky_get_key(xref, key):
+            if xref == broken_xref and key == "S":
+                raise RuntimeError(f"code=7: cannot find object in xref ({xref} 0 R)")
+            return orig_get_key(xref, key)
+
+        opened.xref_get_key = _flaky_get_key  # type: ignore[method-assign]
+        return opened
+
+    monkeypatch.setattr(pymupdf, "open", _patched_open)
+
+    stats = desensitize_report.desensitize_pdf(src, out, tables=True, clear_metadata=True)
+
+    assert stats["skipped_corrupt_xrefs"] >= 1
+    assert stats["metadata_cleared"] is True
+    assert out.is_file()
+    with real_open(str(out)) as cleaned:
+        assert "SECRET_CO" not in cleaned[0].get_text()
+        assert not (cleaned.metadata or {}).get("author")
+        assert not (cleaned.metadata or {}).get("title")
+        for xref in range(1, cleaned.xref_length()):
+            if cleaned.xref_get_key(xref, "S") == ("name", "/Figure"):
+                assert cleaned.xref_get_key(xref, "Alt") == ("null", "null")
+
+
+def test_desensitize_pdf_fast_tables_handles_wrapped_labels_and_skips_clean_pages(
+    tmp_path: Path,
+) -> None:
+    # Verify wrapped multi-line sensitive label detection directly
+    wrapped_lines = [
+        {"text": "Vehicle", "rect": pymupdf.Rect(50, 75, 110, 88), "chars": [], "span_texts": ["Vehicle"]},
+        {"text": "Model", "rect": pymupdf.Rect(50, 92, 100, 105), "chars": [], "span_texts": ["Model"]},
+        {"text": "Part No.", "rect": pymupdf.Rect(290, 82, 350, 95), "chars": [], "span_texts": ["Part No."]},
+    ]
+    assert desensitize_report._page_needs_table_detection(wrapped_lines, False, []) is True
+
+    src = tmp_path / "multi-page.pdf"
+    out = tmp_path / "clean.pdf"
+    with pymupdf.open() as pdf:
+        # Page 1: sensitive column table (must trigger find_tables and redact via fast cell text)
+        p1 = pdf.new_page()
+        for x in (40, 280, 540):
+            p1.draw_line((x, 60), (x, 240))
+        for y in (60, 120, 180, 240):
+            p1.draw_line((40, y), (540, y))
+        p1.insert_text((55, 92), "Vehicle Model")
+        p1.insert_text((295, 92), "Part No.")
+        p1.insert_text((55, 155), "SECRET_MODEL_X9")
+        p1.insert_text((295, 155), "KEEP-PART-777")
+        p1.insert_text((55, 215), "SECRET_MODEL_Z1")
+        p1.insert_text((295, 215), "KEEP-PART-888")
+
+        # Page 2: pure data table with no sensitive labels (should skip find_tables cleanly)
+        p2 = pdf.new_page()
+        for x in (40, 280, 540):
+            p2.draw_line((x, 60), (x, 240))
+        for y in (60, 120, 180, 240):
+            p2.draw_line((40, y), (540, y))
+        p2.insert_text((55, 92), "Temp (C)")
+        p2.insert_text((295, 92), "85.0")
+        p2.insert_text((55, 155), "Humidity (%RH)")
+        p2.insert_text((295, 155), "85.0")
+        p2.insert_text((55, 215), "Duration (h)")
+        p2.insert_text((295, 215), "500")
+
+        # Page 3: technical DUT header table (should skip find_tables and keep measurements)
+        p3 = pdf.new_page()
+        for x in (40, 280, 540):
+            p3.draw_line((x, 60), (x, 200))
+        for y in (60, 130, 200):
+            p3.draw_line((40, y), (540, y))
+        p3.insert_textbox(
+            pymupdf.Rect(50, 75, 520, 185),
+            "产品端电压  产品工作电流  静态电流  MCU温度\nDUT\n12.5V  35mA  4.2mA  67℃",
+            fontname="china-s",
+            fontsize=11,
+        )
+        pdf.save(str(src))
+
+    stats = desensitize_report.desensitize_pdf(src, out, tables=True)
+
+    assert stats["table_pages"] == 1
+    with pymupdf.open(str(out)) as cleaned:
+        p1_text = cleaned[0].get_text()
+        assert "SECRET_MODEL_X9" not in p1_text
+        assert "SECRET_MODEL_Z1" not in p1_text
+        assert "KEEP-PART-777" in p1_text
+        assert "KEEP-PART-888" in p1_text
+        assert "85.0" in cleaned[1].get_text()
+        assert "500" in cleaned[1].get_text()
+        assert "12.5V" in cleaned[2].get_text()
+        assert "67℃" in cleaned[2].get_text()
