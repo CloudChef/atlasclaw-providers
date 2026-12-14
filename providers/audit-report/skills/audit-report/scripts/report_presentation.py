@@ -692,6 +692,19 @@ def _clean_narrative(text: str, language: dict) -> str | None:
     if stripped.startswith("**最终处置**"):
         for old, new in language["final_disposition_replacements"].items():
             stripped = stripped.replace(old, new)
+    # Remove redundant zero-pending and internal withdrawn counts from customer conclusion prose
+    clean_conclusion_match = re.fullmatch(
+        r"经核实成立的问题\s*(\d+)\s*项[；;，,]\s*待复核问题\s*0\s*项(?:[、,，]\s*待复核规则\s*0\s*条)?(?:[；;，,]\s*撤回\s*\d+\s*项)?[。.]?\s*(?:仍有已确认的问题[，,]\s*总评为(不通过)|总评[：:]?\s*(不通过|通过))[。.]?",
+        stripped,
+    )
+    if clean_conclusion_match:
+        total_n = int(clean_conclusion_match.group(1))
+        final_v = clean_conclusion_match.group(2) or clean_conclusion_match.group(3) or ("不通过" if total_n else "通过")
+        if total_n > 0:
+            return f"共发现问题 {total_n} 项，请结合问题详情按严重/主要（重点）与次要（一般）等级逐项人工核实。总评：{final_v}。"
+        return f"未发现明确问题。总评：{final_v}。"
+    stripped = re.sub(r"[；;，,]\s*待复核问题\s*0\s*项(?:[、,，]\s*待复核规则\s*0\s*条)?", "", stripped)
+    stripped = re.sub(r"[；;，,]\s*撤回\s*\d+\s*项", "", stripped)
     return stripped
 
 

@@ -566,20 +566,29 @@ def _replace_conclusion_section(
         C_ids="、".join(by_grade["C"]) or "—", review=review_count,
         review_rules=review_rule_count, withdrawn=withdrawn_count, summary_text=summary_text,
     )
+    clean_mode = review_count == 0 and review_rule_count == 0
     if heading_index is None:
         for index, line in enumerate(lines[:main_end]):
             if re.match(r"^\*\*总评(?:\*\*)?\s*[：:]", line):
                 lines[index] = f"**总评：{verdict}**"
             elif line.startswith("**一句话结论**"):
-                lines[index] = resource["one_sentence_summary"].format(
-                    **{key: values[key] for key in ("total", "A", "B", "C", "review", "review_rules", "withdrawn")},
-                    overall_sentence=summary_text,
-                )
+                if clean_mode and "one_sentence_summary_clean" in resource:
+                    tpl_key = "one_sentence_summary_clean" if values["total"] else "one_sentence_summary_clean_pass"
+                    lines[index] = resource[tpl_key].format(**values)
+                else:
+                    lines[index] = resource["one_sentence_summary"].format(
+                        **{key: values[key] for key in ("total", "A", "B", "C", "review", "review_rules", "withdrawn")},
+                        overall_sentence=summary_text,
+                    )
         return
     end = next((i for i in range(heading_index + 1, main_end)
                 if re.match(r"^#{1,6}\s", lines[i])), main_end)
     content_start = heading_index + 1
-    rendered = resource["conclusion_section"].format(**values)
+    if clean_mode and "conclusion_section_clean" in resource:
+        tpl_key = "conclusion_section_clean" if values["total"] else "conclusion_section_clean_pass"
+        rendered = resource[tpl_key].format(**values)
+    else:
+        rendered = resource["conclusion_section"].format(**values)
     lines[content_start:end] = ["", *rendered.strip().splitlines(), ""]
 
 
@@ -917,11 +926,18 @@ def apply_evidence_publication_gate(
         ):
             lines[index] = "> " + resource["publication_notice"]
         elif line.startswith("**最终处置**"):
-            lines[index] = resource["final_summary"].format(
-                total=len(confirmed), A=grade_counts["A"], B=grade_counts["B"], C=grade_counts["C"],
-                review=review_count, review_rules=review_rule_count,
-                withdrawn=withdrawn_count, verdict=verdict,
-            )
+            if review_count == 0 and review_rule_count == 0 and "final_summary_clean" in resource:
+                tpl_key = "final_summary_clean" if confirmed else "final_summary_clean_pass"
+                lines[index] = resource[tpl_key].format(
+                    total=len(confirmed), A=grade_counts["A"], B=grade_counts["B"], C=grade_counts["C"],
+                    verdict=verdict,
+                )
+            else:
+                lines[index] = resource["final_summary"].format(
+                    total=len(confirmed), A=grade_counts["A"], B=grade_counts["B"], C=grade_counts["C"],
+                    review=review_count, review_rules=review_rule_count,
+                    withdrawn=withdrawn_count, verdict=verdict,
+                )
     appendix_start = _remove_candidate_index(lines, appendix_start)
     result = "\n".join(lines)
     restored = {fid: grade for fid, (decision, grade, _) in merged.items() if decision == "成立"}

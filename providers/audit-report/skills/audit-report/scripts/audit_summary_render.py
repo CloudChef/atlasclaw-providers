@@ -1033,10 +1033,14 @@ def render_summary_from_decision(
 
     exec_summary = str(decision.get("executive_summary") or "").strip()
     if not exec_summary:
-        exec_summary = (
-            f"经核实成立的问题 {len(confirmed_rows)} 项；待复核问题 {len(review_finding_rows)} 项、"
-            f"待复核规则 {review_rule_count} 条；撤回 {len(withdrawn_rows)} 项。总评：{overall}。"
-        )
+        a_cnt, b_cnt, c_cnt = len(by_grade["A"]), len(by_grade["B"]), len(by_grade["C"])
+        if confirmed_rows:
+            exec_summary = (
+                f"共发现问题 {len(confirmed_rows)} 项（重点问题：A 级严重 {a_cnt} 项、B 级主要 {b_cnt} 项；"
+                f"一般问题：C 级次要 {c_cnt} 项），请结合问题详情逐项人工核实。总评：{overall}。"
+            )
+        else:
+            exec_summary = f"未发现明确问题。总评：{overall}。"
 
     meta_info = report_meta or {}
     file_name = str(meta_info.get("file_name") or "report").strip()
