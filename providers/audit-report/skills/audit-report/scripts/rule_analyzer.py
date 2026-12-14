@@ -167,7 +167,7 @@ def analyze_rules_heuristic_baseline(rules: list[dict[str, Any]]) -> dict[str, A
             focus = "复核全文各页报告编号唯一性"
         if "样品编号" in text and "报告编号" in text:
             ops.append({"name": "id_relation_compare", "params": {"prefix_digits": 7}})
-            focus = "核对代码逐位比对的报告编号数字段与样品编号前缀差异"
+            focus = "核对代码逐位比对的报告编号数字段与具体样品编号前7位差异（样品组编号不与报告编号做映射）"
         if any(k in text for k in ("日期", "时间逻辑", "生产日期", "来样日期", "签发日期", "笔误", "时间的有效性", "时长")) and "时间戳" not in text and "曲线" not in text and "校准" not in text:
             ops.append({"name": "date_chain_check", "params": {}})
             focus = "先确认检测项目正文是否载明日期：无项目日期则无需检查并记不适用（未执行审核）；只要项目载明了日期，须核对笔误、日期链逆序、封面与分项越界冲突、日期/时长有效性及>1天重合冲突，确认即直接判不通过"
@@ -176,16 +176,16 @@ def analyze_rules_heuristic_baseline(rules: list[dict[str, Any]]) -> dict[str, A
             focus = "核对代码检出的标准号版本号与逐字符差异（含空格/符号/条款后缀）"
         if any(k in text for k in ("检测标准的一致性", "不同位置写法不一致", "缺少年代号")):
             ops.append({"name": "standard_consistency_check", "params": {}})
-            focus = "核对代码检出的同一检测标准在报告不同位置的写法/年代号/空格差异"
+            focus = "核对代码检出的同一检测标准及同一报告内写法差异（年代号/符号/空格/温标/日期格式），书写有差异一律报明确问题并注明需人工核实"
         if any(k in text for k in ("设备台账", "与提供的设备台账", "设备信息与设备台账")):
             ops.append({"name": "excel_ledger_lookup", "params": {"check_status": True, "check_validity": True}})
-            focus = "核对代码检出的设备台账4字段差异、停用状态及校准有效期覆盖范围（无台账或编号未命中则跳过）"
+            focus = "核对代码检出的设备台账4字段差异、停用状态及校准有效期覆盖范围（无台账或编号未命中则跳过；台账/空值填 N/A 或 / 均可但禁止空格；美工刀/划格刀算设备）"
         if any(k in text for k in ("覆盖到检测日期", "设备校准有效期核查", "重合的检测日期时段内使用了相同编号的设备", "设备信息的重复性")):
             ops.append({"name": "equipment_date_conflict_check", "params": {}})
-            focus = "核对代码检出的设备校准有效期是否覆盖检测日期区间及重合日期（>1天）内同编号设备复用冲突"
-        if any(k in text for k in ("小数点后一位", "湿度结果取整", "温湿度内容")):
+            focus = "核对代码检出的设备校准有效期是否覆盖检测日期区间及重合日期（含同一天，≥1天）内同编号设备/试验箱复用冲突，确认即直接报明确问题并注明需人工核实"
+        if any(k in text for k in ("小数点后一位", "湿度结果取整", "温湿度内容", "小数位数不一致", "数值修约")):
             ops.append({"name": "env_format_and_numeric_check", "params": {}})
-            focus = "核对代码抽取的环境温湿度小数位数是否符合规范"
+            focus = "核对代码抽取的环境温湿度小数位数、同表实测数字小数位数统一性（按大多数项数位为基准）及 N/A 非法空格"
 
         if ops:
             proposals.append({

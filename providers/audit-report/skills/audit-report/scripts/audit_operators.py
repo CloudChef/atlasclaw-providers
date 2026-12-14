@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import Counter
 from datetime import date
 from typing import Any
 
@@ -32,7 +33,7 @@ OPERATOR_REGISTRY: dict[str, dict[str, Any]] = {
         "params_schema": {},
     },
     "id_relation_compare": {
-        "description": "提取报告编号连续数字段与样品编号前缀并进行逐位客观比对",
+        "description": "提取报告编号连续数字段与具体样品编号前缀并进行逐位客观比对（样品组不与报告编号做映射）",
         "requires": [],
         "params_schema": {"prefix_digits": "int"},
     },
@@ -47,22 +48,22 @@ OPERATOR_REGISTRY: dict[str, dict[str, Any]] = {
         "params_schema": {"check_edition": "bool", "check_char_diff": "bool"},
     },
     "standard_consistency_check": {
-        "description": "抽取全文各页引用标准号并按基础标准号分组，检出同一标准在不同位置的写法/年代号/空格不一致",
+        "description": "抽取全文各页引用标准号及温标/日期等写法，检出同一标准及同一报告内跨页写法不一致",
         "requires": [],
         "params_schema": {},
     },
     "excel_ledger_lookup": {
-        "description": "使用预处理设备台账索引，对报告设备表执行编号查表、4字段比对、停用状态与校准有效期覆盖核查",
+        "description": "使用预处理设备台账索引，对报告设备表执行编号查表、4字段比对、空值(N/A或/无空格)、停用状态与校准有效期覆盖核查",
         "requires": ["ledger"],
         "params_schema": {"check_status": "bool", "check_validity": "bool"},
     },
     "equipment_date_conflict_check": {
-        "description": "核对各项目设备校准有效期是否覆盖检测日期范围，并检出重合检测日期（>1天）内跨项目重复使用同一编号设备",
+        "description": "核对各项目设备校准有效期是否覆盖检测日期范围，并检出重合检测日期（含同一天，≥1天）内跨项目重复使用同一编号设备/试验箱",
         "requires": [],
         "params_schema": {},
     },
     "env_format_and_numeric_check": {
-        "description": "抽取环境温湿度精度（小数位数）并核对极值/统计行的数值特征",
+        "description": "抽取环境温湿度精度、同表实测数字小数位数统一性（按多数数位基准）及N/A非法空格检查",
         "requires": [],
         "params_schema": {},
     },
@@ -394,6 +395,8 @@ def _op_id_relation_compare(pages: dict[int, list[tuple[int, str]]], prefix_digi
         for line_no, text in page_lines:
             for m in _SAMPLE_NO_RE.finditer(text):
                 code = m.group(1)
+                if re.search(r"样品组(?:编号|代号)?\s*[：:]\s*" + re.escape(code), text):
+                    continue
                 if code not in seen_samples:
                     seen_samples.add(code)
                     samples.append({"sample_id": code, "page": pno, "line_no": line_no})
@@ -957,19 +960,55 @@ def _op_standard_consistency(pages: dict[int, list[tuple[int, str]]]) -> dict[st
                 "variants": sorted(variants.keys()),
                 "detail": f"基础标准 {base_key} 跨页写法不一致：" + " vs ".join(locs),
             })
+    # Report-wide writing uniformity checks (R08 / R26 / R35 enhancement):
+    # 1) Mixed temperature unit symbols: ℃ (U+2103) vs °C (U+00B0 + C)
+    # 2) Mixed numeric date separators across explicit dates: YYYY-MM-DD vs YYYY.MM.DD vs YYYY/MM/DD
+    writing_inconsistencies: list[dict[str, Any]] = []
+    temp_sym_locs: dict[str, list[str]] = {}
+    date_sep_locs: dict[str, list[str]] = {}
+    for pno, page_lines in sorted(pages.items()):
+        for line_no, text in page_lines:
+            if "文件编号" in text or "Document No" in text:
+                continue
+            if "℃" in text and len(temp_sym_locs.setdefault("℃(U+2103)", [])) < 4:
+                temp_sym_locs["℃(U+2103)"].append(f"Page {pno} L{line_no}")
+            if "°C" in text and len(temp_sym_locs.setdefault("°C(U+00B0+C)", [])) < 4:
+                temp_sym_locs["°C(U+00B0+C)"].append(f"Page {pno} L{line_no}")
+            for dm in re.finditer(r"(?<![\w.])(?:19|20)\d{2}([-./])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])(?![\w.])", text):
+                sep = dm.group(1)
+                lbl = {"-": "YYYY-MM-DD", ".": "YYYY.MM.DD", "/": "YYYY/MM/DD"}[sep]
+                locs = date_sep_locs.setdefault(lbl, [])
+                loc_str = f"Page {pno} L{line_no}"
+                if len(locs) < 4 and loc_str not in locs:
+                    locs.append(loc_str)
+    if len(temp_sym_locs) > 1:
+        parts = [f"{sym}({', '.join(locs[:3])})" for sym, locs in sorted(temp_sym_locs.items())]
+        writing_inconsistencies.append({
+            "kind": "temperature_symbol_mixed",
+            "detail": "同一报告内温度符号写法不统一：" + " vs ".join(parts),
+        })
+    if len(date_sep_locs) > 1:
+        parts = [f"{fmt}({', '.join(locs[:3])})" for fmt, locs in sorted(date_sep_locs.items())]
+        writing_inconsistencies.append({
+            "kind": "date_format_mixed",
+            "detail": "同一报告内日期分隔格式写法不统一：" + " vs ".join(parts),
+        })
+
     total_refs = sum(len(v) for v in by_base.values())
+    all_details = [item["detail"] for item in inconsistencies[:6]] + [item["detail"] for item in writing_inconsistencies]
     return {
         "operator": "standard_consistency_check",
         "standard_groups": len(by_base),
         "total_citations": total_refs,
         "inconsistencies": inconsistencies,
+        "writing_inconsistencies": writing_inconsistencies,
         "summary": (
-            "；".join(item["detail"] for item in inconsistencies[:6])
-            if inconsistencies
+            "；".join(all_details[:8])
+            if all_details
             else (
-                f"已核对 {len(by_base)} 项检测标准（共 {total_refs} 处引用），跨页写法一致。"
+                f"已核对 {len(by_base)} 项检测标准（共 {total_refs} 处引用）及全文格式，跨页写法统一一致。"
                 if by_base
-                else "报告正文未检出可比对的标准号。"
+                else "报告正文未检出可比对的标准号，全文温标与日期格式一致。"
             )
         ),
     }
@@ -1060,11 +1099,11 @@ def _op_equipment_date_conflict(
                 ov_s, ov_e = max(a_s, b_s), min(a_e, b_e)
                 if ov_e >= ov_s:
                     inc_days = (ov_e - ov_s).days + 1
-                    if inc_days > 1:
-                        overlap_conflicts.append(
-                            f"设备 {code} 在 Page {a['page']}(检测 {a['test_start']}~{a['test_end']}) 与 "
-                            f"Page {b['page']}(检测 {b['test_start']}~{b['test_end']}) 重合 {inc_days} 天内重复使用"
-                        )
+                    span_label = "同一天" if inc_days == 1 else f"重合 {inc_days} 天"
+                    overlap_conflicts.append(
+                        f"设备 {code} 在 Page {a['page']}(检测 {a['test_start']}~{a['test_end']}) 与 "
+                        f"Page {b['page']}(检测 {b['test_start']}~{b['test_end']}) {span_label}内重复使用"
+                    )
     validity_violations = list(dict.fromkeys(validity_violations))
     overlap_conflicts = list(dict.fromkeys(overlap_conflicts))
     all_notes = validity_violations + overlap_conflicts
@@ -1076,7 +1115,7 @@ def _op_equipment_date_conflict(
         "summary": (
             "；".join(all_notes[:8])
             if all_notes
-            else f"已核对 {len(bound_records)} 处项目设备记录，校准有效期均覆盖检测区间且无>1天重合复用冲突。"
+            else f"已核对 {len(bound_records)} 处项目设备记录，校准有效期均覆盖检测区间且无同日或跨天重合复用冲突。"
         ),
     }
 
@@ -1147,7 +1186,8 @@ def run_post_project_cross_checks(
             "equipments": p_eqs,
         })
 
-    # Deterministic project-labeled R12 (>1 day overlaps), R21 (cal due < test end), R22 (same equipment on >1 day overlap)
+    # Deterministic project-labeled R12 (>1 day overlaps), R21 (cal due < test end),
+    # and R22 (same equipment/chamber reused on overlapping dates including same day, >=1 day)
     date_overlaps: list[str] = []
     equipment_overlaps: list[str] = []
     calibration_violations: list[str] = []
@@ -1179,12 +1219,13 @@ def run_post_project_cross_checks(
                         f"项目 {a['project_id']}(Page {a['date_page']}, {a['test_start']}~{a['test_end']}) 与 "
                         f"项目 {b['project_id']}(Page {b['date_page']}, {b['test_start']}~{b['test_end']}) 重合 {inc_days} 天"
                     )
-                    b_eq_map = {eq["device_code"]: eq for eq in b["equipments"]}
-                    for shared_code in sorted(set(a_eq_map) & set(b_eq_map)):
-                        equipment_overlaps.append(
-                            f"设备 {shared_code} 在项目 {a['project_id']}(Page {a_eq_map[shared_code]['page']}, {a['test_start']}~{a['test_end']}) "
-                            f"与项目 {b['project_id']}(Page {b_eq_map[shared_code]['page']}, {b['test_start']}~{b['test_end']}) 重合 {inc_days} 天内重复使用"
-                        )
+                b_eq_map = {eq["device_code"]: eq for eq in b["equipments"]}
+                for shared_code in sorted(set(a_eq_map) & set(b_eq_map)):
+                    span_label = "同一天" if inc_days == 1 else f"重合 {inc_days} 天"
+                    equipment_overlaps.append(
+                        f"设备 {shared_code} 在项目 {a['project_id']}(Page {a_eq_map[shared_code]['page']}, {a['test_start']}~{a['test_end']}) "
+                        f"与项目 {b['project_id']}(Page {b_eq_map[shared_code]['page']}, {b['test_start']}~{b['test_end']}) {span_label}内重复使用"
+                    )
 
     payload = {
         "schema_version": INDEX_SCHEMA_VERSION,
@@ -1226,17 +1267,32 @@ def run_post_project_cross_checks(
     else:
         md_lines.append("- **跨项目检测日期重合（>1天）**：未检出超过 1 天的项目检测日期重合。")
     if equipment_overlaps:
-        md_lines.append(f"- **重合日期重复使用同编号设备（共 {len(equipment_overlaps)} 组）**：{'；'.join(equipment_overlaps[:15])}")
+        md_lines.append(f"- **重合日期重复使用同编号设备/试验箱（含同一天，共 {len(equipment_overlaps)} 组，均须直接报明确问题并注明需人工核实排程）**：{'；'.join(equipment_overlaps[:15])}")
     else:
-        md_lines.append("- **重合日期重复使用同编号设备**：未检出重合日期（>1天）内跨项目重复使用同一设备编号。")
+        md_lines.append("- **重合日期重复使用同编号设备/试验箱（含同一天）**：未检出同日或跨天跨项目重复使用同一设备编号。")
     if calibration_violations:
         md_lines.append(f"- **单项设备校准有效期未覆盖检测日期（共 {len(calibration_violations)} 项）**：{'；'.join(calibration_violations[:15])}")
     return payload, "\n".join(md_lines) + "\n"
 
 
+_MEASURED_UNIT_VAL_RE = re.compile(
+    r"(?<![±+\-/\w.~～])(\d+(?:\.\d+)?)\s*"
+    r"(N/mm|MPa|kPa|Pa|mm|cm|kg|mg|g|N·m|Nm|N|kV|mV|V|mA|A|MΩ|kΩ|mΩ|Ω|kHz|Hz|kW|W|dB)\b"
+)
+_NUMERIC_SKIP_LINE_RE = re.compile(
+    r"±|要求|限值|标准|检测方法|试验条件|气候条件|范围|文件编号|Document\s*No|页码|Page\s*No|"
+    r"校准有效期|检测日期|收样日期|签发日期|生产日期|版本|Version|×|x\d",
+    re.I,
+)
+_SPACED_NA_RE = re.compile(r"(?i)(?<![A-Za-z])(?:N\s+/\s*A|N\s*/\s+A)(?![A-Za-z])")
+
+
 def _op_env_format_and_numeric(pages: dict[int, list[tuple[int, str]]]) -> dict[str, Any]:
     temps: list[dict[str, Any]] = []
     humids: list[dict[str, Any]] = []
+    decimal_inconsistencies: list[dict[str, Any]] = []
+    na_space_anomalies: list[dict[str, Any]] = []
+
     for pno, page_lines in sorted(pages.items()):
         joined = "\n".join(text for _, text in page_lines)
         for m in _TEMP_RE.finditer(joined):
@@ -1247,16 +1303,70 @@ def _op_env_format_and_numeric(pages: dict[int, list[tuple[int, str]]]) -> dict[
             val = m.group(1)
             decimals = len(val.split(".")[1]) if "." in val else 0
             humids.append({"page": pno, "value": val, "decimals": decimals})
+
+        by_unit: dict[str, list[dict[str, Any]]] = {}
+        for line_no, text in page_lines:
+            for na_m in _SPACED_NA_RE.finditer(text):
+                na_space_anomalies.append({
+                    "page": pno,
+                    "line_no": line_no,
+                    "raw": na_m.group(0),
+                    "detail": f"Page {pno} L{line_no} 空值写作「{na_m.group(0)}」包含非法空格（应为无空格的 N/A 或 /）",
+                })
+            if _NUMERIC_SKIP_LINE_RE.search(text):
+                continue
+            for vm in _MEASURED_UNIT_VAL_RE.finditer(text):
+                val_s, unit = vm.group(1), vm.group(2)
+                dec = len(val_s.split(".")[1]) if "." in val_s else 0
+                by_unit.setdefault(unit, []).append({
+                    "value": val_s,
+                    "decimals": dec,
+                    "line_no": line_no,
+                })
+        for unit, items in sorted(by_unit.items()):
+            if len(items) < 3 or not any(it["decimals"] > 0 for it in items):
+                continue
+            counts = Counter(it["decimals"] for it in items)
+            if len(counts) <= 1:
+                continue
+            ranked = counts.most_common()
+            maj_dec, maj_cnt = ranked[0]
+            if maj_cnt <= ranked[1][1]:
+                continue
+            outliers = [it for it in items if it["decimals"] != maj_dec]
+            outlier_desc = ", ".join(
+                f"{o['value']}{unit}({o['decimals']}位, L{o['line_no']})" for o in outliers[:5]
+            )
+            decimal_inconsistencies.append({
+                "page": pno,
+                "unit": unit,
+                "majority_decimals": maj_dec,
+                "majority_count": maj_cnt,
+                "total_count": len(items),
+                "outliers": outliers[:8],
+                "detail": (
+                    f"Page {pno} 单位「{unit}」实测数据共 {len(items)} 项，大多数（{maj_cnt} 项）为 {maj_dec} 位小数，"
+                    f"少数项数位不一致：{outlier_desc}"
+                ),
+            })
+
+    summary_parts: list[str] = []
+    if temps or humids:
+        summary_parts.append(
+            f"抽取温度 {len(temps)} 处({', '.join(t['value'] + '℃(' + str(t['decimals']) + '位小数)' for t in temps[:4])})，"
+            f"湿度 {len(humids)} 处({', '.join(h['value'] + '%RH(' + str(h['decimals']) + '位小数)' for h in humids[:4])})。"
+        )
+    if decimal_inconsistencies:
+        summary_parts.append("；".join(d["detail"] for d in decimal_inconsistencies[:6]))
+    if na_space_anomalies:
+        summary_parts.append("；".join(n["detail"] for n in na_space_anomalies[:6]))
     return {
         "operator": "env_format_and_numeric_check",
         "temperatures": temps,
         "humidities": humids,
-        "summary": (
-            f"抽取温度 {len(temps)} 处({', '.join(t['value'] + '℃(' + str(t['decimals']) + '位小数)' for t in temps[:4])})，"
-            f"湿度 {len(humids)} 处({', '.join(h['value'] + '%RH(' + str(h['decimals']) + '位小数)' for h in humids[:4])})。"
-            if (temps or humids)
-            else "未抽取到环境温湿度字段。"
-        ),
+        "decimal_inconsistencies": decimal_inconsistencies,
+        "na_space_anomalies": na_space_anomalies,
+        "summary": " ".join(summary_parts) if summary_parts else "未抽取到环境温湿度、数位不一致或空值空格异常。",
     }
 
 
@@ -1347,5 +1457,13 @@ def run_active_operators(
                     f"(报告有效期={m['report_validity'] or '未识别'}) <-> {m['reference_id']} L{m['ledger_line_no']} "
                     f"({m['ledger_sheet']}!R{m['ledger_row']}) | 差异/状态: {'; '.join(m['differences']) or '一致'} | 原行: {m['ledger_row_text'][:180]}"
                 )
+        elif op == "env_format_and_numeric_check":
+            for item in (payload.get("decimal_inconsistencies") or [])[:10]:
+                md_lines.append(f"- **小数位数多数基准差异（R40 增强）**：{item['detail']}")
+            for item in (payload.get("na_space_anomalies") or [])[:10]:
+                md_lines.append(f"- **空值非法空格异常（N/A 与 / 禁空格）**：{item['detail']}")
+        elif op == "standard_consistency_check":
+            for item in (payload.get("writing_inconsistencies") or [])[:6]:
+                md_lines.append(f"- **全文写法不统一（R08 增强）**：{item['detail']}")
         md_lines.append("")
     return {"schema_version": INDEX_SCHEMA_VERSION, "operators": results}, "\n".join(md_lines).strip() + "\n"
