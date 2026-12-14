@@ -1757,3 +1757,91 @@ def test_selected_rule_text_comparison_filters_issue_duplicate_and_keeps_other_r
     assert delivered["evidence_verified"] is True
     assert len(delivered["comparison_images"]) == 1
     assert delivered["comparison_images"][0]["region"] == [0.5, 0.5, 0.8, 0.8]
+
+
+def test_comparison_not_applicable_accepts_text_and_ledger_qualifiers_without_weakening_coords(
+    tmp_path: Path,
+) -> None:
+    for na_value in (
+        "无",
+        "无（跨页文字对照）",
+        "无（台账电子表格比对）",
+        "无（同页及相邻页文字对照）",
+        "不适用（外部标准核对）",
+        "无，外部台账比对",
+    ):
+        assert audit_delivery._comparison_not_applicable(na_value) is True, na_value
+    for required_value in (
+        "",
+        "无图像坐标",
+        "无（第57页，无图像坐标）",
+        "无（第 4 页）",
+        "第 2 页照片区域 [0.1,0.2,0.3,0.4]",
+    ):
+        assert audit_delivery._comparison_not_applicable(required_value) is False, required_value
+
+    raw = tmp_path / "raw.md"
+    finding = _finding(
+        "F-R29-0001", "1", "封面编号 JC-2026-001", rule="R29", evidence_type="`文字`",
+    ).replace(
+        "- **不规范说明**",
+        "- **对照依据**：第2页结论汇总写作另一表述。\n"
+        "- **对照证据区域**：无（跨页文字对照）\n"
+        "- **不规范说明**",
+    )
+    raw.write_text("# Report\n\n" + finding, encoding="utf-8")
+
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf", selected_rules=True,
+    )
+
+    assert result["errors"] == []
+    assert result["evidence_errors"] == []
+    assert len(result["findings"]) == 1
+    assert result["findings"][0]["evidence_verified"] is True
+    assert result["findings"][0]["comparison_errors"] == []
+
+
+def test_deliver_report_skips_withdrawn_findings_and_stops_before_demoted_appendix_blocks(
+    tmp_path: Path,
+) -> None:
+    raw = tmp_path / "raw.md"
+    markdown = (
+        "# 审核报告\n\n"
+        "## 2. 已确认问题\n\n"
+        "| 问题编号 | 规则号 | 复核结果 | 最终等级 | 页码 | 理由/依据 |\n"
+        "|---|---|---|---|---|---|\n"
+        "| F-R29-0001 | R29 | 成立 | B | 第 1 页 | 已确认 |\n"
+        "| F-R18-0002 | R18 | 撤回 | — | 第 1 页 | 非章节跳号 |\n"
+        "| F-R32-0008 | R32 | 撤回 | — | 第 2 页 | 重复合并 |\n\n"
+        + _finding("F-R29-0001", "1", "封面编号 JC-2026-001", rule="R29", evidence_type="`文字`")
+        + "\n# 附录：分项目审核原文\n\n"
+        "### F-R18-0002 方法项号跳号（R18）\n\n"
+        "- **审核状态**：撤回。非章节序号。\n"
+        "- **规则号**：R18\n- **页码**：第 1 页\n- **证据类型**：文字\n"
+        "- **对照证据区域**：无\n\n"
+        "**分项问题复核：F-R32-0005 [A] 另一问题（R32）**\n"
+        "- **对照证据区域**：第 2 页照片 [0.5,0.5,0.8,0.8]\n"
+        "![F-R18-0002 历史残留](evidence/F-R18-0002-p41.png)\n\n"
+        "### F-R32-0008 重复照片（R32）\n\n"
+        "- **审核状态**：撤回。与主问题重复。\n"
+        "- **规则号**：R32\n- **页码**：第 2 页\n- **证据类型**：图像\n"
+        "- **证据区域**：`[0.1,0.1,0.3,0.3]`\n"
+        "- **对照依据**：第 1 页照片未提供对照框\n"
+    )
+    match = re.search(r"(?m)^###\s+F-R18-0002\b.*$", markdown)
+    assert match is not None
+    block_end = audit_delivery._finding_block_end(markdown, match, len(markdown))
+    assert "分项问题复核：F-R32-0005" not in markdown[match.start():block_end]
+
+    raw.write_text(markdown, encoding="utf-8")
+    result = audit_delivery.deliver_report(
+        raw, _source_pdf(tmp_path / "source.pdf"), tmp_path / "report.pdf", selected_rules=True,
+    )
+
+    assert result["errors"] == []
+    assert result["evidence_errors"] == []
+    assert [item["id"] for item in result["findings"]] == ["F-R29-0001"]
+    assert not (tmp_path / "evidence" / "F-R18-0002.png").exists()
+    assert not (tmp_path / "evidence" / "F-R32-0008.png").exists()
+

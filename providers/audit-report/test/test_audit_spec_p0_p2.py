@@ -1449,6 +1449,83 @@ def test_deterministic_standard_equipment_cross_checks_and_lean_cross_planner() 
     assert "| R12 |" in slim and "| R01 |" not in slim
 
 
+def test_summary_render_deduplicates_rule_suffixes_and_project_prompt_guards_cross_search() -> None:
+    import audit_summary_render
+    from types import SimpleNamespace
+
+    ruleset = SimpleNamespace(
+        selection_mode="authorized",
+        ids=["R09", "R10", "R12", "R19"],
+        rules={
+            "R09": {"module": "日期", "title": "日期逻辑", "severity": "B"},
+            "R10": {"module": "日期", "title": "日期逻辑性", "severity": "A"},
+            "R12": {"module": "日期", "title": "日期冲突", "severity": "A"},
+            "R19": {"module": "设备", "title": "设备台账一致", "severity": "B"},
+        },
+    )
+    proj_md = (
+        "## 项目 2.1\n\n### 项目问题\n\n"
+        "### F-001-001 [A] 2.1 检测日期与同报告其他检测项目重合（R12）\n"
+        "- **规则号**：R12\n- **等级**：A\n- **页码**：第 6 页\n- **证据类型**：文字\n"
+        "- **位置**：检测日期\n- **原文上下文**：\n  - 问题处：「2025-01-22~2025-02-20」\n"
+        "- **对照依据**：重合\n- **证据区域**：无\n- **对照证据区域**：无\n\n"
+        "### F-001-002 [B] 分项检测日期起始早于封面日期（R09）\n"
+        "- **规则号**：R09\n- **等级**：B\n- **页码**：第 6 页\n- **证据类型**：文字\n"
+        "- **位置**：检测日期\n- **原文上下文**：\n  - 问题处：「2025-01-19」\n"
+        "- **对照依据**：封面日期\n- **证据区域**：无\n- **对照证据区域**：无\n\n"
+        "### F-001-003 [B] 设备有效期与台账不一致（M03）（R19）\n"
+        "- **规则号**：R19\n- **等级**：B\n- **页码**：第 7 页\n- **证据类型**：文字\n"
+        "- **位置**：设备表\n- **原文上下文**：\n  - 问题处：「DTS-SM-033」\n"
+        "- **对照依据**：M03\n- **证据区域**：无\n- **对照证据区域**：无\n"
+    )
+    catalog = {
+        "EV-r12": {"scope": "project:2.1", "rule_ids": ["R12"], "reference_id": "REPORT"},
+        "EV-r10": {"scope": "project:2.1", "rule_ids": ["R10", "R09"], "reference_id": "REPORT"},
+        "EV-r19": {"scope": "project:2.1", "rule_ids": ["R19"], "reference_id": "M03"},
+        "EV-r09": {"scope": "project:2.1", "rule_ids": ["R09"], "reference_id": "REPORT"},
+    }
+    decision = {
+        "schema_version": 1,
+        "overall_verdict": "不通过",
+        "candidate_dispositions": [
+            {"candidate_id": "F-001-001", "disposition": "confirmed"},
+            {"candidate_id": "F-001-002", "disposition": "confirmed", "rule_id": "R10"},
+            {"candidate_id": "F-001-003", "disposition": "confirmed", "summary": "设备有效期与台账不一致（M03）（R19）"},
+        ],
+        "new_global_findings": [],
+        "rule_verdicts": [
+            {"rule_id": "R09", "outcome": "PASS", "reason": "ok"},
+            {"rule_id": "R10", "outcome": "FAIL", "reason": "封面日期矛盾"},
+            {"rule_id": "R12", "outcome": "FAIL", "reason": "日期重合"},
+            {"rule_id": "R19", "outcome": "FAIL", "reason": "台账不一致"},
+        ],
+    }
+    rendered = audit_summary_render.render_summary_from_decision(
+        decision,
+        active_rules=ruleset,
+        rule_severities={k: v["severity"] for k, v in ruleset.rules.items()},
+        reviews=[{"project_id": "2.1", "project_index": 1, "markdown": proj_md}],
+        cross_review="",
+        evidence_catalog=catalog,
+        expected_candidate_ids={"F-001-001", "F-001-002", "F-001-003"},
+    )
+    assert "（R12）（R12）" not in rendered
+    assert "（R09）（R10）" not in rendered
+    assert "（R19）（R19）" not in rendered
+    assert "### F-001-001 [A] 2.1 检测日期与同报告其他检测项目重合（R12）" in rendered
+    assert "### F-001-002 [B] 分项检测日期起始早于封面日期（R10）" in rendered
+    assert "### F-001-003 [B] 设备有效期与台账不一致（M03）（R19）" in rendered
+
+    prompt_path = (
+        Path(__file__).resolve().parents[1]
+        / "skills" / "audit-report" / "references" / "prompts" / "project.md"
+    )
+    prompt_text = prompt_path.read_text(encoding="utf-8")
+    assert "单项目检索边界" in prompt_text
+    assert "其他检测项目的 `REPORT` 页码/行号" in prompt_text
+
+
+
 
 
 
