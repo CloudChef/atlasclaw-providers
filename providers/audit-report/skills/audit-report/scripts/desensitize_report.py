@@ -65,7 +65,15 @@ TECHNICAL_HEADER_HINTS = (
 )
 
 PARTIAL_REPLACE_WORDS = ["小米", "Xiaomi", "XIAOMI", "主机厂"]
+PARTIAL_REPLACE_WORDS_LOWER = tuple(word.casefold() for word in PARTIAL_REPLACE_WORDS)
 SENSITIVE_LABELS = [label for group in ALL_LABELS for label in group]
+SENSITIVE_LABEL_TOKENS = tuple(
+    sorted(
+        {re.sub(r"[\s:：/／()（）\[\]【】]", "", label).casefold() for label in SENSITIVE_LABELS},
+        key=len,
+        reverse=True,
+    )
+)
 FIELD_LABELS = SENSITIVE_LABELS + RETAINED_LABELS
 FIELD_ALTERNATIVES = "|".join(re.escape(label) for label in sorted(FIELD_LABELS, key=len, reverse=True))
 LABEL_SEPARATORS = re.compile(r"[\s:：/／()（）\[\]【】]")
@@ -375,7 +383,99 @@ def _signature_regions(page, lines: list, pymupdf) -> list:
     return regions
 
 
-def desensitize_pdf(input_path: Path, output_path: Path, max_pages: int | None = None, tables: bool = False) -> dict:
+def _cell_text_from_lines(cell, lines: list[dict], cache: dict) -> str:
+    """Extract text inside a table cell from pre-parsed rawdict lines (avoids repeated MuPDF reparsing)."""
+    key = (round(cell.x0, 2), round(cell.y0, 2), round(cell.x1, 2), round(cell.y1, 2))
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    cx0, cy0, cx1, cy1 = cell.x0, cell.y0, cell.x1, cell.y1
+    parts: list[str] = []
+    for line in lines:
+        rect = line["rect"]
+        if rect.y1 < cy0 or rect.y0 > cy1 or rect.x1 < cx0 or rect.x0 > cx1:
+            continue
+        if (
+            rect.x0 >= cx0 - 0.5
+            and rect.x1 <= cx1 + 0.5
+            and rect.y0 >= cy0 - 0.5
+            and rect.y1 <= cy1 + 0.5
+        ):
+            snippet = line["text"].strip()
+            if snippet:
+                parts.append(snippet)
+        else:
+            chars = []
+            for ch in line["chars"]:
+                bx0, by0, bx1, by1 = ch["bbox"]
+                mx = (bx0 + bx1) * 0.5
+                my = (by0 + by1) * 0.5
+                if cx0 <= mx <= cx1 and cy0 <= my <= cy1:
+                    chars.append(ch["c"])
+            snippet = "".join(chars).strip()
+            if snippet:
+                parts.append(snippet)
+    result = "\n".join(parts).strip()
+    cache[key] = result
+    return result
+
+
+def _page_needs_table_detection(
+    lines: list[dict],
+    has_technical_header: bool,
+    technical_hints: list,
+) -> bool:
+    """Return True only when a page has sensitive-label or partial-word candidates that table analysis can affect."""
+    for line in lines:
+        low = line["text"].casefold()
+        if any(word in low for word in PARTIAL_REPLACE_WORDS_LOWER):
+            return True
+
+    candidates: list[tuple[str, object]] = []
+    for line in lines:
+        text, rect = line["text"], line["rect"]
+        if _is_technical_dut_line(text, rect, has_technical_header, technical_hints):
+            continue
+        if is_label(text):
+            return True
+        if any(True for _ in _sensitive_ranges(text)):
+            return True
+        for seg in line.get("span_texts", ()):
+            if seg and is_label(seg):
+                return True
+        if "  " in text or "\t" in text:
+            for seg in re.split(r"(?: {2,}|\t+)", text):
+                if seg and is_label(seg):
+                    return True
+        clean = LABEL_SEPARATORS.sub("", text.split(":", 1)[0].split("：", 1)[0]).casefold()
+        if clean and len(clean) <= 24:
+            candidates.append((clean, rect))
+
+    if len(candidates) > 1:
+        candidates.sort(key=lambda item: (round(item[1].y0, 1), round(item[1].x0, 1)))
+        for i, (c1, r1) in enumerate(candidates):
+            if not any(tok.startswith(c1) for tok in SENSITIVE_LABEL_TOKENS):
+                continue
+            acc = c1
+            for j in range(i + 1, min(len(candidates), i + 4)):
+                c2, r2 = candidates[j]
+                if r2.y0 - r1.y1 > 60 or abs(r2.x0 - r1.x0) > 120:
+                    continue
+                acc_next = acc + c2
+                if _matches_labels(acc_next, SENSITIVE_LABELS) and not is_excluded(acc_next):
+                    return True
+                if any(tok.startswith(acc_next) for tok in SENSITIVE_LABEL_TOKENS):
+                    acc = acc_next
+    return False
+
+
+def desensitize_pdf(
+    input_path: Path,
+    output_path: Path,
+    max_pages: int | None = None,
+    tables: bool = False,
+    clear_metadata: bool = False,
+) -> dict:
     try:
         import pymupdf
     except ImportError:
@@ -385,179 +485,223 @@ def desensitize_pdf(input_path: Path, output_path: Path, max_pages: int | None =
             raise SystemExit("PyMuPDF is required for PDF desensitization. Install: pip install pymupdf") from exc
 
     doc = pymupdf.open(str(input_path))
-    stats = {
-        "file": str(input_path),
-        "type": "pdf",
-        "pages": doc.page_count,
-        "redacted_regions": 0,
-        "removed_header_images": 0,
-        "redacted_signatures": 0,
-        "removed_signature_widgets": 0,
-        "table_pages": 0,
-    }
-    limit = doc.page_count if max_pages is None else min(doc.page_count, max_pages)
+    try:
+        stats = {
+            "file": str(input_path),
+            "type": "pdf",
+            "pages": doc.page_count,
+            "redacted_regions": 0,
+            "removed_header_images": 0,
+            "redacted_signatures": 0,
+            "removed_signature_widgets": 0,
+            "table_pages": 0,
+            "skipped_corrupt_xrefs": 0,
+            "metadata_cleared": False,
+        }
+        limit = doc.page_count if max_pages is None else min(doc.page_count, max_pages)
 
-    for page_index in range(limit):
-        page = doc[page_index]
-        rects = []
+        for page_index in range(limit):
+            page = doc[page_index]
+            rects = []
 
-        flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
-        lines = []
-        for block in page.get_text("rawdict", flags=flags).get("blocks", []):
-            for line in block.get("lines", []):
-                chars = [char for span in line.get("spans", []) for char in span.get("chars", [])]
-                text = "".join(char["c"] for char in chars)
-                if text.strip():
-                    lines.append({"text": text, "rect": pymupdf.Rect(line["bbox"]), "chars": chars})
-        signature_regions = _signature_regions(page, lines, pymupdf) if any(
-            _matches_labels(line["text"].split(":", 1)[0].split("：", 1)[0], SIGNATURE_LABELS) for line in lines
-        ) else []
-        has_technical_header = _is_technical_header(" ".join(line["text"] for line in lines))
-        technical_hints = [(line["text"], line["rect"]) for line in lines]
+            flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+            lines = []
+            for block in page.get_text("rawdict", flags=flags).get("blocks", []):
+                for line in block.get("lines", []):
+                    spans = line.get("spans", [])
+                    chars = [char for span in spans for char in span.get("chars", [])]
+                    text = "".join(char["c"] for char in chars)
+                    if text.strip():
+                        span_texts = [
+                            "".join(char["c"] for char in span.get("chars", [])).strip()
+                            for span in spans
+                        ]
+                        lines.append({
+                            "text": text,
+                            "rect": pymupdf.Rect(line["bbox"]),
+                            "chars": chars,
+                            "span_texts": span_texts,
+                        })
+            signature_regions = _signature_regions(page, lines, pymupdf) if any(
+                _matches_labels(line["text"].split(":", 1)[0].split("：", 1)[0], SIGNATURE_LABELS) for line in lines
+            ) else []
+            has_technical_header = _is_technical_header(" ".join(line["text"] for line in lines))
+            technical_hints = [(line["text"], line["rect"]) for line in lines]
 
-        def text_rect(line, start=0, end=None):
-            chars = line["chars"][start:end]
-            rect = pymupdf.Rect(chars[0]["bbox"])
-            for char in chars[1:]:
-                rect |= pymupdf.Rect(char["bbox"])
-            # Tighten vertical bounds to avoid touching glyphs on adjacent lines.
-            inset = rect.height * 0.2
-            return pymupdf.Rect(rect.x0, rect.y0 + inset, rect.x1, rect.y1 - inset)
+            def text_rect(line, start=0, end=None):
+                chars = line["chars"][start:end]
+                rect = pymupdf.Rect(chars[0]["bbox"])
+                for char in chars[1:]:
+                    rect |= pymupdf.Rect(char["bbox"])
+                # Tighten vertical bounds to avoid touching glyphs on adjacent lines.
+                inset = rect.height * 0.2
+                return pymupdf.Rect(rect.x0, rect.y0 + inset, rect.x1, rect.y1 - inset)
 
-        table_cells = []
-        handled_cells = []
-        retained_lines = set()
-        if tables:
-            try:
-                found = page.find_tables()
-            except Exception:
-                found = None
-            if found is not None and found.tables:
-                stats["table_pages"] += 1
-                for table in found.tables:
-                    headers = [pymupdf.Rect(cell) for cell in table.rows[0].cells if cell is not None and page.get_textbox(cell).strip()] if table.rows else []
-                    if len(headers) > 1 and all(_matches_labels(page.get_textbox(cell), FIELD_LABELS) for cell in headers):
-                        for header in headers:
-                            if not is_label(page.get_textbox(header)):
-                                continue
-                            column = pymupdf.Rect(header.x0, header.y1, header.x1, table.bbox[3])
-                            for line in lines:
-                                target = text_rect(line) & column
-                                if not target.is_empty:
-                                    rects.append(target)
-                        handled_cells.extend(headers)
-                    for row in table.rows:
-                        cells = [pymupdf.Rect(cell) for cell in row.cells if cell is not None]
-                        table_cells.extend(cells)
-                        for index, cell in enumerate(cells[:-1]):
-                            label = page.get_textbox(cell).strip()
-                            sensitive = is_label(label)
-                            if not (sensitive or _matches_labels(label, RETAINED_LABELS)) or (LABEL_VALUE_RE.match(label) and LABEL_VALUE_RE.match(label).group(2).strip()):
-                                continue
-                            if _is_technical_dut_line(label, cell, has_technical_header, technical_hints):
-                                continue
-                            target = cells[index + 1]
-                            value = page.get_textbox(target).strip()
-                            if not value or value == "N/A" or _is_field_label(value):
-                                continue
-                            handled_cells.append(cell)
-                            for line in lines:
-                                if target.contains((line["rect"].tl + line["rect"].br) / 2):
-                                    if sensitive:
-                                        rects.append(text_rect(line) & target)
-                                    else:
-                                        retained_lines.add(id(line))
+            table_cells = []
+            handled_cells = []
+            retained_lines = set()
+            cell_text_cache: dict = {}
+            if tables and _page_needs_table_detection(lines, has_technical_header, technical_hints):
+                try:
+                    found = page.find_tables()
+                except Exception:
+                    found = None
+                if found is not None and found.tables:
+                    stats["table_pages"] += 1
+                    for table in found.tables:
+                        headers = [
+                            pymupdf.Rect(cell)
+                            for cell in table.rows[0].cells
+                            if cell is not None and _cell_text_from_lines(pymupdf.Rect(cell), lines, cell_text_cache)
+                        ] if table.rows else []
+                        if len(headers) > 1 and all(
+                            _matches_labels(_cell_text_from_lines(cell, lines, cell_text_cache), FIELD_LABELS)
+                            for cell in headers
+                        ):
+                            for header in headers:
+                                if not is_label(_cell_text_from_lines(header, lines, cell_text_cache)):
+                                    continue
+                                column = pymupdf.Rect(header.x0, header.y1, header.x1, table.bbox[3])
+                                for line in lines:
+                                    target = text_rect(line) & column
+                                    if not target.is_empty:
+                                        rects.append(target)
+                            handled_cells.extend(headers)
+                        for row in table.rows:
+                            cells = [pymupdf.Rect(cell) for cell in row.cells if cell is not None]
+                            table_cells.extend(cells)
+                            for index, cell in enumerate(cells[:-1]):
+                                label = _cell_text_from_lines(cell, lines, cell_text_cache)
+                                sensitive = is_label(label)
+                                if not (sensitive or _matches_labels(label, RETAINED_LABELS)) or (LABEL_VALUE_RE.match(label) and LABEL_VALUE_RE.match(label).group(2).strip()):
+                                    continue
+                                if _is_technical_dut_line(label, cell, has_technical_header, technical_hints):
+                                    continue
+                                target = cells[index + 1]
+                                value = _cell_text_from_lines(target, lines, cell_text_cache)
+                                if not value or value == "N/A" or _is_field_label(value):
+                                    continue
+                                handled_cells.append(cell)
+                                for line in lines:
+                                    if target.contains((line["rect"].tl + line["rect"].br) / 2):
+                                        if sensitive:
+                                            rects.append(text_rect(line) & target)
+                                        else:
+                                            retained_lines.add(id(line))
 
-        for line in lines:
-            text, area = line["text"], line["rect"]
-            for start, end in _sensitive_ranges(text):
-                rects.append(text_rect(line, start, end))
-            sensitive = is_label(text)
-            if not (sensitive or _matches_labels(text, RETAINED_LABELS)) or (LABEL_VALUE_RE.match(text) and LABEL_VALUE_RE.match(text).group(2).strip()):
-                continue
-            if _is_technical_dut_line(text, area, has_technical_header, technical_hints):
-                continue
-            if any(cell.contains((area.tl + area.br) / 2) for cell in handled_cells):
-                continue
-            cell = next((cell for cell in table_cells if cell.contains((area.tl + area.br) / 2)), None)
-            if cell is not None and _matches_labels(page.get_textbox(cell), FIELD_LABELS):
-                cell = None
-            peers = lines if cell is None else [other for other in lines
-                if cell.contains((other["rect"].tl + other["rect"].br) / 2)]
-            # A label inside a value-bearing cell cannot reach neighboring cells.
-            candidates = sorted((other for other in peers if other is not line
-                and other["rect"].x0 >= area.x1
-                and min(area.y1, other["rect"].y1) > max(area.y0, other["rect"].y0)),
-                key=lambda other: other["rect"].x0)
-            if candidates and not _is_field_label(candidates[0]["text"]):
-                first = candidates[0]
-                for target in candidates:
-                    if abs(target["rect"].x0 - first["rect"].x0) > 2 or _is_field_label(target["text"]):
-                        break
-                    if target["text"].strip() != "N/A":
-                        if sensitive:
-                            rects.append(text_rect(target))
-                        else:
-                            retained_lines.add(id(target))
-            else:
-                # A stacked value must align with this label and precede any new field.
-                below = sorted((other for other in peers if other["rect"].y0 >= area.y1
-                    and (cell is not None or abs(other["rect"].x0 - area.x0) <= 2)), key=lambda other: other["rect"].y0)
-                for target in below:
-                    if _is_field_label(target["text"]) or (cell is None and target["rect"].y0 - area.y1 > 40):
-                        break
-                    if target["text"].strip() != "N/A":
-                        if sensitive:
-                            rects.append(text_rect(target))
-                        else:
-                            retained_lines.add(id(target))
-                    if cell is None:
-                        break
-
-        for line in lines:
-            if id(line) not in retained_lines:
-                for start, end in _partial_word_ranges(line["text"]):
+            for line in lines:
+                text, area = line["text"], line["rect"]
+                for start, end in _sensitive_ranges(text):
                     rects.append(text_rect(line, start, end))
-        _redact_pdf_text(page, rects, stats)
-        for widget in list(page.widgets() or []):
-            if any(region.intersects(widget.rect) for region in signature_regions):
-                page.delete_widget(widget)
-                stats["removed_signature_widgets"] += 1
-        for annotation in list(page.annots() or []):
-            if any(region.intersects(annotation.rect) for region in signature_regions):
-                page.delete_annot(annotation)
-        for region in signature_regions:
-            page.add_redact_annot(region, fill=(0, 0, 0))
-        if signature_regions:
-            page.apply_redactions(images=1, graphics=2)
-            stats["redacted_signatures"] += len(signature_regions)
-            stats["redacted_regions"] += len(signature_regions)
-        image_rects = []
-        # Header/footer logo images: redact images in the top/bottom bands.
-        for image in page.get_images(full=True):
-            for rect in page.get_image_rects(image[0]):
+                sensitive = is_label(text)
+                if not (sensitive or _matches_labels(text, RETAINED_LABELS)) or (LABEL_VALUE_RE.match(text) and LABEL_VALUE_RE.match(text).group(2).strip()):
+                    continue
+                if _is_technical_dut_line(text, area, has_technical_header, technical_hints):
+                    continue
+                if any(cell.contains((area.tl + area.br) / 2) for cell in handled_cells):
+                    continue
+                cell = next((cell for cell in table_cells if cell.contains((area.tl + area.br) / 2)), None)
+                if cell is not None and _matches_labels(_cell_text_from_lines(cell, lines, cell_text_cache), FIELD_LABELS):
+                    cell = None
+                peers = lines if cell is None else [other for other in lines
+                    if cell.contains((other["rect"].tl + other["rect"].br) / 2)]
+                # A label inside a value-bearing cell cannot reach neighboring cells.
+                candidates = sorted((other for other in peers if other is not line
+                    and other["rect"].x0 >= area.x1
+                    and min(area.y1, other["rect"].y1) > max(area.y0, other["rect"].y0)),
+                    key=lambda other: other["rect"].x0)
+                if candidates and not _is_field_label(candidates[0]["text"]):
+                    first = candidates[0]
+                    for target in candidates:
+                        if abs(target["rect"].x0 - first["rect"].x0) > 2 or _is_field_label(target["text"]):
+                            break
+                        if target["text"].strip() != "N/A":
+                            if sensitive:
+                                rects.append(text_rect(target))
+                            else:
+                                retained_lines.add(id(target))
+                else:
+                    # A stacked value must align with this label and precede any new field.
+                    below = sorted((other for other in peers if other["rect"].y0 >= area.y1
+                        and (cell is not None or abs(other["rect"].x0 - area.x0) <= 2)), key=lambda other: other["rect"].y0)
+                    for target in below:
+                        if _is_field_label(target["text"]) or (cell is None and target["rect"].y0 - area.y1 > 40):
+                            break
+                        if target["text"].strip() != "N/A":
+                            if sensitive:
+                                rects.append(text_rect(target))
+                            else:
+                                retained_lines.add(id(target))
+                        if cell is None:
+                            break
+
+            for line in lines:
+                if id(line) not in retained_lines:
+                    for start, end in _partial_word_ranges(line["text"]):
+                        rects.append(text_rect(line, start, end))
+            _redact_pdf_text(page, rects, stats)
+            for widget in list(page.widgets() or []):
+                if any(region.intersects(widget.rect) for region in signature_regions):
+                    page.delete_widget(widget)
+                    stats["removed_signature_widgets"] += 1
+            for annotation in list(page.annots() or []):
+                if any(region.intersects(annotation.rect) for region in signature_regions):
+                    page.delete_annot(annotation)
+            for region in signature_regions:
+                page.add_redact_annot(region, fill=(0, 0, 0))
+            if signature_regions:
+                page.apply_redactions(images=1, graphics=2)
+                stats["redacted_signatures"] += len(signature_regions)
+                stats["redacted_regions"] += len(signature_regions)
+            image_rects = []
+            seen_image_boxes = set()
+            # Header/footer logo images: redact images in the top/bottom bands.
+            for info in page.get_image_info():
+                bbox = info.get("bbox")
+                if not bbox:
+                    continue
+                rect = pymupdf.Rect(bbox)
                 if (rect.y1 <= page.rect.height * 0.16
                         or rect.y0 >= page.rect.height * 0.92):
-                    image_rects.append(rect)
-                    stats["removed_header_images"] += 1
+                    key = (round(rect.x0, 2), round(rect.y0, 2), round(rect.x1, 2), round(rect.y1, 2))
+                    if key not in seen_image_boxes:
+                        seen_image_boxes.add(key)
+                        image_rects.append(rect)
+                        stats["removed_header_images"] += 1
 
-        for rect in image_rects:
-            page.add_redact_annot(rect, fill=(0, 0, 0))
-        if image_rects:
-            page.apply_redactions(images=2, graphics=0)
-            stats["redacted_regions"] += len(image_rects)
+            for rect in image_rects:
+                page.add_redact_annot(rect, fill=(0, 0, 0))
+            if image_rects:
+                page.apply_redactions(images=2, graphics=0)
+                stats["redacted_regions"] += len(image_rects)
 
-    # Tagged PDF exports can retain Office picture descriptions outside the page content.
-    for xref in range(1, doc.xref_length()):
-        if doc.xref_get_key(xref, "S") == ("name", "/Figure"):
-            for key in ("Alt", "T"):
-                kind, description = doc.xref_get_key(xref, key)
-                if kind == "string" and PICTURE_PATH_RE.search(description):
-                    doc.xref_set_key(xref, key, "null")
+        # Tagged PDF exports can retain Office picture descriptions outside the page content.
+        # Real-world PDFs may contain sparse/freed/corrupt xref slots; skip unreadable entries safely.
+        for xref in range(1, doc.xref_length()):
+            try:
+                if doc.xref_get_key(xref, "S") != ("name", "/Figure"):
+                    continue
+                for key in ("Alt", "T"):
+                    kind, description = doc.xref_get_key(xref, key)
+                    if kind == "string" and PICTURE_PATH_RE.search(description):
+                        doc.xref_set_key(xref, key, "null")
+            except Exception:
+                stats["skipped_corrupt_xrefs"] += 1
+                continue
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(output_path), garbage=4, deflate=True)
-    return stats
+        if clear_metadata:
+            doc.set_metadata({})
+            try:
+                doc.del_xml_metadata()
+            except Exception:
+                pass
+            stats["metadata_cleared"] = True
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(str(output_path), garbage=4, deflate=True)
+        return stats
+    finally:
+        doc.close()
 
 
 def main() -> int:
