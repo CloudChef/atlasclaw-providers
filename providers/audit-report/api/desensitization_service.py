@@ -1,0 +1,2540 @@
+# -*- coding: utf-8 -*-
+# Copyright 2026 Qianyun, Inc., www.cloudchef.io, All rights reserved.
+"""Local pre-desensitization and human-in-the-loop confirmation gate service.
+
+Coordinates two complementary workflows through the reusable `document-desensitize` skill:
+1. Track A — Shared Standards Library upload-time pre-desensitization (zero-wait reuse < 50ms).
+2. Track B — Per-document real-time full desensitization (main report + supplementary attachments
+   + embedded/standalone images) and mandatory human confirmation locked by `bundle_sha256`
+   before any byte is transmitted to an external LLM.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import logging
+import mimetypes
+import os
+import shutil
+import sys
+import uuid
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_API_DIR = Path(__file__).resolve().parent
+if str(_API_DIR) not in sys.path:
+    sys.path.insert(0, str(_API_DIR))
+
+from errors import ProviderError
+import standards_service
+from storage import report_data_dir
+from store import HostDocumentRepository
+from upload_types import SUPPORTED_SUFFIXES, validate_upload
+
+logger = logging.getLogger(__name__)
+
+DECLARATION_VERSION = "v1.0"
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"})
+TEXT_EXTENSIONS = frozenset({".txt", ".md", ".markdown", ".json", ".xml", ".csv"})
+SPREADSHEET_EXTENSIONS = frozenset({".xlsx", ".xlsm"})
+
+_PREPARE_TASKS: dict[tuple[str, str], tuple[str, asyncio.Task]] = {}
+_BACKFILL_TASKS: set[asyncio.Task] = set()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _link_or_copy(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        destination.unlink()
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
+def _skill_scripts_dir() -> Path:
+    return Path(__file__).resolve().parents[1] / "skills" / "audit-report" / "scripts"
+
+
+def _load_desensitize_skill() -> dict[str, Any]:
+    """Load `document-desensitize` modules via the deterministic 4-tier skill loader."""
+    scripts = _skill_scripts_dir()
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    import desensitize_skill_loader
+
+    skill_dir = desensitize_skill_loader.resolve_desensitize_skill_dir()
+    return {
+        "skill_dir": skill_dir,
+        "core": desensitize_skill_loader.load_desensitize_module("desensitize_core"),
+        "bundle": desensitize_skill_loader.load_desensitize_module("desensitize_bundle"),
+        "visual": desensitize_skill_loader.load_desensitize_module("desensitize_visual"),
+        "report": desensitize_skill_loader.load_desensitize_module("desensitize_report"),
+        "spreadsheet": desensitize_skill_loader.load_desensitize_module("desensitize_spreadsheet"),
+        "text": desensitize_skill_loader.load_desensitize_module("desensitize_text"),
+    }
+
+
+def get_policy_info() -> dict[str, Any]:
+    """Return desensitization specification metadata for UI quick-reference drawer."""
+    skill = _load_desensitize_skill()
+    policy_path = Path(skill["skill_dir"]) / "references" / "desensitization-policy.json"
+    raw = _read_json(policy_path)
+    pol = skill["core"].load_policy("lab-audit-report")
+    return {
+        "policy_version": pol.policy_version,
+        "profile": pol.profile,
+        "declaration_version": DECLARATION_VERSION,
+        "forced_categories": [
+            {"id": "client_identity", "title": "1. 委托方与客户身份", "examples": "委托单位、生产单位、客户名称、受检方等"},
+            {"id": "supplier_identity", "title": "2. 供应链与供应商身份", "examples": "材质/材料/表面处理/一级供应商等"},
+            {"id": "contact_and_address", "title": "3. 联系信息与客户地址", "examples": "客户地址、联系人、手机、座机、传真、邮箱等"},
+            {"id": "oem_and_vehicle", "title": "4. 主机厂与保密车型/项目", "examples": "车厂、OEM、车型、项目名称、保密代号等"},
+            {"id": "sample_description", "title": "5. 样品/零件保密名称与描述", "examples": "样品名称、规格、零件名称、被测件名称等"},
+            {"id": "personal_and_signature", "title": "6. 个人身份与手写签名", "examples": "编制/审核/批准人姓名与手写签名、身份证号、工号等"},
+            {"id": "visual_elements", "title": "7. 图片与视觉敏感元素", "examples": "客户 Logo、手写签名图、扫描件/照片敏感文字与车标、EXIF 路径"},
+            {"id": "document_metadata", "title": "8. 文档隐藏元数据与批注", "examples": "作者/公司属性、批注/修订者姓名、源本地路径"},
+        ],
+        "retained_whitelist": [
+            {"title": "试验/检测机构自身信息", "examples": "实验室名称、试验单位地址等"},
+            {"title": "编号与版本标识", "examples": "报告编号、委托单号、合同号、软硬件版本号"},
+            {"title": "样品与零件编码", "examples": "样品编号、零件号（Part No.）、批次号、样品数量"},
+            {"title": "标准与测试技术内容", "examples": "检测项目、标准号与版本、方法、评判要求、工艺"},
+            {"title": "设备与日期时间链", "examples": "设备名称/内部编号、校准有效期、收样/检测/签发日期"},
+            {"title": "实测数据、印章与照片主体", "examples": "实测数值/单位/结论、检测章、照片中样品标签与缺陷主体"},
+        ],
+        "raw_policy_version": raw.get("policy_version") or pol.policy_version,
+    }
+
+
+def _ocr_cache_root(host: Any) -> Path:
+    return standards_service.shared_root(host) / ".ocr-cache"
+
+
+def _doc_dir(host: Any, document_id: str) -> Path:
+    return report_data_dir(host) / "documents" / str(document_id)
+
+
+def _user_id(context: Any) -> str:
+    return str(getattr(context, "user_id", "") or getattr(getattr(context, "host", context), "user", None) and getattr(context.host.user, "user_id", "") or "")
+
+
+def _normalize_custom_terms(value: Any) -> list[str]:
+    if value is None:
+        return []
+    raw_items: list[str] = []
+    if isinstance(value, str):
+        for sep in ("\r\n", "\n", "；", ";", "，", ","):
+            value = value.replace(sep, "\n")
+        raw_items = value.splitlines()
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            if isinstance(item, str):
+                raw_items.append(item)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for term in raw_items:
+        t = term.strip()
+        if len(t) >= 2 and t.casefold() not in seen:
+            seen.add(t.casefold())
+            cleaned.append(t)
+    return cleaned
+
+
+def _normalize_manual_boxes(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            continue
+        bbox = entry.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        try:
+            x0, y0, x1, y1 = [float(v) for v in bbox]
+        except (TypeError, ValueError):
+            continue
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        x0, y0 = max(0.0, min(1.0, x0)), max(0.0, min(1.0, y0))
+        x1, y1 = max(0.0, min(1.0, x1)), max(0.0, min(1.0, y1))
+        if (x1 - x0) < 0.002 or (y1 - y0) < 0.002:
+            continue
+        page_raw = entry.get("page")
+        page = int(page_raw) if isinstance(page_raw, int) and page_raw >= 1 else 1
+        box_id = str(entry.get("box_id") or f"man-{idx + 1}-{uuid.uuid4().hex[:8]}")
+        result.append({
+            "box_id": box_id,
+            "page": page,
+            "bbox": [round(x0, 5), round(y0, 5), round(x1, 5), round(y1, 5)],
+            "reason": str(entry.get("reason") or "人工框选涂黑")[:80],
+            "enabled": bool(entry.get("enabled", True)),
+            "source": "manual",
+        })
+    return result
+
+
+def _count_redactions(stats: dict[str, Any]) -> int:
+    total = 0
+    for key in (
+        "redacted_fields", "redacted_table_cells", "redacted_images", "redacted_custom_terms",
+        "redacted_manual_boxes", "redacted_ocr_boxes", "redacted_cells", "redacted_lines",
+        "redacted_paragraphs", "ocr_masked_boxes", "manual_boxes", "applied_boxes",
+        "redacted_inline_pii", "redacted_form_pairs",
+    ):
+        val = stats.get(key)
+        if isinstance(val, int) and val > 0:
+            total += val
+    return total
+
+
+def _is_contained(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def is_document_preparing(store: HostDocumentRepository, document_id: str) -> bool:
+    active = _PREPARE_TASKS.get((store.task_scope, str(document_id)))
+    return active is not None and not active[1].done()
+
+
+# ---------------------------------------------------------------------------
+# Preview helpers (on-demand PDF page render, Excel diff, Text diff, Image)
+# ---------------------------------------------------------------------------
+
+
+def _render_pdf_page_preview(
+    pdf_path: Path,
+    cache_dir: Path,
+    cache_key: str,
+    page: int = 1,
+    dpi: int = 130,
+) -> tuple[bytes, dict[str, str]]:
+    import pymupdf
+
+    if not pdf_path.is_file():
+        raise ProviderError("PDF preview file not found.", status_code=404, code="file_not_found")
+    dpi = max(72, min(int(dpi or 130), 220))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with pymupdf.open(str(pdf_path)) as doc:
+        page_count = int(doc.page_count)
+        if page_count < 1:
+            raise ProviderError("PDF has no pages.", status_code=422, code="invalid_pdf")
+        page_idx = max(1, min(int(page or 1), page_count)) - 1
+        p = doc[page_idx]
+        rect = p.rect
+        headers = {
+            "X-Page-Count": str(page_count),
+            "X-Page-Number": str(page_idx + 1),
+            "X-Page-Width": str(round(float(rect.width), 2)),
+            "X-Page-Height": str(round(float(rect.height), 2)),
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        }
+        cache_file = cache_dir / f"{cache_key}_p{page_idx + 1}_d{dpi}.png"
+        if cache_file.is_file():
+            return cache_file.read_bytes(), headers
+        pix = p.get_pixmap(dpi=dpi, alpha=False)
+        png_bytes = pix.tobytes("png")
+        try:
+            tmp = cache_file.with_suffix(".tmp")
+            tmp.write_bytes(png_bytes)
+            tmp.replace(cache_file)
+        except OSError:
+            pass
+        return png_bytes, headers
+
+
+def _build_spreadsheet_preview(
+    desensitized_path: Path,
+    original_path: Path | None,
+    *,
+    mode: str = "desensitized",
+    max_rows: int = 120,
+    max_cols: int = 24,
+    diff_preview: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    import openpyxl
+
+    target = original_path if (mode == "original" and original_path and original_path.is_file()) else desensitized_path
+    if not target.is_file():
+        raise ProviderError("Spreadsheet file not found.", status_code=404, code="file_not_found")
+    wb = openpyxl.load_workbook(str(target), read_only=True, data_only=True)
+    sheets_out: list[dict[str, Any]] = []
+    try:
+        for ws in wb.worksheets[:12]:
+            rows_out: list[list[str]] = []
+            total_rows = ws.max_row or 0
+            for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols, values_only=True), 1):
+                cells = ["" if v is None else str(v)[:200] for v in row]
+                if any(c.strip() for c in cells) or r_idx <= 5:
+                    rows_out.append(cells)
+            sheets_out.append({
+                "name": ws.title,
+                "total_rows": total_rows,
+                "truncated": total_rows > max_rows,
+                "rows": rows_out,
+            })
+    finally:
+        wb.close()
+    return {
+        "preview_type": "spreadsheet",
+        "mode": mode,
+        "sheets": sheets_out,
+        "diff_preview": list(diff_preview or [])[:100],
+    }
+
+
+def _build_text_preview(
+    desensitized_path: Path,
+    original_path: Path | None,
+    *,
+    mode: str = "desensitized",
+    max_chars: int = 60000,
+    diff_preview: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    target = original_path if (mode == "original" and original_path and original_path.is_file()) else desensitized_path
+    if not target.is_file():
+        raise ProviderError("Text file not found.", status_code=404, code="file_not_found")
+    raw = target.read_text(encoding="utf-8", errors="replace")
+    return {
+        "preview_type": "text",
+        "mode": mode,
+        "content": raw[:max_chars],
+        "truncated": len(raw) > max_chars,
+        "total_chars": len(raw),
+        "diff_preview": list(diff_preview or [])[:100],
+    }
+
+
+def _build_docx_preview(
+    desensitized_path: Path,
+    original_path: Path | None,
+    *,
+    mode: str = "desensitized",
+    max_chars: int = 60000,
+) -> dict[str, Any]:
+    import docx
+
+    target = original_path if (mode == "original" and original_path and original_path.is_file()) else desensitized_path
+    if not target.is_file():
+        raise ProviderError("DOCX file not found.", status_code=404, code="file_not_found")
+    document = docx.Document(str(target))
+    lines: list[str] = []
+    for p in document.paragraphs:
+        if p.text.strip():
+            lines.append(p.text.strip())
+    for t_idx, table in enumerate(document.tables[:30], 1):
+        lines.append(f"\n[表格 {t_idx}]")
+        for row in table.rows[:60]:
+            cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+            if any(cells):
+                lines.append(" | ".join(cells))
+    text = "\n".join(lines)
+    return {
+        "preview_type": "text",
+        "mode": mode,
+        "content": text[:max_chars],
+        "truncated": len(text) > max_chars,
+        "total_chars": len(text),
+        "diff_preview": [],
+    }
+
+
+def _sync_embedded_image_into_workbook(
+    workbook_path: Path,
+    *,
+    sheet_name: str,
+    image_index: int,
+    new_image_path: Path | None,
+    remove_image: bool = False,
+) -> str:
+    """Update or remove a specific embedded image in a desensitized Excel workbook and return its new SHA-256."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(str(workbook_path))
+    try:
+        if sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            ws_images = getattr(ws, "_images", None)
+            if isinstance(ws_images, list) and 1 <= image_index <= len(ws_images):
+                if remove_image:
+                    # Replace with a tiny transparent/solid placeholder OR drop from list
+                    ws_images.pop(image_index - 1)
+                elif new_image_path is not None and new_image_path.is_file():
+                    ws_images[image_index - 1].ref = io.BytesIO(new_image_path.read_bytes())
+        tmp = workbook_path.with_name(f".{workbook_path.name}.{uuid.uuid4().hex}.tmp")
+        wb.save(str(tmp))
+        tmp.replace(workbook_path)
+    finally:
+        wb.close()
+    return _sha256_file(workbook_path)
+
+
+# ---------------------------------------------------------------------------
+# Track A: Shared Standards Library Pre-Desensitization (PR-2)
+# ---------------------------------------------------------------------------
+
+
+def standard_desensitized_dir(record_dir: Path) -> Path:
+    return record_dir / "preprocessed" / "desensitized"
+
+
+def load_valid_standard_desensitization(record_dir: Path, expected_source_sha: str) -> dict[str, Any] | None:
+    """Return a valid pre-desensitized manifest for a shared standard in < 50ms when cache hits."""
+    des_dir = standard_desensitized_dir(record_dir)
+    manifest_path = des_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    manifest = _read_json(manifest_path)
+    if not manifest:
+        return None
+    if expected_source_sha and str(manifest.get("source_sha256") or "").lower() != expected_source_sha.lower():
+        return None
+    skill = _load_desensitize_skill()
+    current_pol_ver = skill["core"].load_policy("lab-audit-report").policy_version
+    if not manifest.get("replaced_by_user") and str(manifest.get("policy_version") or "") != current_pol_ver:
+        return None
+    des_file = Path(str(manifest.get("desensitized_file") or ""))
+    if not des_file.is_absolute():
+        des_file = des_dir / des_file
+    if not _is_contained(des_file, record_dir) or not des_file.is_file():
+        return None
+    manifest["desensitized_path"] = str(des_file.resolve())
+    return manifest
+
+
+def _standard_db_summary(manifest: dict[str, Any]) -> dict[str, Any]:
+    warnings = manifest.get("residual_warnings") or []
+    return {
+        "policy_version": str(manifest.get("policy_version") or ""),
+        "redaction_count": int(manifest.get("redaction_count") or 0),
+        "residual_warning_count": len(warnings),
+        "ocr_status": str(manifest.get("ocr_status") or "not_applicable"),
+        "embedded_image_count": len(manifest.get("extracted_images") or []),
+        "custom_terms_count": len(manifest.get("custom_terms") or []),
+        "manual_box_count": len(manifest.get("manual_boxes") or []),
+        "replaced_by_user": bool(manifest.get("replaced_by_user")),
+        "library_confirmed": bool(manifest.get("library_confirmed")),
+        "confirmed_by": str(manifest.get("confirmed_by") or ""),
+        "confirmed_at": str(manifest.get("confirmed_at") or ""),
+        "updated_at": str(manifest.get("updated_at") or ""),
+    }
+
+
+def pre_desensitize_standard_sync(
+    record_dir: Path,
+    source_path: Path,
+    file_name: str,
+    *,
+    custom_terms: list[str] | None = None,
+    disabled_box_ids: list[str] | None = None,
+    manual_boxes: list[dict[str, Any]] | None = None,
+    enable_ocr: bool = True,
+    ocr_cache_dir: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run local pre-desensitization for one shared standard and persist manifest under preprocessed/desensitized/."""
+    source_path = source_path.resolve()
+    source_sha = _sha256_file(source_path)
+    norm_terms = _normalize_custom_terms(custom_terms)
+    norm_disabled = sorted({str(x).strip() for x in (disabled_box_ids or []) if str(x).strip()})
+    norm_manual = _normalize_manual_boxes(manual_boxes)
+    has_overrides = bool(norm_terms or norm_disabled or norm_manual)
+
+    if not force and not has_overrides:
+        cached = load_valid_standard_desensitization(record_dir, source_sha)
+        if cached is not None:
+            return {**cached, "reused": True}
+
+    des_dir = standard_desensitized_dir(record_dir)
+    des_dir.mkdir(parents=True, exist_ok=True)
+    # Clear old preview cache since output will change
+    shutil.rmtree(des_dir / "preview-cache", ignore_errors=True)
+    skill = _load_desensitize_skill()
+    result = skill["bundle"].desensitize_file(
+        source_path,
+        des_dir,
+        profile="lab-audit-report",
+        custom_terms=norm_terms or None,
+        enable_ocr=enable_ocr,
+        ocr_cache_dir=ocr_cache_dir or (record_dir.parents[1] / ".ocr-cache"),
+        disabled_box_ids=set(norm_disabled) if norm_disabled else None,
+        manual_boxes=norm_manual or None,
+    )
+    out_file = Path(str(result["output"])).resolve()
+    warnings = list(result.get("residual_warnings") or [])
+    stats = {
+        k: v for k, v in result.items()
+        if k not in {
+            "file", "output", "residual_warnings", "ocr_boxes", "boxes",
+            "diff_preview", "extracted_images", "signature_presence",
+        }
+    }
+    page_count = stats.get("pages")
+    if page_count is None and out_file.suffix.lower() == ".pdf":
+        try:
+            import pymupdf
+            with pymupdf.open(str(out_file)) as pdf_doc:
+                page_count = int(pdf_doc.page_count)
+        except Exception:
+            page_count = None
+    des_status = "pending_review" if warnings else "ready"
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "source_sha256": source_sha,
+        "policy_version": str(result.get("policy_version") or ""),
+        "profile": str(result.get("profile") or "lab-audit-report"),
+        "file_name": file_name,
+        "extension": out_file.suffix.lower(),
+        "desensitized_file": out_file.name,
+        "desensitized_path": str(out_file),
+        "desensitized_sha256": str(result.get("desensitized_sha256") or _sha256_file(out_file)),
+        "desensitization_status": des_status,
+        "page_count": page_count,
+        "redaction_count": _count_redactions(stats),
+        "stats": stats,
+        "residual_warnings": warnings,
+        "ocr_boxes": list(result.get("ocr_boxes") or result.get("boxes") or []),
+        "ocr_status": str(result.get("ocr_status") or "not_applicable"),
+        "diff_preview": list(result.get("diff_preview") or []),
+        "extracted_images": list(result.get("extracted_images") or []),
+        "custom_terms": norm_terms,
+        "disabled_box_ids": norm_disabled,
+        "manual_boxes": norm_manual,
+        "replaced_by_user": False,
+        "library_confirmed": False,
+        "confirmed_by": "",
+        "confirmed_at": "",
+        "updated_at": _now(),
+    }
+    _write_json(des_dir / "manifest.json", manifest)
+    return {**manifest, "reused": False}
+
+
+async def _persist_standard_desensitization_metadata(
+    host: Any, standard_id: str, manifest: dict[str, Any],
+) -> dict[str, Any] | None:
+    return await standards_service.update_standard(
+        host,
+        standard_id,
+        desensitization_status=str(manifest.get("desensitization_status") or "ready"),
+        desensitized_sha256=str(manifest.get("desensitized_sha256") or ""),
+        desensitization_summary=_standard_db_summary(manifest),
+    )
+
+
+async def _rebuild_standard_indexes_from_desensitized(
+    host: Any, record: dict[str, Any], manifest: dict[str, Any],
+) -> None:
+    """Re-extract preprocessed indexes/rule plans from the updated desensitized standard file."""
+    standard_id = str(record["id"])
+    record_dir = standards_service.standard_dir(host, standard_id)
+    des_path = Path(str(manifest["desensitized_path"])).resolve()
+    source_sha = str(manifest.get("source_sha256") or record.get("sha256") or "")
+    des_sha = str(manifest.get("desensitized_sha256") or "")
+    category = standards_service.material_type(record)
+    scripts = _skill_scripts_dir()
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    if category == "audit_rules":
+        from selected_rules import read_rule_document
+        rules = await asyncio.to_thread(
+            read_rule_document, des_path, document_id=standard_id,
+            file_name=record["file_name"], rule_sheets=record.get("rule_sheets"),
+        )
+        existing_plan = await asyncio.to_thread(
+            standards_service._load_valid_execution_plan, record_dir, source_sha, record.get("rule_sheets"),
+        )
+        existing_direct = {
+            str(r.get("rule_id")) for r in (existing_plan or {}).get("rules", [])
+            if isinstance(r, dict) and r.get("admin_approved_direct")
+        }
+        await asyncio.to_thread(
+            standards_service._write_preprocessed_artifact, record_dir, category, source_sha,
+            rules=rules, rule_sheets=record.get("rule_sheets"), existing_direct_ids=existing_direct,
+            desensitized_sha256=des_sha,
+        )
+        # Invalidate cached rule_pack.json so next audit parses updated desensitized rules
+        (standards_service._preprocessed_dir(record_dir) / "rule_pack.json").unlink(missing_ok=True)
+    else:
+        from audit_materials import read_material
+        material = await asyncio.to_thread(read_material, des_path)
+        material_indexed = {**material, "sha256": source_sha, "desensitized_sha256": des_sha}
+        await asyncio.to_thread(
+            standards_service._write_preprocessed_artifact, record_dir, category, source_sha,
+            material=material_indexed, desensitized_sha256=des_sha,
+        )
+
+
+def _public_standard_desensitization(
+    context: Any, standard: dict[str, Any], manifest: dict[str, Any] | None,
+) -> dict[str, Any]:
+    can_manage = standards_service.can_operation(context, "library.manage") or standards_service.access_values(context)[0]
+    if manifest is None:
+        return {
+            "standard_id": standard["id"],
+            "file_name": standard.get("file_name") or "",
+            "material_type": standards_service.material_type(standard),
+            "desensitization_status": str(standard.get("desensitization_status") or "not_prepared"),
+            "prepared": False,
+            "can_manage": can_manage,
+            "policy_info": get_policy_info(),
+        }
+    images_public = []
+    for idx, img in enumerate(manifest.get("extracted_images") or [], 1):
+        if not isinstance(img, dict):
+            continue
+        images_public.append({
+            "image_id": f"img_{idx}",
+            "sheet": str(img.get("sheet") or ""),
+            "ocr_status": str(img.get("ocr_status") or "not_applicable"),
+            "boxes": list(img.get("boxes") or []),
+            "residual_warnings": list(img.get("residual_warnings") or []),
+            "desensitized_sha256": str(img.get("desensitized_sha256") or ""),
+        })
+    return {
+        "standard_id": standard["id"],
+        "file_name": standard.get("file_name") or "",
+        "extension": str(manifest.get("extension") or standard.get("extension") or ""),
+        "material_type": standards_service.material_type(standard),
+        "prepared": True,
+        "desensitization_status": str(manifest.get("desensitization_status") or "ready"),
+        "source_sha256": str(manifest.get("source_sha256") or ""),
+        "desensitized_sha256": str(manifest.get("desensitized_sha256") or ""),
+        "policy_version": str(manifest.get("policy_version") or ""),
+        "page_count": manifest.get("page_count"),
+        "redaction_count": int(manifest.get("redaction_count") or 0),
+        "stats": manifest.get("stats") or {},
+        "residual_warnings": list(manifest.get("residual_warnings") or []),
+        "ocr_boxes": list(manifest.get("ocr_boxes") or []),
+        "ocr_status": str(manifest.get("ocr_status") or "not_applicable"),
+        "diff_preview": list(manifest.get("diff_preview") or []),
+        "extracted_images": images_public,
+        "custom_terms": list(manifest.get("custom_terms") or []),
+        "disabled_box_ids": list(manifest.get("disabled_box_ids") or []),
+        "manual_boxes": list(manifest.get("manual_boxes") or []),
+        "replaced_by_user": bool(manifest.get("replaced_by_user")),
+        "library_confirmed": bool(manifest.get("library_confirmed")),
+        "confirmed_by": str(manifest.get("confirmed_by") or ""),
+        "confirmed_at": str(manifest.get("confirmed_at") or ""),
+        "updated_at": str(manifest.get("updated_at") or ""),
+        "can_manage": can_manage,
+        "policy_info": get_policy_info(),
+    }
+
+
+async def get_standard_desensitization(
+    context: Any, standard_id: str, *, auto_prepare: bool = False,
+) -> dict[str, Any]:
+    standard = await standards_service.require_standard_access(context, standard_id)
+    record_dir = standards_service.standard_dir(context.host, standard_id)
+    source_sha = str(standard.get("sha256") or "")
+    manifest = await asyncio.to_thread(load_valid_standard_desensitization, record_dir, source_sha)
+    if manifest is None and auto_prepare:
+        source_path = standards_service._contained_file(
+            Path(str(standard.get("file_path") or "")), record_dir,
+        )
+        manifest = await asyncio.to_thread(
+            pre_desensitize_standard_sync,
+            record_dir, source_path, str(standard.get("file_name") or source_path.name),
+            ocr_cache_dir=_ocr_cache_root(context.host),
+        )
+        await _persist_standard_desensitization_metadata(context.host, standard_id, manifest)
+    return _public_standard_desensitization(context, standard, manifest)
+
+
+async def preview_standard_desensitization(
+    context: Any, standard_id: str, *, mode: str = "desensitized", page: int = 1,
+    image_id: str = "", dpi: int = 130,
+) -> tuple[str, Any, dict[str, str]]:
+    """Return ('binary', bytes, headers) or ('json', payload, headers) for a standard's preview."""
+    standard = await standards_service.require_standard_access(context, standard_id)
+    record_dir = standards_service.standard_dir(context.host, standard_id)
+    source_path = standards_service._contained_file(
+        Path(str(standard.get("file_path") or "")), record_dir,
+    )
+    source_sha = str(standard.get("sha256") or "") or await asyncio.to_thread(_sha256_file, source_path)
+    manifest = await asyncio.to_thread(load_valid_standard_desensitization, record_dir, source_sha)
+    if manifest is None:
+        manifest = await asyncio.to_thread(
+            pre_desensitize_standard_sync, record_dir, source_path,
+            str(standard.get("file_name") or source_path.name),
+            ocr_cache_dir=_ocr_cache_root(context.host),
+        )
+        await _persist_standard_desensitization_metadata(context.host, standard_id, manifest)
+
+    des_dir = standard_desensitized_dir(record_dir)
+    des_path = Path(str(manifest["desensitized_path"])).resolve()
+    if image_id:
+        imgs = manifest.get("extracted_images") or []
+        idx = int(image_id.replace("img_", "")) - 1 if image_id.startswith("img_") and image_id[4:].isdigit() else -1
+        if not (0 <= idx < len(imgs)):
+            raise ProviderError("Embedded image not found.", status_code=404, code="image_not_found")
+        entry = imgs[idx]
+        img_path = Path(str(entry.get("original_path") if mode == "original" else entry.get("desensitized_path") or ""))
+        if not _is_contained(img_path, record_dir) or not img_path.is_file():
+            raise ProviderError("Embedded image file missing.", status_code=404, code="image_not_found")
+        media_type = mimetypes.guess_type(img_path.name)[0] or "image/png"
+        return "binary", await asyncio.to_thread(img_path.read_bytes), {
+            "Content-Type": media_type,
+            "X-Content-Type-Options": "nosniff",
+        }
+
+    ext = des_path.suffix.lower()
+    if ext == ".pdf":
+        target = source_path if mode == "original" else des_path
+        cache_key = f"std_{standard_id}_{str(manifest.get('desensitized_sha256') or '')[:10]}_{mode}"
+        png_bytes, headers = await asyncio.to_thread(
+            _render_pdf_page_preview, target, des_dir / "preview-cache", cache_key, page, dpi,
+        )
+        headers["Content-Type"] = "image/png"
+        return "binary", png_bytes, headers
+    if ext in IMAGE_EXTENSIONS:
+        target = source_path if mode == "original" else des_path
+        media_type = mimetypes.guess_type(target.name)[0] or "image/png"
+        return "binary", await asyncio.to_thread(target.read_bytes), {
+            "Content-Type": media_type,
+            "X-Content-Type-Options": "nosniff",
+        }
+    if ext in SPREADSHEET_EXTENSIONS:
+        data = await asyncio.to_thread(
+            _build_spreadsheet_preview, des_path, source_path, mode=mode,
+            diff_preview=manifest.get("diff_preview"),
+        )
+        return "json", data, {}
+    if ext == ".docx":
+        data = await asyncio.to_thread(_build_docx_preview, des_path, source_path, mode=mode)
+        return "json", data, {}
+    data = await asyncio.to_thread(
+        _build_text_preview, des_path, source_path, mode=mode,
+        diff_preview=manifest.get("diff_preview"),
+    )
+    return "json", data, {}
+
+
+async def apply_standard_redactions(
+    context: Any, standard_id: str, payload: dict[str, Any],
+) -> dict[str, Any]:
+    standards_service._require_operation(context, "library.manage")
+    standard = await standards_service.require_standard_access(context, standard_id)
+    record_dir = standards_service.standard_dir(context.host, standard_id)
+    source_path = standards_service._contained_file(
+        Path(str(standard.get("file_path") or "")), record_dir,
+    )
+    existing = await asyncio.to_thread(
+        load_valid_standard_desensitization, record_dir, str(standard.get("sha256") or ""),
+    ) or {}
+    custom_terms = (
+        _normalize_custom_terms(payload["custom_terms"])
+        if "custom_terms" in payload else list(existing.get("custom_terms") or [])
+    )
+    disabled_box_ids = (
+        [str(x).strip() for x in (payload.get("disabled_box_ids") or []) if str(x).strip()]
+        if "disabled_box_ids" in payload else list(existing.get("disabled_box_ids") or [])
+    )
+    manual_boxes = (
+        _normalize_manual_boxes(payload["manual_boxes"])
+        if "manual_boxes" in payload else list(existing.get("manual_boxes") or [])
+    )
+    manifest = await asyncio.to_thread(
+        pre_desensitize_standard_sync,
+        record_dir, source_path, str(standard.get("file_name") or source_path.name),
+        custom_terms=custom_terms,
+        disabled_box_ids=disabled_box_ids,
+        manual_boxes=manual_boxes,
+        ocr_cache_dir=_ocr_cache_root(context.host),
+        force=True,
+    )
+    await _persist_standard_desensitization_metadata(context.host, standard_id, manifest)
+    try:
+        await _rebuild_standard_indexes_from_desensitized(context.host, standard, manifest)
+    except Exception:
+        logger.warning("Could not rebuild preprocessed indexes for standard %s after redaction", standard_id, exc_info=True)
+    return _public_standard_desensitization(context, standard, manifest)
+
+
+async def replace_standard_desensitized_file(
+    context: Any, standard_id: str, file_bytes: bytes, uploaded_name: str,
+) -> dict[str, Any]:
+    standards_service._require_operation(context, "library.manage")
+    standard = await standards_service.require_standard_access(context, standard_id)
+    record_dir = standards_service.standard_dir(context.host, standard_id)
+    expected_ext = str(standard.get("extension") or Path(str(standard.get("file_name") or "")).suffix).lower()
+    uploaded_ext = Path(uploaded_name or "").suffix.lower()
+    if expected_ext and uploaded_ext != expected_ext:
+        raise ProviderError(
+            f"替换文件格式须与原标准一致（期望 {expected_ext}，实际 {uploaded_ext or '无后缀'}）。",
+            status_code=422, code="extension_mismatch",
+        )
+    des_dir = standard_desensitized_dir(record_dir)
+    des_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = des_dir / f".replace-{uuid.uuid4().hex}{uploaded_ext}"
+    try:
+        await asyncio.to_thread(tmp_path.write_bytes, file_bytes)
+        await asyncio.to_thread(validate_upload, tmp_path, uploaded_name or f"desensitized{uploaded_ext}")
+        dest_path = des_dir / f"desensitized{uploaded_ext}"
+        await asyncio.to_thread(tmp_path.replace, dest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    shutil.rmtree(des_dir / "preview-cache", ignore_errors=True)
+    warnings = await asyncio.to_thread(_scan_file_residual_warnings_sync, dest_path)
+    des_sha = await asyncio.to_thread(_sha256_file, dest_path)
+    source_path = standards_service._contained_file(Path(str(standard.get("file_path") or "")), record_dir)
+    source_sha = str(standard.get("sha256") or "") or await asyncio.to_thread(_sha256_file, source_path)
+    skill = _load_desensitize_skill()
+    pol = skill["core"].load_policy("lab-audit-report")
+    page_count = None
+    if uploaded_ext == ".pdf":
+        try:
+            import pymupdf
+            with pymupdf.open(str(dest_path)) as doc:
+                page_count = int(doc.page_count)
+        except Exception:
+            page_count = None
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "source_sha256": source_sha,
+        "policy_version": pol.policy_version,
+        "profile": pol.profile,
+        "file_name": str(standard.get("file_name") or dest_path.name),
+        "extension": uploaded_ext,
+        "desensitized_file": dest_path.name,
+        "desensitized_path": str(dest_path.resolve()),
+        "desensitized_sha256": des_sha,
+        "desensitization_status": "pending_review" if warnings else "ready",
+        "page_count": page_count,
+        "redaction_count": 0,
+        "stats": {"replaced_by_user": True},
+        "residual_warnings": warnings,
+        "ocr_boxes": [],
+        "ocr_status": "replaced_by_user",
+        "diff_preview": [],
+        "extracted_images": [],
+        "custom_terms": [],
+        "disabled_box_ids": [],
+        "manual_boxes": [],
+        "replaced_by_user": True,
+        "library_confirmed": False,
+        "confirmed_by": "",
+        "confirmed_at": "",
+        "updated_at": _now(),
+    }
+    await asyncio.to_thread(_write_json, des_dir / "manifest.json", manifest)
+    await _persist_standard_desensitization_metadata(context.host, standard_id, manifest)
+    try:
+        await _rebuild_standard_indexes_from_desensitized(context.host, standard, manifest)
+    except Exception:
+        logger.warning("Could not rebuild indexes for replaced standard %s", standard_id, exc_info=True)
+    return _public_standard_desensitization(context, standard, manifest)
+
+
+async def confirm_standard_desensitization(
+    context: Any, standard_id: str, payload: dict[str, Any],
+) -> dict[str, Any]:
+    standards_service._require_operation(context, "library.manage")
+    standard = await standards_service.require_standard_access(context, standard_id)
+    record_dir = standards_service.standard_dir(context.host, standard_id)
+    source_sha = str(standard.get("sha256") or "")
+    manifest = await asyncio.to_thread(load_valid_standard_desensitization, record_dir, source_sha)
+    if manifest is None:
+        raise ProviderError("该标准尚未完成预脱敏，请先刷新或预脱敏后再确认。", status_code=409, code="standard_not_desensitized")
+    des_path = Path(str(manifest["desensitized_path"])).resolve()
+    live_sha = await asyncio.to_thread(_sha256_file, des_path)
+    expected_sha = str(payload.get("desensitized_sha256") or "").strip().lower()
+    if expected_sha and expected_sha != live_sha.lower():
+        raise ProviderError("预脱敏文件已变更，请刷新预览后重新确认。", status_code=409, code="desensitized_hash_mismatch")
+    warnings = manifest.get("residual_warnings") or []
+    if warnings and not payload.get("acknowledged_residual_risks"):
+        raise ProviderError(
+            f"该标准仍有 {len(warnings)} 处疑似敏感残留告警，请勾选确认核实后放行。",
+            status_code=422, code="residual_risks_unacknowledged",
+        )
+    manifest["desensitized_sha256"] = live_sha
+    manifest["desensitization_status"] = "ready"
+    manifest["library_confirmed"] = True
+    manifest["confirmed_by"] = _user_id(context)
+    manifest["confirmed_at"] = _now()
+    manifest["updated_at"] = _now()
+    await asyncio.to_thread(_write_json, standard_desensitized_dir(record_dir) / "manifest.json", manifest)
+    await _persist_standard_desensitization_metadata(context.host, standard_id, manifest)
+    return _public_standard_desensitization(context, standard, manifest)
+
+
+async def backfill_standards_desensitization(
+    context: Any, *, force: bool = False, sync: bool = False,
+) -> dict[str, Any]:
+    """Trigger pre-desensitization for legacy standards lacking valid desensitized artifacts."""
+    standards_service._require_operation(context, "library.manage")
+    all_ids = await standards_service.list_standard_ids(context.host, context=context)
+    targets: list[str] = []
+    for ident in all_ids:
+        rec = await standards_service.get_standard(context.host, ident)
+        if rec is None:
+            continue
+        record_dir = standards_service.standard_dir(context.host, ident)
+        valid = await asyncio.to_thread(load_valid_standard_desensitization, record_dir, str(rec.get("sha256") or ""))
+        if force or valid is None:
+            targets.append(ident)
+
+    async def _run_backfill() -> dict[str, Any]:
+        succeeded = 0
+        failed = 0
+        items: list[dict[str, Any]] = []
+        for ident in targets:
+            try:
+                rec = await standards_service.get_standard(context.host, ident)
+                if rec is None:
+                    continue
+                record_dir = standards_service.standard_dir(context.host, ident)
+                source_path = standards_service._contained_file(Path(str(rec.get("file_path") or "")), record_dir)
+                manifest = await asyncio.to_thread(
+                    pre_desensitize_standard_sync, record_dir, source_path,
+                    str(rec.get("file_name") or source_path.name),
+                    ocr_cache_dir=_ocr_cache_root(context.host),
+                    force=force,
+                )
+                await _persist_standard_desensitization_metadata(context.host, ident, manifest)
+                succeeded += 1
+                items.append({"id": ident, "success": True, "status": manifest["desensitization_status"]})
+            except Exception as exc:
+                failed += 1
+                logger.warning("Backfill pre-desensitization failed for standard %s: %s", ident, exc)
+                items.append({"id": ident, "success": False, "error": str(exc)[:200]})
+        return {"queued": len(targets), "succeeded": succeeded, "failed": failed, "items": items}
+
+    if sync:
+        return await _run_backfill()
+
+    task = asyncio.create_task(_run_backfill())
+    _BACKFILL_TASKS.add(task)
+    task.add_done_callback(_BACKFILL_TASKS.discard)
+    return {"queued": len(targets), "standard_ids": targets, "background": True}
+
+
+def _scan_file_residual_warnings_sync(path: Path, custom_terms: list[str] | None = None) -> list[dict[str, Any]]:
+    skill = _load_desensitize_skill()
+    pol = skill["core"].load_policy("lab-audit-report", custom_terms=custom_terms)
+    ext = path.suffix.lower()
+    if ext == ".pdf":
+        import pymupdf
+        warnings: list[dict[str, Any]] = []
+        with pymupdf.open(str(path)) as doc:
+            for p_idx, page in enumerate(doc, 1):
+                txt = page.get_text("text") or ""
+                for w in skill["core"].scan_residual_risks(txt, pol, location=f"第 {p_idx} 页", max_warnings=10):
+                    w["page"] = p_idx
+                    warnings.append(w)
+                if len(warnings) >= 50:
+                    break
+        return warnings[:50]
+    if ext == ".docx":
+        import docx
+        d = docx.Document(str(path))
+        chunks = [p.text for p in d.paragraphs if p.text.strip()]
+        for t in d.tables:
+            for row in t.rows:
+                chunks.append(" ".join(c.text.strip() for c in row.cells if c.text.strip()))
+        return skill["core"].scan_residual_risks("\n".join(chunks), pol, location=path.name)
+    if ext in SPREADSHEET_EXTENSIONS:
+        import openpyxl
+        wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+        warnings = []
+        try:
+            for ws in wb.worksheets:
+                lines = []
+                for row in ws.iter_rows(values_only=True):
+                    vals = [str(v) for v in row if v is not None and str(v).strip()]
+                    if vals:
+                        lines.append(" ".join(vals))
+                warnings.extend(skill["core"].scan_residual_risks("\n".join(lines), pol, location=f"工作表 {ws.title}", max_warnings=15))
+        finally:
+            wb.close()
+        return warnings[:50]
+    if ext in TEXT_EXTENSIONS:
+        txt = path.read_text(encoding="utf-8", errors="replace")
+        return skill["core"].scan_residual_risks(txt, pol, location=path.name)
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Track B: Per-Document Desensitization Bundle & Confirmation Gate (PR-3)
+# ---------------------------------------------------------------------------
+
+
+def _attempt_desens_dir(host: Any, document_id: str, attempt_id: str) -> Path:
+    return _doc_dir(host, document_id) / "runs" / attempt_id / "desensitization"
+
+
+def _confirmations_log_path(host: Any, document_id: str) -> Path:
+    return _doc_dir(host, document_id) / "desensitization-confirmations.jsonl"
+
+
+def _read_confirmation_history(host: Any, document_id: str) -> list[dict[str, Any]]:
+    log_path = _confirmations_log_path(host, document_id)
+    if not log_path.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if isinstance(item, dict):
+                entries.append(item)
+    except (OSError, ValueError):
+        return []
+    return entries
+
+
+def _append_confirmation_history(host: Any, document_id: str, receipt: dict[str, Any]) -> None:
+    log_path = _confirmations_log_path(host, document_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(receipt, ensure_ascii=False) + "\n")
+
+
+def _find_prior_confirmation(host: Any, document_id: str, bundle_sha256: str) -> dict[str, Any] | None:
+    if not bundle_sha256:
+        return None
+    for entry in reversed(_read_confirmation_history(host, document_id)):
+        if str(entry.get("bundle_sha256") or "").lower() == bundle_sha256.lower():
+            return {
+                "confirmation_id": entry.get("confirmation_id"),
+                "confirmed_by": entry.get("confirmed_by") or entry.get("owner_id") or "",
+                "confirmed_at": entry.get("confirmed_at") or "",
+                "bundle_sha256": entry.get("bundle_sha256") or "",
+                "item_count": len(entry.get("items") or []),
+            }
+    return None
+
+
+def _recompute_bundle_sha(items: list[dict[str, Any]]) -> str:
+    skill = _load_desensitize_skill()
+    # Canonical hash covers all non-excluded top-level & image items
+    return skill["core"].compute_bundle_sha256(items)
+
+
+def _compute_manifest_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+    active = [i for i in items if not i.get("excluded")]
+    excluded = [i for i in items if i.get("excluded")]
+    reports = [i for i in active if i.get("category") == "report"]
+    attachments = [i for i in active if i.get("category") == "attachment"]
+    images = [i for i in active if i.get("category") == "image"]
+    standards = [i for i in active if i.get("category") == "standard"]
+    total_warnings = sum(len(i.get("residual_warnings") or []) for i in active)
+    total_redactions = sum(int(i.get("redaction_count") or 0) for i in active)
+    required_unreviewed = [
+        i["item_id"] for i in active
+        if not i.get("reviewed")
+    ]
+    ocr_statuses = {str(i.get("ocr_status") or "") for i in active if i.get("ocr_status")}
+    ocr_unavailable = "models_unavailable" in ocr_statuses
+    return {
+        "total_items": len(items),
+        "active_items": len(active),
+        "excluded_items": len(excluded),
+        "report_count": len(reports),
+        "report_reviewed": sum(1 for i in reports if i.get("reviewed")),
+        "attachment_count": len(attachments),
+        "attachment_reviewed": sum(1 for i in attachments if i.get("reviewed")),
+        "image_count": len(images),
+        "image_reviewed": sum(1 for i in images if i.get("reviewed")),
+        "standard_count": len(standards),
+        "standard_reviewed": sum(1 for i in standards if i.get("reviewed")),
+        "standard_reused_count": sum(1 for i in standards if i.get("reused_pre_desensitized")),
+        "total_redactions": total_redactions,
+        "total_residual_warnings": total_warnings,
+        "unreviewed_count": len(required_unreviewed),
+        "all_reviewed": len(required_unreviewed) == 0 and len(reports) == 1,
+        "ocr_models_unavailable": ocr_unavailable,
+    }
+
+
+def _public_item(base_url: str, item: dict[str, Any]) -> dict[str, Any]:
+    iid = str(item["item_id"])
+    return {
+        "item_id": iid,
+        "category": str(item.get("category") or "attachment"),
+        "parent_item_id": str(item.get("parent_item_id") or ""),
+        "parent_kind": str(item.get("parent_kind") or ""),
+        "standard_id": str(item.get("standard_id") or ""),
+        "attachment_id": str(item.get("attachment_id") or ""),
+        "material_type": str(item.get("material_type") or ""),
+        "file_name": str(item.get("file_name") or ""),
+        "extension": str(item.get("extension") or ""),
+        "source_sha256": str(item.get("source_sha256") or ""),
+        "desensitized_sha256": str(item.get("desensitized_sha256") or ""),
+        "page_count": item.get("page_count"),
+        "reused_pre_desensitized": bool(item.get("reused_pre_desensitized")),
+        "library_confirmed": bool(item.get("library_confirmed")),
+        "excludable": bool(item.get("excludable")),
+        "excluded": bool(item.get("excluded")),
+        "reviewed": bool(item.get("reviewed")),
+        "replaced_by_user": bool(item.get("replaced_by_user")),
+        "has_original_compare": bool(item.get("source_pdf_path") or item.get("source_path")),
+        "has_table_supplement": bool(item.get("table_supplement_status") == "ready"),
+        "redaction_count": int(item.get("redaction_count") or 0),
+        "stats": item.get("stats") or {},
+        "residual_warnings": list(item.get("residual_warnings") or []),
+        "ocr_boxes": list(item.get("ocr_boxes") or []),
+        "ocr_status": str(item.get("ocr_status") or "not_applicable"),
+        "disabled_box_ids": list(item.get("disabled_box_ids") or []),
+        "manual_boxes": list(item.get("manual_boxes") or []),
+        "diff_preview": list(item.get("diff_preview") or []),
+        "embedded_sheet": str(item.get("embedded_sheet") or ""),
+        "embedded_index": item.get("embedded_index"),
+        "urls": {
+            "preview": f"{base_url}/items/{iid}/preview",
+            "download": f"{base_url}/items/{iid}/download",
+            "replace": f"{base_url}/items/{iid}/replace",
+            "patch": f"{base_url}/items/{iid}",
+        },
+    }
+
+
+def _public_manifest(
+    base_url: str, document: dict[str, Any], manifest: dict[str, Any], host: Any,
+) -> dict[str, Any]:
+    items = manifest.get("items") or []
+    summary = _compute_manifest_summary(items)
+    bundle_sha = str(manifest.get("bundle_sha256") or "")
+    prior = _find_prior_confirmation(host, str(document["id"]), bundle_sha)
+    return {
+        "document_id": document["id"],
+        "file_name": document.get("file_name") or "",
+        "status": document.get("status") or "awaiting_confirmation",
+        "attempt_id": str(manifest.get("attempt_id") or ""),
+        "policy_version": str(manifest.get("policy_version") or ""),
+        "profile": str(manifest.get("profile") or "lab-audit-report"),
+        "bundle_sha256": bundle_sha,
+        "custom_terms": list(manifest.get("custom_terms") or []),
+        "created_at": str(manifest.get("created_at") or ""),
+        "updated_at": str(manifest.get("updated_at") or ""),
+        "summary": summary,
+        "prior_confirmation": prior,
+        "matches_prior_confirmation": prior is not None,
+        "signature_presence_count": len(manifest.get("signature_presence") or []),
+        "items": [_public_item(base_url, item) for item in items],
+        "policy_info": get_policy_info(),
+        "urls": {
+            "download_zip": f"{base_url}/download-zip",
+            "redactions": f"{base_url}/redactions",
+            "confirm": f"{base_url}/confirm",
+            "cancel": f"{base_url}/cancel",
+            "receipt": f"{base_url}/receipt",
+        },
+    }
+
+
+def _prepare_main_report_item_sync(
+    doc_dir: Path,
+    original_path: Path,
+    file_name: str,
+    item_dir: Path,
+    *,
+    custom_terms: list[str] | None = None,
+    manual_boxes: list[dict[str, Any]] | None = None,
+    disabled_box_ids: list[str] | None = None,
+    ocr_cache_dir: Path | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Desensitize main report (PDF/DOCX) via audit_preparation.prepare_report."""
+    scripts = _skill_scripts_dir()
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    import audit_preparation
+
+    item_dir.mkdir(parents=True, exist_ok=True)
+    visual_cache = doc_dir / "visual-source-cache"
+    norm_terms = _normalize_custom_terms(custom_terms)
+    norm_manual = _normalize_manual_boxes(manual_boxes)
+    norm_disabled = sorted({str(x).strip() for x in (disabled_box_ids or []) if str(x).strip()})
+
+    prep = audit_preparation.prepare_report(
+        original_path,
+        item_dir,
+        visual_cache_dir=visual_cache,
+        custom_terms=norm_terms or None,
+        manual_boxes=norm_manual or None,
+        enable_ocr=True,
+        ocr_cache_dir=ocr_cache_dir,
+        ocr_disabled_boxes=set(norm_disabled) if norm_disabled else None,
+    )
+    des_pdf = Path(str(prep["pdf"])).resolve()
+    des_meta = prep.get("desensitization") if isinstance(prep.get("desensitization"), dict) else {}
+    warnings = list(des_meta.get("residual_warnings") or [])
+    if not warnings:
+        warnings = _scan_file_residual_warnings_sync(des_pdf, custom_terms=norm_terms)
+    # Also scan DOCX floating table supplement if present
+    supp = prep.get("table_supplement") if isinstance(prep.get("table_supplement"), dict) else {}
+    if supp.get("status") == "ready" and supp.get("file"):
+        supp_path = item_dir / str(supp["file"])
+        if supp_path.is_file():
+            skill = _load_desensitize_skill()
+            pol = skill["core"].load_policy("lab-audit-report", custom_terms=norm_terms)
+            supp_txt = supp_path.read_text(encoding="utf-8", errors="replace")
+            if norm_terms:
+                cleaned_supp, _hits = skill["core"].redact_direct_pii_in_text(supp_txt, pol)
+                if cleaned_supp != supp_txt:
+                    supp_path.write_text(cleaned_supp, encoding="utf-8")
+                    supp_txt = cleaned_supp
+            warnings.extend(skill["core"].scan_residual_risks(supp_txt, pol, location="Word 补充表格", max_warnings=10))
+
+    # Source PDF for side-by-side comparison (original PDF or single-pass converted DOCX PDF)
+    source_pdf_path = original_path if original_path.suffix.lower() == ".pdf" else (visual_cache / "visual-source.pdf")
+    sig_presence = list(prep.get("signature_presence") or des_meta.get("signature_presence") or [])
+    stats = {
+        k: v for k, v in des_meta.items()
+        if k not in {"file", "output", "residual_warnings", "ocr_boxes", "signature_presence"}
+    }
+    item = {
+        "item_id": "report_main",
+        "category": "report",
+        "file_name": file_name,
+        "extension": ".pdf",
+        "source_path": str(original_path.resolve()),
+        "source_pdf_path": str(source_pdf_path.resolve()) if source_pdf_path.is_file() else "",
+        "desensitized_path": str(des_pdf),
+        "source_sha256": str(prep.get("source_sha256") or _sha256_file(original_path)),
+        "desensitized_sha256": str(prep.get("pdf_sha256") or _sha256_file(des_pdf)),
+        "page_count": int(prep.get("prepared_page_count") or prep.get("page_count") or 0),
+        "reused_pre_desensitized": False,
+        "library_confirmed": False,
+        "excludable": False,
+        "excluded": False,
+        "reviewed": False,
+        "replaced_by_user": False,
+        "table_supplement_status": str(supp.get("status") or "none"),
+        "preparation_dir": str(item_dir.resolve()),
+        "redaction_count": _count_redactions(stats),
+        "stats": stats,
+        "residual_warnings": warnings[:50],
+        "ocr_boxes": list(des_meta.get("ocr_boxes") or []),
+        "ocr_status": str(des_meta.get("ocr_status") or "not_applicable"),
+        "disabled_box_ids": norm_disabled,
+        "manual_boxes": norm_manual,
+        "diff_preview": [],
+    }
+    return item, sig_presence
+
+
+def _build_embedded_image_items(
+    parent_item_id: str,
+    parent_file_name: str,
+    parent_kind: str,
+    extracted_images: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for idx, img in enumerate(extracted_images or [], 1):
+        if not isinstance(img, dict):
+            continue
+        des_p = Path(str(img.get("desensitized_path") or ""))
+        orig_p = Path(str(img.get("original_path") or ""))
+        if not des_p.is_file():
+            continue
+        sheet = str(img.get("sheet") or "")
+        boxes = list(img.get("boxes") or [])
+        items.append({
+            "item_id": f"{parent_item_id}_img_{idx}",
+            "category": "image",
+            "parent_item_id": parent_item_id,
+            "parent_kind": parent_kind,
+            "file_name": f"{parent_file_name} ({sheet or '嵌图'} #{idx})",
+            "extension": des_p.suffix.lower() or ".png",
+            "source_path": str(orig_p.resolve()) if orig_p.is_file() else str(des_p.resolve()),
+            "desensitized_path": str(des_p.resolve()),
+            "source_sha256": str(img.get("source_sha256") or (_sha256_file(orig_p) if orig_p.is_file() else "")),
+            "desensitized_sha256": str(img.get("desensitized_sha256") or _sha256_file(des_p)),
+            "page_count": 1,
+            "reused_pre_desensitized": False,
+            "library_confirmed": False,
+            "excludable": True,
+            "excluded": False,
+            "reviewed": False,
+            "replaced_by_user": False,
+            "redaction_count": _count_redactions(img),
+            "stats": {
+                "ocr_masked_boxes": int(img.get("ocr_masked_boxes") or 0),
+                "manual_boxes": int(img.get("manual_boxes") or 0),
+                "applied_boxes": int(img.get("applied_boxes") or 0),
+                "image_size": img.get("image_size"),
+            },
+            "residual_warnings": list(img.get("residual_warnings") or []),
+            "ocr_boxes": boxes,
+            "ocr_status": str(img.get("ocr_status") or "not_applicable"),
+            "disabled_box_ids": [],
+            "manual_boxes": [],
+            "diff_preview": [],
+            "embedded_sheet": sheet,
+            "embedded_index": idx,
+        })
+    return items
+
+
+async def start_prepare_document_desensitization(
+    context: Any,
+    store: HostDocumentRepository,
+    document: dict[str, Any],
+    *,
+    standard_ids: list[str],
+    attachment_ids: list[str],
+    custom_terms: list[str] | None = None,
+    draft_id: str = "",
+    draft_revision: int | None = None,
+    sync: bool = False,
+) -> dict[str, Any]:
+    """Start local full desensitization (0 LLM calls) and move document to awaiting_confirmation."""
+    import audit_service
+
+    host = context.host
+    doc_id = str(document["id"])
+    user_id = _user_id(context)
+    key = (store.task_scope, doc_id)
+    if (document.get("status") in {"running", "preparing"}
+            or audit_service.is_document_audit_active(store, doc_id)
+            or is_document_preparing(store, doc_id)):
+        raise ProviderError(
+            "当前文档正在脱敏准备或审核中，请稍候。",
+            status_code=409, code="audit_already_running",
+        )
+    file_path = Path(str(document.get("file_path") or ""))
+    if not file_path.is_file():
+        raise ProviderError("Original report file is missing", status_code=404, code="file_not_found")
+
+    if draft_id:
+        draft = await store.material_draft(doc_id, user_id, draft_id)
+        if draft is None or int(draft["revision"]) != int(draft_revision if draft_revision is not None else -1):
+            raise ProviderError("Material draft changed; reload and confirm the selection.",
+                                status_code=409, code="draft_revision_conflict")
+
+    # Fetch attachments & standards metadata before reserving
+    standard_records: list[dict[str, Any]] = []
+    for sid in standard_ids:
+        rec = await standards_service.get_standard(host, sid)
+        if rec is None or not await standards_service.standard_accessible(context, sid):
+            raise ProviderError(f"Selected shared standard is unavailable: {sid}",
+                                status_code=409, code="selected_standard_unavailable")
+        standard_records.append(rec)
+    if not any(standards_service.material_type(r) == "audit_rules" for r in standard_records):
+        raise ProviderError("请选择审核规范；如无可用规范，请联系管理员授权。",
+                            status_code=422, code="audit_rules_required")
+
+    attachment_records: list[dict[str, Any]] = []
+    doc_root = _doc_dir(host, doc_id).resolve()
+    for aid in attachment_ids:
+        att = await store.get_attachment(doc_id, aid, user_id)
+        if att is None or not Path(str(att.get("file_path") or "")).is_file():
+            raise ProviderError(f"Selected report attachment is unavailable: {aid}",
+                                status_code=409, code="selected_attachment_unavailable")
+        if not _is_contained(Path(str(att["file_path"])), doc_root):
+            raise ProviderError(f"Selected report attachment is outside storage: {aid}",
+                                status_code=409, code="selected_attachment_unavailable")
+        attachment_records.append(att)
+
+    previous_status = str(document.get("status") or "pending")
+    reserved = await store.reserve_desensitization(doc_id, user_id)
+    if not reserved:
+        raise ProviderError("当前文档正在脱敏准备或审核中，请稍候。", status_code=409, code="audit_already_running")
+
+    # Persist selected materials on the document record
+    await store.set_material_selection(doc_id, user_id, standard_ids, attachment_ids, reserved=True)
+    attempt_id = uuid.uuid4().hex
+    des_root = _attempt_desens_dir(host, doc_id, attempt_id)
+    await asyncio.to_thread(des_root.mkdir, parents=True, exist_ok=True)
+    await store.update(doc_id, snapshot_attempt_id=attempt_id)
+
+    norm_terms = _normalize_custom_terms(custom_terms)
+    state_path = des_root / "state.json"
+
+    def _save_state(stage: str, progress: int, message: str, *, error: str = "") -> None:
+        _write_json(state_path, {
+            "attempt_id": attempt_id,
+            "status": stage,
+            "progress": progress,
+            "message": message,
+            "error": error,
+            "updated_at": _now(),
+        })
+
+    async def _run_prepare() -> dict[str, Any]:
+        try:
+            await asyncio.to_thread(_save_state, "preparing", 10, "正在本地脱敏待审核主文档")
+            await store.update(doc_id, progress=10, progress_text="正在本地脱敏待审核主文档")
+
+            ocr_cache = _ocr_cache_root(host)
+            skill = _load_desensitize_skill()
+            pol = skill["core"].load_policy("lab-audit-report", custom_terms=norm_terms)
+            items: list[dict[str, Any]] = []
+            all_sig_presence: list[dict[str, Any]] = []
+
+            # 1. Main report
+            report_item, sig_presence = await asyncio.to_thread(
+                _prepare_main_report_item_sync,
+                doc_root, file_path, str(document.get("file_name") or file_path.name),
+                des_root / "report" / "report_main",
+                custom_terms=norm_terms,
+                ocr_cache_dir=ocr_cache,
+            )
+            items.append(report_item)
+            all_sig_presence.extend(sig_presence)
+
+            # 2. Supplementary attachments (real-time full desensitization)
+            await asyncio.to_thread(_save_state, "preparing", 45, f"正在本地脱敏 {len(attachment_records)} 份补充附件")
+            await store.update(doc_id, progress=45, progress_text=f"正在本地脱敏补充附件（{len(attachment_records)} 份）")
+            for att in attachment_records:
+                att_id = str(att["id"])
+                att_src = Path(str(att["file_path"])).resolve()
+                att_name = str(att.get("file_name") or att_src.name)
+                att_ext = att_src.suffix.lower()
+                is_img = att_ext in IMAGE_EXTENSIONS
+                item_id = f"img_att_{att_id}" if is_img else f"att_{att_id}"
+                item_dir = des_root / ("image" if is_img else "attachment") / item_id
+                res = await asyncio.to_thread(
+                    skill["bundle"].desensitize_file,
+                    att_src, item_dir,
+                    profile="lab-audit-report",
+                    custom_terms=norm_terms or None,
+                    enable_ocr=True,
+                    ocr_cache_dir=ocr_cache,
+                )
+                out_path = Path(str(res["output"])).resolve()
+                stats = {
+                    k: v for k, v in res.items()
+                    if k not in {
+                        "file", "output", "residual_warnings", "ocr_boxes", "boxes",
+                        "diff_preview", "extracted_images", "signature_presence",
+                    }
+                }
+                att_item = {
+                    "item_id": item_id,
+                    "category": "image" if is_img else "attachment",
+                    "parent_kind": "attachment" if is_img else "",
+                    "attachment_id": att_id,
+                    "file_name": att_name,
+                    "extension": out_path.suffix.lower(),
+                    "source_path": str(att_src),
+                    "source_pdf_path": str(att_src) if att_ext == ".pdf" else "",
+                    "desensitized_path": str(out_path),
+                    "source_sha256": str(res.get("source_sha256") or _sha256_file(att_src)),
+                    "desensitized_sha256": str(res.get("desensitized_sha256") or _sha256_file(out_path)),
+                    "page_count": stats.get("pages") if att_ext == ".pdf" else (1 if is_img else None),
+                    "reused_pre_desensitized": False,
+                    "library_confirmed": False,
+                    "excludable": True,
+                    "excluded": False,
+                    "reviewed": False,
+                    "replaced_by_user": False,
+                    "redaction_count": _count_redactions(stats),
+                    "stats": stats,
+                    "residual_warnings": list(res.get("residual_warnings") or []),
+                    "ocr_boxes": list(res.get("ocr_boxes") or res.get("boxes") or []),
+                    "ocr_status": str(res.get("ocr_status") or "not_applicable"),
+                    "disabled_box_ids": [],
+                    "manual_boxes": [],
+                    "diff_preview": list(res.get("diff_preview") or []),
+                }
+                items.append(att_item)
+                items.extend(_build_embedded_image_items(
+                    item_id, att_name, "attachment", res.get("extracted_images") or [],
+                ))
+
+            # 3. Shared Standards (zero-wait reuse < 50ms when pre-desensitized!)
+            await asyncio.to_thread(_save_state, "preparing", 75, f"正在载入 {len(standard_records)} 份共享检测标准")
+            await store.update(doc_id, progress=75, progress_text=f"正在载入共享标准（{len(standard_records)} 份）")
+            for rec in standard_records:
+                sid = str(rec["id"])
+                s_name = str(rec.get("file_name") or "")
+                s_cat = standards_service.material_type(rec)
+                rec_dir = standards_service.standard_dir(host, sid)
+                s_src = standards_service._contained_file(Path(str(rec.get("file_path") or "")), rec_dir)
+                s_sha = str(rec.get("sha256") or "") or await asyncio.to_thread(_sha256_file, s_src)
+                item_id = f"std_{sid}"
+                item_dir = des_root / "standard" / item_id
+                item_dir.mkdir(parents=True, exist_ok=True)
+
+                cached_std = None if norm_terms else await asyncio.to_thread(load_valid_standard_desensitization, rec_dir, s_sha)
+                reused_std = False
+                if cached_std is not None:
+                    reused_std = True
+                    src_des = Path(str(cached_std["desensitized_path"])).resolve()
+                    dest_file = item_dir / f"desensitized{src_des.suffix.lower()}"
+                    await asyncio.to_thread(_link_or_copy, src_des, dest_file)
+                    std_manifest = cached_std
+                elif not norm_terms:
+                    # Lazy pre-desensitize once and cache back to shared library!
+                    std_manifest = await asyncio.to_thread(
+                        pre_desensitize_standard_sync, rec_dir, s_src, s_name,
+                        ocr_cache_dir=ocr_cache,
+                    )
+                    try:
+                        await _persist_standard_desensitization_metadata(host, sid, std_manifest)
+                    except Exception:
+                        pass
+                    src_des = Path(str(std_manifest["desensitized_path"])).resolve()
+                    dest_file = item_dir / f"desensitized{src_des.suffix.lower()}"
+                    await asyncio.to_thread(_link_or_copy, src_des, dest_file)
+                    reused_std = bool(std_manifest.get("reused"))
+                else:
+                    # Run-specific custom terms: desensitize into this attempt only (do not mutate shared library)
+                    res = await asyncio.to_thread(
+                        skill["bundle"].desensitize_file,
+                        s_src, item_dir,
+                        profile="lab-audit-report",
+                        custom_terms=norm_terms,
+                        enable_ocr=True,
+                        ocr_cache_dir=ocr_cache,
+                    )
+                    dest_file = Path(str(res["output"])).resolve()
+                    std_manifest = {
+                        "source_sha256": res["source_sha256"],
+                        "desensitized_sha256": res["desensitized_sha256"],
+                        "page_count": res.get("pages"),
+                        "redaction_count": _count_redactions(res),
+                        "stats": {
+                            k: v for k, v in res.items()
+                            if k not in {"file", "output", "residual_warnings", "ocr_boxes", "boxes", "diff_preview", "extracted_images"}
+                        },
+                        "residual_warnings": list(res.get("residual_warnings") or []),
+                        "ocr_boxes": list(res.get("ocr_boxes") or res.get("boxes") or []),
+                        "ocr_status": str(res.get("ocr_status") or "not_applicable"),
+                        "diff_preview": list(res.get("diff_preview") or []),
+                        "extracted_images": list(res.get("extracted_images") or []),
+                        "library_confirmed": False,
+                    }
+
+                std_item = {
+                    "item_id": item_id,
+                    "category": "standard",
+                    "standard_id": sid,
+                    "material_type": s_cat,
+                    "file_name": s_name,
+                    "extension": dest_file.suffix.lower(),
+                    "source_path": str(s_src),
+                    "source_pdf_path": str(s_src) if s_src.suffix.lower() == ".pdf" else "",
+                    "desensitized_path": str(dest_file.resolve()),
+                    "source_sha256": str(std_manifest.get("source_sha256") or s_sha),
+                    "desensitized_sha256": str(std_manifest.get("desensitized_sha256") or _sha256_file(dest_file)),
+                    "page_count": std_manifest.get("page_count"),
+                    "reused_pre_desensitized": reused_std,
+                    "library_confirmed": bool(std_manifest.get("library_confirmed")),
+                    "excludable": s_cat != "audit_rules",
+                    "excluded": False,
+                    "reviewed": False,
+                    "replaced_by_user": bool(std_manifest.get("replaced_by_user")),
+                    "redaction_count": int(std_manifest.get("redaction_count") or 0),
+                    "stats": std_manifest.get("stats") or {},
+                    "residual_warnings": list(std_manifest.get("residual_warnings") or []),
+                    "ocr_boxes": list(std_manifest.get("ocr_boxes") or []),
+                    "ocr_status": str(std_manifest.get("ocr_status") or "not_applicable"),
+                    "disabled_box_ids": [],
+                    "manual_boxes": [],
+                    "diff_preview": list(std_manifest.get("diff_preview") or []),
+                }
+                items.append(std_item)
+                items.extend(_build_embedded_image_items(
+                    item_id, s_name, "standard", std_manifest.get("extracted_images") or [],
+                ))
+
+            bundle_sha = _recompute_bundle_sha(items)
+            manifest: dict[str, Any] = {
+                "schema_version": 1,
+                "attempt_id": attempt_id,
+                "document_id": doc_id,
+                "owner_id": user_id,
+                "policy_version": pol.policy_version,
+                "profile": pol.profile,
+                "custom_terms": norm_terms,
+                "standard_ids": list(standard_ids),
+                "attachment_ids": list(attachment_ids),
+                "bundle_sha256": bundle_sha,
+                "items": items,
+                "signature_presence": all_sig_presence,
+                "created_at": _now(),
+                "updated_at": _now(),
+            }
+            await asyncio.to_thread(_write_json, des_root / "bundle-manifest.json", manifest)
+            if all_sig_presence:
+                await asyncio.to_thread(
+                    (des_root / "signature-presence.json").write_text,
+                    json.dumps(all_sig_presence, ensure_ascii=False, indent=2), encoding="utf-8",
+                )
+            await asyncio.to_thread(_save_state, "awaiting_confirmation", 100, "脱敏预览已就绪，等待人工确认")
+            await store.update(
+                doc_id,
+                status="awaiting_confirmation",
+                progress=100,
+                progress_text="脱敏预览已就绪，请人工核对确认",
+                desensitized_path=report_item["desensitized_path"],
+                desensitized_name=f"{Path(str(document.get('file_name') or 'report')).stem}_脱敏.pdf",
+                error_code="",
+                error_message="",
+            )
+            return manifest
+        except Exception as exc:
+            logger.exception("Local desensitization preparation failed for document %s", doc_id)
+            await asyncio.to_thread(_save_state, "failed", 100, "脱敏准备失败", error=str(exc)[:300])
+            await store.update(
+                doc_id,
+                status=previous_status if previous_status in {"pending", "completed", "failed"} else "failed",
+                progress=0,
+                progress_text="脱敏准备失败",
+                error_code="desensitization_prepare_failed",
+                error_message=str(exc)[:400],
+            )
+            raise
+        finally:
+            active = _PREPARE_TASKS.get(key)
+            if active is not None and active[1] is asyncio.current_task():
+                _PREPARE_TASKS.pop(key, None)
+
+    if sync:
+        manifest = await _run_prepare()
+        return {"attempt_id": attempt_id, "status": "awaiting_confirmation", "bundle_sha256": manifest["bundle_sha256"]}
+
+    task = asyncio.create_task(_run_prepare())
+    _PREPARE_TASKS[key] = (doc_id, task)
+    await asyncio.sleep(0)
+    return {"attempt_id": attempt_id, "status": "preparing"}
+
+
+def _load_active_manifest(host: Any, document: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+    doc_id = str(document["id"])
+    attempt_id = str(document.get("snapshot_attempt_id") or "").strip()
+    if not attempt_id or Path(attempt_id).name != attempt_id:
+        raise ProviderError("当前文档尚未生成脱敏确认包，请先点击「生成脱敏预览」。", status_code=404, code="desensitization_not_prepared")
+    des_root = _attempt_desens_dir(host, doc_id, attempt_id)
+    manifest_path = des_root / "bundle-manifest.json"
+    if not manifest_path.is_file():
+        raise ProviderError("脱敏确认清单不存在，请重新生成脱敏预览。", status_code=404, code="desensitization_not_prepared")
+    manifest = _read_json(manifest_path)
+    if not manifest or not isinstance(manifest.get("items"), list):
+        raise ProviderError("脱敏确认清单已损坏，请重新生成脱敏预览。", status_code=500, code="desensitization_manifest_invalid")
+    return des_root, manifest
+
+
+async def get_document_desensitization(
+    context: Any, store: HostDocumentRepository, document: dict[str, Any], base_url: str,
+) -> dict[str, Any]:
+    host = context.host
+    doc_id = str(document["id"])
+    status = str(document.get("status") or "pending")
+    attempt_id = str(document.get("snapshot_attempt_id") or "").strip()
+    if status == "preparing":
+        state = _read_json(_attempt_desens_dir(host, doc_id, attempt_id) / "state.json") if attempt_id else {}
+        return {
+            "document_id": doc_id,
+            "file_name": document.get("file_name") or "",
+            "status": "preparing",
+            "attempt_id": attempt_id,
+            "progress": int(state.get("progress") or document.get("progress") or 10),
+            "message": str(state.get("message") or document.get("progress_text") or "正在本地脱敏"),
+            "policy_info": get_policy_info(),
+        }
+    _des_root, manifest = _load_active_manifest(host, document)
+    return _public_manifest(base_url, document, manifest, host)
+
+
+async def preview_document_desensitization_item(
+    context: Any, document: dict[str, Any], item_id: str,
+    *, mode: str = "desensitized", page: int = 1, dpi: int = 130,
+) -> tuple[str, Any, dict[str, str]]:
+    host = context.host
+    des_root, manifest = _load_active_manifest(host, document)
+    item = next((i for i in manifest["items"] if i.get("item_id") == item_id), None)
+    if item is None:
+        raise ProviderError("脱敏条目不存在。", status_code=404, code="item_not_found")
+    des_path = Path(str(item.get("desensitized_path") or "")).resolve()
+    src_path = Path(str(item.get("source_path") or "")).resolve() if item.get("source_path") else None
+    src_pdf = Path(str(item.get("source_pdf_path") or "")).resolve() if item.get("source_pdf_path") else None
+    ext = des_path.suffix.lower()
+
+    if ext == ".pdf":
+        target = src_pdf if (mode == "original" and src_pdf and src_pdf.is_file()) else des_path
+        cache_key = f"{item_id}_{str(item.get('desensitized_sha256') or '')[:10]}_{mode}"
+        png_bytes, headers = await asyncio.to_thread(
+            _render_pdf_page_preview, target, des_root / "preview-cache", cache_key, page, dpi,
+        )
+        headers["Content-Type"] = "image/png"
+        return "binary", png_bytes, headers
+    if ext in IMAGE_EXTENSIONS:
+        target = src_path if (mode == "original" and src_path and src_path.is_file()) else des_path
+        if not target.is_file():
+            raise ProviderError("图片文件不存在。", status_code=404, code="file_not_found")
+        media_type = mimetypes.guess_type(target.name)[0] or "image/png"
+        return "binary", await asyncio.to_thread(target.read_bytes), {
+            "Content-Type": media_type,
+            "X-Content-Type-Options": "nosniff",
+        }
+    if ext in SPREADSHEET_EXTENSIONS:
+        data = await asyncio.to_thread(
+            _build_spreadsheet_preview, des_path, src_path, mode=mode, diff_preview=item.get("diff_preview"),
+        )
+        return "json", data, {}
+    if ext == ".docx":
+        data = await asyncio.to_thread(_build_docx_preview, des_path, src_path, mode=mode)
+        return "json", data, {}
+    data = await asyncio.to_thread(
+        _build_text_preview, des_path, src_path, mode=mode, diff_preview=item.get("diff_preview"),
+    )
+    return "json", data, {}
+
+
+async def download_document_desensitization_item(
+    context: Any, document: dict[str, Any], item_id: str,
+) -> tuple[bytes, str, str]:
+    des_root, manifest = _load_active_manifest(context.host, document)
+    item = next((i for i in manifest["items"] if i.get("item_id") == item_id), None)
+    if item is None:
+        raise ProviderError("脱敏条目不存在。", status_code=404, code="item_not_found")
+    des_path = Path(str(item.get("desensitized_path") or "")).resolve()
+    if not _is_contained(des_path, des_root) or not des_path.is_file():
+        raise ProviderError("脱敏文件不存在。", status_code=404, code="file_not_found")
+    stem = Path(str(item.get("file_name") or des_path.stem)).stem
+    ext = des_path.suffix.lower()
+    download_name = f"{stem}_脱敏{ext}"
+    media_type = mimetypes.guess_type(download_name)[0] or "application/octet-stream"
+    return await asyncio.to_thread(des_path.read_bytes), download_name, media_type
+
+
+async def download_document_desensitization_zip(
+    context: Any, document: dict[str, Any],
+) -> tuple[bytes, str]:
+    des_root, manifest = _load_active_manifest(context.host, document)
+
+    def _build_zip() -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            summary_manifest = {
+                "document_id": document["id"],
+                "file_name": document.get("file_name"),
+                "attempt_id": manifest.get("attempt_id"),
+                "bundle_sha256": manifest.get("bundle_sha256"),
+                "policy_version": manifest.get("policy_version"),
+                "items": [
+                    {
+                        "item_id": i["item_id"],
+                        "category": i["category"],
+                        "file_name": i["file_name"],
+                        "desensitized_sha256": i["desensitized_sha256"],
+                        "excluded": i.get("excluded", False),
+                        "reviewed": i.get("reviewed", False),
+                    }
+                    for i in manifest.get("items") or []
+                ],
+            }
+            zf.writestr("bundle-manifest.json", json.dumps(summary_manifest, ensure_ascii=False, indent=2))
+            used_names: set[str] = set()
+            for item in manifest.get("items") or []:
+                if item.get("excluded"):
+                    continue
+                p = Path(str(item.get("desensitized_path") or "")).resolve()
+                if not _is_contained(p, des_root) or not p.is_file():
+                    continue
+                cat_dir = {
+                    "report": "01_主报告",
+                    "attachment": "02_补充附件",
+                    "image": "03_视觉图片",
+                    "standard": "04_共享标准",
+                }.get(str(item.get("category") or ""), "99_其他")
+                safe = standards_service.safe_name(f"{Path(str(item['file_name'])).stem}_脱敏{p.suffix.lower()}")
+                arc = f"{cat_dir}/{safe}"
+                if arc in used_names:
+                    arc = f"{cat_dir}/{item['item_id']}_{safe}"
+                used_names.add(arc)
+                zf.write(p, arc)
+        return buf.getvalue()
+
+    zip_bytes = await asyncio.to_thread(_build_zip)
+    stem = standards_service.safe_name(Path(str(document.get("file_name") or "report")).stem)
+    return zip_bytes, f"{stem}_全量脱敏包.zip"
+
+
+def _rederive_item_sync(
+    host: Any,
+    doc_root: Path,
+    des_root: Path,
+    manifest: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    global_terms: list[str],
+    ocr_cache: Path,
+) -> None:
+    """Re-run local desensitization on one item using its stored original + current terms/OCR overrides/manual boxes."""
+    skill = _load_desensitize_skill()
+    cat = str(item.get("category") or "")
+    item_id = str(item["item_id"])
+    disabled = list(item.get("disabled_box_ids") or [])
+    manual = list(item.get("manual_boxes") or [])
+    pol = skill["core"].load_policy("lab-audit-report", custom_terms=global_terms)
+
+    if cat == "report":
+        item_dir = des_root / "report" / "report_main"
+        shutil.rmtree(item_dir, ignore_errors=True)
+        updated_item, sig_presence = _prepare_main_report_item_sync(
+            doc_root, Path(item["source_path"]), item["file_name"], item_dir,
+            custom_terms=global_terms, manual_boxes=manual, disabled_box_ids=disabled,
+            ocr_cache_dir=ocr_cache,
+        )
+        updated_item["reviewed"] = False
+        item.clear()
+        item.update(updated_item)
+        manifest["signature_presence"] = sig_presence
+        if sig_presence:
+            (des_root / "signature-presence.json").write_text(
+                json.dumps(sig_presence, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+    elif cat == "image":
+        src = Path(str(item["source_path"])).resolve()
+        out = Path(str(item["desensitized_path"])).resolve()
+        res = skill["visual"].desensitize_image(
+            src, out, policy=pol, enable_ocr=True, ocr_cache_dir=ocr_cache,
+            disabled_box_ids=set(disabled), manual_boxes=manual,
+        )
+        item["desensitized_sha256"] = str(res["desensitized_sha256"])
+        item["ocr_boxes"] = list(res.get("boxes") or [])
+        item["ocr_status"] = str(res.get("ocr_status") or "not_applicable")
+        item["residual_warnings"] = list(res.get("residual_warnings") or [])
+        item["redaction_count"] = _count_redactions(res)
+        item["reviewed"] = False
+        item["replaced_by_user"] = False
+        # If this is an embedded image inside a spreadsheet, sync pixels back into parent workbook!
+        parent_id = str(item.get("parent_item_id") or "")
+        if parent_id and item.get("embedded_sheet") and item.get("embedded_index"):
+            parent = next((i for i in manifest["items"] if i.get("item_id") == parent_id), None)
+            if parent and Path(str(parent.get("desensitized_path") or "")).suffix.lower() in SPREADSHEET_EXTENSIONS:
+                parent["desensitized_sha256"] = _sync_embedded_image_into_workbook(
+                    Path(parent["desensitized_path"]),
+                    sheet_name=str(item["embedded_sheet"]),
+                    image_index=int(item["embedded_index"]),
+                    new_image_path=out,
+                    remove_image=bool(item.get("excluded")),
+                )
+    else:
+        src = Path(str(item["source_path"])).resolve()
+        item_dir = des_root / cat / item_id
+        res = skill["bundle"].desensitize_file(
+            src, item_dir, profile="lab-audit-report", custom_terms=global_terms or None,
+            enable_ocr=True, ocr_cache_dir=ocr_cache,
+            disabled_box_ids=set(disabled), manual_boxes=manual,
+        )
+        out = Path(str(res["output"])).resolve()
+        stats = {
+            k: v for k, v in res.items()
+            if k not in {"file", "output", "residual_warnings", "ocr_boxes", "boxes", "diff_preview", "extracted_images", "signature_presence"}
+        }
+        item["desensitized_path"] = str(out)
+        item["desensitized_sha256"] = str(res.get("desensitized_sha256") or _sha256_file(out))
+        item["reused_pre_desensitized"] = False
+        item["library_confirmed"] = False
+        item["replaced_by_user"] = False
+        item["reviewed"] = False
+        item["redaction_count"] = _count_redactions(stats)
+        item["stats"] = stats
+        item["residual_warnings"] = list(res.get("residual_warnings") or [])
+        item["ocr_boxes"] = list(res.get("ocr_boxes") or res.get("boxes") or [])
+        item["ocr_status"] = str(res.get("ocr_status") or "not_applicable")
+        item["diff_preview"] = list(res.get("diff_preview") or [])
+
+
+async def apply_document_redactions(
+    context: Any, store: HostDocumentRepository, document: dict[str, Any], payload: dict[str, Any], base_url: str,
+) -> dict[str, Any]:
+    if document.get("status") != "awaiting_confirmation":
+        raise ProviderError("仅在「待脱敏确认」状态下可修改脱敏规则与涂黑框。", status_code=409, code="invalid_state")
+    host = context.host
+    doc_root = _doc_dir(host, str(document["id"])).resolve()
+    des_root, manifest = _load_active_manifest(host, document)
+    ocr_cache = _ocr_cache_root(host)
+
+    terms_changed = False
+    if "custom_terms" in payload:
+        new_terms = _normalize_custom_terms(payload["custom_terms"])
+        if new_terms != list(manifest.get("custom_terms") or []):
+            manifest["custom_terms"] = new_terms
+            terms_changed = True
+    elif "add_terms" in payload:
+        merged = _normalize_custom_terms([*(manifest.get("custom_terms") or []), *(_normalize_custom_terms(payload["add_terms"]))])
+        if merged != list(manifest.get("custom_terms") or []):
+            manifest["custom_terms"] = merged
+            terms_changed = True
+
+    global_terms = list(manifest.get("custom_terms") or [])
+    target_item_id = str(payload.get("item_id") or "").strip()
+    affected_ids: set[str] = set()
+
+    if target_item_id:
+        item = next((i for i in manifest["items"] if i.get("item_id") == target_item_id), None)
+        if item is None:
+            raise ProviderError("目标脱敏条目不存在。", status_code=404, code="item_not_found")
+        if "disabled_box_ids" in payload:
+            item["disabled_box_ids"] = sorted({str(x).strip() for x in (payload.get("disabled_box_ids") or []) if str(x).strip()})
+            affected_ids.add(target_item_id)
+        if "toggle_box_id" in payload:
+            box_id = str(payload.get("toggle_box_id") or "").strip()
+            if box_id:
+                disabled = set(item.get("disabled_box_ids") or [])
+                if box_id in disabled:
+                    disabled.remove(box_id)
+                else:
+                    disabled.add(box_id)
+                item["disabled_box_ids"] = sorted(disabled)
+                affected_ids.add(target_item_id)
+        if "manual_boxes" in payload:
+            item["manual_boxes"] = _normalize_manual_boxes(payload["manual_boxes"])
+            affected_ids.add(target_item_id)
+        if "add_manual_box" in payload and isinstance(payload["add_manual_box"], dict):
+            existing_boxes = list(item.get("manual_boxes") or [])
+            added = _normalize_manual_boxes([payload["add_manual_box"]])
+            item["manual_boxes"] = existing_boxes + added
+            affected_ids.add(target_item_id)
+        if "remove_manual_box_id" in payload:
+            rm_id = str(payload.get("remove_manual_box_id") or "").strip()
+            item["manual_boxes"] = [b for b in (item.get("manual_boxes") or []) if b.get("box_id") != rm_id]
+            affected_ids.add(target_item_id)
+
+    if terms_changed:
+        # Global custom terms apply to all non-excluded, non-user-replaced items
+        for it in manifest["items"]:
+            if not it.get("excluded") and not it.get("replaced_by_user"):
+                affected_ids.add(str(it["item_id"]))
+
+    if affected_ids:
+        def _apply_all() -> None:
+            shutil.rmtree(des_root / "preview-cache", ignore_errors=True)
+            for it in manifest["items"]:
+                if str(it.get("item_id")) in affected_ids:
+                    _rederive_item_sync(host, doc_root, des_root, manifest, it, global_terms=global_terms, ocr_cache=ocr_cache)
+
+        await asyncio.to_thread(_apply_all)
+        manifest["bundle_sha256"] = _recompute_bundle_sha(manifest["items"])
+        manifest["updated_at"] = _now()
+        await asyncio.to_thread(_write_json, des_root / "bundle-manifest.json", manifest)
+
+        report_item = next((i for i in manifest["items"] if i.get("category") == "report"), None)
+        if report_item:
+            await store.update(str(document["id"]), desensitized_path=report_item["desensitized_path"])
+
+    return _public_manifest(base_url, document, manifest, host)
+
+
+async def replace_document_desensitization_item(
+    context: Any, store: HostDocumentRepository, document: dict[str, Any],
+    item_id: str, file_bytes: bytes, uploaded_name: str, base_url: str,
+) -> dict[str, Any]:
+    if document.get("status") != "awaiting_confirmation":
+        raise ProviderError("仅在「待脱敏确认」状态下可替换脱敏文件。", status_code=409, code="invalid_state")
+    host = context.host
+    des_root, manifest = _load_active_manifest(host, document)
+    item = next((i for i in manifest["items"] if i.get("item_id") == item_id), None)
+    if item is None:
+        raise ProviderError("目标脱敏条目不存在。", status_code=404, code="item_not_found")
+    expected_ext = str(item.get("extension") or Path(str(item.get("desensitized_path") or "")).suffix).lower()
+    uploaded_ext = Path(uploaded_name or "").suffix.lower()
+    if expected_ext and uploaded_ext != expected_ext:
+        raise ProviderError(
+            f"替换文件格式须与脱敏件一致（期望 {expected_ext}，实际 {uploaded_ext or '无后缀'}）。",
+            status_code=422, code="extension_mismatch",
+        )
+    dest_path = Path(str(item["desensitized_path"])).resolve()
+    if not _is_contained(dest_path, des_root):
+        raise ProviderError("脱敏文件路径非法。", status_code=403, code="file_forbidden")
+    tmp_path = dest_path.with_name(f".replace-{uuid.uuid4().hex}{uploaded_ext}")
+    try:
+        await asyncio.to_thread(tmp_path.write_bytes, file_bytes)
+        await asyncio.to_thread(validate_upload, tmp_path, uploaded_name or f"desensitized{uploaded_ext}")
+        await asyncio.to_thread(tmp_path.replace, dest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    shutil.rmtree(des_root / "preview-cache", ignore_errors=True)
+    des_sha = await asyncio.to_thread(_sha256_file, dest_path)
+    warnings = await asyncio.to_thread(
+        _scan_file_residual_warnings_sync, dest_path, manifest.get("custom_terms"),
+    )
+    item["desensitized_sha256"] = des_sha
+    item["replaced_by_user"] = True
+    item["reused_pre_desensitized"] = False
+    item["reviewed"] = False
+    item["residual_warnings"] = warnings
+    item["ocr_boxes"] = []
+    item["ocr_status"] = "replaced_by_user"
+    if uploaded_ext == ".pdf":
+        try:
+            import pymupdf
+            with pymupdf.open(str(dest_path)) as doc:
+                item["page_count"] = int(doc.page_count)
+        except Exception:
+            pass
+    # If replaced item is an embedded image, sync back into parent Excel workbook
+    parent_id = str(item.get("parent_item_id") or "")
+    if parent_id and item.get("embedded_sheet") and item.get("embedded_index"):
+        parent = next((i for i in manifest["items"] if i.get("item_id") == parent_id), None)
+        if parent and Path(str(parent.get("desensitized_path") or "")).suffix.lower() in SPREADSHEET_EXTENSIONS:
+            parent["desensitized_sha256"] = await asyncio.to_thread(
+                _sync_embedded_image_into_workbook,
+                Path(parent["desensitized_path"]),
+                sheet_name=str(item["embedded_sheet"]),
+                image_index=int(item["embedded_index"]),
+                new_image_path=dest_path,
+            )
+
+    manifest["bundle_sha256"] = _recompute_bundle_sha(manifest["items"])
+    manifest["updated_at"] = _now()
+    await asyncio.to_thread(_write_json, des_root / "bundle-manifest.json", manifest)
+    return _public_manifest(base_url, document, manifest, host)
+
+
+async def patch_document_desensitization_item(
+    context: Any, document: dict[str, Any], item_id: str, payload: dict[str, Any], base_url: str,
+) -> dict[str, Any]:
+    if document.get("status") != "awaiting_confirmation":
+        raise ProviderError("仅在「待脱敏确认」状态下可更新核对状态。", status_code=409, code="invalid_state")
+    host = context.host
+    des_root, manifest = _load_active_manifest(host, document)
+
+    # Special batch shortcut: item_id == "_bulk_standards" marks all clean pre-desensitized standards reviewed!
+    if item_id == "_bulk_standards" and payload.get("mark_clean_standards_reviewed"):
+        for it in manifest["items"]:
+            if (it.get("category") == "standard" and not it.get("excluded")
+                    and it.get("reused_pre_desensitized") and not (it.get("residual_warnings") or [])):
+                it["reviewed"] = True
+        manifest["updated_at"] = _now()
+        await asyncio.to_thread(_write_json, des_root / "bundle-manifest.json", manifest)
+        return _public_manifest(base_url, document, manifest, host)
+
+    item = next((i for i in manifest["items"] if i.get("item_id") == item_id), None)
+    if item is None:
+        raise ProviderError("脱敏条目不存在。", status_code=404, code="item_not_found")
+
+    bundle_changed = False
+    if "reviewed" in payload:
+        item["reviewed"] = bool(payload["reviewed"])
+    if "excluded" in payload:
+        want_excluded = bool(payload["excluded"])
+        if want_excluded and not item.get("excludable"):
+            raise ProviderError("主报告与必选审核规则不可排除出送审范围。", status_code=422, code="item_not_excludable")
+        if want_excluded != bool(item.get("excluded")):
+            item["excluded"] = want_excluded
+            bundle_changed = True
+            # Cascade exclusion to child embedded images if parent attachment/standard is excluded
+            for child in manifest["items"]:
+                if child.get("parent_item_id") == item_id:
+                    child["excluded"] = want_excluded
+            # If excluding an embedded image inside an Excel workbook, remove it from parent workbook
+            parent_id = str(item.get("parent_item_id") or "")
+            if parent_id and item.get("embedded_sheet") and item.get("embedded_index"):
+                parent = next((i for i in manifest["items"] if i.get("item_id") == parent_id), None)
+                if parent and Path(str(parent.get("desensitized_path") or "")).suffix.lower() in SPREADSHEET_EXTENSIONS:
+                    if want_excluded:
+                        parent["desensitized_sha256"] = await asyncio.to_thread(
+                            _sync_embedded_image_into_workbook,
+                            Path(parent["desensitized_path"]),
+                            sheet_name=str(item["embedded_sheet"]),
+                            image_index=int(item["embedded_index"]),
+                            new_image_path=None,
+                            remove_image=True,
+                        )
+                    else:
+                        # Re-derive parent to restore embedded image cleanly
+                        doc_root = _doc_dir(host, str(document["id"])).resolve()
+                        await asyncio.to_thread(
+                            _rederive_item_sync, host, doc_root, des_root, manifest, parent,
+                            global_terms=list(manifest.get("custom_terms") or []),
+                            ocr_cache=_ocr_cache_root(host),
+                        )
+
+    if bundle_changed:
+        manifest["bundle_sha256"] = _recompute_bundle_sha(manifest["items"])
+    manifest["updated_at"] = _now()
+    await asyncio.to_thread(_write_json, des_root / "bundle-manifest.json", manifest)
+    return _public_manifest(base_url, document, manifest, host)
+
+
+async def cancel_document_desensitization(
+    context: Any, store: HostDocumentRepository, document: dict[str, Any],
+) -> dict[str, Any]:
+    doc_id = str(document["id"])
+    status = str(document.get("status") or "pending")
+    if status not in {"awaiting_confirmation", "preparing"}:
+        raise ProviderError("当前状态无需取消脱敏确认。", status_code=409, code="invalid_state")
+    key = (store.task_scope, doc_id)
+    active = _PREPARE_TASKS.get(key)
+    if active is not None and not active[1].done():
+        active[1].cancel()
+    await store.update(doc_id, status="pending", progress=0, progress_text="已取消脱敏确认，请重新配置资料")
+    return {"cancelled": True, "document_id": doc_id, "status": "pending"}
+
+
+def _materialize_confirmed_library_sync(
+    host: Any,
+    destination: Path,
+    manifest: dict[str, Any],
+    standard_records_by_id: dict[str, dict[str, Any]],
+    confirmation_id: str,
+    audit_started_at: str,
+) -> dict[str, Any]:
+    """Build runs/{attempt_id}/library/ strictly from confirmed, non-excluded desensitized files."""
+    destination = destination.resolve()
+    if destination.exists():
+        shutil.rmtree(destination)
+    materials_root = destination / "materials"
+    private_rules_root = destination / "rules"
+    destination.mkdir(parents=True, exist_ok=True)
+    materials_root.mkdir(parents=True, exist_ok=True)
+
+    material_paths: list[Path] = []
+    manifest_items: list[dict[str, Any]] = []
+    rule_documents: list[dict[str, Any]] = []
+    confirmed_file_hashes: dict[str, str] = {}
+
+    # Main report PDF hash
+    report_item = next((i for i in manifest["items"] if i.get("category") == "report" and not i.get("excluded")), None)
+    if report_item is None:
+        raise ProviderError("待审核主文档缺失。", status_code=409, code="report_missing")
+    report_pdf = Path(str(report_item["desensitized_path"])).resolve()
+    confirmed_file_hashes[str(report_pdf)] = str(report_item["desensitized_sha256"])
+
+    ref_idx = 0
+    for item in manifest["items"]:
+        if item.get("excluded"):
+            continue
+        cat = str(item.get("category") or "")
+        if cat == "report":
+            continue
+        # Skip embedded child images (already embedded inside parent desensitized workbook!)
+        if cat == "image" and item.get("parent_item_id"):
+            continue
+        src_des = Path(str(item["desensitized_path"])).resolve()
+        if not src_des.is_file():
+            raise ProviderError(f"脱敏文件缺失：{item.get('file_name')}", status_code=409, code="desensitized_file_missing")
+        file_name = standards_service.safe_name(str(item.get("file_name") or src_des.name))
+        # Ensure target filename has the actual desensitized file extension
+        if Path(file_name).suffix.lower() != src_des.suffix.lower():
+            file_name = f"{Path(file_name).stem}{src_des.suffix.lower()}"
+
+        if cat == "standard":
+            sid = str(item["standard_id"])
+            rec = standard_records_by_id.get(sid) or {}
+            s_cat = str(item.get("material_type") or standards_service.material_type(rec))
+            id_dir_name = standards_service.safe_name(sid)
+            target_dir = materials_root / id_dir_name
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / file_name
+            _link_or_copy(src_des, target)
+            copied_sha = _sha256_file(target)
+            if copied_sha.lower() != str(item["desensitized_sha256"]).lower():
+                raise ProviderError(f"脱敏标准文件校验失败：{file_name}", status_code=409, code="bundle_hash_mismatch")
+            confirmed_file_hashes[str(target.resolve())] = copied_sha
+            ref_idx += 1
+            reference_id = f"M{ref_idx:02d}"
+            record_root = standards_service.standard_dir(host, sid)
+            if s_cat == "audit_rules":
+                cached_plan_path = standards_service._preprocessed_dir(record_root) / "rule_execution_plan.json"
+                valid_plan = standards_service._load_valid_execution_plan(
+                    record_root, str(item.get("source_sha256") or ""), rec.get("rule_sheets"),
+                )
+                rule_documents.append({
+                    "document_id": sid,
+                    "file_name": file_name,
+                    "path": target,
+                    "sha256": copied_sha,
+                    "rule_sheets": rec.get("rule_sheets"),
+                    "pack_cache_path": str(standards_service._preprocessed_dir(record_root) / "rule_pack.json"),
+                    "execution_plan_path": str(cached_plan_path) if valid_plan is not None else None,
+                })
+            # Freeze preprocessed index files ONLY if derived from this exact desensitized version
+            prep_index_file = None
+            for idx_name in ("standard_index.json", "ledger_index.json"):
+                candidate_idx = standards_service._preprocessed_dir(record_root) / idx_name
+                if candidate_idx.is_file():
+                    idx_payload = _read_json(candidate_idx)
+                    idx_des_sha = str(idx_payload.get("desensitized_sha256") or "").lower()
+                    if idx_des_sha and idx_des_sha == copied_sha.lower():
+                        frozen_idx_dir = destination / "preprocessed" / id_dir_name
+                        frozen_idx_dir.mkdir(parents=True, exist_ok=True)
+                        frozen_idx = frozen_idx_dir / idx_name
+                        _link_or_copy(candidate_idx, frozen_idx)
+                        prep_index_file = str(frozen_idx)
+                        break
+            material_paths.append(target)
+            manifest_items.append({
+                "reference_id": reference_id,
+                "standard_id": sid,
+                "source": "shared_standard",
+                "filename": file_name,
+                "kind": standards_service.MATERIAL_TYPES.get(s_cat, "supplement"),
+                "material_type": s_cat,
+                "sha256": copied_sha,
+                "desensitized": True,
+                **({"preprocessed_index": prep_index_file} if prep_index_file else {}),
+            })
+        elif cat in {"attachment", "image"}:
+            aid = str(item.get("attachment_id") or item["item_id"])
+            id_dir_name = standards_service.safe_name(aid)
+            target_dir = materials_root / f"attachment-{id_dir_name}"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / file_name
+            _link_or_copy(src_des, target)
+            copied_sha = _sha256_file(target)
+            if copied_sha.lower() != str(item["desensitized_sha256"]).lower():
+                raise ProviderError(f"脱敏附件校验失败：{file_name}", status_code=409, code="bundle_hash_mismatch")
+            confirmed_file_hashes[str(target.resolve())] = copied_sha
+            ref_idx += 1
+            reference_id = f"M{ref_idx:02d}"
+            material_paths.append(target)
+            manifest_items.append({
+                "reference_id": reference_id,
+                "attachment_id": aid,
+                "source": "report_attachment",
+                "filename": file_name,
+                "kind": standards_service.classify_material(file_name),
+                "sha256": copied_sha,
+                "desensitized": True,
+            })
+
+    rule_snapshot = standards_service._snapshot_selected_rules(private_rules_root, rule_documents)
+    snapshot_payload = {
+        "materials": manifest_items,
+        "rules": rule_snapshot,
+        "material_paths": [str(p.resolve()) for p in material_paths],
+        "rules_dir": str(Path(rule_snapshot["rules_dir"]).resolve()),
+        "prepared": False,
+        "desensitized": True,
+        "confirmation_id": confirmation_id,
+        "bundle_sha256": str(manifest.get("bundle_sha256") or ""),
+        "audit_started_at": audit_started_at,
+    }
+    _write_json(destination / "audit-library-snapshot.json", snapshot_payload)
+    return {
+        "snapshot_payload": snapshot_payload,
+        "confirmed_file_hashes": confirmed_file_hashes,
+        "report_pdf": str(report_pdf),
+    }
+
+
+async def confirm_document_desensitization(
+    context: Any,
+    store: HostDocumentRepository,
+    document: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    client_ip: str = "",
+) -> dict[str, Any]:
+    """Verify full bundle_sha256 against live disk bytes, write immutable receipt, and launch AI audit."""
+    import audit_service
+
+    host = context.host
+    doc_id = str(document["id"])
+    user_id = _user_id(context)
+    if document.get("status") != "awaiting_confirmation":
+        raise ProviderError("当前文档不在「待脱敏确认」状态，无法签发确认。", status_code=409, code="invalid_state")
+    if payload.get("acknowledged_declaration") is not True:
+        raise ProviderError("请先勾选《脱敏数据规范》核对确认声明。", status_code=422, code="declaration_required")
+
+    des_root, manifest = _load_active_manifest(host, document)
+    req_attempt = str(payload.get("attempt_id") or "").strip()
+    if req_attempt and req_attempt != str(manifest.get("attempt_id") or ""):
+        raise ProviderError("脱敏会话已变更，请刷新确认台后重试。", status_code=409, code="attempt_mismatch")
+
+    items = manifest.get("items") or []
+    active_items = [i for i in items if not i.get("excluded")]
+
+    # Allow frontend to submit final reviewed item IDs in confirm payload as well
+    confirmed_items_input = payload.get("confirmed_items")
+    if isinstance(confirmed_items_input, list) and confirmed_items_input:
+        confirmed_map: dict[str, str] = {}
+        for entry in confirmed_items_input:
+            if isinstance(entry, dict) and entry.get("item_id"):
+                confirmed_map[str(entry["item_id"])] = str(entry.get("desensitized_sha256") or "").strip().lower()
+        for it in active_items:
+            iid = str(it["item_id"])
+            if iid in confirmed_map:
+                if confirmed_map[iid] and confirmed_map[iid] != str(it.get("desensitized_sha256") or "").lower():
+                    raise ProviderError(
+                        f"文件「{it.get('file_name')}」脱敏版本已变化，请刷新预览重新核对。",
+                        status_code=409, code="bundle_hash_mismatch",
+                    )
+                it["reviewed"] = True
+
+    # Enforce mandatory review guardrails:
+    # Main report, all non-excluded attachments, all non-excluded images, and any standard with warnings MUST be reviewed
+    unreviewed = [
+        it.get("file_name") or it.get("item_id")
+        for it in active_items
+        if not it.get("reviewed")
+    ]
+    if unreviewed and not payload.get("reuse_prior_confirmation"):
+        raise ProviderError(
+            f"尚有 {len(unreviewed)} 项送审文件未完成人工核对（例如：{unreviewed[0]}），请逐项核对后再放行。",
+            status_code=422, code="items_unreviewed",
+        )
+
+    # Check residual risk acknowledgement
+    total_warnings = sum(len(i.get("residual_warnings") or []) for i in active_items)
+    if total_warnings > 0 and payload.get("acknowledged_residual_risks") is not True:
+        raise ProviderError(
+            f"当前仍有 {total_warnings} 处疑似敏感残留告警，请在二次确认框中明确核实后放行。",
+            status_code=422, code="residual_risks_unacknowledged",
+        )
+
+    # Recompute LIVE SHA-256 on disk for EVERY non-excluded item and verify bundle_sha256!
+    def _verify_live_hashes() -> tuple[str, list[dict[str, Any]]]:
+        verified_items: list[dict[str, Any]] = []
+        for it in items:
+            if it.get("excluded"):
+                verified_items.append(it)
+                continue
+            p = Path(str(it.get("desensitized_path") or "")).resolve()
+            if not _is_contained(p, des_root) or not p.is_file():
+                raise ProviderError(f"脱敏文件在磁盘上缺失：{it.get('file_name')}", status_code=409, code="bundle_hash_mismatch")
+            live_sha = _sha256_file(p)
+            if live_sha.lower() != str(it.get("desensitized_sha256") or "").lower():
+                raise ProviderError(
+                    f"检测到脱敏文件「{it.get('file_name')}」在确认前发生变更，已中止发送。",
+                    status_code=409, code="bundle_hash_mismatch",
+                )
+            verified_items.append(it)
+        return _recompute_bundle_sha(verified_items), verified_items
+
+    live_bundle_sha, _ = await asyncio.to_thread(_verify_live_hashes)
+    submitted_bundle_sha = str(payload.get("bundle_sha256") or "").strip().lower()
+    if not submitted_bundle_sha or submitted_bundle_sha != live_bundle_sha.lower():
+        raise ProviderError(
+            "脱敏包整体哈希（bundle_sha256）不匹配，文件可能已更新，请刷新预览后重新确认。",
+            status_code=409, code="bundle_hash_mismatch",
+        )
+
+    # Re-validate current standard access before materializing
+    std_records_by_id: dict[str, dict[str, Any]] = {}
+    selected_std_ids: list[str] = []
+    selected_att_ids: list[str] = []
+    for it in active_items:
+        if it.get("category") == "standard":
+            sid = str(it["standard_id"])
+            rec = await standards_service.get_standard(host, sid)
+            if rec is None or not await standards_service.standard_accessible(context, sid):
+                raise ProviderError("部分已选共享标准的授权已变更，请重新选择资料。", status_code=409, code="selection_revoked")
+            std_records_by_id[sid] = rec
+            selected_std_ids.append(sid)
+        elif it.get("category") in {"attachment", "image"} and it.get("attachment_id"):
+            selected_att_ids.append(str(it["attachment_id"]))
+
+    if not any(standards_service.material_type(r) == "audit_rules" for r in std_records_by_id.values()):
+        raise ProviderError("至少需要保留一份已授权的审核规范。", status_code=422, code="audit_rules_required")
+
+    attempt_id = str(manifest["attempt_id"])
+    attempt_dir = des_root.parent
+    library_dir = attempt_dir / "library"
+    confirmation_id = uuid.uuid4().hex
+    confirmed_at = _now()
+
+    materialized = await asyncio.to_thread(
+        _materialize_confirmed_library_sync,
+        host, library_dir, manifest, std_records_by_id, confirmation_id, confirmed_at,
+    )
+    frozen_manifest = materialized["snapshot_payload"]
+    await standards_service.validate_frozen_rule_access(context, frozen_manifest)
+    await audit_service._preflight_visual_model(context, library_dir, frozen_manifest)
+
+    # Write immutable confirmation receipt on disk & append audit log BEFORE starting LLM!
+    report_item = next(i for i in active_items if i.get("category") == "report")
+    receipt: dict[str, Any] = {
+        "schema_version": 1,
+        "confirmation_id": confirmation_id,
+        "document_id": doc_id,
+        "attempt_id": attempt_id,
+        "owner_id": user_id,
+        "confirmed_by": user_id,
+        "confirmed_at": confirmed_at,
+        "bundle_sha256": live_bundle_sha,
+        "policy_version": str(manifest.get("policy_version") or ""),
+        "declaration_version": DECLARATION_VERSION,
+        "acknowledged_declaration": True,
+        "acknowledged_residual_risks": bool(payload.get("acknowledged_residual_risks")),
+        "residual_warning_count": total_warnings,
+        "client_ip": str(client_ip or ""),
+        "custom_terms": list(manifest.get("custom_terms") or []),
+        "manual_redactions": [
+            {"item_id": i["item_id"], "boxes": i.get("manual_boxes") or []}
+            for i in active_items if i.get("manual_boxes")
+        ],
+        "ocr_overrides": [
+            {"item_id": i["item_id"], "disabled_box_ids": i.get("disabled_box_ids") or []}
+            for i in active_items if i.get("disabled_box_ids")
+        ],
+        "report_desensitized_path": materialized["report_pdf"],
+        "preparation_dir": str(report_item.get("preparation_dir") or ""),
+        "signature_presence_path": str(des_root / "signature-presence.json") if (des_root / "signature-presence.json").is_file() else "",
+        "confirmed_file_hashes": materialized["confirmed_file_hashes"],
+        "items": [
+            {
+                "item_id": i["item_id"],
+                "category": i["category"],
+                "file_name": i["file_name"],
+                "desensitized_sha256": i["desensitized_sha256"],
+                "excluded": bool(i.get("excluded")),
+                "reused_pre_desensitized": bool(i.get("reused_pre_desensitized")),
+                "replaced_by_user": bool(i.get("replaced_by_user")),
+                "redaction_count": int(i.get("redaction_count") or 0),
+                "residual_warning_count": len(i.get("residual_warnings") or []),
+            }
+            for i in items
+        ],
+    }
+    await asyncio.to_thread(_write_json, des_root / "confirmation-receipt.json", receipt)
+    await asyncio.to_thread(_append_confirmation_history, host, doc_id, receipt)
+
+    # Start the audit using the confirmed attempt directory & confirmation receipt!
+    await audit_service.start_confirmed_document_audit(
+        context,
+        store,
+        document,
+        attempt_dir=attempt_dir,
+        attempt_id=attempt_id,
+        standard_ids=selected_std_ids,
+        attachment_ids=selected_att_ids,
+        confirmation_receipt=receipt,
+    )
+    return receipt
+
+
+def sanitize_receipt_for_client(receipt: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(receipt, dict) or not receipt.get("confirmation_id"):
+        return None
+    items = receipt.get("items") or []
+    active_items = [i for i in items if isinstance(i, dict) and not i.get("excluded")]
+    excluded_items = [i for i in items if isinstance(i, dict) and i.get("excluded")]
+    return {
+        "confirmation_id": receipt.get("confirmation_id"),
+        "document_id": receipt.get("document_id"),
+        "attempt_id": receipt.get("attempt_id"),
+        "confirmed_by": receipt.get("confirmed_by") or receipt.get("owner_id") or "",
+        "confirmed_at": receipt.get("confirmed_at") or "",
+        "bundle_sha256": receipt.get("bundle_sha256") or "",
+        "policy_version": receipt.get("policy_version") or "",
+        "declaration_version": receipt.get("declaration_version") or DECLARATION_VERSION,
+        "acknowledged_residual_risks": bool(receipt.get("acknowledged_residual_risks")),
+        "residual_warning_count": int(receipt.get("residual_warning_count") or 0),
+        "custom_terms": list(receipt.get("custom_terms") or []),
+        "included_count": len(active_items),
+        "excluded_count": len(excluded_items),
+        "items": items,
+    }
+
+
+def load_document_receipt(host: Any, document: dict[str, Any], attempt_id: str = "") -> dict[str, Any] | None:
+    doc_id = str(document["id"])
+    aid = attempt_id.strip() or str(document.get("snapshot_attempt_id") or "").strip()
+    if aid and Path(aid).name == aid:
+        receipt_path = _attempt_desens_dir(host, doc_id, aid) / "confirmation-receipt.json"
+        if receipt_path.is_file():
+            data = _read_json(receipt_path)
+            if data.get("confirmation_id"):
+                return data
+    # Fallback to latest entry in append-only confirmation log
+    history = _read_confirmation_history(host, doc_id)
+    return history[-1] if history else None
+
+
+def verify_confirmation_id_for_audit(
+    host: Any,
+    document: dict[str, Any],
+    user_id: str,
+    confirmation_id: str,
+    *,
+    retry_snapshot_id: str = "",
+) -> dict[str, Any]:
+    """Verify a confirmation_id supplied to POST /documents/{id}/audit (zero-bypass gate)."""
+    cid = str(confirmation_id or "").strip()
+    if not cid:
+        raise ProviderError(
+            "发起 AI 审核前必须完成全量脱敏预览与人工确认，请先进入脱敏确认工作台。",
+            status_code=409,
+            code="desensitization_confirmation_required",
+        )
+    doc_id = str(document["id"])
+    history = _read_confirmation_history(host, doc_id)
+    matched = next((e for e in reversed(history) if str(e.get("confirmation_id") or "") == cid), None)
+    if matched is None:
+        # Also check current attempt's confirmation-receipt.json directly
+        aid = retry_snapshot_id or str(document.get("snapshot_attempt_id") or "")
+        if aid and Path(aid).name == aid:
+            cand = _read_json(_attempt_desens_dir(host, doc_id, aid) / "confirmation-receipt.json")
+            if str(cand.get("confirmation_id") or "") == cid:
+                matched = cand
+    if matched is None:
+        raise ProviderError(
+            "脱敏确认凭证无效或已失效，请重新完成脱敏确认。",
+            status_code=409,
+            code="desensitization_confirmation_required",
+        )
+    if str(matched.get("document_id") or "") != doc_id:
+        raise ProviderError("脱敏确认凭证与当前文档不匹配。", status_code=409, code="desensitization_confirmation_required")
+    if user_id and str(matched.get("owner_id") or "") and str(matched.get("owner_id")) != user_id:
+        raise ProviderError("脱敏确认凭证不属于当前用户。", status_code=403, code="confirmation_forbidden")
+    return matched
+
+
+def load_document_desensitization_meta(host: Any, document: dict[str, Any]) -> dict[str, Any]:
+    """Lightweight summary fields attached to document list/detail DTOs."""
+    receipt = load_document_receipt(host, document)
+    status = str(document.get("status") or "pending")
+    if status == "preparing":
+        d_status = "preparing"
+    elif status == "awaiting_confirmation":
+        d_status = "awaiting_confirmation"
+    elif receipt is not None:
+        d_status = "confirmed"
+    else:
+        d_status = ""
+    return {
+        "desensitization_status": d_status,
+        "pending_attempt_id": str(document.get("snapshot_attempt_id") or "") if status in {"preparing", "awaiting_confirmation"} else "",
+        "confirmed_bundle_sha256": str((receipt or {}).get("bundle_sha256") or ""),
+        "confirmed_by": str((receipt or {}).get("confirmed_by") or ""),
+        "confirmed_at": str((receipt or {}).get("confirmed_at") or ""),
+        "has_confirmation_receipt": receipt is not None,
+    }

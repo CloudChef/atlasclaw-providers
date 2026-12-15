@@ -1,0 +1,581 @@
+# -*- coding: utf-8 -*-
+# Copyright 2026 Qianyun, Inc., www.cloudchef.io, All rights reserved.
+"""Integration tests for PR-2 (shared library pre-desensitization) & PR-3 (confirmation gate)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import sys
+import time
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pymupdf
+import pytest
+from PIL import Image
+
+pytest_plugins = ("core_db_test_support",)
+USES_CORE_DB_TEST_SUPPORT = True
+from core_db_test_support import LazyCoreDB  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "api"))
+sys.path.insert(0, str(ROOT / "skills" / "audit-report" / "scripts"))
+
+import audit_service  # noqa: E402
+import desensitization_service  # noqa: E402
+import handlers  # noqa: E402
+import run_document_audit  # noqa: E402
+import standards_service  # noqa: E402
+from errors import ProviderError  # noqa: E402
+from store import HostDocumentRepository  # noqa: E402
+
+
+class _Upload:
+    def __init__(self, filename: str, data: bytes) -> None:
+        self.filename = filename
+        self._buf = io.BytesIO(data)
+
+    async def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+
+class _Request:
+    def __init__(
+        self,
+        *,
+        form: dict | None = None,
+        payload: dict | None = None,
+        query: dict | None = None,
+    ) -> None:
+        self._form = form or {}
+        self._payload = payload
+        self.query_params = query or {}
+        self.client = SimpleNamespace(host="127.0.0.1")
+
+    async def form(self) -> dict:
+        return self._form
+
+    async def json(self):
+        if self._payload is None:
+            raise ValueError("no json")
+        return self._payload
+
+
+def _context(tmp_path: Path, *, user_id: str = "alice", admin: bool = True) -> SimpleNamespace:
+    reports = tmp_path / "reports" / "tenant-a" / user_id
+    shared = tmp_path / "shared"
+    reports.mkdir(parents=True, exist_ok=True)
+    shared.mkdir(parents=True, exist_ok=True)
+    ops = ("@provider_user", "library.manage", "library.tags.manage", "library.access.manage") if admin else ("@provider_user",)
+    host = SimpleNamespace(
+        data_dir=reports,
+        shared_data_dir=shared,
+        config={},
+        user=SimpleNamespace(user_id=user_id, storage_user_id=user_id, tenant_id="tenant-a", is_admin=admin),
+    )
+    ctx = SimpleNamespace(
+        host=host,
+        user_id=user_id,
+        provider_type="audit-report",
+        provider_instance="default",
+        path_params={},
+        effective_role_ids=(),
+        allowed_operations=ops,
+        is_admin=admin,
+    )
+    host.db = LazyCoreDB(ctx)
+    return ctx
+
+
+def _make_pdf_bytes(lines: list[str]) -> bytes:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    y = 72
+    for line in lines:
+        page.insert_text((60, y), line, fontsize=11)
+        y += 22
+    raw = doc.tobytes()
+    doc.close()
+    return raw
+
+
+def _make_png_bytes(color=(240, 240, 240)) -> bytes:
+    img = Image.new("RGB", (240, 120), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_ledger_xlsx_bytes() -> bytes:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "台账"
+    ws.append(["设备编号", "设备名称", "校准有效期", "保管人", "联系电话", "供应商"])
+    ws.append(["DTS-SM-001", "恒温恒湿箱", "2027-06-30", "张三", "13812345678", "某某测试设备有限公司"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+RULE_MD = """# 授权审核规则
+
+| 规则ID | 模块 | 检查项 | 不通过条件 | 建议等级 | 取证位置 |
+| --- | --- | --- | --- | --- | --- |
+| R01 | 基本信息 | 报告编号 | 报告编号缺失或不一致 | A | 封面与页眉 |
+"""
+
+
+async def _create_standard_record(
+    ctx: SimpleNamespace,
+    standard_id: str,
+    file_name: str,
+    raw_bytes: bytes,
+    *,
+    material_type: str = "reference",
+) -> dict:
+    sdir = standards_service.standard_dir(ctx.host, standard_id)
+    sdir.mkdir(parents=True, exist_ok=True)
+    ext = Path(file_name).suffix.lower()
+    src = sdir / f"original{ext}"
+    src.write_bytes(raw_bytes)
+    rec = await standards_service.create_standard(
+        ctx.host,
+        standard_id=standard_id,
+        file_name=file_name,
+        file_path=src,
+        extension=ext,
+        size=len(raw_bytes),
+        sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        pages=None,
+        uploader=ctx.user_id,
+        material_type=material_type,
+    )
+    return rec
+
+
+async def _create_document_record(ctx: SimpleNamespace, file_name: str, raw_bytes: bytes) -> dict:
+    store = HostDocumentRepository(ctx.host)
+    doc_id = f"doc-{hashlib.sha256(raw_bytes).hexdigest()[:8]}"
+    ddir = ctx.host.data_dir / "documents" / doc_id
+    ddir.mkdir(parents=True, exist_ok=True)
+    ext = Path(file_name).suffix.lower()
+    src = ddir / f"original{ext}"
+    src.write_bytes(raw_bytes)
+    return await store.create({
+        "id": doc_id,
+        "user_id": ctx.user_id,
+        "file_name": file_name,
+        "file_path": str(src),
+        "extension": ext,
+        "size": len(raw_bytes),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "pages": 1,
+        "status": "pending",
+    })
+
+
+# ---------------------------------------------------------------------------
+# PR-2 Tests: Shared Standards Library Upload-Time Pre-Desensitization
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_standard_prepare_pre_desensitizes_and_reuses_under_50ms(tmp_path: Path) -> None:
+    ctx = _context(tmp_path)
+    ledger_bytes = _make_ledger_xlsx_bytes()
+    await _create_standard_record(ctx, "std-ledger", "2026仪器设备台账.xlsx", ledger_bytes, material_type="equipment_ledger")
+
+    updated = await standards_service.prepare_standard(ctx.host, "std-ledger")
+    assert updated is not None
+    assert updated["read_status"] == standards_service.READ_READY
+    assert updated["desensitization_status"] in {"ready", "pending_review"}
+    assert updated["desensitized_sha256"]
+
+    # Verify desensitized spreadsheet redacts sensitive columns while preserving equipment ID & calibration date
+    rec_dir = standards_service.standard_dir(ctx.host, "std-ledger")
+    des_file = rec_dir / "preprocessed" / "desensitized" / "desensitized.xlsx"
+    assert des_file.is_file()
+    import openpyxl
+    wb = openpyxl.load_workbook(str(des_file), data_only=True)
+    rows = list(wb.active.iter_rows(values_only=True))
+    wb.close()
+    assert rows[1][0] == "DTS-SM-001"
+    assert rows[1][2] == "2027-06-30"
+    assert rows[1][3] == "[已脱敏]"
+    assert rows[1][4] == "[已脱敏]"
+    assert rows[1][5] == "[已脱敏]"
+
+    # Verify derived extracted_material.json ALSO contains zero PII!
+    extracted = json.loads((rec_dir / "preprocessed" / "extracted_material.json").read_text(encoding="utf-8"))
+    assert "13812345678" not in extracted["content"]
+    assert "张三" not in extracted["content"]
+    assert "DTS-SM-001" in extracted["content"]
+
+    # Verify zero-wait reuse (< 50ms) on repeated lookup
+    t0 = time.perf_counter()
+    cached = desensitization_service.pre_desensitize_standard_sync(
+        rec_dir, rec_dir / "original.xlsx", "2026仪器设备台账.xlsx",
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert cached["reused"] is True
+    assert elapsed_ms < 50.0, f"Expected < 50ms reuse, got {elapsed_ms:.1f}ms"
+
+
+@pytest.mark.asyncio
+async def test_standard_desensitization_api_preview_redactions_replace_confirm_and_backfill(tmp_path: Path) -> None:
+    ctx = _context(tmp_path, admin=True)
+    pdf_bytes = _make_pdf_bytes([
+        "Test Standard Q/JLY-2026",
+        "Client Name: SecretAuto Corp",
+        "Contact: 13900001111",
+        "CustomCode: PROJ-ALPHA-99",
+    ])
+    await _create_standard_record(ctx, "std-pdf", "tech-standard.pdf", pdf_bytes, material_type="test_standard")
+
+    # Backfill pre-desensitizes standards that haven't been prepared yet
+    bf = await handlers.backfill_standards_desensitization(_Request(payload={"sync": True}), ctx)
+    assert bf["queued"] == 1 and bf["succeeded"] == 1
+
+    ctx.path_params = {"standard_id": "std-pdf"}
+    info = await handlers.get_standard_desensitization(_Request(), ctx)
+    assert info["prepared"] is True
+    assert info["desensitized_sha256"]
+    assert info["library_confirmed"] is False
+
+    # Preview returns PNG image with X-Page-Count header
+    preview_resp = await handlers.preview_standard_desensitization(_Request(query={"mode": "desensitized", "page": "1"}), ctx)
+    assert preview_resp.media_type == "image/png"
+    assert preview_resp.headers["X-Page-Count"] == "1"
+    assert preview_resp.body.startswith(b"\x89PNG")
+
+    # Add custom term -> SHA changes & custom term physically removed
+    old_sha = info["desensitized_sha256"]
+    redacted = await handlers.apply_standard_redactions(
+        _Request(payload={"custom_terms": ["PROJ-ALPHA-99"]}), ctx,
+    )
+    assert redacted["desensitized_sha256"] != old_sha
+    assert redacted["custom_terms"] == ["PROJ-ALPHA-99"]
+
+    # Confirm at library level
+    confirmed = await handlers.confirm_standard_desensitization(
+        _Request(payload={
+            "desensitized_sha256": redacted["desensitized_sha256"],
+            "acknowledged_residual_risks": True,
+        }),
+        ctx,
+    )
+    assert confirmed["library_confirmed"] is True
+    assert confirmed["confirmed_by"] == "alice"
+    assert confirmed["desensitization_status"] == "ready"
+
+    # Manual replacement invalidates library_confirmed until re-confirmed
+    clean_pdf = _make_pdf_bytes(["Test Standard Q/JLY-2026", "Clean Technical Clauses Only"])
+    replaced = await handlers.replace_standard_desensitized(
+        _Request(form={"file": _Upload("clean.pdf", clean_pdf)}), ctx,
+    )
+    assert replaced["replaced_by_user"] is True
+    assert replaced["library_confirmed"] is False
+
+    # Non-admin without library.manage cannot confirm
+    viewer = _context(tmp_path, user_id="bob", admin=False)
+    viewer.host.db = ctx.host.db
+    viewer.path_params = {"standard_id": "std-pdf"}
+    with pytest.raises(ProviderError) as err:
+        await handlers.confirm_standard_desensitization(_Request(payload={}), viewer)
+    assert err.value.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# PR-3 Tests: Full Document Confirmation Gate, Tamper Detection & Zero Bypass
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_document_confirmation_full_lifecycle_and_zero_bypass(tmp_path: Path, monkeypatch) -> None:
+    ctx = _context(tmp_path)
+    await _create_standard_record(ctx, "std-rules", "rules.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+    await standards_service.prepare_standard(ctx.host, "std-rules")
+    await _create_standard_record(ctx, "std-ledger", "设备台账.xlsx", _make_ledger_xlsx_bytes(), material_type="equipment_ledger")
+    await standards_service.prepare_standard(ctx.host, "std-ledger")
+    # Library-confirm both standards so they are zero-wait reusable
+    for sid in ("std-rules", "std-ledger"):
+        ctx.path_params = {"standard_id": sid}
+        await handlers.confirm_standard_desensitization(_Request(payload={"acknowledged_residual_risks": True}), ctx)
+
+    report_pdf = _make_pdf_bytes([
+        "Report No.: RPT-2026-0001",
+        "Client Name: Acme Motors Co., Ltd.",
+        "Tel.: 13800138000",
+        "SecretProject: CODENAME-PHOENIX",
+    ])
+    doc = await _create_document_record(ctx, "RPT-2026-0001.pdf", report_pdf)
+    ctx.path_params = {"document_id": doc["id"]}
+
+    # Upload a TXT attachment and a PNG image attachment
+    att_txt = await handlers.upload_attachment(
+        _Request(form={"file": _Upload("委托单.txt", "委托单位：保密客户公司\n联系人：李四 13911112222\n样品编号：S-001\n".encode("utf-8"))}),
+        ctx,
+    )
+    att_img = await handlers.upload_attachment(
+        _Request(form={"file": _Upload("样品铭牌.png", _make_png_bytes())}),
+        ctx,
+    )
+
+    # 1. Zero-bypass gate: calling POST /audit directly without confirmation_id MUST fail 409!
+    with pytest.raises(ProviderError) as blocked:
+        await handlers.start_audit(
+            _Request(payload={"standard_ids": ["std-rules", "std-ledger"], "attachment_ids": [att_txt["id"], att_img["id"]]}),
+            ctx,
+        )
+    assert blocked.value.status_code == 409
+    assert blocked.value.code == "desensitization_confirmation_required"
+
+    # 2. Prepare full local desensitization bundle (0 LLM calls!)
+    prep_resp = await handlers.prepare_document_desensitization(
+        _Request(payload={
+            "standard_ids": ["std-rules", "std-ledger"],
+            "attachment_ids": [att_txt["id"], att_img["id"]],
+            "sync": True,
+        }),
+        ctx,
+    )
+    assert prep_resp["status"] == "awaiting_confirmation"
+    assert prep_resp["bundle_sha256"]
+
+    bundle = await handlers.get_document_desensitization(_Request(), ctx)
+    assert bundle["status"] == "awaiting_confirmation"
+    items_by_id = {i["item_id"]: i for i in bundle["items"]}
+    assert "report_main" in items_by_id
+    assert f"att_{att_txt['id']}" in items_by_id
+    assert f"img_att_{att_img['id']}" in items_by_id
+    assert "std_std-rules" in items_by_id and items_by_id["std_std-rules"]["reused_pre_desensitized"] is True
+    assert "std_std-ledger" in items_by_id and items_by_id["std_std-ledger"]["reused_pre_desensitized"] is True
+    # Ensure ZERO host paths are leaked in API response
+    assert str(tmp_path) not in json.dumps(bundle, ensure_ascii=False)
+
+    # 3. Preview endpoints & ZIP download work
+    ctx.path_params = {"document_id": doc["id"], "item_id": "report_main"}
+    p_pdf = await handlers.preview_document_desensitization_item(_Request(query={"mode": "desensitized", "page": "1"}), ctx)
+    assert p_pdf.media_type == "image/png"
+    assert p_pdf.headers["X-Page-Count"] == "1"
+
+    ctx.path_params = {"document_id": doc["id"], "item_id": f"att_{att_txt['id']}"}
+    p_txt = await handlers.preview_document_desensitization_item(_Request(query={"mode": "desensitized"}), ctx)
+    txt_json = json.loads(p_txt.body.decode("utf-8"))
+    assert txt_json["preview_type"] == "text"
+    assert "13911112222" not in txt_json["content"]
+    assert "S-001" in txt_json["content"]
+
+    ctx.path_params = {"document_id": doc["id"]}
+    zip_resp = await handlers.download_document_desensitization_zip(_Request(), ctx)
+    with zipfile.ZipFile(io.BytesIO(zip_resp.body)) as zf:
+        names = zf.namelist()
+        assert "bundle-manifest.json" in names
+        assert any(n.startswith("01_主报告/") for n in names)
+
+    # 4. Refinement: add custom term & manual box -> bundle_sha256 updates
+    sha_before = bundle["bundle_sha256"]
+    refined = await handlers.apply_document_redactions(
+        _Request(payload={
+            "add_terms": ["CODENAME-PHOENIX"],
+            "item_id": "report_main",
+            "add_manual_box": {"page": 1, "bbox": [0.1, 0.1, 0.4, 0.2], "reason": "涂黑车标"},
+        }),
+        ctx,
+    )
+    assert refined["bundle_sha256"] != sha_before
+
+    # 5. Excludability rules: report_main and audit_rules CANNOT be excluded; image attachment CAN be excluded
+    ctx.path_params = {"document_id": doc["id"], "item_id": "report_main"}
+    with pytest.raises(ProviderError) as no_exc:
+        await handlers.patch_document_desensitization_item(_Request(payload={"excluded": True}), ctx)
+    assert no_exc.value.code == "item_not_excludable"
+
+    ctx.path_params = {"document_id": doc["id"], "item_id": "std_std-rules"}
+    with pytest.raises(ProviderError) as no_exc_rule:
+        await handlers.patch_document_desensitization_item(_Request(payload={"excluded": True}), ctx)
+    assert no_exc_rule.value.code == "item_not_excludable"
+
+    ctx.path_params = {"document_id": doc["id"], "item_id": f"img_att_{att_img['id']}"}
+    after_exc = await handlers.patch_document_desensitization_item(_Request(payload={"excluded": True}), ctx)
+    sha_after_exc = after_exc["bundle_sha256"]
+    assert sha_after_exc != refined["bundle_sha256"]
+
+    # 6. Confirm guardrails: declaration missing -> 422, unreviewed -> 422
+    ctx.path_params = {"document_id": doc["id"]}
+    with pytest.raises(ProviderError) as no_decl:
+        await handlers.confirm_document_desensitization(
+            _Request(payload={"bundle_sha256": sha_after_exc, "acknowledged_declaration": False}), ctx,
+        )
+    assert no_decl.value.code == "declaration_required"
+
+    with pytest.raises(ProviderError) as unrev:
+        await handlers.confirm_document_desensitization(
+            _Request(payload={"bundle_sha256": sha_after_exc, "acknowledged_declaration": True}), ctx,
+        )
+    assert unrev.value.code == "items_unreviewed"
+
+    # Mark all active items reviewed
+    for it in after_exc["items"]:
+        if not it["excluded"]:
+            ctx.path_params = {"document_id": doc["id"], "item_id": it["item_id"]}
+            await handlers.patch_document_desensitization_item(_Request(payload={"reviewed": True}), ctx)
+
+    # 7. Tamper test: modify desensitized text attachment on disk -> confirm MUST fail 409 bundle_hash_mismatch!
+    ctx.path_params = {"document_id": doc["id"]}
+    store = HostDocumentRepository(ctx.host)
+    doc_now = await store.get(doc["id"], "alice")
+    des_root, raw_manifest = desensitization_service._load_active_manifest(ctx.host, doc_now)
+    txt_item = next(i for i in raw_manifest["items"] if i["item_id"] == f"att_{att_txt['id']}")
+    txt_path = Path(txt_item["desensitized_path"])
+    original_des_bytes = txt_path.read_bytes()
+    txt_path.write_bytes(original_des_bytes + b"\nTAMPERED")
+    with pytest.raises(ProviderError) as tampered:
+        await handlers.confirm_document_desensitization(
+            _Request(payload={
+                "attempt_id": raw_manifest["attempt_id"],
+                "bundle_sha256": sha_after_exc,
+                "acknowledged_declaration": True,
+                "acknowledged_residual_risks": True,
+            }),
+            ctx,
+        )
+    assert tampered.value.status_code == 409
+    assert tampered.value.code == "bundle_hash_mismatch"
+    # Restore bytes so valid confirm succeeds
+    txt_path.write_bytes(original_des_bytes)
+
+    # 8. Valid confirmation writes immutable receipt, materializes ONLY confirmed non-excluded files, and runs audit!
+    captured: dict = {}
+    done_ev = asyncio.Event()
+
+    async def fake_run_audit(_context, _store, _doc, attempt_dir, *, confirmation_receipt=None, **_kwargs):
+        captured["attempt_dir"] = Path(attempt_dir)
+        captured["receipt"] = confirmation_receipt
+        await _store.update(_doc["id"], status="completed", progress=100)
+        done_ev.set()
+
+    monkeypatch.setattr(audit_service, "_run_document_audit", fake_run_audit)
+    confirm_resp = await handlers.confirm_document_desensitization(
+        _Request(payload={
+            "attempt_id": raw_manifest["attempt_id"],
+            "bundle_sha256": sha_after_exc,
+            "acknowledged_declaration": True,
+            "acknowledged_residual_risks": True,
+        }),
+        ctx,
+    )
+    await asyncio.wait_for(done_ev.wait(), 3)
+    assert confirm_resp["confirmation"]["bundle_sha256"] == sha_after_exc
+    assert captured["receipt"]["confirmation_id"] == confirm_resp["confirmation"]["confirmation_id"]
+    # Verify excluded PNG attachment was NOT materialized into library/
+    snap = json.loads((captured["attempt_dir"] / "library" / "audit-library-snapshot.json").read_text(encoding="utf-8"))
+    mat_names = [m["filename"] for m in snap["materials"]]
+    assert "样品铭牌.png" not in mat_names
+    assert "委托单.txt" in mat_names
+    assert snap["desensitized"] is True
+
+    # Receipt endpoint & progress modal stage reflect the human confirmation
+    receipt_api = await handlers.get_document_desensitization_receipt(_Request(), ctx)
+    assert receipt_api["receipt"]["confirmed_by"] == "alice"
+    assert receipt_api["receipt"]["excluded_count"] == 1
+
+    prog = await handlers.document_progress(_Request(), ctx)
+    confirm_stage = next((s for s in prog["stages"] if s["key"] == "desensitization_confirm"), None)
+    assert confirm_stage is not None
+    assert confirm_stage["status"] == "complete"
+    assert sha_after_exc[:8] in confirm_stage["detail"]
+
+
+@pytest.mark.asyncio
+async def test_mutation_invalidates_awaiting_confirmation_and_cancel_works(tmp_path: Path) -> None:
+    ctx = _context(tmp_path)
+    await _create_standard_record(ctx, "std-r", "rules.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+    doc = await _create_document_record(ctx, "sample.pdf", _make_pdf_bytes(["Report No.: R-1"]))
+    ctx.path_params = {"document_id": doc["id"]}
+
+    await handlers.prepare_document_desensitization(
+        _Request(payload={"standard_ids": ["std-r"], "attachment_ids": [], "sync": True}), ctx,
+    )
+    store = HostDocumentRepository(ctx.host)
+    assert (await store.get(doc["id"], "alice"))["status"] == "awaiting_confirmation"
+
+    # Uploading a new attachment invalidates awaiting_confirmation -> pending
+    await handlers.upload_attachment(_Request(form={"file": _Upload("extra.txt", b"extra note")}), ctx)
+    assert (await store.get(doc["id"], "alice"))["status"] == "pending"
+
+    # Prepare again and cancel -> returns to pending
+    await handlers.prepare_document_desensitization(
+        _Request(payload={"standard_ids": ["std-r"], "attachment_ids": [], "sync": True}), ctx,
+    )
+    assert (await store.get(doc["id"], "alice"))["status"] == "awaiting_confirmation"
+    cancel_resp = await handlers.cancel_document_desensitization(_Request(), ctx)
+    assert cancel_resp["cancelled"] is True
+    assert (await store.get(doc["id"], "alice"))["status"] == "pending"
+
+
+# ---------------------------------------------------------------------------
+# Engine-Layer Hard Gate Tests (`run_document_audit.audit_prepared`)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_engine_confirmation_gate_blocks_missing_or_tampered_files_before_llm(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "desensitized.pdf"
+    pdf_path.write_bytes(_make_pdf_bytes(["Report No.: RPT-001"]))
+    raw_pdf = tmp_path / "raw-original.pdf"
+    raw_pdf.write_bytes(_make_pdf_bytes(["Report No.: RPT-001", "Client: Secret Corp"]))
+    mat_path = tmp_path / "mat.txt"
+    mat_path.write_text("clean material", encoding="utf-8")
+
+    llm_called = False
+
+    async def fail_if_called(*_args, **_kwargs) -> str:
+        nonlocal llm_called
+        llm_called = True
+        return ""
+
+    # 1. Missing receipt when require_confirmation=True
+    with pytest.raises(RuntimeError, match="confirmation receipt is required"):
+        await run_document_audit.audit_prepared(
+            pdf_path, [mat_path], tmp_path / "run1", fail_if_called,
+            visual_pdf=pdf_path, submit_visual=fail_if_called,
+            require_confirmation=True, confirmation_receipt=None,
+        )
+    assert llm_called is False
+
+    valid_receipt = {
+        "confirmation_id": "cid-1",
+        "bundle_sha256": "bsha-1",
+        "confirmed_file_hashes": {
+            str(pdf_path.resolve()): hashlib.sha256(pdf_path.read_bytes()).hexdigest(),
+            str(mat_path.resolve()): hashlib.sha256(mat_path.read_bytes()).hexdigest(),
+        },
+    }
+
+    # 2. Raw un-desensitized visual_pdf passed -> rejected BEFORE any LLM call
+    with pytest.raises(RuntimeError, match="rejected unconfirmed visual PDF"):
+        await run_document_audit.audit_prepared(
+            pdf_path, [mat_path], tmp_path / "run2", fail_if_called,
+            visual_pdf=raw_pdf, submit_visual=fail_if_called,
+            require_confirmation=True, confirmation_receipt=valid_receipt,
+        )
+    assert llm_called is False
+
+    # 3. Tampered material file -> rejected BEFORE any LLM call
+    mat_path.write_text("TAMPERED SECRET", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="rejected modified material"):
+        await run_document_audit.audit_prepared(
+            pdf_path, [mat_path], tmp_path / "run3", fail_if_called,
+            visual_pdf=pdf_path, submit_visual=fail_if_called,
+            require_confirmation=True, confirmation_receipt=valid_receipt,
+        )
+    assert llm_called is False

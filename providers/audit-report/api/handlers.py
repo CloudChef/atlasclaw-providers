@@ -29,6 +29,7 @@ from audit_service import (
     _llm_report_metadata, _skill_dir, is_document_audit_active, reconcile_document, start_document_audit,
     start_report_regeneration,
 )
+import desensitization_service
 from errors import ProviderError
 from report_no import extract_report_no
 from report_page_links import link_report_pages
@@ -39,7 +40,7 @@ from store import HostDocumentRepository
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 _LOCATE_PAGES_TIMEOUT_SECONDS = 120.0
 ALLOWED_EXTENSIONS = frozenset(standards_service.SUPPORTED_SUFFIXES)
-STATUS_VALUES = frozenset({"pending", "running", "completed", "failed"})
+STATUS_VALUES = frozenset({"pending", "preparing", "awaiting_confirmation", "running", "completed", "failed"})
 CONTENT_TYPES = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -280,6 +281,10 @@ def _actions(document: dict[str, Any]) -> list[str]:
     status = document.get("status")
     if status == "pending":
         actions = ["start_audit", "delete"]
+    elif status == "preparing":
+        actions = ["view_desensitization"]
+    elif status == "awaiting_confirmation":
+        actions = ["confirm_desensitization", "cancel_desensitization", "delete"]
     elif status == "running":
         actions = ["view_progress"]
     elif status == "completed":
@@ -294,6 +299,8 @@ def _actions(document: dict[str, Any]) -> list[str]:
         actions = []
     if document.get("desensitized_path"):
         actions.append("preview_desensitized")
+    if document.get("has_confirmation_receipt"):
+        actions.append("view_receipt")
     return actions
 
 
@@ -345,6 +352,14 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
         if all(isinstance(value, (int, float)) and not isinstance(value, bool)
                and math.isfinite(value) and value >= 0 for value in values):
             audit_rule_counts = dict(zip(count_keys, values))
+    desens_meta = desensitization_service.load_document_desensitization_meta(context.host, document) if getattr(context, "host", None) is not None else {
+        "desensitization_status": "",
+        "pending_attempt_id": "",
+        "confirmed_bundle_sha256": "",
+        "confirmed_by": "",
+        "confirmed_at": "",
+        "has_confirmation_receipt": False,
+    }
     response = {
         "id": document["id"],
         "file_name": document["file_name"],
@@ -366,9 +381,16 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
         "report_generated_at": document.get("report_generated_at"),
         "created_at": document.get("created_at") or "",
         "updated_at": document.get("updated_at") or "",
+        "desensitization_status": desens_meta["desensitization_status"],
+        "pending_attempt_id": desens_meta["pending_attempt_id"],
+        "confirmed_bundle_sha256": desens_meta["confirmed_bundle_sha256"],
+        "confirmed_by": desens_meta["confirmed_by"],
+        "confirmed_at": desens_meta["confirmed_at"],
+        "has_confirmation_receipt": desens_meta["has_confirmation_receipt"],
         "audit_attachments": await _audit_attachment_dto(context, document, snapshot),
         "actions": _actions({
             **document,
+            "has_confirmation_receipt": desens_meta["has_confirmation_receipt"],
             "can_regenerate_word": bool(report_path and Path(report_path).suffix.lower() in {".pdf", ".docx"}
                 and _owned_file_exists(context, str(Path(report_path).parent / "audit-raw.md"))
                 and _owned_file_exists(context, str(Path(report_path).parent / "audit-main-raw.md"))
@@ -383,6 +405,10 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
             "report_download": f"{base}/report/download",
             "report_regenerate": f"{base}/report/regenerate",
             "desensitized": f"{base}/desensitized",
+            "desensitization": f"{base}/desensitization",
+            "desensitization_prepare": f"{base}/desensitization/prepare",
+            "desensitization_confirm": f"{base}/desensitization/confirm",
+            "desensitization_receipt": f"{base}/desensitization/receipt",
             "audit": f"{base}/audit",
         },
     }
@@ -431,7 +457,7 @@ async def list_documents(request: Any, context: Any) -> dict[str, Any]:
     )
     items = result["items"]
     for index, document in enumerate(items):
-        if document.get("status") == "running":
+        if document.get("status") in {"running", "preparing"}:
             items[index] = await reconcile_document(store, document)
     return {
         "items": [await _document_response(context, document) for document in items],
@@ -493,16 +519,21 @@ async def get_document(request: Any, context: Any) -> dict[str, Any]:
     """Return one document, reconciling interrupted runs."""
     store = _store(context)
     document = await _require_document(context, store)
-    if document.get("status") == "running":
+    if document.get("status") in {"running", "preparing"}:
         document = await reconcile_document(store, document)
     return await _document_response(context, document)
 
 
 async def start_audit(request: Any, context: Any) -> dict[str, Any]:
-    """Start a new audit with explicit materials or retry its frozen input snapshot."""
+    """Start a new audit with explicit materials or retry its frozen input snapshot.
+
+    Zero-bypass gate: every request MUST carry a valid `confirmation_id` from a completed
+    human desensitization confirmation receipt for this document; unconfirmed requests
+    are rejected with 409 Conflict (`desensitization_confirmation_required`).
+    """
     store = _store(context)
     document = await _require_document(context, store)
-    if document.get("status") == "running" or is_document_audit_active(store, document["id"]):
+    if document.get("status") in {"running", "preparing"} or is_document_audit_active(store, document["id"]):
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
     try:
         payload = await request.json()
@@ -517,6 +548,8 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
     draft_id = str(payload.get("draft_id") or "")
     if draft_id and ("standard_ids" in payload or retry):
         raise ProviderError("draft_id cannot be combined with standard_ids or retry.", status_code=422, code="invalid_selection")
+    snapshot_id = ""
+    draft_revision: int | None = None
     if retry:
         if payload.get("standard_ids") is not None or payload.get("attachment_ids") is not None or payload.get("draft_id") is not None:
             raise ProviderError("A retry always reuses its frozen inputs.", status_code=422, code="invalid_selection")
@@ -528,6 +561,24 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
             if not _can_retry_incomplete_projects(_safe_read_owned_json(context, previous), document):
                 raise ProviderError("No incomplete project retry is available for this run.",
                                     status_code=409, code="incomplete_projects_not_retryable")
+        # Validate frozen snapshot ACL before checking confirmation receipt so revoked access reports selection_revoked cleanly.
+        prev_manifest_path = _document_dir(context, str(document["id"])) / "runs" / snapshot_id / "library" / "audit-library-snapshot.json"
+        if prev_manifest_path.is_file():
+            try:
+                prev_manifest = json.loads(prev_manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                prev_manifest = None
+            if isinstance(prev_manifest, dict):
+                await standards_service.validate_frozen_rule_access(context, prev_manifest)
+                prev_std_ids = list(dict.fromkeys(
+                    str(item["standard_id"]) for item in prev_manifest.get("materials", [])
+                    if isinstance(item, dict) and item.get("standard_id")
+                ))
+                if not all([await standards_service.standard_authorized_for_retry(context, ident) for ident in prev_std_ids]):
+                    raise ProviderError(
+                        "Shared material access changed since this audit; confirm the selected materials again.",
+                        status_code=409, code="selection_revoked",
+                    )
         standard_ids = list(document.get("standard_ids") or [])
         attachment_ids = list(document.get("attachment_ids") or [])
     elif draft_id:
@@ -558,10 +609,21 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
             # Legacy callers without an explicit selection get base rules only.
             standard_ids, attachment_ids = [], []
         await _validate_material_selection(context, store, document, standard_ids, attachment_ids)
+
+    # Zero-bypass desensitization confirmation gate
+    confirmation_receipt = desensitization_service.verify_confirmation_id_for_audit(
+        context.host,
+        document,
+        _user_id(context),
+        str(payload.get("confirmation_id") or ""),
+        retry_snapshot_id=snapshot_id if retry else "",
+    )
+
     await start_document_audit(
         context, store, document, standard_ids=standard_ids, attachment_ids=attachment_ids,
         retry_snapshot_id=snapshot_id if retry else "", draft_id=draft_id,
         draft_revision=draft_revision if draft_id else None,
+        confirmation_receipt=confirmation_receipt,
         **({"retry_incomplete_projects": True} if retry_incomplete else {}),
     )
     updated = await store.get(document["id"], _user_id(context)) or document
@@ -762,6 +824,8 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
     """Upload one extra reference file owned only by the selected report."""
     store = _store(context)
     document = await _require_document(context, store)
+    if document.get("status") in {"running", "preparing"} or is_document_audit_active(store, document["id"]):
+        raise ProviderError("Cannot change attachments while the audit is running.", status_code=409, code="document_running")
     form = await request.form()
     upload = form.get("file")
     if upload is None or not hasattr(upload, "read"):
@@ -792,6 +856,8 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
             "file_name": file_name, "file_path": str(file_path), "extension": extension,
             "size": total_bytes, "sha256": sha256,
         })
+        if document.get("status") == "awaiting_confirmation":
+            await store.update(document["id"], status="pending", progress=0, progress_text="附件已变更，请重新生成脱敏预览")
     except BaseException:
         await asyncio.to_thread(shutil.rmtree, attachment_dir, True)
         raise
@@ -876,7 +942,7 @@ async def delete_attachment(request: Any, context: Any) -> dict[str, Any]:
     """Remove one current report attachment while preserving archived snapshots."""
     store = _store(context)
     document = await _require_document(context, store)
-    if document.get("status") == "running" or is_document_audit_active(store, document["id"]):
+    if document.get("status") in {"running", "preparing"} or is_document_audit_active(store, document["id"]):
         raise ProviderError("Cannot change attachments while the audit is running.", status_code=409, code="document_running")
     attachment_id = str(context.path_params.get("attachment_id") or "").strip()
     record = await store.delete_attachment_record(document["id"], attachment_id, _user_id(context))
@@ -907,7 +973,7 @@ async def batch_delete_attachments(request: Any, context: Any) -> dict[str, Any]
     document = await _require_document(context, store)
     payload = await request.json()
     ids = _selection_ids(payload.get("ids"), "ids")
-    running = document.get("status") == "running" or is_document_audit_active(store, document["id"])
+    running = document.get("status") in {"running", "preparing"} or is_document_audit_active(store, document["id"])
     results = []
     for ident in ids:
         if running:
@@ -1866,7 +1932,51 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     else:
         sd_stage = {"key": "summary_delivery", "label": "综合复核与报告生成", "status": "pending", "completed": 0, "total": 2, "duration_seconds": None, "detail": ""}
 
-    stages = [snap_stage, prep_stage, mv_stage, vis_stage, idx_stage, pre_stage, proj_stage, cg_stage, sd_stage]
+    # 2b. Human desensitization confirmation gate
+    receipt_raw = desensitization_service.load_document_receipt(
+        context.host, document, attempt_id=run_dir.name if run_dir else "",
+    ) if getattr(context, "host", None) is not None else None
+    receipt_pub = desensitization_service.sanitize_receipt_for_client(receipt_raw)
+    if receipt_pub is not None:
+        short_hash = str(receipt_pub.get("bundle_sha256") or "")[:8]
+        inc = int(receipt_pub.get("included_count") or 0)
+        exc = int(receipt_pub.get("excluded_count") or 0)
+        conf_by = str(receipt_pub.get("confirmed_by") or "")
+        conf_at = str(receipt_pub.get("confirmed_at") or "")
+        detail_bits = [f"确认人：{conf_by}" if conf_by else "已人工确认", f"覆盖 {inc} 份送审文件"]
+        if exc:
+            detail_bits.append(f"排除 {exc} 项")
+        if short_hash:
+            detail_bits.append(f"校验码 {short_hash}")
+        confirm_stage: dict[str, Any] | None = {
+            "key": "desensitization_confirm",
+            "label": "人工脱敏确认",
+            "status": "complete",
+            "completed": 1,
+            "total": 1,
+            "duration_seconds": None,
+            "detail": " · ".join(detail_bits),
+            "confirmed_by": conf_by,
+            "confirmed_at": conf_at,
+            "bundle_sha256": str(receipt_pub.get("bundle_sha256") or ""),
+        }
+    elif doc_status == "awaiting_confirmation":
+        confirm_stage = {
+            "key": "desensitization_confirm",
+            "label": "人工脱敏确认",
+            "status": "running",
+            "completed": 0,
+            "total": 1,
+            "duration_seconds": None,
+            "detail": "等待人工在脱敏确认工作台核对并放行",
+        }
+    else:
+        confirm_stage = None
+
+    stages = [snap_stage, prep_stage]
+    if confirm_stage is not None:
+        stages.append(confirm_stage)
+    stages.extend([mv_stage, vis_stage, idx_stage, pre_stage, proj_stage, cg_stage, sd_stage])
     if doc_status == "failed":
         # Mark the first active stage as failed so users immediately see where it stopped
         for st in stages:
@@ -2070,10 +2180,10 @@ async def delete_document(request: Any, context: Any) -> dict[str, Any]:
     """Delete one document and its provider-owned files."""
     store = _store(context)
     document = await _require_document(context, store)
-    if document.get("status") == "running" or is_document_audit_active(store, document["id"]):
+    if document.get("status") in {"running", "preparing"} or is_document_audit_active(store, document["id"]):
         raise ProviderError("Cannot delete a document while its audit is running.", status_code=409, code="audit_running")
     deleted = await store.delete(document["id"], _user_id(context))
-    if not deleted and (await store.get(document["id"], _user_id(context)) or {}).get("status") == "running":
+    if not deleted and (await store.get(document["id"], _user_id(context)) or {}).get("status") in {"running", "preparing"}:
         raise ProviderError("Cannot delete a document while its audit is running.", status_code=409, code="audit_running")
     if deleted:
         await asyncio.to_thread(shutil.rmtree, _document_dir(context, document["id"]), True)
@@ -2090,7 +2200,7 @@ async def batch_delete_documents(request: Any, context: Any) -> dict[str, Any]:
         document = await store.get(ident, _user_id(context))
         if document is None:
             results.append({"id": ident, "success": False, "error_code": "not_found", "message": "Document not found."})
-        elif document.get("status") == "running" or is_document_audit_active(store, ident):
+        elif document.get("status") in {"running", "preparing"} or is_document_audit_active(store, ident):
             results.append({"id": ident, "success": False, "error_code": "document_running", "message": "Audit is running."})
         elif await store.delete(ident, _user_id(context)):
             await asyncio.to_thread(shutil.rmtree, _document_dir(context, ident), True)
@@ -2140,10 +2250,18 @@ def _standard_response(context: Any, standard: dict[str, Any]) -> dict[str, Any]
         "kind": standard.get("kind") or "other",
         "material_type": standards_service.material_type(standard),
         "read_status": standard.get("read_status") or "",
+        "desensitization_status": str(standard.get("desensitization_status") or ""),
+        "desensitized_sha256": str(standard.get("desensitized_sha256") or ""),
+        "desensitization_summary": standard.get("desensitization_summary") if isinstance(standard.get("desensitization_summary"), dict) else {},
         "uploaded_by": standard.get("uploaded_by") or "",
         "shared": True,
         "created_at": standard.get("created_at") or "",
-        "urls": {"file": f"{base}/file", "refresh": f"{base}/refresh"},
+        "urls": {
+            "file": f"{base}/file",
+            "refresh": f"{base}/refresh",
+            "desensitization": f"{base}/desensitization",
+            "desensitization_preview": f"{base}/desensitization/preview",
+        },
         "actions": ["download", "delete"] if manageable else ["download"],
     }
     if manageable:
@@ -2603,3 +2721,279 @@ async def batch_delete_standards(request: Any, context: Any) -> dict[str, Any]:
             results.append({"id": ident, "success": False, "error_code": exc.code, "message": exc.detail})
     succeeded = sum(1 for item in results if item["success"])
     return {"items": results, "succeeded": succeeded, "failed": len(results) - succeeded}
+
+
+# ---------------------------------------------------------------------------
+# Desensitization & Human-in-the-Loop Confirmation Gate Handlers (PR-2 & PR-3)
+# ---------------------------------------------------------------------------
+
+
+async def _read_json_body(request: Any) -> dict[str, Any]:
+    if request is None:
+        return {}
+    try:
+        data = await request.json()
+    except (AttributeError, ValueError, TypeError):
+        return {}
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ProviderError("Request body must be a JSON object.", status_code=422, code="invalid_request")
+    return data
+
+
+def _preview_http_response(kind: str, body: Any, headers: dict[str, str]) -> Response:
+    if kind == "binary":
+        media_type = headers.pop("Content-Type", "application/octet-stream")
+        return Response(content=body, media_type=media_type, headers=headers)
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    return Response(
+        content=payload,
+        media_type="application/json; charset=utf-8",
+        headers={"X-Content-Type-Options": "nosniff", **headers},
+    )
+
+
+async def _read_single_upload_bytes(request: Any) -> tuple[bytes, str]:
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "read"):
+        raise ProviderError("A replacement file is required.", status_code=422, code="file_required")
+    file_name = str(getattr(upload, "filename", "") or "")
+    chunks: list[bytes] = []
+    while True:
+        chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise ProviderError("Uploaded file is empty.", status_code=422, code="invalid_document")
+    return data, file_name
+
+
+async def get_standard_desensitization(request: Any, context: Any) -> dict[str, Any]:
+    """Return pre-desensitization manifest, stats, residual warnings, and confirmation state for one standard."""
+    standard_id = str(context.path_params.get("standard_id") or "").strip()
+    params = getattr(request, "query_params", {}) if request is not None else {}
+    auto_prepare = str(params.get("prepare") or "").lower() in {"1", "true"}
+    return await desensitization_service.get_standard_desensitization(
+        context, standard_id, auto_prepare=auto_prepare,
+    )
+
+
+async def preview_standard_desensitization(request: Any, context: Any) -> Response:
+    """Preview a pre-desensitized standard page (PNG), embedded image, or Excel/text diff (JSON)."""
+    standard_id = str(context.path_params.get("standard_id") or "").strip()
+    params = getattr(request, "query_params", {}) if request is not None else {}
+    mode = str(params.get("mode") or "desensitized").strip().lower()
+    if mode not in {"desensitized", "original"}:
+        mode = "desensitized"
+    page = _query_int(params, "page", 1, minimum=1, maximum=10000)
+    dpi = _query_int(params, "dpi", 130, minimum=72, maximum=220)
+    image_id = str(params.get("image_id") or "").strip()
+    kind, body, headers = await desensitization_service.preview_standard_desensitization(
+        context, standard_id, mode=mode, page=page, image_id=image_id, dpi=dpi,
+    )
+    return _preview_http_response(kind, body, headers)
+
+
+async def apply_standard_redactions(request: Any, context: Any) -> dict[str, Any]:
+    """Update custom sensitive terms, OCR box overrides, or manual redaction boxes for one shared standard."""
+    standard_id = str(context.path_params.get("standard_id") or "").strip()
+    payload = await _read_json_body(request)
+    return await desensitization_service.apply_standard_redactions(context, standard_id, payload)
+
+
+async def replace_standard_desensitized(request: Any, context: Any) -> dict[str, Any]:
+    """Replace one shared standard's pre-desensitized artifact with an admin-refined file."""
+    standard_id = str(context.path_params.get("standard_id") or "").strip()
+    data, file_name = await _read_single_upload_bytes(request)
+    return await desensitization_service.replace_standard_desensitized_file(
+        context, standard_id, data, file_name,
+    )
+
+
+async def confirm_standard_desensitization(request: Any, context: Any) -> dict[str, Any]:
+    """Mark a shared standard's pre-desensitized version as library-confirmed by an admin."""
+    standard_id = str(context.path_params.get("standard_id") or "").strip()
+    payload = await _read_json_body(request)
+    return await desensitization_service.confirm_standard_desensitization(context, standard_id, payload)
+
+
+async def backfill_standards_desensitization(request: Any, context: Any) -> dict[str, Any]:
+    """Trigger background pre-desensitization for legacy standards without cached desensitized artifacts."""
+    payload = await _read_json_body(request)
+    force = payload.get("force") is True
+    sync = payload.get("sync") is True
+    return await desensitization_service.backfill_standards_desensitization(context, force=force, sync=sync)
+
+
+async def prepare_document_desensitization(request: Any, context: Any) -> dict[str, Any]:
+    """Freeze selected materials and generate a full local desensitization bundle (0 LLM calls)."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    payload = await _read_json_body(request)
+    draft_id = str(payload.get("draft_id") or "")
+    draft_revision: int | None = None
+    if draft_id:
+        draft = await store.material_draft(document["id"], _user_id(context), draft_id)
+        if draft is None:
+            raise ProviderError("Material draft not found.", status_code=404, code="draft_not_found")
+        try:
+            draft_revision = int(payload.get("revision", -1))
+        except (TypeError, ValueError) as exc:
+            raise ProviderError("revision must be an integer.", status_code=422, code="invalid_revision") from exc
+        if draft_revision != int(draft["revision"]):
+            raise ProviderError("Material draft changed; reload and confirm the selection.",
+                                status_code=409, code="draft_revision_conflict")
+        standard_ids = list(draft["standard_ids"])
+        attachment_ids = _selection_ids(payload.get("attachment_ids", []), "attachment_ids")
+    elif "standard_ids" in payload or "attachment_ids" in payload:
+        standard_ids = _selection_ids(payload.get("standard_ids", []), "standard_ids")
+        attachment_ids = _selection_ids(payload.get("attachment_ids", []), "attachment_ids")
+    elif document.get("material_configured"):
+        standard_ids = list(document.get("standard_ids") or [])
+        attachment_ids = list(document.get("attachment_ids") or [])
+    else:
+        standard_ids = await standards_service.list_standard_ids(context.host, context=context)
+        attachments = await store.list_attachments(document["id"], _user_id(context))
+        attachment_ids = [str(item["id"]) for item in attachments if Path(str(item.get("file_path") or "")).is_file()]
+
+    await _validate_material_selection(context, store, document, standard_ids, attachment_ids)
+    custom_terms = payload.get("custom_terms")
+    sync = payload.get("sync") is True
+    result = await desensitization_service.start_prepare_document_desensitization(
+        context, store, document,
+        standard_ids=standard_ids,
+        attachment_ids=attachment_ids,
+        custom_terms=custom_terms,
+        draft_id=draft_id,
+        draft_revision=draft_revision,
+        sync=sync,
+    )
+    updated = await store.get(document["id"], _user_id(context)) or document
+    return {**(await _document_response(context, updated)), **result}
+
+
+async def get_document_desensitization(request: Any, context: Any) -> dict[str, Any]:
+    """Return local desensitization progress or complete bundle manifest for confirmation workbench."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    if document.get("status") == "preparing":
+        document = await reconcile_document(store, document)
+    base_url = f"{_provider_base(context)}/documents/{document['id']}/desensitization"
+    return await desensitization_service.get_document_desensitization(context, store, document, base_url)
+
+
+async def preview_document_desensitization_item(request: Any, context: Any) -> Response:
+    """Return on-demand PDF page PNG, image bytes, or Excel/text preview JSON for one bundle item."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    item_id = str(context.path_params.get("item_id") or "").strip()
+    params = getattr(request, "query_params", {}) if request is not None else {}
+    mode = str(params.get("mode") or "desensitized").strip().lower()
+    if mode not in {"desensitized", "original"}:
+        mode = "desensitized"
+    page = _query_int(params, "page", 1, minimum=1, maximum=10000)
+    dpi = _query_int(params, "dpi", 130, minimum=72, maximum=220)
+    kind, body, headers = await desensitization_service.preview_document_desensitization_item(
+        context, document, item_id, mode=mode, page=page, dpi=dpi,
+    )
+    return _preview_http_response(kind, body, headers)
+
+
+async def download_document_desensitization_item(request: Any, context: Any) -> Response:
+    """Download one individual desensitized file from the active confirmation bundle."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    item_id = str(context.path_params.get("item_id") or "").strip()
+    data, file_name, media_type = await desensitization_service.download_document_desensitization_item(
+        context, document, item_id,
+    )
+    return Response(content=data, media_type=media_type, headers={
+        "Content-Disposition": f"attachment; filename*=utf-8''{quote(file_name, safe='')}",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+async def download_document_desensitization_zip(request: Any, context: Any) -> Response:
+    """Download a ZIP archive containing all included desensitized files in the bundle."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    zip_bytes, zip_name = await desensitization_service.download_document_desensitization_zip(context, document)
+    return Response(content=zip_bytes, media_type="application/zip", headers={
+        "Content-Disposition": f"attachment; filename*=utf-8''{quote(zip_name, safe='')}",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+async def apply_document_redactions(request: Any, context: Any) -> dict[str, Any]:
+    """Apply custom terms, OCR box undo, or manual redaction boxes and refresh bundle_sha256."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    payload = await _read_json_body(request)
+    base_url = f"{_provider_base(context)}/documents/{document['id']}/desensitization"
+    return await desensitization_service.apply_document_redactions(context, store, document, payload, base_url)
+
+
+async def replace_document_desensitization_item(request: Any, context: Any) -> dict[str, Any]:
+    """Upload a manually refined desensitized file for one bundle item and refresh bundle_sha256."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    item_id = str(context.path_params.get("item_id") or "").strip()
+    data, file_name = await _read_single_upload_bytes(request)
+    base_url = f"{_provider_base(context)}/documents/{document['id']}/desensitization"
+    return await desensitization_service.replace_document_desensitization_item(
+        context, store, document, item_id, data, file_name, base_url,
+    )
+
+
+async def patch_document_desensitization_item(request: Any, context: Any) -> dict[str, Any]:
+    """Mark one bundle item as reviewed/unreviewed or excluded/included."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    item_id = str(context.path_params.get("item_id") or "").strip()
+    payload = await _read_json_body(request)
+    base_url = f"{_provider_base(context)}/documents/{document['id']}/desensitization"
+    return await desensitization_service.patch_document_desensitization_item(
+        context, document, item_id, payload, base_url,
+    )
+
+
+async def confirm_document_desensitization(request: Any, context: Any) -> dict[str, Any]:
+    """Verify full bundle_sha256, persist immutable receipt, and release confirmed bundle to LLM."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    payload = await _read_json_body(request)
+    client_ip = ""
+    client = getattr(request, "client", None) if request is not None else None
+    if client is not None:
+        client_ip = str(getattr(client, "host", "") or "")
+    receipt = await desensitization_service.confirm_document_desensitization(
+        context, store, document, payload, client_ip=client_ip,
+    )
+    updated = await store.get(document["id"], _user_id(context)) or document
+    return {
+        **(await _document_response(context, updated)),
+        "confirmation": desensitization_service.sanitize_receipt_for_client(receipt),
+    }
+
+
+async def cancel_document_desensitization(request: Any, context: Any) -> dict[str, Any]:
+    """Cancel a pending desensitization confirmation bundle and return to pending configuration."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    return await desensitization_service.cancel_document_desensitization(context, store, document)
+
+
+async def get_document_desensitization_receipt(request: Any, context: Any) -> dict[str, Any]:
+    """Return the sanitized human desensitization confirmation receipt for this document."""
+    store = _store(context)
+    document = await _require_document(context, store)
+    params = getattr(request, "query_params", {}) if request is not None else {}
+    attempt_id = str(params.get("attempt_id") or "").strip()
+    receipt = desensitization_service.load_document_receipt(context.host, document, attempt_id=attempt_id)
+    if receipt is None:
+        raise ProviderError("该文档暂无脱敏确认凭证。", status_code=404, code="receipt_not_found")
+    return {"receipt": desensitization_service.sanitize_receipt_for_client(receipt)}

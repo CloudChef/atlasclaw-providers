@@ -482,6 +482,197 @@
       "access": "user",
       "required_operation": "library.access.manage",
       "response": "json"
+    },
+    {
+      "id": "standards.desensitization.get",
+      "method": "GET",
+      "path": "standards/{standard_id}/desensitization",
+      "module": "api/handlers.py",
+      "handler": "get_standard_desensitization",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "standards.desensitization.preview",
+      "method": "GET",
+      "path": "standards/{standard_id}/desensitization/preview",
+      "module": "api/handlers.py",
+      "handler": "preview_standard_desensitization",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 60
+    },
+    {
+      "id": "standards.desensitization.redactions",
+      "method": "POST",
+      "path": "standards/{standard_id}/desensitization/redactions",
+      "module": "api/handlers.py",
+      "handler": "apply_standard_redactions",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.manage",
+      "response": "json",
+      "timeout_seconds": 120
+    },
+    {
+      "id": "standards.desensitization.replace",
+      "method": "POST",
+      "path": "standards/{standard_id}/desensitization/replace",
+      "module": "api/handlers.py",
+      "handler": "replace_standard_desensitized",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.manage",
+      "response": "json",
+      "timeout_seconds": 180,
+      "max_body_bytes": 268435456
+    },
+    {
+      "id": "standards.desensitization.confirm",
+      "method": "POST",
+      "path": "standards/{standard_id}/desensitization/confirm",
+      "module": "api/handlers.py",
+      "handler": "confirm_standard_desensitization",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.manage",
+      "response": "json"
+    },
+    {
+      "id": "standards.desensitization.backfill",
+      "method": "POST",
+      "path": "standards/desensitization/backfill",
+      "module": "api/handlers.py",
+      "handler": "backfill_standards_desensitization",
+      "capability": "documents",
+      "access": "user",
+      "required_operation": "library.manage",
+      "success_status": 202,
+      "response": "json",
+      "timeout_seconds": 120
+    },
+    {
+      "id": "documents.desensitization.prepare",
+      "method": "POST",
+      "path": "documents/{document_id}/desensitization/prepare",
+      "module": "api/handlers.py",
+      "handler": "prepare_document_desensitization",
+      "capability": "audit",
+      "access": "user",
+      "success_status": 202,
+      "response": "json",
+      "timeout_seconds": 180
+    },
+    {
+      "id": "documents.desensitization.get",
+      "method": "GET",
+      "path": "documents/{document_id}/desensitization",
+      "module": "api/handlers.py",
+      "handler": "get_document_desensitization",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "documents.desensitization.item_preview",
+      "method": "GET",
+      "path": "documents/{document_id}/desensitization/items/{item_id}/preview",
+      "module": "api/handlers.py",
+      "handler": "preview_document_desensitization_item",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 60
+    },
+    {
+      "id": "documents.desensitization.item_download",
+      "method": "GET",
+      "path": "documents/{document_id}/desensitization/items/{item_id}/download",
+      "module": "api/handlers.py",
+      "handler": "download_document_desensitization_item",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 60
+    },
+    {
+      "id": "documents.desensitization.download_zip",
+      "method": "GET",
+      "path": "documents/{document_id}/desensitization/download-zip",
+      "module": "api/handlers.py",
+      "handler": "download_document_desensitization_zip",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 120
+    },
+    {
+      "id": "documents.desensitization.redactions",
+      "method": "POST",
+      "path": "documents/{document_id}/desensitization/redactions",
+      "module": "api/handlers.py",
+      "handler": "apply_document_redactions",
+      "capability": "audit",
+      "access": "user",
+      "response": "json",
+      "timeout_seconds": 180
+    },
+    {
+      "id": "documents.desensitization.item_replace",
+      "method": "POST",
+      "path": "documents/{document_id}/desensitization/items/{item_id}/replace",
+      "module": "api/handlers.py",
+      "handler": "replace_document_desensitization_item",
+      "capability": "audit",
+      "access": "user",
+      "response": "json",
+      "timeout_seconds": 180,
+      "max_body_bytes": 268435456
+    },
+    {
+      "id": "documents.desensitization.item_patch",
+      "method": "PATCH",
+      "path": "documents/{document_id}/desensitization/items/{item_id}",
+      "module": "api/handlers.py",
+      "handler": "patch_document_desensitization_item",
+      "capability": "audit",
+      "access": "user",
+      "response": "json",
+      "timeout_seconds": 60
+    },
+    {
+      "id": "documents.desensitization.confirm",
+      "method": "POST",
+      "path": "documents/{document_id}/desensitization/confirm",
+      "module": "api/handlers.py",
+      "handler": "confirm_document_desensitization",
+      "capability": "audit",
+      "access": "user",
+      "success_status": 202,
+      "response": "json",
+      "timeout_seconds": 120
+    },
+    {
+      "id": "documents.desensitization.cancel",
+      "method": "POST",
+      "path": "documents/{document_id}/desensitization/cancel",
+      "module": "api/handlers.py",
+      "handler": "cancel_document_desensitization",
+      "capability": "audit",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "documents.desensitization.receipt",
+      "method": "GET",
+      "path": "documents/{document_id}/desensitization/receipt",
+      "module": "api/handlers.py",
+      "handler": "get_document_desensitization_receipt",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
     }
   ]
 }

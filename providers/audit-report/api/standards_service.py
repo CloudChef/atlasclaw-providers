@@ -737,6 +737,7 @@ def _write_preprocessed_artifact(
     material: dict[str, Any] | None = None,
     existing_direct_ids: set[str] | None = None,
     plan_override: dict[str, Any] | None = None,
+    desensitized_sha256: str = "",
 ) -> dict[str, Any]:
     """Persist preprocessed shared-library artifacts keyed by file SHA-256."""
     prep_dir = _preprocessed_dir(record_dir)
@@ -754,23 +755,32 @@ def _write_preprocessed_artifact(
             )
         )
         plan["sha256"] = sha256
+        if desensitized_sha256:
+            plan["desensitized_sha256"] = desensitized_sha256
         plan["rule_sheets"] = rule_sheets
         write_json(prep_dir / "rule_execution_plan.json", plan)
         return {"execution_plan": plan}
     if material is not None:
         from audit_operators import build_ledger_index, build_standard_index
-        write_json(prep_dir / "extracted_material.json", {
+        extracted_payload: dict[str, Any] = {
             "sha256": sha256,
             "kind": MATERIAL_TYPES.get(category, material.get("kind") or "materials"),
             "content": material.get("content", ""),
             "source_position": material.get("source_position", []),
-        })
+        }
+        if desensitized_sha256:
+            extracted_payload["desensitized_sha256"] = desensitized_sha256
+        write_json(prep_dir / "extracted_material.json", extracted_payload)
         if MATERIAL_TYPES.get(category) == "standard":
             idx = build_standard_index(material)
+            if desensitized_sha256:
+                idx["desensitized_sha256"] = desensitized_sha256
             write_json(prep_dir / "standard_index.json", idx)
             return {"standard_index": idx}
         if MATERIAL_TYPES.get(category) == "ledger":
             idx = build_ledger_index(material)
+            if desensitized_sha256:
+                idx["desensitized_sha256"] = desensitized_sha256
             write_json(prep_dir / "ledger_index.json", idx)
             return {"ledger_index": idx}
     return {}
@@ -894,15 +904,48 @@ async def prepare_standard(
         except ValueError as exc:
             raise ValueError("shared record directory escapes the library root") from exc
         source = _contained_file(source, record_dir)
+        actual_source_sha = await asyncio.to_thread(_sha256, source)
+        expected = str(record.get("sha256") or "").strip().lower()
+        if expected and actual_source_sha != expected:
+            raise ValueError("source SHA-256 differs from the uploaded record")
+
+        # Track A: upload-time local pre-desensitization before building derived indexes/plans.
+        desens_fields: dict[str, Any] = {}
+        effective_source = source
+        desensitized_sha = ""
+        try:
+            import desensitization_service
+            des_manifest = await asyncio.to_thread(
+                desensitization_service.pre_desensitize_standard_sync,
+                record_dir,
+                source,
+                str(record.get("file_name") or source.name),
+                ocr_cache_dir=shared_root(host) / ".ocr-cache",
+            )
+            candidate_des = Path(str(des_manifest.get("desensitized_path") or ""))
+            if candidate_des.is_file():
+                effective_source = candidate_des
+                desensitized_sha = str(des_manifest.get("desensitized_sha256") or "")
+                desens_fields = {
+                    "desensitization_status": str(des_manifest.get("desensitization_status") or "ready"),
+                    "desensitized_sha256": desensitized_sha,
+                    "desensitization_summary": desensitization_service._standard_db_summary(des_manifest),
+                }
+        except Exception as des_exc:
+            desens_fields = {
+                "desensitization_status": "failed",
+                "desensitization_summary": {"error": f"{type(des_exc).__name__}: {des_exc}"[:300]},
+            }
+
         scripts = skill_root() / "scripts"
         if str(scripts) not in sys.path:
             sys.path.insert(0, str(scripts))
         if material_type(record) == "audit_rules":
             from selected_rules import read_rule_document
-            rules = await asyncio.to_thread(read_rule_document, source,
+            rules = await asyncio.to_thread(read_rule_document, effective_source,
                                             document_id=standard_id, file_name=record["file_name"],
                                             rule_sheets=record.get("rule_sheets"))
-            sha = await asyncio.to_thread(_sha256, source)
+            sha = actual_source_sha
             material = {"sha256": sha, "content": json.dumps(rules, ensure_ascii=False),
                         "source_position": [item["source_position"] for item in rules]}
             existing_plan = await asyncio.to_thread(
@@ -920,22 +963,23 @@ async def prepare_standard(
                 _write_preprocessed_artifact, record_dir, category, sha,
                 rules=rules, rule_sheets=record.get("rule_sheets"),
                 existing_direct_ids=existing_direct, plan_override=plan_override,
+                desensitized_sha256=desensitized_sha,
             )
         else:
             from audit_materials import read_material
-            material = await asyncio.to_thread(read_material, source)
+            material = await asyncio.to_thread(read_material, effective_source)
+            material_indexed = {**material, "sha256": actual_source_sha}
             await asyncio.to_thread(
-                _write_preprocessed_artifact, record_dir, category, material["sha256"],
-                material=material,
+                _write_preprocessed_artifact, record_dir, category, actual_source_sha,
+                material=material_indexed, desensitized_sha256=desensitized_sha,
             )
-        expected = str(record.get("sha256") or "").strip().lower()
-        if expected and material["sha256"] != expected:
-            raise ValueError("source SHA-256 differs from the uploaded record")
+            material = material_indexed
         return await _update_read_state(host, standard_id, category, record.get("rule_sheets"),
             read_status=READ_READY,
             read_error="", read_characters=len(material["content"]),
             source_position_count=len(material["source_position"]),
-            sha256=material["sha256"],
+            sha256=actual_source_sha,
+            **desens_fields,
         )
     except asyncio.CancelledError:
         await asyncio.shield(_update_read_state(host, standard_id, category,
@@ -1410,7 +1454,9 @@ async def snapshot_audit_library(
                 if await _snapshot_thread(candidate_idx.is_file):
                     try:
                         idx_payload = await _snapshot_thread(read_json, candidate_idx)
-                        if str(idx_payload.get("sha256") or "").lower() == copied_hash.lower():
+                        if (str(idx_payload.get("sha256") or "").lower() == copied_hash.lower()
+                                or (idx_payload.get("desensitized_sha256")
+                                    and str(idx_payload.get("desensitized_sha256")).lower() == copied_hash.lower())):
                             frozen_idx_dir = destination / "preprocessed" / id_dir_name
                             frozen_idx_dir.mkdir(parents=True, exist_ok=True)
                             frozen_idx = frozen_idx_dir / idx_name
