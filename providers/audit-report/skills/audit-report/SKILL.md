@@ -33,6 +33,7 @@ examples:
   - "同批 10 份报告帮我检查主编号前后缀是否统一"
 
 related:
+  - document-desensitize
   - pdf
   - docx
 ---

@@ -69,12 +69,39 @@ def _read_valid_pdf_pages(pdf: Path) -> int | None:
         return None
 
 
-def prepare_visual_pdf(source: str | Path, output_dir: str | Path) -> dict:
-    """Return an original-page PDF for the separately authorized visual review."""
-    source, output_dir = Path(source).resolve(), Path(output_dir).resolve()
+def prepare_visual_pdf(
+    source: str | Path,
+    output_dir: str | Path,
+    *,
+    desensitized_pdf: str | Path | None = None,
+) -> dict:
+    """Return a PDF for visual review.
+
+    When ``desensitized_pdf`` is provided (mandatory for external Vision LLM compliance),
+    return the validated desensitized PDF directly so raw un-desensitized pages are never
+    transmitted to a visual model. The legacy ``source`` conversion path is retained for
+    local DOCX->PDF pre-redaction conversion inside ``prepare_report()``.
+    """
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if desensitized_pdf is not None:
+        des_path = Path(desensitized_pdf).resolve()
+        if des_path.suffix.lower() != ".pdf" or not des_path.is_file():
+            raise ValueError("A readable desensitized PDF is required for visual review")
+        page_count = _read_valid_pdf_pages(des_path)
+        if page_count is None:
+            raise ValueError("Visual desensitized PDF is empty or encrypted")
+        return {
+            "pdf": str(des_path),
+            "page_count": page_count,
+            "source_sha256": file_digest(des_path),
+            "desensitized": True,
+            "conversion_renderer": "desensitized-pdf",
+        }
+
+    source = Path(source).resolve()
     if source.suffix.lower() not in {".pdf", ".docx"} or not source.is_file():
         raise ValueError("A readable PDF or DOCX report is required for visual review")
-    output_dir.mkdir(parents=True, exist_ok=True)
     source_sha = file_digest(source)
     if source.suffix.lower() == ".pdf":
         pdf = source
@@ -82,7 +109,7 @@ def prepare_visual_pdf(source: str | Path, output_dir: str | Path) -> dict:
         if page_count is None:
             raise ValueError("Visual PDF is empty or encrypted")
         return {"pdf": str(pdf), "page_count": page_count, "source_sha256": source_sha,
-                "conversion_renderer": "none (source PDF)"}
+                "desensitized": False, "conversion_renderer": "none (source PDF)"}
 
     pdf = output_dir / "visual-source.pdf"
     meta_path = output_dir / "visual-source.meta.json"
@@ -214,14 +241,20 @@ def prepare_report(
     output_dir: str | Path,
     *,
     visual_cache_dir: str | Path | None = None,
+    custom_terms: list[str] | tuple[str, ...] | str | None = None,
+    manual_boxes: list[dict] | None = None,
+    enable_ocr: bool = False,
+    ocr_model_dir: str | Path | None = None,
+    ocr_cache_dir: str | Path | None = None,
+    ocr_disabled_boxes: set[str] | None = None,
 ) -> dict:
     """Desensitize a PDF/DOCX and return its checked PDF and local provenance.
 
-    A valid prior preparation in the same directory can be reused. For DOCX inputs
-    on the in-process path, convert the original DOCX to PDF once (reusing
-    ``visual_cache_dir`` when supplied) and apply in-place PDF redaction so text
-    review and visual review share identical pagination without running
-    LibreOffice or Word twice.
+    A valid prior preparation in the same directory can be reused when no custom
+    redaction overrides are requested. For DOCX inputs on the in-process path,
+    convert the original DOCX to PDF once (reusing ``visual_cache_dir`` when supplied)
+    and apply in-place PDF redaction so text review and visual review share identical
+    pagination without running LibreOffice or Word twice.
     """
     source, output_dir = Path(source).resolve(), Path(output_dir).resolve()
     if source.suffix.lower() not in {".pdf", ".docx"} or not source.is_file():
@@ -230,8 +263,9 @@ def prepare_report(
     original_sha = file_digest(source)
     from docx_table_supplement import has_floating_tables, read_table_supplement, write_table_supplement
 
+    has_custom_overrides = bool(custom_terms or manual_boxes or enable_ocr or ocr_disabled_boxes)
     record_path = output_dir / "preparation.json"
-    if record_path.is_file():
+    if record_path.is_file() and not has_custom_overrides:
         record = json.loads(record_path.read_text(encoding="utf-8"))
         prepared = Path(record.get("pdf", ""))
         docx_aligned = source.suffix.lower() != ".docx" or record.get("single_pass_pdf_redaction") is True
@@ -272,7 +306,16 @@ def prepare_report(
         sanitized = stage / "desensitized.pdf"
         try:
             summary = _dr.desensitize_pdf(
-                redaction_input, sanitized, tables=True, clear_metadata=True,
+                redaction_input,
+                sanitized,
+                tables=True,
+                clear_metadata=True,
+                custom_terms=custom_terms,
+                manual_boxes=manual_boxes,
+                enable_ocr=enable_ocr,
+                ocr_model_dir=ocr_model_dir,
+                ocr_cache_dir=Path(ocr_cache_dir).resolve() if ocr_cache_dir else (output_dir / ".ocr-cache"),
+                ocr_disabled_boxes=ocr_disabled_boxes,
             )
             metadata_already_cleared = bool(summary.get("metadata_cleared"))
             desensitize_report_path.write_text(
@@ -330,13 +373,19 @@ def prepare_report(
             if single_pass_pdf_redaction:
                 if has_floating_tables(source):
                     sanitized_docx = stage / "desensitized.docx"
-                    _dr.desensitize_docx(source, sanitized_docx)
+                    _dr.desensitize_docx(source, sanitized_docx, custom_terms=custom_terms)
                     table_supplement = write_table_supplement(sanitized_docx, final, output_dir)
             else:
                 table_supplement = write_table_supplement(sanitized, final, output_dir)
         except Exception as exc:
             # Supplemental evidence must not block delivery of the primary PDF.
             table_supplement = {"status": "unavailable", "reason": type(exc).__name__}
+    desens_meta = json.loads((stage / "desensitize.json").read_text(encoding="utf-8"))
+    sig_presence = list(desens_meta.get("signature_presence") or [])
+    if sig_presence:
+        (output_dir / "signature-presence.json").write_text(
+            json.dumps(sig_presence, ensure_ascii=False, indent=2), encoding="utf-8",
+        )
     record = {"preparation_version": PREPARATION_VERSION,
               "pdf": str(final), "source_sha256": original_sha,
               "pdf_sha256": file_digest(final), "page_count": pages,
@@ -351,7 +400,8 @@ def prepare_report(
               **pagination_features,
               "single_pass_pdf_redaction": single_pass_pdf_redaction,
               "split_label_regions": split_regions,
-              "desensitization": json.loads((stage / "desensitize.json").read_text(encoding="utf-8"))}
+              "signature_presence": sig_presence,
+              "desensitization": desens_meta}
     temp = record_path.with_suffix(".tmp")
     temp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     temp.replace(record_path)

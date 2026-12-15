@@ -48,20 +48,21 @@ def _pdf(path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cli_visual_review_uses_the_original_document(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_cli_visual_review_uses_desensitized_document(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     original = tmp_path / "original.pdf"
     original.write_bytes(b"original")
     prepared_pdf = tmp_path / "out" / "prepared-desensitized.pdf"
     prepared_pdf.parent.mkdir()
     prepared_pdf.write_bytes(b"prepared")
-    sources: list[Path] = []
+    received_desensitized: list[Path | None] = []
     submitted: dict = {}
 
     monkeypatch.setattr(run_document_audit, "prepare_report", lambda *_args: {"pdf": str(prepared_pdf)})
 
-    def prepare_visual(source: str | Path, _output: Path) -> dict:
-        sources.append(Path(source))
-        return {"pdf": str(source), "page_count": 1}
+    def prepare_visual(source: str | Path, _output: Path, *, desensitized_pdf: str | Path | None = None) -> dict:
+        received_desensitized.append(Path(desensitized_pdf) if desensitized_pdf else None)
+        chosen = Path(desensitized_pdf) if desensitized_pdf else Path(source)
+        return {"pdf": str(chosen), "page_count": 1, "desensitized": bool(desensitized_pdf)}
 
     monkeypatch.setattr(run_document_audit, "prepare_visual_pdf", prepare_visual)
     monkeypatch.setattr(run_document_audit, "configured_model", lambda *_args: {
@@ -79,8 +80,8 @@ async def test_cli_visual_review_uses_the_original_document(tmp_path: Path, monk
 
     await run_document_audit.run_cli(args)
 
-    assert sources == [original]
-    assert Path(submitted["visual_pdf"]) == original
+    assert received_desensitized == [prepared_pdf]
+    assert Path(submitted["visual_pdf"]) == prepared_pdf
 
 
 @pytest.mark.asyncio

@@ -596,10 +596,14 @@ async def _run_document_audit(
         visual_prepare_error = None
         report_visual_cache_dir = None
         try:
+            visual_kwargs: dict[str, Any] = {}
+            if "desensitized_pdf" in _explicit_param_names(audit_preparation.prepare_visual_pdf):
+                visual_kwargs["desensitized_pdf"] = prepared_pdf
             visual_source = await asyncio.to_thread(
                 audit_preparation.prepare_visual_pdf,
                 document["file_path"],
                 visual_cache_dir_shared,
+                **visual_kwargs,
             )
             visual_pdf = Path(str(visual_source.get("pdf") or "")).resolve()
             if not visual_pdf.is_file():

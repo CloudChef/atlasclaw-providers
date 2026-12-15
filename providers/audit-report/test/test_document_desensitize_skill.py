@@ -1,0 +1,318 @@
+# -*- coding: utf-8 -*-
+"""Tests for the dual-layout `document-desensitize` skill and audit-report integration (PR-1)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import openpyxl
+import pymupdf
+import pytest
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PROVIDER_ROOT = Path(__file__).resolve().parents[1]
+AUDIT_SCRIPTS = PROVIDER_ROOT / "skills" / "audit-report" / "scripts"
+CANONICAL_SKILL = REPO_ROOT / "skills" / "document-desensitize"
+BUNDLED_SKILL = PROVIDER_ROOT / "skills" / "document-desensitize"
+
+if str(AUDIT_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(AUDIT_SCRIPTS))
+
+
+def _tree_shas(root: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".pyo")):
+            continue
+        out[rel] = hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    return out
+
+
+def test_canonical_and_provider_bundled_desensitize_skill_stay_in_sync() -> None:
+    """Prevent drift between top-level skills/document-desensitize and provider-bundled copy."""
+    assert CANONICAL_SKILL.is_dir(), f"Missing canonical skill: {CANONICAL_SKILL}"
+    assert BUNDLED_SKILL.is_dir(), f"Missing provider-bundled skill: {BUNDLED_SKILL}"
+    assert _tree_shas(CANONICAL_SKILL) == _tree_shas(BUNDLED_SKILL)
+
+
+def test_skill_loader_priority_and_backward_compatible_shim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import desensitize_skill_loader as loader
+    import desensitize_report as shim
+
+    # Default resolves to provider-bundled skill inside providers/audit-report/skills/document-desensitize
+    monkeypatch.delenv("ATLASCLAW_DESENSITIZE_SKILL_DIR", raising=False)
+    assert loader.resolve_desensitize_skill_dir().resolve() == BUNDLED_SKILL.resolve()
+
+    # Env override takes highest priority
+    custom_dir = tmp_path / "custom-desens"
+    (custom_dir / "scripts").mkdir(parents=True)
+    (custom_dir / "scripts" / "desensitize_bundle.py").write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setenv("ATLASCLAW_DESENSITIZE_SKILL_DIR", str(custom_dir))
+    assert loader.resolve_desensitize_skill_dir().resolve() == custom_dir.resolve()
+
+    # Legacy shim preserves all expected public & helper attributes
+    for attr in ("desensitize_pdf", "desensitize_docx", "ALL_LABELS", "EXCLUDE_KEYWORDS", "_page_needs_table_detection", "_cell_text_from_lines"):
+        assert hasattr(shim, attr), f"Missing re-exported symbol: {attr}"
+
+
+def test_pdf_custom_terms_manual_boxes_pii_and_whitelist_preservation(tmp_path: Path) -> None:
+    import desensitize_report as dr
+
+    src_pdf = tmp_path / "raw_report.pdf"
+    out_pdf = tmp_path / "desensitized.pdf"
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((50, 100), "Report No: GDTSQ2504004A03", fontsize=11)
+    page.insert_text((50, 130), "Client: SecretAutoCorp", fontsize=11)
+    page.insert_text((50, 160), "Tel: 13812345678  Email: alice@secretauto.com", fontsize=11)
+    page.insert_text((50, 190), "Project code: StarRiverX9  Sample No: 02007", fontsize=11)
+    page.insert_text((50, 220), "LOGO_WATERMARK_TOP", fontsize=11)
+    page.insert_text((50, 260), "Lab: TestingLabCo  DTS-SM-097  2026-12-31", fontsize=11)
+    # Draw a signature label + bordered cell below with signer text
+    page.draw_rect(pymupdf.Rect(50, 320, 180, 345))
+    page.draw_rect(pymupdf.Rect(50, 345, 180, 385))
+    page.insert_text((70, 336), "Prepared by", fontsize=10)
+    page.insert_text((70, 368), "ZhangSan", fontsize=10)
+    doc.set_metadata({"author": "SecretAuthor", "title": "Confidential"})
+    doc.save(src_pdf)
+    doc.close()
+
+    # Manual box covering LOGO_WATERMARK_TOP around y=208..228 -> normalized ~[0.07, 0.245, 0.45, 0.275]
+    stats = dr.desensitize_pdf(
+        src_pdf,
+        out_pdf,
+        tables=True,
+        clear_metadata=True,
+        custom_terms=["StarRiverX9"],
+        manual_boxes=[{"page": 1, "bbox": [0.07, 0.245, 0.45, 0.275]}],
+        scan_residual=True,
+    )
+    assert out_pdf.is_file()
+    assert stats["metadata_cleared"] is True
+    assert stats["manual_redacted_boxes"] == 1
+    assert any(s["field"].startswith("Prepared") and s["present"] is True for s in stats["signature_presence"])
+    # Ensure zero signer PII in signature_presence metadata
+    assert "ZhangSan" not in json.dumps(stats["signature_presence"], ensure_ascii=False)
+
+    with pymupdf.open(out_pdf) as cleaned:
+        txt = cleaned[0].get_text("text")
+        assert "SecretAutoCorp" not in txt
+        assert "13812345678" not in txt
+        assert "alice@secretauto.com" not in txt
+        assert "StarRiverX9" not in txt
+        assert "LOGO_WATERMARK_TOP" not in txt
+        assert "ZhangSan" not in txt
+        # Whitelisted technical data must remain intact
+        assert "GDTSQ2504004A03" in txt
+        assert "02007" in txt
+        assert "DTS-SM-097" in txt
+        assert "2026-12-31" in txt
+        assert cleaned.metadata.get("author") in ("", None)
+
+
+def test_spreadsheet_desensitization_redacts_sensitive_cols_and_preserves_ledger_whitelist(tmp_path: Path) -> None:
+    from desensitize_skill_loader import load_desensitize_module
+
+    ds = load_desensitize_module("desensitize_spreadsheet")
+    src_xlsx = tmp_path / "ledger.xlsx"
+    out_xlsx = tmp_path / "ledger_desens.xlsx"
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "台账"
+    ws.append(["设备编号", "设备名称", "校准有效期", "联系人", "手机号", "供应商"])
+    ws.append(["DTS-SM-097", "恒温恒湿箱", "2027-01-26", "王小明", "13900001111", "某某秘密供应有限公司"])
+    ws2 = wb.create_sheet("委托单")
+    ws2.append(["委托单位", "星辰汽车有限公司"])
+    ws2.append(["试验单位名称", "帅测（上海）检测技术有限公司"])
+    ws2.append(["备注", "紧急联系 test@client.cn 项目Alpha"])
+    wb.properties.creator = "PrivateEngineer"
+    wb.save(src_xlsx)
+    wb.close()
+
+    stats = ds.desensitize_spreadsheet(src_xlsx, out_xlsx, custom_terms=["项目Alpha"], enable_ocr_images=False)
+    assert out_xlsx.is_file()
+    assert stats["metadata_cleared"] is True
+    assert stats["redacted_columns"] >= 3
+    assert stats["redacted_cells"] >= 5
+
+    wb_out = openpyxl.load_workbook(out_xlsx)
+    try:
+        assert wb_out.properties.creator in ("", None)
+        s1 = wb_out["台账"]
+        # Whitelist preserved
+        assert s1["A2"].value == "DTS-SM-097"
+        assert s1["B2"].value == "恒温恒湿箱"
+        assert s1["C2"].value == "2027-01-26"
+        # Sensitive columns redacted
+        assert s1["D2"].value == "[已脱敏]"
+        assert s1["E2"].value == "[已脱敏]"
+        assert s1["F2"].value == "[已脱敏]"
+
+        s2 = wb_out["委托单"]
+        assert s2["B1"].value == "[已脱敏]"
+        assert s2["B2"].value == "帅测（上海）检测技术有限公司"
+        assert "test@client.cn" not in str(s2["B3"].value)
+        assert "项目Alpha" not in str(s2["B3"].value)
+    finally:
+        wb_out.close()
+
+
+def test_text_desensitization_and_residual_scanner(tmp_path: Path) -> None:
+    from desensitize_skill_loader import load_desensitize_module
+
+    dt = load_desensitize_module("desensitize_text")
+    src = tmp_path / "notes.md"
+    out = tmp_path / "notes_desens.md"
+    src.write_text(
+        "- **委托单位**：蓝鲸科技有限公司\n"
+        "- **试验单位名称**：帅测（上海）检测技术有限公司\n"
+        "- **联系人**：李雷 13788889999 lilei@whale.com\n"
+        "- **报告编号**：GDTSQ2509522A01C\n"
+        '{"Client": "BlueWhale", "Report No": "GDTSQ2509522A01C"}\n'
+        "正文提及大客户蓝鲸科技和帅测（上海）检测技术有限公司。\n",
+        encoding="utf-8",
+    )
+    stats = dt.desensitize_text_file(src, out, custom_terms=["蓝鲸科技"])
+    txt = out.read_text(encoding="utf-8")
+    assert "蓝鲸科技" not in txt
+    assert "13788889999" not in txt
+    assert "lilei@whale.com" not in txt
+    assert "BlueWhale" not in txt
+    # Whitelisted items remain intact
+    assert "帅测（上海）检测技术有限公司" in txt
+    assert "GDTSQ2509522A01C" in txt
+    assert stats["redacted_lines"] >= 4
+
+
+def test_visual_image_desensitization_ocr_mask_undo_and_manual_box(tmp_path: Path) -> None:
+    from desensitize_skill_loader import load_desensitize_module
+
+    dv = load_desensitize_module("desensitize_visual")
+    src_img = tmp_path / "photo.png"
+    out_img = tmp_path / "photo_desens.png"
+
+    # Bright white 200x200 image with PNG metadata chunk
+    img = Image.new("RGB", (200, 200), (255, 255, 255))
+    from PIL import PngImagePlugin
+    meta = PngImagePlugin.PngInfo()
+    meta.add_text("Author", "SecretPhotographer")
+    img.save(src_img, pnginfo=meta)
+
+    def fake_ocr(_pil_img):
+        return [
+            {"text": "13800138000", "confidence": 0.96, "bbox": [0.1, 0.1, 0.4, 0.2]},     # Sensitive mobile -> MUST mask
+            {"text": "02007", "confidence": 0.98, "bbox": [0.1, 0.4, 0.3, 0.5]},           # Whitelisted sample ID -> MUST NOT mask
+            {"text": "75.0℃", "confidence": 0.95, "bbox": [0.5, 0.4, 0.7, 0.5]},           # Whitelisted temp -> MUST NOT mask
+            {"text": "客户机密代号K9", "confidence": 0.92, "bbox": [0.1, 0.7, 0.5, 0.8]},  # Custom term -> MUST mask
+        ]
+
+    res1 = dv.desensitize_image(
+        src_img,
+        out_img,
+        custom_terms=["客户机密代号K9"],
+        enable_ocr=True,
+        ocr_runner=fake_ocr,
+        manual_boxes=[{"bbox": [0.6, 0.6, 0.9, 0.9], "reason": "手画涂黑车标"}],
+    )
+    assert res1["ocr_status"] == "ok"
+    assert res1["ocr_masked_boxes"] == 2
+    assert res1["manual_boxes"] == 1
+    assert res1["metadata_cleared"] is True
+
+    with Image.open(out_img) as check_img:
+        assert "Author" not in check_img.info
+        # Masked mobile area (50, 30) -> dark redaction pixel
+        assert check_img.getpixel((50, 30)) == (15, 23, 42)
+        # Whitelisted sample ID area (40, 90) -> preserved white
+        assert check_img.getpixel((40, 90)) == (255, 255, 255)
+        # Manual redaction area (150, 150) -> dark redaction pixel
+        assert check_img.getpixel((150, 150)) == (15, 23, 42)
+
+    # Undo one OCR box (simulating user disabling a false positive) -> pixels restored!
+    ocr_box_id = next(b["box_id"] for b in res1["boxes"] if b["source"] == "ocr")
+    out_img_undo = tmp_path / "photo_undo.png"
+    res2 = dv.desensitize_image(
+        src_img,
+        out_img_undo,
+        custom_terms=["客户机密代号K9"],
+        enable_ocr=True,
+        ocr_runner=fake_ocr,
+        disabled_box_ids={ocr_box_id},
+    )
+    assert res2["ocr_masked_boxes"] == 1
+    assert res2["ocr_disabled_boxes"] == 1
+    assert res2["desensitized_sha256"] != res1["desensitized_sha256"]
+    with Image.open(out_img_undo) as check_undo:
+        assert check_undo.getpixel((50, 30)) == (255, 255, 255)
+
+    # Without models and without runner -> explicit models_unavailable (never silent fake OK)
+    res_no_model = dv.desensitize_image(
+        src_img,
+        tmp_path / "photo_nomodel.png",
+        enable_ocr=True,
+        ocr_model_dir=tmp_path / "nonexistent-models",
+    )
+    assert res_no_model["ocr_status"] == "models_unavailable"
+
+
+def test_bundle_builder_and_visual_pdf_compliance(tmp_path: Path) -> None:
+    import audit_preparation
+    from desensitize_skill_loader import load_desensitize_module
+
+    db = load_desensitize_module("desensitize_bundle")
+
+    # 1. Create synthetic report PDF, pre-desensitized standard, and attachment
+    rpt = tmp_path / "report.pdf"
+    d = pymupdf.open()
+    p = d.new_page()
+    p.insert_text((50, 80), "Client: AcmeMotors  Report No: GDTSQ001")
+    d.save(rpt)
+    d.close()
+
+    pre_std = tmp_path / "std_pre.txt"
+    pre_std.write_text("GB/T 12345-2025 标准条款", encoding="utf-8")
+
+    att = tmp_path / "order.txt"
+    att.write_text("联系人：赵六 13611112222\n报告编号：GDTSQ001\n", encoding="utf-8")
+
+    bundle = db.build_desensitization_bundle(
+        [
+            {"item_id": "report-main", "category": "report", "path": rpt, "file_name": "report.pdf"},
+            {
+                "item_id": "std-1",
+                "category": "standard",
+                "path": pre_std,
+                "file_name": "GB12345.txt",
+                "pre_desensitized": True,
+                "pre_desensitized_meta": {"source_sha256": "abc", "stats": {"cached": True}},
+            },
+            {"item_id": "att-1", "category": "attachment", "path": att, "file_name": "order.txt"},
+        ],
+        tmp_path / "bundle",
+        enable_ocr=False,
+    )
+    assert len(bundle["items"]) == 3
+    assert len(bundle["bundle_sha256"]) == 64
+    std_item = next(i for i in bundle["items"] if i["item_id"] == "std-1")
+    assert std_item["reused_pre_desensitized"] is True
+    att_item = next(i for i in bundle["items"] if i["item_id"] == "att-1")
+    assert "13611112222" not in Path(att_item["desensitized_path"]).read_text(encoding="utf-8")
+
+    # 2. Verify prepare_visual_pdf uses desensitized PDF when provided (closes raw visual PDF leak)
+    rpt_item = next(i for i in bundle["items"] if i["item_id"] == "report-main")
+    vis = audit_preparation.prepare_visual_pdf(
+        rpt,
+        tmp_path / "vis_cache",
+        desensitized_pdf=rpt_item["desensitized_path"],
+    )
+    assert vis["desensitized"] is True
+    assert Path(vis["pdf"]).resolve() == Path(rpt_item["desensitized_path"]).resolve()
+    assert vis["source_sha256"] == rpt_item["desensitized_sha256"]
