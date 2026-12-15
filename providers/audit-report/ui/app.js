@@ -3,7 +3,7 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=6';
+import { createDesensitizationController } from './desensitization.js?v=7';
 
 let desensCtrl = null;
 
@@ -31,20 +31,18 @@ const MESSAGES = {
     colName: '文档名称',
     colUploadedAt: '上传时间',
     colAuditAttachments: '补充材料',
-    colDesensConfirm: '脱敏确认',
+    colDesensConfirm: '脱敏状态',
     colStatus: '处理状态',
     colResult: '审核结果',
     colAuditTime: '审核时间',
-    desensStatusConfirmed: '已确认',
+    desensStatusConfirmed: '已脱敏',
     desensStatusPendingConfirm: '待确认',
     desensStatusPreparing: '脱敏中',
     desensStatusFailed: '脱敏失败',
     desensStatusNone: '未脱敏',
-    desensStatusLegacy: '旧版已脱敏',
-    desensStatusLegacyNone: '历史未记录',
     desensRetry: '重新脱敏',
     desensMetaFiles: '{count} 份文件',
-    viewReceiptHint: '点击查看脱敏确认凭证与全部送审脱敏文件',
+    viewReceiptHint: '点击查看全部脱敏后的送审材料',
     emptyTitle: '还没有文档',
     emptyBody: '点击上方工具栏中的“上传文档”开始审核。',
     count: '共 {count} 份文档',
@@ -324,16 +322,14 @@ const MESSAGES = {
     colStatus: 'Status',
     colResult: 'Result',
     colAuditTime: 'Audit time',
-    desensStatusConfirmed: 'Confirmed',
+    desensStatusConfirmed: 'Desensitized',
     desensStatusPendingConfirm: 'Awaiting confirmation',
     desensStatusPreparing: 'Desensitizing',
     desensStatusFailed: 'Desensitization failed',
     desensStatusNone: 'Not desensitized',
-    desensStatusLegacy: 'Legacy desensitized',
-    desensStatusLegacyNone: 'Unrecorded',
     desensRetry: 'Re-desensitize',
     desensMetaFiles: '{count} file(s)',
-    viewReceiptHint: 'Click to view desensitization receipt and files',
+    viewReceiptHint: 'Click to view all desensitized materials',
     emptyTitle: 'No documents yet',
     emptyBody: 'Use “Upload” in the toolbar above to start an audit.',
     count: '{count} document(s)',
@@ -881,17 +877,14 @@ function desensConfirmCell(document) {
     const line1 = [by, cnt > 0 ? t('desensMetaFiles', { count: cnt }) : ''].filter(Boolean).join(' · ');
     const line2 = document.confirmed_at ? formatTime(document.confirmed_at) : '';
     const meta = (line1 || line2)
-      ? `<div class="desens-confirm-meta">${line1 ? `<span>${escapeHtml(line1)}</span>` : ''}${line2 ? `<span>${escapeHtml(line2)}</span>` : ''}</div>`
+      ? `<div class="desens-confirm-meta">${line1 ? `<button type="button" class="desens-files-link" data-action="view-receipt" data-id="${id}" title="${escapeHtml(t('viewReceiptHint'))}">${escapeHtml(line1)}</button>` : ''}${line2 ? `<span>${escapeHtml(line2)}</span>` : ''}</div>`
       : '';
     return `<span class="status status-completed status-clickable" role="button" tabindex="0" data-action="view-receipt" data-id="${id}" title="${escapeHtml(t('viewReceiptHint'))}">${escapeHtml(t('desensStatusConfirmed'))}<span class="status-chevron" aria-hidden="true">›</span></span>${meta}`;
   }
-  if (docStatus === 'pending') {
-    return `<span class="status status-pending">${escapeHtml(t('desensStatusNone'))}</span>`;
+  if (docStatus !== 'pending' && (document.desensitized_available || actions.includes('preview_desensitized'))) {
+    return `<span class="status status-completed status-clickable" role="button" tabindex="0" data-action="preview-desensitized" data-id="${id}">${escapeHtml(t('desensStatusConfirmed'))}<span class="status-chevron" aria-hidden="true">›</span></span>`;
   }
-  if (document.desensitized_available || actions.includes('preview_desensitized')) {
-    return `<span class="status status-legacy status-clickable" role="button" tabindex="0" data-action="preview-desensitized" data-id="${id}">${escapeHtml(t('desensStatusLegacy'))}<span class="status-chevron" aria-hidden="true">›</span></span>`;
-  }
-  return `<span class="status status-legacy">${escapeHtml(t('desensStatusLegacyNone'))}</span>`;
+  return `<span class="status status-pending">${escapeHtml(t('desensStatusNone'))}</span>`;
 }
 
 function resultIndicator(document) {
@@ -937,7 +930,6 @@ function renderDocumentRow(document) {
         <span class="file-name" title="${escapeHtml(document.file_name)}">${escapeHtml(document.file_name)}</span>
       </td>
       <td>${escapeHtml(formatTime(document.created_at))}</td>
-      <td class="audit-attachments-cell">${auditAttachmentNames(document)}</td>
       <td class="desens-confirm-cell">${desensHtml}</td>
       <td>${statusBadge}${runningProgress}${statusActionButtons ? `<div class="status-actions">${statusActionButtons}</div>` : ''}</td>
       <td class="result-cell"><div class="result-content">${document.status === 'completed' ? resultIndicator(document) : ''}<div class="result-actions">${resultActions(document)}</div></div></td>
@@ -3296,7 +3288,6 @@ function applyLocale() {
   els.statusFilter.options[6].textContent = t('statusFailed');
   document.getElementById('thName').textContent = t('colName');
   document.getElementById('thUploadedAt').textContent = t('colUploadedAt');
-  document.getElementById('thAuditAttachments').textContent = t('colAuditAttachments');
   document.getElementById('thDesensConfirm').textContent = t('colDesensConfirm');
   document.getElementById('thStatus').textContent = t('colStatus');
   document.getElementById('thResult').textContent = t('colResult');

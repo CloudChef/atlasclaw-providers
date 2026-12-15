@@ -3791,16 +3791,25 @@ async def execute_audit(
                 visual_materials = [{key: material[key] for key in (
                     "reference_id", "filename", "kind", "content",
                 ) if key in material} for material in group_visuals]
+                group_rule_id_set = set(group["rule_ids"])
+                filtered_project_rule_results = [
+                    {
+                        "project_id": item["project_id"],
+                        "rule_results": [
+                            rr for rr in (item.get("rule_results") or [])
+                            if isinstance(rr, dict) and rr.get("rule_id") in group_rule_id_set
+                        ],
+                    }
+                    for item in project_rule_results
+                    if item.get("project_id") in related_project_ids
+                ]
                 base_prompt = build_cross_group_prompt(
                     group, active_rules, group_projects, group_facts, pages_for_prompt, fact_evidence,
                     evidence_catalog, visual_materials,
                     page_count=page_count, finding_prefix=f"F-{len(projects) + group_index:03d}-",
                     exposure_map=stage_evidence.catalog(),
                     upstream_resolution_traces=stage_evidence.catalog().get("upstream_resolutions", []),
-                    project_rule_results=[
-                        item for item in project_rule_results
-                        if item.get("project_id") in related_project_ids
-                    ],
+                    project_rule_results=filtered_project_rule_results,
                     comparison_scopes=group_comparison_scopes,
                 )
                 if precheck_prompt_block:

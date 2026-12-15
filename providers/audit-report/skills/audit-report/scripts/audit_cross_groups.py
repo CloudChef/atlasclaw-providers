@@ -819,12 +819,15 @@ def build_lean_cross_group_plan(
         return chunks
 
     combined_active = public_rules + cross_rules
+    is_large_multi_project = len(project_ids) >= 8 or len(facts) >= 40
+    public_cap = min(max_rules_per_group, 6) if is_large_multi_project else max_rules_per_group
+    cross_cap = min(max_rules_per_group, 5) if is_large_multi_project else max_rules_per_group
     if not combined_active:
         rule_buckets: list[list[str]] = []
-    elif len(combined_active) <= max_rules_per_group:
+    elif not is_large_multi_project and len(combined_active) <= max_rules_per_group:
         rule_buckets = [combined_active]
     else:
-        rule_buckets = _split_chunks(public_rules, max_rules_per_group) + _split_chunks(cross_rules, max_rules_per_group)
+        rule_buckets = _split_chunks(public_rules, public_cap) + _split_chunks(cross_rules, cross_cap)
 
     groups: list[dict[str, Any]] = []
     for gi, chunk in enumerate(rule_buckets, 1):
