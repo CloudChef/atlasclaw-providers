@@ -1190,59 +1190,157 @@ export function createDesensitizationController(deps) {
 
   async function openReceiptModal(documentId) {
     wb.receiptDocId = String(documentId);
-    els.receiptModalBody.innerHTML = '<p class="muted">正在加载脱敏确认凭证…</p>';
+    wb.receiptData = null;
+    wb.receiptSelectedId = '';
+    wb.receiptPage = 1;
+    wb.receiptPageCount = 1;
+    wb.receiptSheetIndex = 0;
+    wb.receiptStructuredCache = Object.create(null);
+    const titleEl = els.receiptModal?.querySelector('#receiptModalTitle');
+    if (titleEl) titleEl.textContent = '已脱敏送审材料';
+    els.receiptModalBody.innerHTML = '<p class="muted">正在加载已脱敏送审材料…</p>';
     els.receiptDownloadZip.hidden = true;
     els.receiptModal.hidden = false;
     try {
       const data = await api(`/documents/${encodeURIComponent(documentId)}/desensitization/receipt`);
       const r = data.receipt;
-      if (!r) throw new Error('未找到脱敏确认凭证');
-      const docBase = `${apiBase()}/documents/${encodeURIComponent(documentId)}`;
-      const catMap = { report: '主报告', attachment: '补充附件', image: '文档嵌图', standard: '共享标准' };
+      if (!r) throw new Error('未找到脱敏材料记录');
+      wb.receiptData = r;
+      if (titleEl) titleEl.textContent = `已脱敏送审材料（共 ${Number(r.included_count || 0)} 份）`;
       els.receiptDownloadZip.hidden = false;
-      els.receiptModalBody.innerHTML = `
-        <div class="desens-receipt-meta">
-          <div><span>确认编号：</span><code>${escapeHtml(r.confirmation_id)}</code></div>
-          <div><span>确认人：</span><strong>${escapeHtml(r.confirmed_by || '')}</strong></div>
-          <div><span>确认时间：</span>${escapeHtml(formatTime(r.confirmed_at))}</div>
-          <div><span>脱敏策略：</span><code>${escapeHtml(r.policy_version || '')}</code></div>
-          <div><span>全包校验码：</span><code>${escapeHtml((r.bundle_sha256 || '').slice(0, 16))}</code></div>
-          <div><span>送审文件数：</span>${Number(r.included_count || 0)} 份（排除 ${Number(r.excluded_count || 0)} 项）</div>
-          ${(r.custom_terms || []).length ? `<div><span>自定义敏感词：</span>${escapeHtml(r.custom_terms.join('、'))}</div>` : ''}
-        </div>
-        <table class="result-table" style="margin-top:12px;">
-          <thead><tr><th class="pr-nowrap">类别</th><th>脱敏文档名称</th><th class="pr-nowrap">状态</th><th class="pr-nowrap">脱敏处理</th><th class="pr-nowrap">SHA-256</th><th class="pr-nowrap">查看 / 下载</th></tr></thead>
-          <tbody>
-            ${(r.items || []).map(i => {
-              const iid = String(i.item_id || '');
-              const redCnt = Number(i.redaction_count || 0);
-              const redTxt = i.excluded ? '—' : (redCnt > 0 ? `脱敏 ${redCnt} 处` : '已脱敏');
-              const dlUrl = iid ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download` : '';
-              const previewUrl = i.excluded ? '' : (
-                i.category === 'report'
-                  ? `${docBase}/desensitized`
-                  : (i.category === 'image' && iid ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized` : '')
-              );
-              const links = i.excluded ? '' : [
-                previewUrl ? `<a class="progress-doc-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener">${i.category === 'report' ? '在线预览' : '预览'}</a>` : '',
-                dlUrl ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
-              ].filter(Boolean).join(' · ');
-              return `
-                <tr>
-                  <td class="pr-nowrap">${escapeHtml(catMap[i.category] || i.category)}</td>
-                  <td>${escapeHtml(i.file_name)}</td>
-                  <td class="pr-nowrap">${i.excluded ? '<span class="verdict verdict-na">已排除</span>' : '<span class="verdict verdict-pass">已放行</span>'}</td>
-                  <td class="pr-nowrap">${escapeHtml(redTxt)}</td>
-                  <td class="pr-nowrap"><code>${escapeHtml((i.desensitized_sha256 || '').slice(0, 12))}</code></td>
-                  <td class="pr-nowrap">${links || '—'}</td>
-                </tr>
-              `;
-            }).join('')}
-          </tbody>
-        </table>
-      `;
+      renderReceiptModalBody();
     } catch (error) {
       els.receiptModalBody.innerHTML = `<p class="error-line">${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  function renderReceiptModalBody() {
+    const r = wb.receiptData;
+    const documentId = wb.receiptDocId;
+    if (!r || !documentId) return;
+    const docBase = `${apiBase()}/documents/${encodeURIComponent(documentId)}`;
+    const catMap = { report: '主报告', attachment: '补充附件', image: '文档嵌图', standard: '共享标准' };
+    const excCount = Number(r.excluded_count || 0);
+    els.receiptModalBody.innerHTML = `
+      <div class="desens-receipt-meta">
+        <div><span>确认人：</span><strong>${escapeHtml(r.confirmed_by || '')}</strong></div>
+        <div><span>确认时间：</span>${escapeHtml(formatTime(r.confirmed_at))}</div>
+        <div><span>送审材料：</span><strong>${Number(r.included_count || 0)} 份</strong>${excCount > 0 ? `（已排除 ${excCount} 项）` : ''}</div>
+        <div><span>全包校验码：</span><code>${escapeHtml((r.bundle_sha256 || '').slice(0, 12))}</code></div>
+        ${(r.custom_terms || []).length ? `<div><span>追加敏感词：</span>${escapeHtml(r.custom_terms.join('、'))}</div>` : ''}
+      </div>
+      <div id="receiptInlinePreview" class="receipt-inline-preview" ${wb.receiptSelectedId ? '' : 'hidden'}></div>
+      <table class="result-table receipt-items-table" style="margin-top:12px;">
+        <thead><tr><th class="pr-nowrap">类别</th><th>脱敏材料名称（点击可在线查看）</th><th class="pr-nowrap">脱敏处理</th><th class="pr-nowrap">查看 / 下载</th></tr></thead>
+        <tbody>
+          ${(r.items || []).map(i => {
+            const iid = String(i.item_id || '');
+            const isSelected = !i.excluded && iid && wb.receiptSelectedId === iid;
+            const redCnt = Number(i.redaction_count || 0);
+            const redTxt = i.excluded ? '已排除' : (redCnt > 0 ? `脱敏 ${redCnt} 处` : '已脱敏');
+            const dlUrl = iid ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download` : '';
+            const nameCell = (!i.excluded && iid)
+              ? `<button type="button" class="desens-files-link receipt-name-btn" data-receipt-preview="${escapeHtml(iid)}">${escapeHtml(i.file_name)}</button>`
+              : `<span class="muted">${escapeHtml(i.file_name)}</span>`;
+            const actions = i.excluded ? '<span class="muted">未送审</span>' : [
+              iid ? `<button type="button" class="action receipt-preview-btn${isSelected ? ' is-active' : ''}" data-receipt-preview="${escapeHtml(iid)}">${isSelected ? '收起预览' : '在线查看'}</button>` : '',
+              i.category === 'report' ? `<a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitized`)}" target="_blank" rel="noopener">新窗口PDF ↗</a>` : '',
+              dlUrl ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
+            ].filter(Boolean).join(' · ');
+            return `
+              <tr class="${isSelected ? 'is-selected-row' : ''}">
+                <td class="pr-nowrap"><span class="progress-track-badge track-semantic">${escapeHtml(catMap[i.category] || i.category)}</span></td>
+                <td>${nameCell}</td>
+                <td class="pr-nowrap">${escapeHtml(redTxt)}</td>
+                <td class="pr-nowrap">${actions || '—'}</td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `;
+    if (wb.receiptSelectedId) {
+      void loadReceiptItemPreview();
+    }
+  }
+
+  async function loadReceiptItemPreview() {
+    const r = wb.receiptData;
+    const documentId = wb.receiptDocId;
+    const iid = wb.receiptSelectedId;
+    const box = els.receiptModalBody?.querySelector('#receiptInlinePreview');
+    if (!r || !documentId || !iid || !box) return;
+    const item = (r.items || []).find(it => String(it.item_id || '') === iid);
+    if (!item || item.excluded) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const docBase = `${apiBase()}/documents/${encodeURIComponent(documentId)}`;
+    const dlUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download`;
+    const previewApiUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized&page=${wb.receiptPage}&sha=${encodeURIComponent((item.desensitized_sha256 || '').slice(0, 10))}`;
+    box.innerHTML = `<div class="receipt-preview-head"><strong>${escapeHtml(item.file_name)}</strong><span class="muted">正在加载脱敏内容预览…</span></div>`;
+    try {
+      const cacheKey = `${documentId}:${iid}:p${wb.receiptPage}`;
+      let cached = wb.receiptStructuredCache[cacheKey];
+      if (!cached) {
+        const res = await fetch(previewApiUrl, { credentials: 'same-origin' });
+        if (!res.ok) throw new Error(`预览加载失败 (HTTP ${res.status})`);
+        const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+        if (ctype.includes('application/json')) {
+          cached = { kind: 'json', data: await res.json() };
+        } else {
+          const totalPages = Math.max(1, Number(res.headers.get('x-page-count') || 1));
+          cached = { kind: 'image', url: previewApiUrl, totalPages };
+        }
+        wb.receiptStructuredCache[cacheKey] = cached;
+      }
+      if (wb.receiptSelectedId !== iid) return;
+      const headRight = [
+        item.category === 'report' ? `<a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitized`)}" target="_blank" rel="noopener">新窗口打开完整脱敏 PDF ↗</a>` : '',
+        `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">⬇ 下载该脱敏件</a>`,
+        `<button type="button" class="action" data-receipt-close-preview>关闭预览</button>`,
+      ].filter(Boolean).join(' · ');
+      let bodyHtml = '';
+      if (cached.kind === 'image') {
+        wb.receiptPageCount = cached.totalPages || 1;
+        const pager = wb.receiptPageCount > 1 ? `
+          <div class="desens-preview-pager" style="margin-bottom:8px;">
+            <button type="button" class="btn btn-sm" data-receipt-page="prev" ${wb.receiptPage <= 1 ? 'disabled' : ''}>◀ 上一页</button>
+            <span>第 ${wb.receiptPage} / ${wb.receiptPageCount} 页</span>
+            <button type="button" class="btn btn-sm" data-receipt-page="next" ${wb.receiptPage >= wb.receiptPageCount ? 'disabled' : ''}>下一页 ▶</button>
+          </div>
+        ` : '';
+        bodyHtml = `
+          ${pager}
+          <div class="desens-canvas-stage" style="max-width:760px;margin:0 auto;">
+            <img src="${escapeHtml(cached.url)}" alt="${escapeHtml(item.file_name)}" />
+          </div>
+        `;
+      } else {
+        const j = cached.data || {};
+        if (j.preview_type === 'spreadsheet') {
+          const sheets = j.sheets || [];
+          const sIdx = Math.min(wb.receiptSheetIndex, Math.max(0, sheets.length - 1));
+          const sh = sheets[sIdx];
+          bodyHtml = `
+            <div class="desens-sheet-tabs">${sheets.map((s, idx) => `<button type="button" class="desens-sheet-tab${idx === sIdx ? ' is-active' : ''}" data-receipt-sheet="${idx}">${escapeHtml(s.name)}</button>`).join('')}</div>
+            <div class="desens-sheet-scroll"><table class="desens-sheet-table"><tbody>${(sh?.rows || []).map(row => `<tr>${row.map(c => `<td class="${String(c).includes('[已脱敏]') ? 'desens-cell-masked' : ''}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+            ${sh?.truncated ? `<p class="muted" style="font-size:12px;margin:6px 0 0;">仅预览前 120 行（共 ${sh.total_rows} 行），点击「下载该脱敏件」可查看完整工作簿。</p>` : ''}
+          `;
+        } else {
+          bodyHtml = `<pre class="desens-text-pre">${escapeHtml(j.content || '')}</pre>`;
+        }
+      }
+      box.innerHTML = `
+        <div class="receipt-preview-head">
+          <strong>📄 ${escapeHtml(item.file_name)}（脱敏后内容预览）</strong>
+          <div class="receipt-preview-actions">${headRight}</div>
+        </div>
+        <div class="receipt-preview-stage">${bodyHtml}</div>
+      `;
+    } catch (err) {
+      box.innerHTML = `<div class="receipt-preview-head"><strong>${escapeHtml(item.file_name)}</strong><button type="button" class="action" data-receipt-close-preview>关闭</button></div><p class="error-line">${escapeHtml(err.message || String(err))}</p>`;
     }
   }
 
@@ -1541,13 +1639,49 @@ export function createDesensitizationController(deps) {
     });
 
     // Receipt Modal events
-    const closeReceiptModal = () => { if (els.receiptModal) els.receiptModal.hidden = true; };
+    const closeReceiptModal = () => {
+      if (els.receiptModal) els.receiptModal.hidden = true;
+      wb.receiptSelectedId = '';
+    };
     els.closeReceipt?.addEventListener('click', closeReceiptModal);
     els.closeReceiptIcon?.addEventListener('click', closeReceiptModal);
     els.receiptModal?.addEventListener('click', e => { if (e.target === els.receiptModal) closeReceiptModal(); });
     els.receiptDownloadZip?.addEventListener('click', () => {
       if (!wb.receiptDocId) return;
       window.open(`${apiBase()}/documents/${encodeURIComponent(wb.receiptDocId)}/desensitization/download-zip`, '_blank', 'noopener');
+    });
+    els.receiptModalBody?.addEventListener('click', e => {
+      const prevBtn = e.target.closest('[data-receipt-preview]');
+      if (prevBtn) {
+        const targetId = prevBtn.dataset.receiptPreview;
+        if (wb.receiptSelectedId === targetId) {
+          wb.receiptSelectedId = '';
+        } else {
+          wb.receiptSelectedId = targetId;
+          wb.receiptPage = 1;
+          wb.receiptSheetIndex = 0;
+        }
+        renderReceiptModalBody();
+        return;
+      }
+      if (e.target.closest('[data-receipt-close-preview]')) {
+        wb.receiptSelectedId = '';
+        renderReceiptModalBody();
+        return;
+      }
+      const pBtn = e.target.closest('[data-receipt-page]');
+      if (pBtn) {
+        wb.receiptPage = pBtn.dataset.receiptPage === 'prev'
+          ? Math.max(1, wb.receiptPage - 1)
+          : Math.min(wb.receiptPageCount || 1, wb.receiptPage + 1);
+        void loadReceiptItemPreview();
+        return;
+      }
+      const sBtn = e.target.closest('[data-receipt-sheet]');
+      if (sBtn) {
+        wb.receiptSheetIndex = Number(sBtn.dataset.receiptSheet) || 0;
+        void loadReceiptItemPreview();
+      }
     });
   }
 

@@ -113,7 +113,9 @@ test('desensitization workbench and modals exist in HTML and match every els.* r
 });
 
 test('document desensConfirmCell, statusActions, and resultActions separate desensitization gate from audit status', () => {
-  assert.match(html, /<th id="thDesensConfirm">脱敏确认<\/th>\s*<th id="thStatus">处理状态<\/th>/);
+  assert.match(html, /<th id="thDesensConfirm">脱敏状态<\/th>\s*<th id="thStatus">处理状态<\/th>/);
+  assert.doesNotMatch(html, /id="thAuditAttachments"/);
+  assert.doesNotMatch(appSource, /旧版已脱敏|历史未记录/);
   const escapeHtml = extractFunction('escapeHtml');
   const formatTime = extractFunction('formatTime');
   const locale = {
@@ -121,18 +123,16 @@ test('document desensConfirmCell, statusActions, and resultActions separate dese
     confirmDesensitization: '去确认脱敏',
     viewDesensitization: '查看脱敏进度',
     viewReceipt: '脱敏确认凭证',
-    viewReceiptHint: '点击查看脱敏确认凭证与全部送审脱敏文件',
+    viewReceiptHint: '点击查看全部脱敏后的送审材料',
     previewDesensitizedPdf: '脱敏文档',
     auditFindingsReport: '审核问题报告',
     retry: '重试',
     reaudit: '重新审核',
-    desensStatusConfirmed: '已确认',
+    desensStatusConfirmed: '已脱敏',
     desensStatusPendingConfirm: '待确认',
     desensStatusPreparing: '脱敏中',
     desensStatusFailed: '脱敏失败',
     desensStatusNone: '未脱敏',
-    desensStatusLegacy: '旧版已脱敏',
-    desensStatusLegacyNone: '历史未记录',
     desensRetry: '重新脱敏',
     desensMetaFiles: '{count} 份文件',
   };
@@ -179,18 +179,28 @@ test('document desensConfirmCell, statusActions, and resultActions separate dese
     confirmed_at: '2026-12-15T17:38:00+08:00',
     actions: ['view_progress', 'view_receipt'],
   });
-  assert.match(confirmedCell, /data-action="view-receipt"[\s\S]*已确认/);
-  assert.match(confirmedCell, /admin · 10 份文件/);
+  assert.match(confirmedCell, /data-action="view-receipt"[\s\S]*已脱敏/);
+  assert.match(confirmedCell, /<button[^>]*class="desens-files-link"[^>]*data-action="view-receipt"[^>]*>admin · 10 份文件<\/button>/);
   assert.match(confirmedCell, /2026年12月15日 17:38/);
 
-  const legacyCell = desensConfirmCell({
+  // Historical desensitized document shows clean 已脱敏; non-desensitized historical document shows clean 未脱敏
+  const histDesensCell = desensConfirmCell({
     id: 'd-old',
     status: 'completed',
     has_confirmation_receipt: false,
     desensitized_available: true,
     actions: ['preview_desensitized', 'view_result'],
   });
-  assert.match(legacyCell, /data-action="preview-desensitized"[\s\S]*旧版已脱敏/);
+  assert.match(histDesensCell, /data-action="preview-desensitized"[\s\S]*已脱敏/);
+
+  const histUndesensCell = desensConfirmCell({
+    id: 'd-old-none',
+    status: 'failed',
+    has_confirmation_receipt: false,
+    desensitized_available: false,
+    actions: ['retry'],
+  });
+  assert.match(histUndesensCell, /未脱敏/);
 
   // Result column focuses strictly on audit artifacts without duplicate receipt button
   const resHtml = resultActions({
@@ -204,9 +214,10 @@ test('document desensConfirmCell, statusActions, and resultActions separate dese
   assert.match(resHtml, /data-action="preview-desensitized"/);
   assert.match(resHtml, /data-action="preview-report"/);
 
-  // Receipt modal in desensitization.js exposes per-file preview and download links
+  // Receipt modal in desensitization.js exposes inline preview for all items + download links
+  assert.match(desensSource, /data-receipt-preview=/);
+  assert.match(desensSource, /在线查看/);
   assert.match(desensSource, /desensitization\/items\/\$\{encodeURIComponent\(iid\)\}\/download/);
-  assert.match(desensSource, /查看 \/ 下载/);
 });
 
 test('shared library toolbar and rows expose desensitization-first headers, strict status, and un-desensitized-only button', () => {

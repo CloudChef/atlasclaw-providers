@@ -81,7 +81,8 @@ test('document row puts previews in Result and workflow actions under Status', (
     actions: ['view_result', 'preview_desensitized', 'reaudit', 'delete'],
   });
 
-  assert.match(row, /class="audit-attachments-cell"[\s\S]*plan\.pdf/);
+  assert.doesNotMatch(row, /class="audit-attachments-cell"/);
+  assert.doesNotMatch(html, /id="thAuditAttachments"/);
   assert.match(row, /class="audit-time-cell"[\s\S]*time:audited/);
   assert.doesNotMatch(row, /class="actions-cell"|data-action="result"|data-action="download-report"/);
   const resultCell = row.match(/<td class="result-cell">([\s\S]*?)<\/td>/)?.[1] || '';

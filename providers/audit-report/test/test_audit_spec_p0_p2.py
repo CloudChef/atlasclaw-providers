@@ -1434,6 +1434,21 @@ def test_deterministic_standard_equipment_cross_checks_and_lean_cross_planner() 
     # Fact link to pruned project_only R21 is cleanly recorded in excluded_fact_rules
     assert any(e["rule_id"] == "R21" for e in plan["excluded_fact_rules"])
 
+    # Large multi-project reports (>= 8 projects or >= 40 facts) split into smaller parallel groups (<=6 public, <=5 cross)
+    large_rules = {
+        **{f"P{i:02d}": {"title": f"页码完整与目录核查 {i}", "fail_when": "目录章节号跳号"} for i in range(1, 13)},
+        **{f"X{i:02d}": {"title": f"跨项目相同信息一致性 {i}", "fail_when": "不同位置写法不一致"} for i in range(1, 11)},
+    }
+    large_projects = [f"6.{i}" for i in range(1, 13)]
+    large_facts = [{"project_id": f"6.{(i % 12) + 1}", "id": f"F{i}", "rule_ids": [f"X{(i % 10) + 1:02d}"]} for i in range(50)]
+    large_plan, large_errs = audit_cross_groups.build_lean_cross_group_plan(
+        large_projects, large_facts, list(large_rules.keys()), [1, 2, 3, 4],
+        rules_map=large_rules, has_report_attachments=False, has_standard_library=True,
+    )
+    assert large_errs == []
+    assert len(large_plan["groups"]) == 4  # 12 public -> 2x6, 10 cross -> 2x5
+    assert all(len(g["rule_ids"]) <= 6 for g in large_plan["groups"])
+
     # Also verify compact_markdown_for_summary strips ### 核查依据 and ### 跨项目核查事实索引
     md_with_h3 = (
         "## 项目 2.1\n\n### 核查依据\n超长核查依据草稿...\n\n"
