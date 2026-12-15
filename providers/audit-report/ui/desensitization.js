@@ -279,7 +279,7 @@ export function createDesensitizationController(deps) {
     els.standardsView.hidden = true;
     els.setupView.hidden = true;
     els.desensitizationConfirmView.hidden = false;
-    els.page.classList.add('is-setup');
+    els.page.classList.add('is-setup', 'is-workbench');
     els.page.classList.remove('is-library');
     state.view = 'audit';
 
@@ -367,18 +367,9 @@ export function createDesensitizationController(deps) {
     if (!m) return;
     const prog = summarizeBundleProgress(m);
 
-    // Top security gate banner
+    // Top confirmation banner
     els.desensGateBanner.innerHTML = `
-      <div class="desens-gate-title">⚠️ 安全门禁：以下为本次将发送给大模型的【全部】内容（主报告、共享检测标准、补充附件及图片）。未点击底部「确认符合脱敏规范并开始 AI 审核」前，系统不会向任何外部大模型发送任何数据。</div>
-      <div class="desens-gate-stats">
-        <span>主报告 <strong>${prog.report.total}</strong></span>
-        <span>补充附件 <strong>${prog.attachment.total}</strong></span>
-        <span>视觉图片 <strong>${prog.image.total}</strong></span>
-        <span>共享标准 <strong>${prog.standard.total}</strong>（${prog.standardReused} 份已脱敏复用）</span>
-        <span>已脱敏 <strong>${prog.totalRedactions}</strong> 处</span>
-        <span class="${prog.totalWarnings ? 'desens-stat-warn' : 'desens-stat-ok'}">残留告警 <strong>${prog.totalWarnings}</strong> 处</span>
-        <span>锁定摘要 <code>${escapeHtml((m.bundle_sha256 || '').slice(0, 12))}</code></span>
-      </div>
+      <div class="desens-gate-title">脱敏确认：以下为本次将发送给大模型的【全部】内容。未点击底部「确认符合脱敏规范并开始 AI 审核」前，系统不会向任何外部大模型发送任何数据进行审核。</div>
     `;
     if (els.desensWorkbenchScope) {
       els.desensWorkbenchScope.innerHTML = renderDesensScopeSummaryHtml(m.policy_info || wb.policyInfo, {
@@ -434,12 +425,16 @@ export function createDesensitizationController(deps) {
       else if (warns > 0) { icon = '⚠'; iconCls = 'is-warn'; }
       else if (item.reused_pre_desensitized && item.library_confirmed) { icon = '⚡'; iconCls = 'is-reused'; }
       const subParts = [];
-      if (item.page_count) subParts.push(`${item.page_count} 页`);
-      if (item.redaction_count) subParts.push(`脱敏 ${item.redaction_count} 处`);
+      if (item.category === 'image') {
+        subParts.push(item.redaction_count ? `图片 · 已打码 ${item.redaction_count} 处` : '图片 · 未检出敏感文字');
+      } else {
+        if (item.page_count) subParts.push(`${item.page_count} 页`);
+        if (item.redaction_count) subParts.push(`脱敏 ${item.redaction_count} 处`);
+      }
       if (warns > 0) subParts.push(`${warns} 告警`);
       if (item.excluded) subParts.push('已排除');
       else if (item.replaced_by_user) subParts.push('人工替换版');
-      else if (item.reused_pre_desensitized) subParts.push(item.library_confirmed ? '已预脱敏确认' : '已预脱敏复用');
+      else if (item.reused_pre_desensitized) subParts.push(item.library_confirmed ? '已脱敏确认' : '已脱敏');
       return `
         <button type="button" class="desens-item-row${active ? ' is-selected' : ''}${item.excluded ? ' is-excluded' : ''}" data-desens-item="${escapeHtml(item.item_id)}">
           <span class="desens-item-icon ${iconCls}">${icon}</span>
@@ -452,28 +447,29 @@ export function createDesensitizationController(deps) {
     };
 
     const groups = [
-      { cat: 'report', title: '一、待审核主文档（必核）' },
-      { cat: 'attachment', title: '二、补充附件（必核）' },
-      { cat: 'image', title: '三、图片视觉核验墙' },
-      { cat: 'standard', title: '四、共享检测标准（零等待复用）' },
+      { cat: 'report', title: '一、待审核主文档' },
+      { cat: 'attachment', title: '二、补充附件' },
+      { cat: 'standard', title: '三、共享检测标准' },
+      { cat: 'image', title: '四、文档嵌图' },
     ];
 
     els.desensItemGroups.innerHTML = groups.map(g => {
       const groupItems = allItems.filter(i => i.category === g.cat);
       const visibleItems = groupItems.filter(matchesFilter);
       if (!groupItems.length && g.cat !== 'report') return '';
-      let extraBtn = '';
+      const hasUnreviewed = groupItems.some(i => !i.excluded && !i.reviewed);
+      const actionBtns = [];
       if (g.cat === 'image' && groupItems.length > 0) {
-        extraBtn = `<button type="button" class="action desens-group-btn" data-open-image-wall>${wb.viewMode === 'image_wall' ? '当前：缩略图墙' : '网格缩略图墙'}</button>`;
+        actionBtns.push(`<button type="button" class="action desens-group-btn" data-open-image-wall>${wb.viewMode === 'image_wall' ? '当前：缩略图总览' : '缩略图总览'}</button>`);
       }
-      if (g.cat === 'standard' && groupItems.some(i => !i.excluded && i.reused_pre_desensitized && !(i.residual_warnings || []).length && !i.reviewed)) {
-        extraBtn = '<button type="button" class="action desens-group-btn" data-bulk-mark-standards>一键标记已预脱敏标准已核对</button>';
+      if (hasUnreviewed) {
+        actionBtns.push(`<button type="button" class="action desens-group-btn" data-bulk-confirm-group="${escapeHtml(g.cat)}">全部完成脱敏确认</button>`);
       }
       return `
         <div class="desens-group">
           <div class="desens-group-head">
             <span>${escapeHtml(g.title)} (${groupItems.length})</span>
-            ${extraBtn}
+            ${actionBtns.length ? `<span class="desens-group-actions">${actionBtns.join('')}</span>` : ''}
           </div>
           <div class="desens-group-list">
             ${visibleItems.length ? visibleItems.map(renderItemRow).join('') : '<p class="desens-group-empty">当前筛选无项目</p>'}
@@ -489,8 +485,12 @@ export function createDesensitizationController(deps) {
   function renderPreviewChrome() {
     if (wb.viewMode === 'image_wall') {
       const imgs = (wb.manifest?.items || []).filter(i => i.category === 'image');
-      els.desensPreviewHeader.innerHTML = `<div><strong>图片视觉核验墙（共 ${imgs.length} 张）</strong><p class="muted" style="margin:2px 0 0;">快速目视扫视所有送审图片；点击任一图片进入单图 OCR 框编辑与拖框涂黑，或直接排除非必需图片。</p></div>`;
-      els.desensPreviewToolbar.innerHTML = `<button type="button" class="btn btn-sm" data-desens-action="add-terms">+ 追加全局敏感词</button>`;
+      const hasUnrevImg = imgs.some(i => !i.excluded && !i.reviewed);
+      els.desensPreviewHeader.innerHTML = `<div><strong>文档嵌图总览（共 ${imgs.length} 张）</strong><p class="muted" style="margin:2px 0 0;">快速目视浏览文档内嵌图与图片附件；点击任一图片进入单图 OCR 框编辑与拖框涂黑，或排除非必需图片。</p></div>`;
+      els.desensPreviewToolbar.innerHTML = [
+        hasUnrevImg ? '<button type="button" class="btn btn-primary btn-sm" data-desens-action="bulk-confirm-images">✓ 全部完成脱敏确认</button>' : '',
+        '<button type="button" class="btn btn-sm" data-desens-action="add-terms">+ 追加全局敏感词</button>',
+      ].filter(Boolean).join('');
       els.desensWarningsBar.hidden = true;
       els.desensPreviewPager.hidden = true;
       els.desensItemFooter.innerHTML = '';
@@ -507,7 +507,7 @@ export function createDesensitizationController(deps) {
       return;
     }
 
-    const catLabels = { report: '待审核主文档', attachment: '补充附件', image: '视觉图片', standard: '共享检测标准' };
+    const catLabels = { report: '待审核主文档', attachment: '补充附件', image: '文档嵌图', standard: '共享检测标准' };
     const ocrCount = (item.ocr_boxes || []).length;
     const manualCount = (item.manual_boxes || []).length;
     const warns = item.residual_warnings || [];
@@ -515,9 +515,9 @@ export function createDesensitizationController(deps) {
       <div>
         <strong>${escapeHtml(item.file_name)}</strong>
         <span class="desens-cat-tag">${escapeHtml(catLabels[item.category] || item.category)}</span>
-        ${item.reused_pre_desensitized ? '<span class="desens-reuse-tag">⚡ 预脱敏复用</span>' : ''}
+        ${item.reused_pre_desensitized ? '<span class="desens-reuse-tag">已脱敏</span>' : ''}
         ${item.replaced_by_user ? '<span class="desens-replace-tag">人工替换版</span>' : ''}
-        <p class="muted" style="margin:3px 0 0;">脱敏 ${item.redaction_count || 0} 处 · OCR 框 ${ocrCount} · 手动涂黑框 ${manualCount} · 疑似残留 ${warns.length} 处 · SHA256 <code>${escapeHtml((item.desensitized_sha256 || '').slice(0, 12))}</code></p>
+        <p class="muted" style="margin:3px 0 0;">脱敏 ${item.redaction_count || 0} 处 · OCR 框 ${ocrCount} · 手动涂黑框 ${manualCount} · 疑似残留 ${warns.length} 处</p>
       </div>
     `;
 
@@ -594,12 +594,15 @@ export function createDesensitizationController(deps) {
     const prog = summarizeBundleProgress(m);
     const parts = [
       `主报告 ${prog.report.reviewed}/${prog.report.total}${prog.report.reviewed === prog.report.total ? ' ✓' : ''}`,
-      prog.attachment.total ? `补充附件 ${prog.attachment.reviewed}/${prog.attachment.total}` : '',
-      prog.image.total ? `图片核验 ${prog.image.reviewed}/${prog.image.total}` : '',
-      `共享标准 ${prog.standard.reviewed}/${prog.standard.total}${prog.standardReused ? `（${prog.standardReused} 份零等待）` : ''}`,
+      prog.attachment.total ? `补充附件 ${prog.attachment.reviewed}/${prog.attachment.total}${prog.attachment.reviewed === prog.attachment.total ? ' ✓' : ''}` : '',
+      `共享标准 ${prog.standard.reviewed}/${prog.standard.total}${prog.standard.reviewed === prog.standard.total ? ' ✓' : ''}`,
+      prog.image.total ? `文档嵌图 ${prog.image.reviewed}/${prog.image.total}${prog.image.reviewed === prog.image.total ? ' ✓' : ''}` : '',
       prog.excluded ? `已排除 ${prog.excluded} 项` : '',
     ].filter(Boolean);
-    els.desensSignoffProgress.innerHTML = `核对进度：${escapeHtml(parts.join(' · '))}`;
+    const bulkAllBtn = prog.unreviewedCount > 0
+      ? ' <button type="button" class="action" data-bulk-confirm-all>全部完成脱敏确认</button>'
+      : '';
+    els.desensSignoffProgress.innerHTML = `脱敏确认进度：${escapeHtml(parts.join(' · '))}${bulkAllBtn}`;
     const ready = canConfirmBundle(m, Boolean(els.desensDeclarationCheck?.checked));
     els.desensConfirmButton.disabled = !ready || wb.busy;
   }
@@ -943,6 +946,7 @@ export function createDesensitizationController(deps) {
         await openMaterialSetup(nextId, wb.queue);
       } else {
         els.desensitizationConfirmView.hidden = true;
+        els.page.classList.remove('is-workbench');
         switchView('audit');
         void loadDocuments();
       }
@@ -967,6 +971,7 @@ export function createDesensitizationController(deps) {
       }
     }
     els.desensitizationConfirmView.hidden = true;
+    els.page.classList.remove('is-workbench');
     if (returnToSetup && docId) {
       await openMaterialSetup(docId, wb.queue);
     } else {
@@ -1270,8 +1275,13 @@ export function createDesensitizationController(deps) {
         await loadSelectedItemPreview();
         return;
       }
+      const bulkBtn = e.target.closest('[data-bulk-confirm-group]');
+      if (bulkBtn) {
+        await patchItem('_bulk_group', { category: bulkBtn.dataset.bulkConfirmGroup, reviewed: true });
+        return;
+      }
       if (e.target.closest('[data-bulk-mark-standards]')) {
-        await patchItem('_bulk_standards', { mark_clean_standards_reviewed: true });
+        await patchItem('_bulk_group', { category: 'standard', reviewed: true });
         return;
       }
       const row = e.target.closest('[data-desens-item]');
@@ -1285,10 +1295,21 @@ export function createDesensitizationController(deps) {
       await loadSelectedItemPreview();
     });
 
+    els.desensSignoffProgress?.addEventListener('click', async e => {
+      if (e.target.closest('[data-bulk-confirm-all]')) {
+        await patchItem('_bulk_group', { category: 'all', reviewed: true });
+      }
+    });
+
     els.desensPreviewToolbar?.addEventListener('click', async e => {
       const btn = e.target.closest('[data-desens-action]');
       if (!btn) return;
       const action = btn.dataset.desensAction;
+      if (action === 'bulk-confirm-images') {
+        await patchItem('_bulk_group', { category: 'image', reviewed: true });
+        if (wb.viewMode === 'image_wall') renderImageWall();
+        return;
+      }
       const item = currentItem();
       if (action === 'mode-single') { wb.compareMode = false; renderPreviewChrome(); await loadSelectedItemPreview(); }
       else if (action === 'mode-compare') { wb.compareMode = true; renderPreviewChrome(); await loadSelectedItemPreview(); }
