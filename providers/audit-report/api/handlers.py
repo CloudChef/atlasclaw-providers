@@ -706,7 +706,7 @@ async def get_document_materials(request: Any, context: Any) -> dict[str, Any]:
         standard_ids = list(document.get("standard_ids") or [])
         attachment_ids = list(document.get("attachment_ids") or [])
     else:
-        standard_ids = await standards_service.list_standard_ids(context.host, context=context)
+        standard_ids = await _default_selectable_standard_ids(context)
         attachment_ids = [str(item["id"]) for item in attachments if Path(item["file_path"]).is_file()]
     return {
         "configured": configured,
@@ -717,6 +717,55 @@ async def get_document_materials(request: Any, context: Any) -> dict[str, Any]:
     }
 
 
+async def _desensitized_standard_ids(context: Any, candidate_ids: list[str]) -> list[str]:
+    """Return the subset of candidate standard IDs that already have a valid desensitized copy."""
+    if not candidate_ids or getattr(context, "host", None) is None:
+        return []
+    out: list[str] = []
+    for ident in candidate_ids:
+        rec = await standards_service.get_standard(context.host, ident)
+        if rec is not None and await asyncio.to_thread(
+            desensitization_service.is_standard_desensitized, context.host, rec,
+        ):
+            out.append(str(ident))
+    return out
+
+
+async def _default_selectable_standard_ids(context: Any) -> list[str]:
+    """Return accessible desensitized standard IDs by default (falling back to all only when none are desensitized)."""
+    all_ids = await standards_service.list_standard_ids(context.host, context=context)
+    desens_ids = await _desensitized_standard_ids(context, all_ids)
+    return desens_ids if desens_ids else all_ids
+
+
+async def _undesensitized_selection_summary(context: Any, selected_ids: list[str]) -> dict[str, Any]:
+    """Summarize any selected accessible standards across all pages that are not yet desensitized."""
+    if not selected_ids or getattr(context, "host", None) is None:
+        return {
+            "undesensitized_selected_count": 0,
+            "undesensitized_selected_ids": [],
+            "undesensitized_selected_names": [],
+        }
+    accessible = set(await standards_service.list_standard_ids(context.host, context=context))
+    undes_ids: list[str] = []
+    undes_names: list[str] = []
+    for ident in selected_ids:
+        if ident not in accessible:
+            continue
+        rec = await standards_service.get_standard(context.host, ident)
+        if rec is None:
+            continue
+        if not await asyncio.to_thread(desensitization_service.is_standard_desensitized, context.host, rec):
+            undes_ids.append(str(ident))
+            if len(undes_names) < 6:
+                undes_names.append(str(rec.get("file_name") or ident))
+    return {
+        "undesensitized_selected_count": len(undes_ids),
+        "undesensitized_selected_ids": undes_ids,
+        "undesensitized_selected_names": undes_names,
+    }
+
+
 async def create_or_load_material_draft(request: Any, context: Any) -> dict[str, Any]:
     """Create or retrieve the current report's persistent shared-material selection."""
     store = _store(context)
@@ -724,13 +773,15 @@ async def create_or_load_material_draft(request: Any, context: Any) -> dict[str,
     if document.get("material_configured"):
         defaults = [str(ident) for ident in document.get("standard_ids", [])]
     else:
-        defaults = await standards_service.list_standard_ids(context.host, context=context)
+        defaults = await _default_selectable_standard_ids(context)
     draft = await store.get_or_create_material_draft(document["id"], _user_id(context), defaults)
     attachments = await store.list_attachments(document["id"], _user_id(context))
     invalid_count = await _invalid_selection_count(context, draft["standard_ids"])
+    undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
     return {"draft_id": draft["id"], "revision": draft["revision"],
             "selected_count": len(draft["standard_ids"]),
             "invalid_selection_count": invalid_count,
+            **undes_summary,
             "attachment_ids": [str(item["id"]) for item in attachments],
             "attachment_count": len(attachments),
             "invalid_attachment_count": sum(not Path(str(item["file_path"])).is_file() for item in attachments)}
@@ -765,10 +816,16 @@ async def list_draft_standards(request: Any, context: Any) -> dict[str, Any]:
     filtered_ids = await standards_service.list_standard_ids(context.host, context=context,
         query=str(params.get("q") or ""), tag_ids=[str(x) for x in raw if str(x)],
         untagged=str(params.get("untagged") or "").lower() in {"1", "true"})
+    desens_filtered = await _desensitized_standard_ids(context, filtered_ids)
+    selectable_filtered = desens_filtered if desens_filtered else filtered_ids
+    undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
     return {**result, "items": [_standard_response(context, item) for item in result["items"]],
             "selected_count": len(selected),
             "invalid_selection_count": await _invalid_selection_count(context, draft["standard_ids"]),
-            "filtered_selected_count": len(selected.intersection(filtered_ids))}
+            "filtered_selected_count": len(selected.intersection(filtered_ids)),
+            "filtered_selectable_count": len(selectable_filtered),
+            "filtered_selectable_selected_count": len(selected.intersection(selectable_filtered)),
+            **undes_summary}
 
 
 async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
@@ -806,14 +863,20 @@ async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
             raise ProviderError(f"{field} contains an invalid filter.", status_code=422, code="invalid_selection")
         resolved_ids = await standards_service.list_standard_ids(context.host, context=context,
             query=query, tag_ids=[tag_id.strip() for tag_id in tag_ids], untagged=untagged)
+        if field == "add_with_filter":
+            desens_resolved = await _desensitized_standard_ids(context, resolved_ids)
+            if desens_resolved:
+                resolved_ids = desens_resolved
         target.extend(resolved_ids)
     if "replace_with_filter" in payload:
         filt = payload["replace_with_filter"]
         if not isinstance(filt, dict):
             raise ProviderError("replace_with_filter must be an object.", status_code=422, code="invalid_selection")
-        replace = await standards_service.list_standard_ids(context.host, context=context,
+        raw_replace = await standards_service.list_standard_ids(context.host, context=context,
             query=str(filt.get("q") or ""), tag_ids=[str(x) for x in filt.get("tag_ids", [])],
             untagged=bool(filt.get("untagged")))
+        desens_replace = await _desensitized_standard_ids(context, raw_replace)
+        replace = desens_replace if desens_replace else raw_replace
     elif "clear" in payload:
         if payload.get("clear") is not True:
             raise ProviderError("clear must be true.", status_code=422, code="invalid_selection")
@@ -824,9 +887,11 @@ async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
                                 status_code=409, code="selection_revoked")
     draft = await store.update_material_draft(draft_id, document["id"], _user_id(context), revision,
         add_ids=add, remove_ids=remove, replace_ids=replace)
+    undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
     return {"draft_id": draft["id"], "revision": draft["revision"],
             "selected_count": len(draft["standard_ids"]),
-            "invalid_selection_count": await _invalid_selection_count(context, draft["standard_ids"])}
+            "invalid_selection_count": await _invalid_selection_count(context, draft["standard_ids"]),
+            **undes_summary}
 
 
 async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
@@ -2843,7 +2908,7 @@ async def prepare_document_desensitization(request: Any, context: Any) -> dict[s
         standard_ids = list(document.get("standard_ids") or [])
         attachment_ids = list(document.get("attachment_ids") or [])
     else:
-        standard_ids = await standards_service.list_standard_ids(context.host, context=context)
+        standard_ids = await _default_selectable_standard_ids(context)
         attachments = await store.list_attachments(document["id"], _user_id(context))
         attachment_ids = [str(item["id"]) for item in attachments if Path(str(item.get("file_path") or "")).is_file()]
 

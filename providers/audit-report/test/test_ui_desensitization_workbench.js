@@ -523,4 +523,62 @@ test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress mod
   assert.ok(htmlOut.indexOf('progress-prereq-details') < htmlOut.indexOf('progress-timeline'));
 });
 
+test('setup view exposes inline desensitize button, cross-page undesensitized tracking, and 1-click remediation actions', () => {
+  const escapeHtml = extractFunction('escapeHtml');
+  const draftSelectedCount = extractFunction('draftSelectedCount');
+  const createMaterialDraft = extractFunction('createMaterialDraft');
+  const updateDraftCounts = extractFunction('updateDraftCounts', { draftSelectedCount });
+
+  const draft = createMaterialDraft({
+    draft_id: 'dr-1',
+    revision: 2,
+    selected_count: 5,
+    undesensitized_selected_count: 2,
+    undesensitized_selected_ids: ['s-raw-1', 's-raw-2'],
+    undesensitized_selected_names: ['规则A.xlsx', '台账B.xlsx'],
+  });
+  assert.equal(draft.undesensitizedSelectedCount, 2);
+  assert.deepEqual(Array.from(draft.undesensitizedSelectedIds), ['s-raw-1', 's-raw-2']);
+  assert.deepEqual(Array.from(draft.undesensitizedSelectedNames), ['规则A.xlsx', '台账B.xlsx']);
+
+  updateDraftCounts(draft, {
+    selected_count: 3,
+    undesensitized_selected_count: 0,
+    undesensitized_selected_ids: [],
+    undesensitized_selected_names: [],
+  });
+  assert.equal(draft.selectedCount, 3);
+  assert.equal(draft.undesensitizedSelectedCount, 0);
+  assert.deepEqual(Array.from(draft.undesensitizedSelectedIds), []);
+
+  const adminActions = extractFunction('buildUndesensitizedSetupActions', {
+    state: { operations: { 'library.manage': true } },
+  })(3);
+  assert.match(adminActions, /data-setup-desens-selected[\s\S]*一键脱敏所选资料（3 份）/);
+  assert.match(adminActions, /data-setup-remove-undesens[\s\S]*取消勾选未脱敏资料/);
+
+  const viewerActions = extractFunction('buildUndesensitizedSetupActions', {
+    state: { operations: { 'library.manage': false } },
+  })(3);
+  assert.doesNotMatch(viewerActions, /data-setup-desens-selected/);
+  assert.match(viewerActions, /data-setup-remove-undesens/);
+
+  const renderRowAdmin = extractFunction('renderMaterialStandardRow', {
+    escapeHtml,
+    t: key => ({ backfillDesensitization: '脱敏', selectDocument: '选择', untagged: '未设置标签' }[key] || key),
+    apiBase: () => '/api',
+    materialIsAvailable: () => true,
+    standardStatusLabel: s => s.desensitization_status === 'ready' ? '可使用' : '待脱敏',
+    standardBadge: s => s.desensitization_status === 'ready' ? 'completed' : 'pending',
+    materialTypeLabel: () => '审核规范',
+    formatTime: v => v || '',
+    state: { operations: { 'library.manage': true } },
+  });
+  const rawRow = renderRowAdmin({ id: 'std-raw', file_name: 'raw.xlsx', desensitization_status: '', selected: false, tags: [] });
+  assert.match(rawRow, /data-setup-desens-one="std-raw"[\s\S]*脱敏/);
+  const readyRow = renderRowAdmin({ id: 'std-ok', file_name: 'ok.xlsx', desensitization_status: 'ready', selected: true, tags: [] });
+  assert.doesNotMatch(readyRow, /data-setup-desens-one/);
+});
+
+
 

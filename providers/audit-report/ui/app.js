@@ -1104,6 +1104,9 @@ function draftSelectedCount(payload, fallback) {
 function updateDraftCounts(draft, payload) {
   draft.selectedCount = draftSelectedCount(payload, draft.selectedCount);
   if (payload.invalid_selection_count != null) draft.invalidSelectionCount = Number(payload.invalid_selection_count);
+  if (payload.undesensitized_selected_count != null) draft.undesensitizedSelectedCount = Number(payload.undesensitized_selected_count);
+  if (Array.isArray(payload.undesensitized_selected_ids)) draft.undesensitizedSelectedIds = payload.undesensitized_selected_ids.map(String);
+  if (Array.isArray(payload.undesensitized_selected_names)) draft.undesensitizedSelectedNames = payload.undesensitized_selected_names.map(String);
 }
 
 function failedBatchIds(result) {
@@ -1194,13 +1197,19 @@ function renderMaterialStandardRow(standard) {
       : (dSummary.library_confirmed ? '已脱敏'
         : ((dStatus === 'pending_review' || dWarn > 0) ? (dWarn > 0 ? `待核对(${dWarn}告警)` : '待核对')
           : (dStatus === 'ready' ? '已脱敏' : '未脱敏'))));
+  const isDesens = dStatus === 'ready' || dStatus === 'pending_review' || Boolean(dSummary.library_confirmed);
+  const canManageLib = typeof state !== 'undefined' && Boolean(state.operations?.['library.manage']);
+  const canDesensInline = !isDesens && dStatus !== 'preparing' && canManageLib;
+  const inlineDesensBtn = canDesensInline
+    ? ` <button type="button" class="action setup-row-desens-btn" data-setup-desens-one="${escapeHtml(id)}">${escapeHtml(t('backfillDesensitization'))}</button>`
+    : '';
   return `<tr class="${available ? '' : 'unavailable'}">
     <td><label class="checkbox-hit-area"><input type="checkbox" data-material-kind="standard" data-id="${escapeHtml(id)}" ${standard.selected ? 'checked' : ''} aria-label="${escapeHtml(t('selectDocument', { name: standard.file_name }))}"></label></td>
     <td class="name-cell"><a class="standard-download" href="${apiBase()}/standards/${encodeURIComponent(id)}/file" data-material-download="${escapeHtml(id)}">${escapeHtml(standard.file_name)}</a></td>
     <td>${escapeHtml(materialTypeLabel(standard.material_type))}</td>
     <td class="standard-tags-cell"><div class="tag-list">${chips}${more || (!tags.length ? `<span class="muted">${escapeHtml(t('untagged'))}</span>` : '')}</div></td>
     <td>${escapeHtml(standard.uploaded_by || '')}</td>
-    <td><span class="desens-pill ${dCls}">${escapeHtml(dTxt)}</span></td>
+    <td class="pr-nowrap"><span class="desens-pill ${dCls}">${escapeHtml(dTxt)}</span>${inlineDesensBtn}</td>
     <td><span class="status status-${available ? standardBadge(standard) : 'failed'}">${escapeHtml(status)}</span></td>
     <td>${escapeHtml(formatTime(standard.created_at))}</td>
   </tr>`;
@@ -1812,6 +1821,9 @@ function createMaterialDraft(payload) {
     attachmentCount: Number(payload.attachment_count) || 0,
     invalidSelectionCount: Number(payload.invalid_selection_count) || 0,
     invalidAttachmentCount: Number(payload.invalid_attachment_count) || 0,
+    undesensitizedSelectedCount: Number(payload.undesensitized_selected_count) || 0,
+    undesensitizedSelectedIds: (payload.undesensitized_selected_ids || []).map(String),
+    undesensitizedSelectedNames: (payload.undesensitized_selected_names || []).map(String),
     attachments: [],
     attachmentTotal: Number(payload.attachment_count) || 0,
     attachmentSelected: new Set(),
@@ -1842,10 +1854,23 @@ function materialDraft() {
   return state.materialDrafts[state.setupDocumentId];
 }
 
-function setMaterialError(message, warning = false) {
-  els.materialError.textContent = message;
+function setMaterialError(message, warning = false, actionsHtml = '') {
+  if (actionsHtml && message) {
+    els.materialError.innerHTML = `<div class="material-error-row"><span>${escapeHtml(message)}</span><div class="material-error-actions">${actionsHtml}</div></div>`;
+  } else {
+    els.materialError.textContent = message;
+  }
   els.materialError.classList.toggle('warning', warning);
   els.materialError.hidden = !message;
+}
+
+function buildUndesensitizedSetupActions(count) {
+  const btns = [];
+  if (typeof state !== 'undefined' && state.operations?.['library.manage']) {
+    btns.push(`<button type="button" class="btn btn-sm btn-primary" data-setup-desens-selected>一键脱敏所选资料（${Number(count)} 份）</button>`);
+  }
+  btns.push('<button type="button" class="btn btn-sm" data-setup-remove-undesens>取消勾选未脱敏资料</button>');
+  return btns.join('');
 }
 
 function renderMaterialSetup() {
@@ -1893,9 +1918,16 @@ function renderMaterialSetup() {
     const ds = String(item.desensitization_status || '');
     return ds !== 'ready' && ds !== 'pending_review' && !item.desensitization_summary?.library_confirmed;
   });
+  const undesNames = selectedUndesensitized.length
+    ? selectedUndesensitized.map(i => i.file_name)
+    : (draft.undesensitizedSelectedNames || []);
+  const undesCount = Math.max(selectedUndesensitized.length, Number(draft.undesensitizedSelectedCount) || 0);
+  const undesActionsHtml = undesCount > 0 && typeof buildUndesensitizedSetupActions === 'function'
+    ? buildUndesensitizedSetupActions(undesCount)
+    : '';
   if (state.materialLoadError) setMaterialError(state.materialLoadError);
   else if (draft.invalidSelectionCount || draft.invalidAttachmentCount) setMaterialError(t('invalidMaterials', { count: draft.invalidSelectionCount + draft.invalidAttachmentCount }), true);
-  else if (selectedUndesensitized.length) setMaterialError(t('undesensitizedMaterialsBlocked', { names: selectedUndesensitized.slice(0, 4).map(i => i.file_name).join('、') }), true);
+  else if (undesCount > 0) setMaterialError(t('undesensitizedMaterialsBlocked', { names: undesNames.slice(0, 4).join('、') || `${undesCount} 份资料` }), true, undesActionsHtml);
   else if (selectedUnavailable) setMaterialError(t('unavailableMaterials'), true);
   else setMaterialError('');
   els.setupSelectionSummary.textContent = t('selectionSummary', { standards: draft.selectedCount, attachments: draft.attachmentIds.length });
@@ -1911,8 +1943,11 @@ function renderMaterialSetup() {
   els.materialNext.disabled = (pageState.page || 1) >= pageCount || state.materialLoading || state.draftPending;
   els.materialPageSize.disabled = state.materialLoading || state.draftPending;
   const filteredSelectedCount = Number(pageState.filtered_selected_count) || 0;
-  els.materialSelectPage.checked = filteredTotal > 0 && filteredSelectedCount === filteredTotal;
-  els.materialSelectPage.indeterminate = filteredSelectedCount > 0 && filteredSelectedCount < filteredTotal;
+  const selectableTotal = pageState.filtered_selectable_count != null ? Number(pageState.filtered_selectable_count) : filteredTotal;
+  const selectableSelected = pageState.filtered_selectable_selected_count != null ? Number(pageState.filtered_selectable_selected_count) : filteredSelectedCount;
+  const allSelectableSelected = selectableTotal > 0 && selectableSelected === selectableTotal;
+  els.materialSelectPage.checked = allSelectableSelected;
+  els.materialSelectPage.indeterminate = !allSelectableSelected && filteredSelectedCount > 0;
   els.materialSelectPage.disabled = filteredTotal === 0 || unavailable || state.materialPageLoading || state.draftPending || state.auditStarting;
   els.attachmentSelectionControls.hidden = draft.attachmentTotal === 0;
   const hasRetryableAttachment = draft.failedAttachmentUploads.some(item => item.retryable);
@@ -2174,6 +2209,28 @@ async function retryAttachmentUpload(index) {
   if (failed?.retryable) await uploadReportAttachments([failed.file]);
 }
 
+async function desensitizeSetupStandards(standardIds) {
+  const ids = [...new Set((standardIds || []).map(String).filter(Boolean))];
+  if (!ids.length || state.draftPending || state.auditStarting) return;
+  state.draftPending = true;
+  renderMaterialSetup();
+  showToast(`正在本地脱敏并编译 ${ids.length} 份共享资料…`, 'info');
+  try {
+    await api('/standards/desensitization/backfill', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ standard_ids: ids, sync: true }),
+    });
+    state.draftPending = false;
+    await loadMaterialPage(state.materialPages[state.setupDocumentId]?.page || 1);
+    showToast('已完成共享资料脱敏与编译，可继续进入脱敏确认', 'success');
+  } catch (error) {
+    state.draftPending = false;
+    renderMaterialSetup();
+    showToast(error.message, 'error');
+  }
+}
+
 async function clearMaterialSelection() {
   await patchMaterialDraft({ clear: true }, () => loadMaterialPage(state.materialPages[state.setupDocumentId]?.page || 1));
 }
@@ -2192,9 +2249,13 @@ async function startConfiguredAudit() {
     const ds = String(item.desensitization_status || '');
     return ds !== 'ready' && ds !== 'pending_review' && !item.desensitization_summary?.library_confirmed;
   });
-  if (undesensitizedOnPage.length) {
-    const msg = t('undesensitizedMaterialsBlocked', { names: undesensitizedOnPage.slice(0, 4).map(i => i.file_name).join('、') });
-    setMaterialError(msg, false);
+  const totalUndesCount = Math.max(undesensitizedOnPage.length, Number(draft.undesensitizedSelectedCount) || 0);
+  if (totalUndesCount > 0) {
+    const names = (undesensitizedOnPage.length ? undesensitizedOnPage.map(i => i.file_name) : (draft.undesensitizedSelectedNames || []))
+      .slice(0, 4).join('、') || `${totalUndesCount} 份资料`;
+    const msg = t('undesensitizedMaterialsBlocked', { names });
+    const actionsHtml = typeof buildUndesensitizedSetupActions === 'function' ? buildUndesensitizedSetupActions(totalUndesCount) : '';
+    setMaterialError(msg, false, actionsHtml);
     showToast(msg, 'error');
     return;
   }
@@ -3200,10 +3261,43 @@ function bindEvents() {
   els.startConfiguredAudit.addEventListener('click', startConfiguredAudit);
   els.standardChoices.addEventListener('change', changeMaterialSelection);
   els.standardChoices.addEventListener('click', event => {
+    const desensBtn = event.target.closest('[data-setup-desens-one]');
+    if (desensBtn) {
+      event.preventDefault();
+      void desensitizeSetupStandards([desensBtn.dataset.setupDesensOne]);
+      return;
+    }
     const link = event.target.closest('[data-material-download]');
     if (!link) return;
     event.preventDefault();
     downloadStandard(link.dataset.materialDownload);
+  });
+  els.materialError?.addEventListener('click', event => {
+    if (event.target.closest('[data-setup-desens-selected]')) {
+      const draft = materialDraft();
+      const pageItems = (state.materialPages && state.materialPages[state.setupDocumentId]?.items) || [];
+      const onPageIds = pageItems.filter(item => {
+        if (!item.selected) return false;
+        const ds = String(item.desensitization_status || '');
+        return ds !== 'ready' && ds !== 'pending_review' && !item.desensitization_summary?.library_confirmed;
+      }).map(i => String(i.id));
+      const allIds = [...new Set([...(draft?.undesensitizedSelectedIds || []), ...onPageIds])];
+      void desensitizeSetupStandards(allIds);
+      return;
+    }
+    if (event.target.closest('[data-setup-remove-undesens]')) {
+      const draft = materialDraft();
+      const pageItems = (state.materialPages && state.materialPages[state.setupDocumentId]?.items) || [];
+      const onPageIds = pageItems.filter(item => {
+        if (!item.selected) return false;
+        const ds = String(item.desensitization_status || '');
+        return ds !== 'ready' && ds !== 'pending_review' && !item.desensitization_summary?.library_confirmed;
+      }).map(i => String(i.id));
+      const removeIds = [...new Set([...(draft?.undesensitizedSelectedIds || []), ...onPageIds])];
+      if (removeIds.length) {
+        void patchMaterialDraft({ remove_ids: removeIds }, () => loadMaterialPage(state.materialPages[state.setupDocumentId]?.page || 1));
+      }
+    }
   });
   els.materialSelectPage.addEventListener('change', () => updateMaterialFilterSelection(els.materialSelectPage.checked).catch(handleDraftError));
   els.materialClearSelection.addEventListener('click', clearMaterialSelection);
