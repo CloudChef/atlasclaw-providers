@@ -636,6 +636,7 @@ const state = {
   progressTickTimer: null,
   progressLastPayload: null,
   progressLoadedAtMs: 0,
+  progressReceiptCache: Object.create(null),
   uploadValidationFailures: [],
   reportUploadResults: [],
   retryingReportUpload: false,
@@ -766,7 +767,7 @@ function formatTime(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
   const pad = number => String(number).padStart(2, '0');
-  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${date.getFullYear()}年${pad(date.getMonth() + 1)}月${pad(date.getDate())}日 ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function statusLabel(status) {
@@ -2556,7 +2557,43 @@ function renderProgressPayload(payload) {
         }).join('')}</div>`
       : '';
     const parsedRulesHtml = Array.isArray(st.parsed_rules) && st.parsed_rules.length
-      ? `<details class="progress-rules-details"><summary>查看已解析的 ${st.parsed_rules.length} 条审核规则${Array.isArray(st.rule_files) && st.rule_files.length ? `（来源：${escapeHtml(st.rule_files.join('、'))}）` : ''}</summary><div class="progress-rules-scroll"><table class="progress-rules-table"><thead><tr><th>编号</th><th>分类</th><th>检查项</th><th>等级</th><th>审核方式</th></tr></thead><tbody>${st.parsed_rules.map(r => `<tr><td class="pr-id">${escapeHtml(r.id || '')}</td><td>${escapeHtml(r.module || '—')}</td><td>${escapeHtml(r.title || '')}</td><td class="pr-sev">${escapeHtml(r.severity || '—')}</td><td><span class="progress-track-badge track-${escapeHtml(r.track || 'semantic')}">${escapeHtml(r.track_label || '内容审核')}</span></td></tr>`).join('')}</tbody></table></div></details>`
+      ? `<details class="progress-rules-details" data-progress-details="rules"><summary>查看已解析的 ${st.parsed_rules.length} 条审核规则${Array.isArray(st.rule_files) && st.rule_files.length ? `（来源：${escapeHtml(st.rule_files.join('、'))}）` : ''}</summary><div class="progress-rules-scroll"><table class="progress-rules-table"><thead><tr><th>编号</th><th>分类</th><th>检查项</th><th>等级</th><th>审核方式</th></tr></thead><tbody>${st.parsed_rules.map(r => `<tr><td class="pr-id">${escapeHtml(r.id || '')}</td><td>${escapeHtml(r.module || '—')}</td><td>${escapeHtml(r.title || '')}</td><td class="pr-sev">${escapeHtml(r.severity || '—')}</td><td><span class="progress-track-badge track-${escapeHtml(r.track || 'semantic')}">${escapeHtml(r.track_label || '内容审核')}</span></td></tr>`).join('')}</tbody></table></div></details>`
+      : '';
+    const docId = String(payload.document_id || state.currentProgressId || '');
+    const docBase = docId ? `${apiBase()}/documents/${encodeURIComponent(docId)}` : '';
+    const prepLinkHtml = st.key === 'prepare' && st.status === 'complete' && docBase
+      ? `<div class="progress-desens-inline"><a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitized`)}" target="_blank" rel="noopener">查看主报告脱敏 PDF ↗</a></div>`
+      : '';
+    const rawDesensItems = Array.isArray(st.desensitized_items) ? st.desensitized_items : [];
+    const activeDesensItems = rawDesensItems.filter(it => it && !it.excluded);
+    const catLabelMap = { report: '主报告', attachment: '补充附件', standard: '共享标准', image: '文档嵌图' };
+    const desensDocsHtml = st.key === 'desensitization_confirm' && st.status === 'complete' && docBase && activeDesensItems.length
+      ? `<details class="progress-rules-details progress-desens-details" data-progress-details="desens">
+          <summary>查看本次已脱敏文档（共 ${activeDesensItems.length} 份）</summary>
+          <div class="progress-desens-bar">
+            <span class="muted">以下为已确认发给大模型审核的脱敏副本</span>
+            <a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitization/download-zip`)}" target="_blank" rel="noopener">⬇ 打包下载全部脱敏文档</a>
+          </div>
+          <div class="progress-rules-scroll">
+            <table class="progress-rules-table">
+              <thead><tr><th>类别</th><th>脱敏文档名称</th><th>脱敏处理</th><th>查看 / 下载</th></tr></thead>
+              <tbody>${activeDesensItems.map(it => {
+                const iid = String(it.item_id || '');
+                const catTxt = catLabelMap[it.category] || it.category || '';
+                const redTxt = Number(it.redaction_count || 0) > 0 ? `脱敏 ${Number(it.redaction_count)} 处` : '已脱敏';
+                const dlUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download`;
+                const previewUrl = it.category === 'report'
+                  ? `${docBase}/desensitized`
+                  : (it.category === 'image' ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized` : '');
+                const links = [
+                  previewUrl ? `<a class="progress-doc-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener">${it.category === 'report' ? '在线预览' : '预览'}</a>` : '',
+                  iid ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
+                ].filter(Boolean).join(' · ');
+                return `<tr><td><span class="progress-track-badge track-semantic">${escapeHtml(catTxt)}</span></td><td>${escapeHtml(it.file_name || iid)}</td><td>${escapeHtml(redTxt)}</td><td class="pr-actions">${links || '—'}</td></tr>`;
+              }).join('')}</tbody>
+            </table>
+          </div>
+        </details>`
       : '';
     return `
       <li class="progress-stage stage-${stKey}">
@@ -2576,7 +2613,9 @@ function renderProgressPayload(payload) {
           </div>
         </div>
         ${chips}
+        ${prepLinkHtml}
         ${parsedRulesHtml}
+        ${desensDocsHtml}
       </li>`;
   }).join('');
 
@@ -2604,10 +2643,39 @@ async function fetchDocumentProgress(documentId, { silent = false } = {}) {
     const prevStatus = state.progressLastPayload?.status;
     const payload = await api(`/documents/${encodeURIComponent(documentId)}/progress`);
     if (version !== state.progressRequestVersion || state.currentProgressId !== documentId || els.progressModal.hidden) return;
+    const confirmStage = (payload.stages || []).find(s => s.key === 'desensitization_confirm' && s.status === 'complete');
+    if (confirmStage && (!Array.isArray(confirmStage.desensitized_items) || !confirmStage.desensitized_items.length)) {
+      const cacheKey = `${documentId}:${confirmStage.bundle_sha256 || ''}`;
+      let cached = state.progressReceiptCache[cacheKey];
+      if (!cached) {
+        try {
+          const recResp = await api(`/documents/${encodeURIComponent(documentId)}/desensitization/receipt`);
+          if (Array.isArray(recResp?.receipt?.items)) {
+            cached = recResp.receipt.items;
+            state.progressReceiptCache[cacheKey] = cached;
+          }
+        } catch (_) {
+          // Receipt not available (legacy run)
+        }
+      }
+      if (Array.isArray(cached) && cached.length) confirmStage.desensitized_items = cached;
+    }
+    if (version !== state.progressRequestVersion || state.currentProgressId !== documentId || els.progressModal.hidden) return;
+    const openDetails = new Set(
+      [...(els.progressModalBody?.querySelectorAll('details[data-progress-details][open]') || [])]
+        .map(el => el.dataset.progressDetails),
+    );
+    const prevScroll = els.progressModalBody ? els.progressModalBody.scrollTop : 0;
     state.progressLastPayload = payload;
     state.progressLoadedAtMs = Date.now();
     els.progressModalFile.textContent = payload.file_name || '';
     els.progressModalBody.innerHTML = renderProgressPayload(payload);
+    if (openDetails.size && els.progressModalBody) {
+      els.progressModalBody.querySelectorAll('details[data-progress-details]').forEach(el => {
+        if (openDetails.has(el.dataset.progressDetails)) el.open = true;
+      });
+    }
+    if (els.progressModalBody && prevScroll > 0) els.progressModalBody.scrollTop = prevScroll;
     els.progressOpenResult.hidden = payload.status !== 'completed';
     const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     stopProgressTimers();

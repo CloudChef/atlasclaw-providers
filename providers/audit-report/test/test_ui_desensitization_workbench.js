@@ -407,4 +407,48 @@ test('desensitization scope description is rendered for 脱敏 button dialog, li
   assert.match(css, /\.audit-page\.is-workbench\b/);
 });
 
+test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress modal renders desensitized docs', () => {
+  const formatTime = extractFunction('formatTime');
+  assert.equal(formatTime('2026-12-15T15:18:00+08:00'), '2026年12月15日 15:18');
+  assert.equal(formatTime(''), '');
+
+  const escapeHtml = extractFunction('escapeHtml');
+  const renderProgressPayload = extractFunction('renderProgressPayload', {
+    escapeHtml,
+    apiBase: () => '/api/providers/audit-report/default',
+    state: { currentProgressId: 'doc-99', progressLoadedAtMs: 0 },
+    t: key => key,
+    statusLabel: s => s,
+    stageStatusLabel: s => s,
+    stageStatusIcon: () => '✓',
+    formatDurationHuman: s => `${s}s`,
+  });
+  const htmlOut = renderProgressPayload({
+    document_id: 'doc-99',
+    status: 'running',
+    progress: 38,
+    has_run_data: true,
+    stages: [
+      { key: 'prepare', label: '文档脱敏与内容解析', status: 'complete', completed: 72, total: 72, detail: '已完成 72 页脱敏与解析' },
+      {
+        key: 'desensitization_confirm',
+        label: '人工脱敏确认',
+        status: 'complete',
+        completed: 1,
+        total: 1,
+        detail: '确认人：admin · 覆盖 2 份送审文件',
+        desensitized_items: [
+          { item_id: 'report_main', category: 'report', file_name: 'report.docx', redaction_count: 10, excluded: false },
+          { item_id: 'std_1', category: 'standard', file_name: 'rules.xlsx', redaction_count: 2, excluded: false },
+        ],
+      },
+    ],
+  });
+  assert.match(htmlOut, /查看主报告脱敏 PDF/);
+  assert.match(htmlOut, /查看本次已脱敏文档（共 2 份）/);
+  assert.match(htmlOut, /打包下载全部脱敏文档/);
+  assert.match(htmlOut, /\/documents\/doc-99\/desensitized/);
+  assert.match(htmlOut, /\/documents\/doc-99\/desensitization\/items\/std_1\/download/);
+});
+
 
