@@ -341,18 +341,25 @@ async def test_concurrent_starts_reserve_document_before_snapshot_io(tmp_path: P
         (destination / "audit-library-snapshot.json").write_text(json.dumps(manifest), encoding="utf-8")
         return {"manifest": manifest}
 
-    async def fake_run(_context, _store, _document, _attempt_dir):
+    async def fake_run(_context, _store, _document, _attempt_dir, **_kwargs):
         return None
+
+    import desensitization_service
+    cid = "conf-concurrent-start"
+    desensitization_service._append_confirmation_history(context.host, document["id"], {
+        "confirmation_id": cid, "document_id": document["id"], "owner_id": "alice",
+        "bundle_sha256": "abc123", "confirmed_file_hashes": {},
+    })
 
     monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", slow_snapshot)
     monkeypatch.setattr(audit_service, "_run_document_audit", fake_run)
     first = asyncio.create_task(handlers.start_audit(
-        Request(payload={"standard_ids": [rule["id"]], "attachment_ids": []}), context,
+        Request(payload={"standard_ids": [rule["id"]], "attachment_ids": [], "confirmation_id": cid}), context,
     ))
     assert await asyncio.to_thread(entered.wait, 2)
     try:
         with pytest.raises(ProviderError) as error:
-            await handlers.start_audit(Request(payload={"standard_ids": [rule["id"]], "attachment_ids": []}), context)
+            await handlers.start_audit(Request(payload={"standard_ids": [rule["id"]], "attachment_ids": [], "confirmation_id": cid}), context)
         assert error.value.code == "audit_already_running"
     finally:
         release.set()
@@ -403,7 +410,7 @@ async def test_retry_reuses_frozen_attachment_after_current_attachment_is_remove
     run_attempts: list[Path] = []
     visual_cache_dirs: list[Path | None] = []
 
-    async def finish_run(_context, run_store, audit_document, attempt_dir, *, visual_cache_dir=None):
+    async def finish_run(_context, run_store, audit_document, attempt_dir, *, visual_cache_dir=None, **_kwargs):
         nonlocal run_count
         run_count += 1
         run_attempts.append(Path(attempt_dir))
@@ -411,9 +418,16 @@ async def test_retry_reuses_frozen_attachment_after_current_attachment_is_remove
         await run_store.update(audit_document["id"], status="completed")
         run_done.set()
 
+    import desensitization_service
+    cid = "conf-retry-frozen"
+    desensitization_service._append_confirmation_history(context.host, document["id"], {
+        "confirmation_id": cid, "document_id": document["id"], "owner_id": "alice",
+        "bundle_sha256": "abc123", "confirmed_file_hashes": {},
+    })
+
     monkeypatch.setattr(audit_service, "_run_document_audit", finish_run)
     await handlers.start_audit(Request(payload={
-        "standard_ids": [rule["id"]], "attachment_ids": [attachment["id"]],
+        "standard_ids": [rule["id"]], "attachment_ids": [attachment["id"]], "confirmation_id": cid,
     }), context)
     await asyncio.wait_for(run_done.wait(), 2)
     await asyncio.sleep(0)
@@ -423,7 +437,7 @@ async def test_retry_reuses_frozen_attachment_after_current_attachment_is_remove
 
     context.path_params = {"document_id": document["id"]}
     run_done.clear()
-    await handlers.start_audit(Request(payload={"retry": True}), context)
+    await handlers.start_audit(Request(payload={"retry": True, "confirmation_id": cid}), context)
     await asyncio.wait_for(run_done.wait(), 2)
     retried = await store.get(document["id"], "alice")
     assert retried["attachment_ids"] == []

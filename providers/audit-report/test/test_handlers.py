@@ -644,12 +644,23 @@ async def test_start_does_not_recover_other_documents_until_they_are_observed(tm
     await store.set_material_selection(new["id"], "alice", [rule_id], [])
     release = asyncio.Event()
 
-    async def run(*args):
+    async def run(*args, **_kwargs):
         await release.wait()
+
+    import desensitization_service
+    cid = "conf-test-start-recover"
+    desensitization_service._append_confirmation_history(context.host, new["id"], {
+        "confirmation_id": cid, "document_id": new["id"], "owner_id": "alice",
+        "bundle_sha256": "abc123", "confirmed_file_hashes": {str(source.resolve()): "abc"},
+    })
+
+    class _StartReq:
+        async def json(self):
+            return {"confirmation_id": cid}
 
     monkeypatch.setattr(audit_service, "_run_document_audit", run)
     try:
-        result = await handlers.start_audit(None, context)
+        result = await handlers.start_audit(_StartReq(), context)
         assert result["status"] == "running"
         assert (await store.get(old["id"], "alice"))["status"] == "running"
         recovered = await audit_service.reconcile_document(store, old)
@@ -658,7 +669,7 @@ async def test_start_does_not_recover_other_documents_until_they_are_observed(tm
         progress = await handlers.get_document(None, context)
         assert progress["status"] == "running"
         with pytest.raises(ProviderError) as exc:
-            await handlers.start_audit(None, context)
+            await handlers.start_audit(_StartReq(), context)
         assert exc.value.status_code == 409
     finally:
         release.set()

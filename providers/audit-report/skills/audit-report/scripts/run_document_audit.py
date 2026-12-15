@@ -1716,6 +1716,94 @@ def _render_report_docx_fallback(markdown_path: Path, output_docx: Path) -> Path
         html_temp.unlink(missing_ok=True)
 
 
+def _verify_desensitization_confirmation_gate(
+    pdf_path: Path,
+    visual_pdf: Path | None,
+    material_paths: list[Path],
+    confirmation_receipt: dict[str, Any] | None,
+    *,
+    require_confirmation: bool = False,
+) -> None:
+    """Hard gate: verify every file leaving to LLM matches the human-confirmed SHA-256 whitelist."""
+    if confirmation_receipt is None:
+        if require_confirmation:
+            raise RuntimeError("Desensitization confirmation receipt is required before model submission")
+        return
+    if not isinstance(confirmation_receipt, dict):
+        raise RuntimeError("Desensitization confirmation receipt is invalid")
+    cid = str(confirmation_receipt.get("confirmation_id") or "").strip()
+    bundle_sha = str(confirmation_receipt.get("bundle_sha256") or "").strip()
+    raw_hashes = confirmation_receipt.get("confirmed_file_hashes")
+    if not cid or not bundle_sha or not isinstance(raw_hashes, dict) or not raw_hashes:
+        raise RuntimeError("Desensitization confirmation receipt is incomplete")
+
+    allowed_by_path: dict[str, str] = {}
+    allowed_by_name_hash: set[tuple[str, str]] = set()
+    allowed_hashes: set[str] = set()
+    for raw_k, raw_v in raw_hashes.items():
+        digest = str(raw_v or "").strip().lower()
+        if not digest:
+            continue
+        p = Path(str(raw_k))
+        try:
+            allowed_by_path[str(p.resolve())] = digest
+        except OSError:
+            allowed_by_path[str(p)] = digest
+        allowed_by_name_hash.add((p.name, digest))
+        allowed_hashes.add(digest)
+
+    resolved_pdf = Path(pdf_path).resolve()
+    if not resolved_pdf.is_file():
+        raise RuntimeError("Confirmed desensitized report PDF is missing")
+    live_pdf_sha = file_digest(resolved_pdf).lower()
+    expected_pdf_sha = allowed_by_path.get(str(resolved_pdf))
+    if expected_pdf_sha is not None:
+        if live_pdf_sha != expected_pdf_sha:
+            raise RuntimeError("Desensitization confirmation gate rejected modified report PDF")
+    elif live_pdf_sha not in allowed_hashes:
+        raise RuntimeError("Desensitization confirmation gate rejected unconfirmed report PDF")
+
+    if visual_pdf is not None:
+        resolved_vis = Path(visual_pdf).resolve()
+        if not resolved_vis.is_file():
+            raise RuntimeError("Confirmed desensitized visual PDF is missing")
+        live_vis_sha = file_digest(resolved_vis).lower()
+        if live_vis_sha != live_pdf_sha or live_vis_sha not in allowed_hashes:
+            raise RuntimeError("Desensitization confirmation gate rejected unconfirmed visual PDF")
+
+    for mat in material_paths:
+        resolved_mat = Path(mat).resolve()
+        if not resolved_mat.is_file():
+            raise RuntimeError(f"Confirmed desensitized material is missing: {resolved_mat.name}")
+        live_mat_sha = file_digest(resolved_mat).lower()
+        expected_mat_sha = allowed_by_path.get(str(resolved_mat))
+        if expected_mat_sha is not None:
+            if live_mat_sha != expected_mat_sha:
+                raise RuntimeError(f"Desensitization confirmation gate rejected modified material: {resolved_mat.name}")
+        elif (resolved_mat.name, live_mat_sha) not in allowed_by_name_hash:
+            raise RuntimeError(f"Desensitization confirmation gate rejected unconfirmed material: {resolved_mat.name}")
+
+
+def _signature_presence_markdown(records: list[dict[str, Any]]) -> str:
+    """Format zero-PII local signature-presence facts for R01/R02 checks after signature redaction."""
+    lines = [
+        "# 本地脱敏前签名存在性核验记录（无个人信息）",
+        "",
+        "以下事实在本地物理擦除编制/审核/批准人姓名与手写签名图像前自动提取，仅用于核验签名栏是否已签署（不包含任何姓名或图像）：",
+        "",
+        "| 页码 | 签名栏位 | 脱敏前是否存在手写签名/签字 |",
+        "| --- | --- | --- |",
+    ]
+    for entry in records:
+        if not isinstance(entry, dict):
+            continue
+        page = entry.get("page") or "-"
+        field = str(entry.get("field") or entry.get("label") or "签名栏").strip()
+        present = "存在（已脱敏擦除）" if entry.get("present") else "未检测到"
+        lines.append(f"| 第 {page} 页 | {field} | {present} |")
+    return "\n".join(lines) + "\n"
+
+
 async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir: Path,
                          submit: Callable[[str], Awaitable[str]],
                          on_progress: Callable[[dict], Awaitable[None]] | None = None,
@@ -1733,8 +1821,19 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                          visual_cache_context: str | None = None,
                          prepared_report: dict[str, Any] | None = None,
                          report_visual_cache_dir: Path | None = None,
-                         retry_project_run_dir: Path | None = None) -> dict:
+                         retry_project_run_dir: Path | None = None,
+                         confirmation_receipt: dict[str, Any] | None = None,
+                         require_confirmation: bool = False,
+                         signature_presence: list[dict[str, Any]] | None = None) -> dict:
     """Submit supplied content to an LLM and deliver an editable report with preview."""
+    await asyncio.to_thread(
+        _verify_desensitization_confirmation_gate,
+        pdf_path,
+        visual_pdf,
+        material_paths,
+        confirmation_receipt,
+        require_confirmation=require_confirmation,
+    )
     from audit_materials import read_material
     from audit_delivery import deliver_report
     from audit_workflow import execute_audit
@@ -2101,6 +2200,18 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             text_context += "\n" + _report_resource("docx-table-source.md", REFERENCE_ID=ref)
             if prepared_report["table_supplement"].get("truncated"):
                 incomplete_reasons.append("docx_table_supplement_truncated")
+
+    if signature_presence:
+        sig_md = _signature_presence_markdown(signature_presence)
+        (output_dir / "signature-presence.md").write_text(sig_md, encoding="utf-8")
+        materials.append({
+            "filename": "signature-presence.md",
+            "kind": "visual-facts",
+            "content": sig_md,
+            "sha256": hashlib.sha256(sig_md.encode("utf-8")).hexdigest(),
+            "source_position": [{"document": "本地脱敏前签名存在性核验记录"}],
+            "reference_id": _next_material_reference_id(materials),
+        })
 
     (output_dir / "materials-used.json").write_text(json.dumps([
         {"reference_id": item.get("reference_id") or f"M{index:02d}",

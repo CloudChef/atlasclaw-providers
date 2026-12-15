@@ -74,7 +74,7 @@ class HostDocumentRepository:
 
     async def delete(self, document_id: str, user_id: str) -> bool:
         document = await self.get(document_id, user_id)
-        if document is None or document.get("status") == "running":
+        if document is None or document.get("status") in {"running", "preparing"}:
             return False
         async with self.db.transaction() as tx:
             claimed = await tx.compare_and_update(self.resource, document_id,
@@ -123,22 +123,31 @@ class HostDocumentRepository:
         if record is None:
             return None
         parent = await self.get(document_id, user_id)
-        if parent and parent.get("status") == "running":
+        if parent and parent.get("status") in {"running", "preparing"}:
             from errors import ProviderError
             raise ProviderError("Cannot change attachments while the audit is running.", status_code=409, code="document_running")
         selected = list(parent.get("attachment_ids") or [])
         if attachment_id in selected:
             selected.remove(attachment_id)
+        next_status = "pending" if parent.get("status") == "awaiting_confirmation" else parent.get("status")
         async with self.db.transaction() as tx:
             claimed = await tx.compare_and_update(self.resource, document_id,
                 {"status": parent.get("status"), "updated_at": parent.get("updated_at")},
-                {"status": parent.get("status"), "updated_at": parent.get("updated_at")})
-            if not claimed or parent.get("status") == "running":
+                {"status": next_status, "updated_at": parent.get("updated_at")})
+            if not claimed or parent.get("status") in {"running", "preparing"}:
                 from errors import ProviderError
                 raise ProviderError("Cannot change attachments while the audit is running.", status_code=409, code="document_running")
             await tx.delete("attachments", attachment_id)
+            updates: dict[str, Any] = {}
             if selected != parent.get("attachment_ids"):
-                await tx.update(self.resource, document_id, {"attachment_ids": json.dumps(selected, ensure_ascii=False), "updated_at": datetime.now(timezone.utc).isoformat()})
+                updates["attachment_ids"] = json.dumps(selected, ensure_ascii=False)
+            if next_status != parent.get("status"):
+                updates["status"] = next_status
+                updates["progress"] = 0
+                updates["progress_text"] = "附件已变更，请重新生成脱敏预览"
+            if updates:
+                updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+                await tx.update(self.resource, document_id, updates)
         return record
 
     async def get_or_create_material_draft(self, document_id: str, user_id: str,
@@ -194,7 +203,7 @@ class HostDocumentRepository:
         if parent is None:
             from errors import ProviderError
             raise ProviderError("Document not found.", status_code=404, code="document_not_found")
-        if parent.get("status") == "running":
+        if parent.get("status") in {"running", "preparing"}:
             from errors import ProviderError
             raise ProviderError("Material selection is frozen while the audit is running.", status_code=409, code="document_running")
         if int(draft.get("revision", 0)) != int(revision):
@@ -203,11 +212,16 @@ class HostDocumentRepository:
         selected = set(replace_ids if replace_ids is not None else draft["standard_ids"])
         if replace_ids is None:
             selected.update(add_ids); selected.difference_update(remove_ids)
+        next_status = "pending" if parent.get("status") == "awaiting_confirmation" else parent.get("status")
+        parent_updates: dict[str, Any] = {"status": next_status, "updated_at": datetime.now(timezone.utc).isoformat() if next_status != parent.get("status") else parent.get("updated_at")}
+        if next_status != parent.get("status"):
+            parent_updates["progress"] = 0
+            parent_updates["progress_text"] = "所选资料已变更，请重新生成脱敏预览"
         async with self.db.transaction() as tx:
             parent_claimed = await tx.compare_and_update(self.resource, document_id,
                 {"status": parent.get("status"), "updated_at": parent.get("updated_at")},
-                {"status": parent.get("status"), "updated_at": parent.get("updated_at")})
-            if not parent_claimed or parent.get("status") == "running":
+                parent_updates)
+            if not parent_claimed or parent.get("status") in {"running", "preparing"}:
                 from errors import ProviderError
                 raise ProviderError("Material selection is frozen while the audit is running.", status_code=409, code="document_running")
             changed = await tx.compare_and_update("material_drafts", draft_id,
@@ -229,12 +243,17 @@ class HostDocumentRepository:
         return result
 
     async def fail_interrupted(self, user_id: str, document: dict[str, Any]) -> dict[str, Any] | None:
+        current_status = str(document.get("status") or "")
+        if current_status not in {"running", "preparing"}:
+            return await self.get(document["id"], user_id)
+        is_preparing = current_status == "preparing"
         await self.db.compare_and_update(
             self.resource, document["id"],
-            {"status": "running", "updated_at": document.get("updated_at")},
+            {"status": current_status, "updated_at": document.get("updated_at")},
             {"status": "failed", "error_code": "host_restarted",
              "error_message": "The audit host restarted before completion.", "progress": 100,
-             "progress_text": "审核中断", "updated_at": datetime.now(timezone.utc).isoformat()},
+             "progress_text": "脱敏准备中断" if is_preparing else "审核中断",
+             "updated_at": datetime.now(timezone.utc).isoformat()},
         )
         return await self.get(document["id"], user_id)
 
@@ -281,7 +300,7 @@ class HostDocumentRepository:
     async def set_material_selection(self, document_id: str, user_id: str, standard_ids: list[str],
                                      attachment_ids: list[str], *, reserved: bool = False) -> dict[str, Any] | None:
         document = await self.get(document_id, user_id)
-        if document is None or (document.get("status") == "running") != reserved:
+        if document is None or (document.get("status") in {"running", "preparing"}) != reserved:
             return None
         values = {"standard_ids": json.dumps(standard_ids, ensure_ascii=False),
             "attachment_ids": json.dumps(attachment_ids, ensure_ascii=False), "material_configured": True,
@@ -290,9 +309,26 @@ class HostDocumentRepository:
             {"status": document.get("status"), "updated_at": document.get("updated_at")}, values)
         return await self.get(document_id, user_id) if changed else None
 
+    async def reserve_desensitization(self, document_id: str, user_id: str) -> bool:
+        document = await self.get(document_id, user_id)
+        if document is None or document.get("status") in {"running", "preparing"}:
+            return False
+        return await self.db.compare_and_update(self.resource, document_id,
+            {"status": document.get("status")}, {"status": "preparing", "progress": 5,
+                "progress_text": "正在本地脱敏并生成确认清单", "error_code": "", "error_message": "",
+                "updated_at": datetime.now(timezone.utc).isoformat()})
+
+    async def reserve_confirmed_audit(self, document_id: str, user_id: str) -> bool:
+        document = await self.get(document_id, user_id)
+        if document is None or document.get("status") != "awaiting_confirmation":
+            return False
+        return await self.db.compare_and_update(self.resource, document_id,
+            {"status": "awaiting_confirmation"}, {"status": "running", "progress": 1,
+                "progress_text": "脱敏已确认，正在启动 AI 审核", "updated_at": datetime.now(timezone.utc).isoformat()})
+
     async def reserve_audit(self, document_id: str, user_id: str) -> bool:
         document = await self.get(document_id, user_id)
-        if document is None or document.get("status") == "running":
+        if document is None or document.get("status") in {"running", "preparing"}:
             return False
         return await self.db.compare_and_update(self.resource, document_id,
             {"status": document.get("status")}, {"status": "running", "progress": 1,

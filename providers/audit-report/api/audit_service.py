@@ -84,7 +84,13 @@ def _rebase_snapshot_tree(copied_library: Path, source_library: Path) -> None:
 def is_document_audit_active(store: HostDocumentRepository, document_id: str) -> bool:
     """Return whether a document is reserved, preparing, or running an audit."""
     active = _TASKS.get((store.task_scope, str(document_id)))
-    return active is not None and not active[1].done()
+    if active is not None and not active[1].done():
+        return True
+    try:
+        import desensitization_service
+        return desensitization_service.is_document_preparing(store, document_id)
+    except Exception:
+        return False
 
 
 def _previous_report_visual_dir(document: dict[str, Any], runs_root: Path, source_sha256: str | None) -> Path | None:
@@ -195,6 +201,7 @@ async def start_document_audit(
     standard_ids: list[str] | None = None, attachment_ids: list[str] | None = None,
     retry_snapshot_id: str = "", draft_id: str = "", draft_revision: int | None = None,
     retry_incomplete_projects: bool = False,
+    confirmation_receipt: dict[str, Any] | None = None,
 ) -> None:
     """Start one isolated LLM audit attempt with selected or frozen materials."""
     host = getattr(context, "host", context)
@@ -205,7 +212,7 @@ async def start_document_audit(
     active = _TASKS.get(key)
     if active is not None and not active[1].done():
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
-    if document.get("status") == "running":
+    if document.get("status") in {"running", "preparing"}:
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
 
     reservation = asyncio.current_task()
@@ -345,13 +352,17 @@ async def start_document_audit(
 
     async def run() -> None:
         try:
+            extra_kwargs: dict[str, Any] = {}
+            if confirmation_receipt is not None:
+                extra_kwargs["confirmation_receipt"] = confirmation_receipt
             if retry_visual_cache_dir is None:
-                await _run_document_audit(context, store, document, attempt_dir)
+                await _run_document_audit(context, store, document, attempt_dir, **extra_kwargs)
             else:
                 await _run_document_audit(
                     context, store, document, attempt_dir,
                     visual_cache_dir=retry_visual_cache_dir,
                     **({"retry_project_run_dir": retry_project_run_dir} if retry_project_run_dir else {}),
+                    **extra_kwargs,
                 )
         finally:
             active_task = _TASKS.get(key)
@@ -375,6 +386,71 @@ async def start_document_audit(
     finally:
         if task.done() and _TASKS.get(key) == (document["id"], task):
             _TASKS.pop(key)
+
+
+async def start_confirmed_document_audit(
+    context: Any,
+    store: HostDocumentRepository,
+    document: dict[str, Any],
+    *,
+    attempt_dir: Path,
+    attempt_id: str,
+    standard_ids: list[str],
+    attachment_ids: list[str],
+    confirmation_receipt: dict[str, Any],
+) -> None:
+    """Atomically transition awaiting_confirmation -> running and launch LLM audit using confirmed files."""
+    doc_id = str(document["id"])
+    user_id = str(document.get("user_id") or "")
+    key = (store.task_scope, doc_id)
+    active = _TASKS.get(key)
+    if active is not None and not active[1].done():
+        raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
+
+    reserved = await store.reserve_confirmed_audit(doc_id, user_id)
+    if not reserved:
+        raise ProviderError("当前文档状态已变更，请刷新后重试。", status_code=409, code="audit_already_running")
+
+    try:
+        await store.set_material_selection(doc_id, user_id, standard_ids, attachment_ids, reserved=True)
+        report_pdf_path = str(confirmation_receipt.get("report_desensitized_path") or "")
+        await store.update(
+            doc_id,
+            status="running",
+            progress=5,
+            progress_text="脱敏已人工确认，正在启动 AI 审核",
+            snapshot_attempt_id=attempt_id,
+            run_id="",
+            error_code="",
+            error_message="",
+            report_path="",
+            report_name="",
+            report_format="",
+            report_generated_at=None,
+            desensitized_path=report_pdf_path,
+            desensitized_name=f"{Path(str(document.get('file_name') or 'report')).stem}_脱敏.pdf",
+            findings_total=0,
+            findings_review=0,
+            grade_summary={},
+        )
+    except BaseException:
+        await store.update(doc_id, status="awaiting_confirmation", progress=100, progress_text="脱敏预览已就绪，请人工核对确认")
+        raise
+
+    async def run() -> None:
+        try:
+            await _run_document_audit(
+                context, store, document, attempt_dir,
+                confirmation_receipt=confirmation_receipt,
+            )
+        finally:
+            active_task = _TASKS.get(key)
+            if active_task is not None and active_task[1] is asyncio.current_task():
+                _TASKS.pop(key, None)
+
+    task = asyncio.create_task(run())
+    _TASKS[key] = (doc_id, task)
+    await asyncio.sleep(0)
 
 
 async def start_report_regeneration(
@@ -513,12 +589,11 @@ async def _run_saved_report_regeneration(
 
 
 async def reconcile_document(store: HostDocumentRepository, document: dict[str, Any]) -> dict[str, Any]:
-    """Recover a document whose owning pipeline is no longer running."""
-    if document.get("status") != "running":
+    """Recover a document whose owning pipeline is no longer running or preparing."""
+    status = str(document.get("status") or "")
+    if status not in {"running", "preparing"}:
         return document
-    key = (store.task_scope, str(document.get("id") or ""))
-    active = _TASKS.get(key)
-    if active is not None and active[0] == document["id"] and not active[1].done():
+    if is_document_audit_active(store, str(document.get("id") or "")):
         return document
     await store.fail_interrupted(document["user_id"], document)
     return await store.get(document["id"], document["user_id"]) or document
@@ -527,6 +602,7 @@ async def reconcile_document(store: HostDocumentRepository, document: dict[str, 
 async def _run_document_audit(
     context: Any, store: HostDocumentRepository, document: dict[str, Any], attempt_dir: Path | None = None,
     *, visual_cache_dir: Path | None = None, retry_project_run_dir: Path | None = None,
+    confirmation_receipt: dict[str, Any] | None = None,
 ) -> None:
     """Prepare a private snapshot, run the skill LLM workflow, and persist its PDF."""
     document_id = str(document["id"])
@@ -574,15 +650,44 @@ async def _run_document_audit(
                 )
             }
 
-        await _progress(store, document_id, 4, "正在脱敏并准备报告")
+        await _progress(store, document_id, 4, "正在校验已确认的脱敏文档" if confirmation_receipt else "正在脱敏并准备报告")
         visual_cache_dir_shared = doc_dir / "visual-source-cache"
-        prepare_kwargs: dict[str, Any] = {}
-        if "visual_cache_dir" in _explicit_param_names(audit_preparation.prepare_report):
-            prepare_kwargs["visual_cache_dir"] = visual_cache_dir_shared
-        prepared = await asyncio.to_thread(
-            audit_preparation.prepare_report, document["file_path"], prepared_dir, **prepare_kwargs,
-        )
-        prepared_pdf = Path(str(prepared.get("pdf") or "")).resolve()
+        confirmed_pdf_str = str((confirmation_receipt or {}).get("report_desensitized_path") or "").strip()
+        signature_presence: list[dict[str, Any]] = []
+        if confirmed_pdf_str and Path(confirmed_pdf_str).is_file():
+            prepared_pdf = Path(confirmed_pdf_str).resolve()
+            prep_meta_dir = Path(str((confirmation_receipt or {}).get("preparation_dir") or ""))
+            prep_json_path = prep_meta_dir / "preparation.json"
+            prepared: dict[str, Any] = {"pdf": str(prepared_pdf)}
+            if prep_json_path.is_file():
+                try:
+                    loaded_prep = json.loads(prep_json_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_prep, dict):
+                        prepared = {**loaded_prep, "pdf": str(prepared_pdf)}
+                        # Drop stale table supplement if user uploaded a manual replacement PDF
+                        live_pdf_sha = await asyncio.to_thread(audit_preparation.file_digest, prepared_pdf)
+                        if str(loaded_prep.get("pdf_sha256") or "") != live_pdf_sha:
+                            prepared.pop("table_supplement", None)
+                except (OSError, ValueError):
+                    pass
+            sig_path_str = str((confirmation_receipt or {}).get("signature_presence_path") or "").strip()
+            if sig_path_str and Path(sig_path_str).is_file():
+                try:
+                    loaded_sig = json.loads(Path(sig_path_str).read_text(encoding="utf-8"))
+                    if isinstance(loaded_sig, list):
+                        signature_presence = loaded_sig
+                except (OSError, ValueError):
+                    pass
+        else:
+            prepare_kwargs: dict[str, Any] = {}
+            if "visual_cache_dir" in _explicit_param_names(audit_preparation.prepare_report):
+                prepare_kwargs["visual_cache_dir"] = visual_cache_dir_shared
+            prepared = await asyncio.to_thread(
+                audit_preparation.prepare_report, document["file_path"], prepared_dir, **prepare_kwargs,
+            )
+            prepared_pdf = Path(str(prepared.get("pdf") or "")).resolve()
+            if isinstance(prepared.get("signature_presence"), list):
+                signature_presence = list(prepared["signature_presence"])
         try:
             prepared_pdf.relative_to(report_data_dir(host).resolve())
         except ValueError as exc:
@@ -771,6 +876,15 @@ async def _run_document_audit(
                 await _progress(store, document_id, progress,
                                 f"{labels.get(phase, stage)}（{completed}/{total}）{str(event.get('message') or '')[:100]}")
 
+        audit_prepared_params = _explicit_param_names(run_document_audit.audit_prepared)
+        extra_audit_kwargs: dict[str, Any] = {}
+        if confirmation_receipt is not None and "confirmation_receipt" in audit_prepared_params:
+            extra_audit_kwargs["confirmation_receipt"] = confirmation_receipt
+            if "require_confirmation" in audit_prepared_params:
+                extra_audit_kwargs["require_confirmation"] = True
+        if signature_presence and "signature_presence" in audit_prepared_params:
+            extra_audit_kwargs["signature_presence"] = signature_presence
+
         delivery = await run_document_audit.audit_prepared(
             prepared_pdf, material_paths, attempt_dir, submit,
             on_progress=on_progress, rules_dir=rules_dir,
@@ -783,6 +897,7 @@ async def _run_document_audit(
             **({"prepared_report": prepared} if "table_supplement" in prepared else {}),
             **({"report_visual_cache_dir": report_visual_cache_dir} if report_visual_cache_dir is not None else {}),
             **({"retry_project_run_dir": retry_project_run_dir} if retry_project_run_dir else {}),
+            **extra_audit_kwargs,
             source_metadata={
                 "file_name": document.get("file_name"),
                 "size": document.get("size"),
