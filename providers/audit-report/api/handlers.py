@@ -1966,6 +1966,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             "confirmed_by": conf_by,
             "confirmed_at": conf_at,
             "bundle_sha256": str(receipt_pub.get("bundle_sha256") or ""),
+            "desensitized_items": list(receipt_pub.get("items") or []),
         }
     elif doc_status == "awaiting_confirmation":
         confirm_stage = {
