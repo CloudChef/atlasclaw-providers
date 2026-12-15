@@ -2389,8 +2389,20 @@ async def run_cli(args: argparse.Namespace) -> None:
     prepared = await asyncio.to_thread(prepare_report, args.report, output)
     visual = None
     if not getattr(args, "no_visual", False):
-        visual = await asyncio.to_thread(prepare_visual_pdf, args.report, output)
-        print(f"Prepared {visual['page_count']} visual pages from the original document.", flush=True)
+        import inspect as _inspect
+        visual_kwargs: dict[str, Any] = {}
+        try:
+            if "desensitized_pdf" in _inspect.signature(prepare_visual_pdf).parameters:
+                visual_kwargs["desensitized_pdf"] = prepared["pdf"]
+        except (TypeError, ValueError):
+            pass
+        visual = await asyncio.to_thread(
+            prepare_visual_pdf,
+            args.report,
+            output,
+            **visual_kwargs,
+        )
+        print(f"Prepared {visual['page_count']} visual pages from the desensitized document.", flush=True)
     prep_seconds = round(_time.perf_counter() - prep_started, 3)
     model = configured_model(args.core_config, args.model_token_id)
     if getattr(args, "model", None):
