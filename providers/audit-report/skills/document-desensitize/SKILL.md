@@ -37,7 +37,7 @@ related:
 
 # Document Desensitize Skill (`document-desensitize`)
 
-本地零出网文档与视觉脱敏技能，支持 **独立技能部署**（`skills/document-desensitize/`）与 **内置于 `audit-report` Provider**（`providers/audit-report/skills/document-desensitize/`）双形态运行。
+本地零出网文档与视觉脱敏技能，统一维护于 `providers/audit-report/skills/document-desensitize/`；既供 `audit-report` 审核流程直接调用，也可由 Agent 或 CLI 独立调用。
 
 ## 支持能力
 
