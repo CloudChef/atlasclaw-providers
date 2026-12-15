@@ -641,6 +641,7 @@ async def test_start_does_not_recover_other_documents_until_they_are_observed(tm
                               path_params={"document_id": new["id"]}, host=SimpleNamespace(data_dir=tmp_path, agent=object()),
                               run_text=unused_text, run_visual=_unused_visual)
     rule_id = await _create_audit_rule(context.host)
+    await standards_service.prepare_standard(context.host, rule_id)
     await store.set_material_selection(new["id"], "alice", [rule_id], [])
     release = asyncio.Event()
 
@@ -649,9 +650,13 @@ async def test_start_does_not_recover_other_documents_until_they_are_observed(tm
 
     import desensitization_service
     cid = "conf-test-start-recover"
+    des_copy = tmp_path / "desensitized-report.pdf"
+    des_copy.write_bytes(b"%PDF-1.4-desensitized")
+    des_sha = desensitization_service._sha256_file(des_copy)
     desensitization_service._append_confirmation_history(context.host, new["id"], {
         "confirmation_id": cid, "document_id": new["id"], "owner_id": "alice",
-        "bundle_sha256": "abc123", "confirmed_file_hashes": {str(source.resolve()): "abc"},
+        "bundle_sha256": "abc123", "report_desensitized_path": str(des_copy.resolve()),
+        "confirmed_file_hashes": {str(des_copy.resolve()): des_sha},
     })
 
     class _StartReq:

@@ -610,7 +610,14 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
             standard_ids, attachment_ids = [], []
         await _validate_material_selection(context, store, document, standard_ids, attachment_ids)
 
-    # Zero-bypass desensitization confirmation gate
+    # Zero-bypass desensitization confirmation gate + verify every participating standard is desensitized
+    if not retry and standard_ids:
+        std_recs = [
+            rec for sid in standard_ids
+            if (rec := await standards_service.get_standard(context.host, sid)) is not None
+        ]
+        await asyncio.to_thread(desensitization_service.assert_standards_desensitized, context.host, std_recs)
+
     confirmation_receipt = desensitization_service.verify_confirmation_id_for_audit(
         context.host,
         document,
@@ -2822,11 +2829,15 @@ async def confirm_standard_desensitization(request: Any, context: Any) -> dict[s
 
 
 async def backfill_standards_desensitization(request: Any, context: Any) -> dict[str, Any]:
-    """Trigger background pre-desensitization for legacy standards without cached desensitized artifacts."""
+    """Trigger background desensitization + compilation strictly for un-desensitized standards."""
     payload = await _read_json_body(request)
     force = payload.get("force") is True
     sync = payload.get("sync") is True
-    return await desensitization_service.backfill_standards_desensitization(context, force=force, sync=sync)
+    raw_ids = payload.get("standard_ids")
+    standard_ids = _selection_ids(raw_ids, "standard_ids") if raw_ids is not None else None
+    return await desensitization_service.backfill_standards_desensitization(
+        context, standard_ids=standard_ids, force=force, sync=sync,
+    )
 
 
 async def prepare_document_desensitization(request: Any, context: Any) -> dict[str, Any]:

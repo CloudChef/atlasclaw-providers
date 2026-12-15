@@ -155,11 +155,18 @@ test('document statusActions and resultActions expose confirmation and receipt t
   assert.match(resHtml, /脱敏确认凭证/);
 });
 
-test('shared library toolbar and rows expose pre-desensitization badge and admin backfill', () => {
+test('shared library toolbar and rows expose desensitization-first headers, strict status, and un-desensitized-only button', () => {
   const escapeHtml = extractFunction('escapeHtml');
   const locale = {
     uploadStandard: '上传检测标准',
-    backfillDesensitization: '存量一键预脱敏',
+    backfillDesensitization: '脱敏',
+    standardPendingDesensitization: '待脱敏',
+    standardDesensitizing: '脱敏中',
+    standardDesensitizeFailed: '脱敏失败',
+    standardProcessing: '处理中',
+    standardNeedsReview: '需检查',
+    standardAvailable: '可使用',
+    standardEnabled: '已启用',
     updateTags: '更新',
     authorize: '授权',
     batchDelete: '删除',
@@ -167,14 +174,39 @@ test('shared library toolbar and rows expose pre-desensitization badge and admin
     selectedCount: '已选 0 项',
     colStandardName: '资料文件',
     unassigned: '未授权',
-    standardAvailable: '可使用',
     materialTypeTestStandard: '检测标准',
   };
+
+  // Column order: 脱敏状态 MUST come before 状态 in both shared library and setup views
+  assert.ok(
+    html.indexOf('id="thStandardDesensitization"') < html.indexOf('id="thStandardStatus"'),
+    'thStandardDesensitization must precede thStandardStatus',
+  );
+  assert.ok(
+    html.indexOf('id="materialDesensHeading"') < html.indexOf('id="materialStatusHeading"'),
+    'materialDesensHeading must precede materialStatusHeading',
+  );
+
+  // Un-desensitized standard MUST NOT show 可使用
+  const standardStatusLabel = extractFunction('standardStatusLabel', { t: key => locale[key] || key });
+  const standardBadge = extractFunction('standardBadge', {});
+  assert.equal(standardStatusLabel({ read_status: 'ready', desensitization_status: '' }), '待脱敏');
+  assert.equal(standardBadge({ read_status: 'ready', desensitization_status: '' }), 'pending');
+  assert.equal(standardStatusLabel({ read_status: 'ready', desensitization_status: 'preparing' }), '脱敏中');
+  assert.equal(standardStatusLabel({ read_status: 'ready', desensitization_status: 'failed' }), '脱敏失败');
+  assert.equal(standardStatusLabel({ read_status: 'ready', desensitization_status: 'ready' }), '可使用');
+  assert.equal(standardBadge({ read_status: 'ready', desensitization_status: 'ready' }), 'completed');
+
+  // Toolbar button renamed to 脱敏 and disabled when only already-desensitized docs are selected or present
   const state = {
     libraryBusy: false,
     operations: {},
-    selectedStandards: new Set(),
-    standards: [],
+    selectedStandards: new Set(['s-ready']),
+    standards: [
+      { id: 's-ready', desensitization_status: 'ready' },
+      { id: 's-raw', desensitization_status: '' },
+    ],
+    standardTotal: 2,
     accessRoles: [],
     standardRoleAssignments: {},
   };
@@ -183,10 +215,21 @@ test('shared library toolbar and rows expose pre-desensitization badge and admin
     state,
     t: key => locale[key] || key,
   });
-  const adminToolbar = renderLibraryToolbar({ operations: { 'library.manage': true } }, 0);
-  assert.match(adminToolbar, /data-library-action="backfill-desensitization"/);
+  const onlyReadySelected = renderLibraryToolbar({ operations: { 'library.manage': true } }, 1);
+  assert.match(onlyReadySelected, /data-library-action="backfill-desensitization"[^>]*disabled>脱敏<\/button>/);
 
-  // Readonly user must not see backfill button
+  state.selectedStandards = new Set(['s-ready', 's-raw']);
+  const mixedSelected = renderLibraryToolbar({ operations: { 'library.manage': true } }, 2);
+  assert.match(mixedSelected, /data-library-action="backfill-desensitization"[^>]*>脱敏<\/button>/);
+  assert.doesNotMatch(mixedSelected, /data-library-action="backfill-desensitization"[^>]*disabled/);
+
+  state.selectedStandards = new Set();
+  state.standards = [{ id: 's-ready', desensitization_status: 'ready' }];
+  state.standardTotal = 1;
+  const allReadyNoSelection = renderLibraryToolbar({ operations: { 'library.manage': true } }, 0);
+  assert.match(allReadyNoSelection, /data-library-action="backfill-desensitization"[^>]*disabled>脱敏<\/button>/);
+
+  // Readonly user must not see 脱敏 button
   const readonlyToolbar = renderLibraryToolbar({ operations: {} }, 0);
   assert.doesNotMatch(readonlyToolbar, /backfill-desensitization/);
 
@@ -198,18 +241,28 @@ test('shared library toolbar and rows expose pre-desensitization badge and admin
     formatTime: () => '2026-12-15',
     materialTypeLabel: () => '检测标准',
     roleLabels: () => '',
-    standardBadge: () => 'completed',
-    standardStatusLabel: () => '可使用',
+    standardBadge,
+    standardStatusLabel,
   });
-  const rowHtml = renderStandardRow({
-    id: 'std-1',
-    file_name: 'GB-T-1234.pdf',
-    desensitization_status: 'pending_review',
-    desensitization_summary: { residual_warning_count: 2 },
+  const rawRowHtml = renderStandardRow({
+    id: 'std-raw',
+    file_name: 'Legacy.xlsx',
+    read_status: 'ready',
+    desensitization_status: '',
   });
-  assert.match(rowHtml, /data-standard-desens="std-1"/);
-  assert.match(rowHtml, /desens-pill-warn/);
-  assert.match(rowHtml, /待复核\(2告警\)/);
+  assert.match(rawRowHtml, /未脱敏/);
+  assert.match(rawRowHtml, /待脱敏/);
+  assert.doesNotMatch(rawRowHtml, /可使用/);
+  assert.ok(rawRowHtml.indexOf('data-standard-desens="std-raw"') < rawRowHtml.indexOf('class="status '));
+
+  const readyRowHtml = renderStandardRow({
+    id: 'std-ok',
+    file_name: 'Clean.xlsx',
+    read_status: 'ready',
+    desensitization_status: 'ready',
+  });
+  assert.match(readyRowHtml, />已脱敏<\/button>/);
+  assert.match(readyRowHtml, />可使用<\/span>/);
 
   const renderMaterialStandardRow = extractFunction('renderMaterialStandardRow', {
     escapeHtml,
@@ -218,17 +271,18 @@ test('shared library toolbar and rows expose pre-desensitization badge and admin
     formatTime: () => '2026-12-15',
     materialTypeLabel: () => '检测标准',
     materialIsAvailable: () => true,
-    standardBadge: () => 'completed',
-    standardStatusLabel: () => '可使用',
+    standardBadge,
+    standardStatusLabel,
   });
   const matRow = renderMaterialStandardRow({
     id: 'std-2',
     file_name: 'Rules.xlsx',
+    read_status: 'ready',
     desensitization_status: 'ready',
     desensitization_summary: { library_confirmed: true },
   });
-  assert.match(matRow, /desens-mini-badge/);
-  assert.match(matRow, /已预脱敏/);
+  assert.match(matRow, />已脱敏<\/span>/);
+  assert.ok(matRow.indexOf('desens-pill') < matRow.indexOf('class="status '));
 });
 
 test('retryAudit forwards confirmation_id from receipt and redirects to setup on 409 gate block', async () => {
@@ -276,3 +330,41 @@ test('retryAudit forwards confirmation_id from receipt and redirects to setup on
   await retryBlocked('doc-2');
   assert.equal(redirectedTo, 'doc-2');
 });
+
+test('startConfiguredAudit immediately blocks when selected shared standard is not desensitized', async () => {
+  let apiCalls = 0;
+  let errorShown = '';
+  let toastShown = '';
+  const draft = {
+    draftId: 'd-1', revision: 1, selectedCount: 1,
+    invalidSelectionCount: 0, invalidAttachmentCount: 0, attachmentIds: [],
+  };
+  const state = {
+    setupDocumentId: 'doc-1',
+    materialLoading: false,
+    materialLoadError: '',
+    attachmentUploads: 0,
+    auditStarting: false,
+    draftPending: false,
+    materialPages: {
+      'doc-1': {
+        items: [{ id: 'std-1', file_name: 'LegacyRules.xlsx', selected: true, desensitization_status: '' }],
+      },
+    },
+  };
+  const run = extractFunction('startConfiguredAudit', {
+    state,
+    materialDraft: () => draft,
+    els: { cancelSetup: {}, setupBack: {}, startConfiguredAudit: {} },
+    setMaterialError: msg => { errorShown = msg; },
+    showToast: msg => { toastShown = msg; },
+    api: async () => { apiCalls += 1; },
+    t: (key, vars = {}) => (key === 'undesensitizedMaterialsBlocked' ? `未脱敏:${vars.names}` : key),
+  }, true);
+
+  await run();
+  assert.equal(apiCalls, 0);
+  assert.match(errorShown, /LegacyRules\.xlsx/);
+  assert.match(toastShown, /LegacyRules\.xlsx/);
+});
+
