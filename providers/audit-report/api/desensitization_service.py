@@ -903,21 +903,82 @@ async def confirm_standard_desensitization(
     return _public_standard_desensitization(context, standard, manifest)
 
 
+def is_standard_desensitized(host: Any, standard_record: dict[str, Any]) -> bool:
+    """Return True iff the shared standard has a valid on-disk desensitized copy distinct from source."""
+    sid = str(standard_record.get("id") or "").strip()
+    if not sid:
+        return False
+    status = str(standard_record.get("desensitization_status") or "").strip()
+    if status not in {"ready", "pending_review"}:
+        return False
+    record_dir = standards_service.standard_dir(host, sid)
+    try:
+        src = standards_service._contained_file(Path(str(standard_record.get("file_path") or "")), record_dir)
+    except (OSError, ValueError):
+        return False
+    if not src.is_file():
+        return False
+    source_sha = str(standard_record.get("sha256") or "").strip() or _sha256_file(src)
+    valid = load_valid_standard_desensitization(record_dir, source_sha)
+    if valid is None:
+        return False
+    des_path = Path(str(valid.get("desensitized_path") or "")).resolve()
+    return des_path.is_file() and des_path != src.resolve()
+
+
+def assert_standards_desensitized(host: Any, standard_records: list[dict[str, Any]]) -> None:
+    """Reject audit launch if any selected shared standard has not been desensitized."""
+    undesensitized: list[str] = []
+    for rec in standard_records:
+        if not is_standard_desensitized(host, rec):
+            undesensitized.append(str(rec.get("file_name") or rec.get("id") or "未知文档"))
+    if undesensitized:
+        names = "、".join(undesensitized[:6])
+        if len(undesensitized) > 6:
+            names += f" 等 {len(undesensitized)} 份文档"
+        raise ProviderError(
+            f"审核前校验未通过：以下共享检测标准文档尚未完成脱敏，无法开始审核：{names}。"
+            "请先前往「共享检测标准库」点击「脱敏」完成脱敏与编译后再审核。",
+            status_code=409,
+            code="undesensitized_documents",
+        )
+
+
 async def backfill_standards_desensitization(
-    context: Any, *, force: bool = False, sync: bool = False,
+    context: Any,
+    *,
+    standard_ids: list[str] | None = None,
+    force: bool = False,
+    sync: bool = False,
 ) -> dict[str, Any]:
-    """Trigger pre-desensitization for legacy standards lacking valid desensitized artifacts."""
+    """Desensitize (and then compile/parse) ONLY un-desensitized shared standards."""
     standards_service._require_operation(context, "library.manage")
     all_ids = await standards_service.list_standard_ids(context.host, context=context)
+    if standard_ids is not None:
+        allowed_set = set(all_ids)
+        candidate_ids = [str(i) for i in standard_ids if str(i) in allowed_set]
+    else:
+        candidate_ids = list(all_ids)
+
     targets: list[str] = []
-    for ident in all_ids:
+    skipped_already = 0
+    for ident in candidate_ids:
         rec = await standards_service.get_standard(context.host, ident)
         if rec is None:
             continue
-        record_dir = standards_service.standard_dir(context.host, ident)
-        valid = await asyncio.to_thread(load_valid_standard_desensitization, record_dir, str(rec.get("sha256") or ""))
-        if force or valid is None:
-            targets.append(ident)
+        if not force and await asyncio.to_thread(is_standard_desensitized, context.host, rec):
+            skipped_already += 1
+            continue
+        if str(rec.get("desensitization_status") or "") == "preparing" and not force:
+            continue
+        targets.append(ident)
+
+    # Mark queued standards immediately as preparing so UI polls cleanly.
+    for ident in targets:
+        try:
+            await standards_service.update_standard(context.host, ident, desensitization_status="preparing")
+        except Exception:
+            pass
 
     async def _run_backfill() -> dict[str, Any]:
         succeeded = 0
@@ -928,30 +989,54 @@ async def backfill_standards_desensitization(
                 rec = await standards_service.get_standard(context.host, ident)
                 if rec is None:
                     continue
-                record_dir = standards_service.standard_dir(context.host, ident)
-                source_path = standards_service._contained_file(Path(str(rec.get("file_path") or "")), record_dir)
-                manifest = await asyncio.to_thread(
-                    pre_desensitize_standard_sync, record_dir, source_path,
-                    str(rec.get("file_name") or source_path.name),
-                    ocr_cache_dir=_ocr_cache_root(context.host),
-                    force=force,
-                )
-                await _persist_standard_desensitization_metadata(context.host, ident, manifest)
+                if force:
+                    record_dir = standards_service.standard_dir(context.host, ident)
+                    source_path = standards_service._contained_file(Path(str(rec.get("file_path") or "")), record_dir)
+                    manifest = await asyncio.to_thread(
+                        pre_desensitize_standard_sync, record_dir, source_path,
+                        str(rec.get("file_name") or source_path.name),
+                        ocr_cache_dir=_ocr_cache_root(context.host),
+                        force=True,
+                    )
+                    await _persist_standard_desensitization_metadata(context.host, ident, manifest)
+                # Strict order: prepare_standard desensitizes FIRST and then compiles/parses from the desensitized file.
+                updated = await standards_service.prepare_standard(context.host, ident)
+                if updated is None or str(updated.get("desensitization_status") or "") not in {"ready", "pending_review"}:
+                    raise RuntimeError(str((updated or {}).get("read_error") or "脱敏失败"))
+                if rec.get("pack"):
+                    await standards_service.compile_standard(context.host, ident)
                 succeeded += 1
-                items.append({"id": ident, "success": True, "status": manifest["desensitization_status"]})
+                items.append({
+                    "id": ident,
+                    "success": True,
+                    "status": str(updated.get("desensitization_status") or "ready"),
+                    "read_status": str(updated.get("read_status") or ""),
+                })
             except Exception as exc:
                 failed += 1
-                logger.warning("Backfill pre-desensitization failed for standard %s: %s", ident, exc)
+                logger.warning("Desensitization failed for standard %s: %s", ident, exc)
                 items.append({"id": ident, "success": False, "error": str(exc)[:200]})
-        return {"queued": len(targets), "succeeded": succeeded, "failed": failed, "items": items}
+        return {
+            "queued": len(targets),
+            "skipped_already_desensitized": skipped_already,
+            "succeeded": succeeded,
+            "failed": failed,
+            "items": items,
+        }
 
     if sync:
         return await _run_backfill()
 
-    task = asyncio.create_task(_run_backfill())
-    _BACKFILL_TASKS.add(task)
-    task.add_done_callback(_BACKFILL_TASKS.discard)
-    return {"queued": len(targets), "standard_ids": targets, "background": True}
+    if targets:
+        task = asyncio.create_task(_run_backfill())
+        _BACKFILL_TASKS.add(task)
+        task.add_done_callback(_BACKFILL_TASKS.discard)
+    return {
+        "queued": len(targets),
+        "skipped_already_desensitized": skipped_already,
+        "standard_ids": targets,
+        "background": True,
+    }
 
 
 def _scan_file_residual_warnings_sync(path: Path, custom_terms: list[str] | None = None) -> list[dict[str, Any]]:
@@ -1361,6 +1446,8 @@ async def start_prepare_document_desensitization(
     if not any(standards_service.material_type(r) == "audit_rules" for r in standard_records):
         raise ProviderError("请选择审核规范；如无可用规范，请联系管理员授权。",
                             status_code=422, code="audit_rules_required")
+    # Strict pre-audit check: EVERY selected shared standard must already be desensitized.
+    await asyncio.to_thread(assert_standards_desensitized, host, standard_records)
 
     attachment_records: list[dict[str, Any]] = []
     doc_root = _doc_dir(host, doc_id).resolve()
@@ -1495,33 +1582,26 @@ async def start_prepare_document_desensitization(
                 item_dir = des_root / "standard" / item_id
                 item_dir.mkdir(parents=True, exist_ok=True)
 
-                cached_std = None if norm_terms else await asyncio.to_thread(load_valid_standard_desensitization, rec_dir, s_sha)
+                cached_std = await asyncio.to_thread(load_valid_standard_desensitization, rec_dir, s_sha)
+                if cached_std is None:
+                    raise ProviderError(
+                        f"审核前校验未通过：共享检测标准文档「{s_name}」尚未完成脱敏，请先在「共享检测标准库」执行脱敏后再审核。",
+                        status_code=409,
+                        code="undesensitized_documents",
+                    )
                 reused_std = False
-                if cached_std is not None:
+                if not norm_terms:
                     reused_std = True
                     src_des = Path(str(cached_std["desensitized_path"])).resolve()
                     dest_file = item_dir / f"desensitized{src_des.suffix.lower()}"
                     await asyncio.to_thread(_link_or_copy, src_des, dest_file)
                     std_manifest = cached_std
-                elif not norm_terms:
-                    # Lazy pre-desensitize once and cache back to shared library!
-                    std_manifest = await asyncio.to_thread(
-                        pre_desensitize_standard_sync, rec_dir, s_src, s_name,
-                        ocr_cache_dir=ocr_cache,
-                    )
-                    try:
-                        await _persist_standard_desensitization_metadata(host, sid, std_manifest)
-                    except Exception:
-                        pass
-                    src_des = Path(str(std_manifest["desensitized_path"])).resolve()
-                    dest_file = item_dir / f"desensitized{src_des.suffix.lower()}"
-                    await asyncio.to_thread(_link_or_copy, src_des, dest_file)
-                    reused_std = bool(std_manifest.get("reused"))
                 else:
-                    # Run-specific custom terms: desensitize into this attempt only (do not mutate shared library)
+                    # Run-specific custom terms: apply additional redaction on top of already-desensitized source
+                    base_des = Path(str(cached_std["desensitized_path"])).resolve()
                     res = await asyncio.to_thread(
                         skill["bundle"].desensitize_file,
-                        s_src, item_dir,
+                        base_des, item_dir,
                         profile="lab-audit-report",
                         custom_terms=norm_terms,
                         enable_ocr=True,
@@ -1577,6 +1657,25 @@ async def start_prepare_document_desensitization(
                 items.extend(_build_embedded_image_items(
                     item_id, s_name, "standard", std_manifest.get("extracted_images") or [],
                 ))
+
+            # Verify every active item has a valid on-disk desensitized file distinct from source
+            undes_prepared: list[str] = []
+            for it in items:
+                if it.get("excluded"):
+                    continue
+                dp = Path(str(it.get("desensitized_path") or "")).resolve()
+                sp_str = str(it.get("source_path") or "").strip()
+                sp = Path(sp_str).resolve() if sp_str else None
+                if not _is_contained(dp, des_root) or not dp.is_file() or not it.get("desensitized_sha256"):
+                    undes_prepared.append(str(it.get("file_name") or it.get("item_id")))
+                elif sp is not None and dp == sp:
+                    undes_prepared.append(str(it.get("file_name") or it.get("item_id")))
+            if undes_prepared:
+                raise ProviderError(
+                    f"以下文档未生成有效的脱敏副本，无法进入确认环节：{'、'.join(undes_prepared)}",
+                    status_code=409,
+                    code="undesensitized_documents",
+                )
 
             bundle_sha = _recompute_bundle_sha(items)
             manifest: dict[str, Any] = {
@@ -2320,16 +2419,25 @@ async def confirm_document_desensitization(
             status_code=422, code="residual_risks_unacknowledged",
         )
 
-    # Recompute LIVE SHA-256 on disk for EVERY non-excluded item and verify bundle_sha256!
+    # Recompute LIVE SHA-256 on disk for EVERY non-excluded item and verify EVERY doc is desensitized!
     def _verify_live_hashes() -> tuple[str, list[dict[str, Any]]]:
         verified_items: list[dict[str, Any]] = []
+        undesensitized_names: list[str] = []
+        has_report = False
         for it in items:
             if it.get("excluded"):
                 verified_items.append(it)
                 continue
+            if it.get("category") == "report":
+                has_report = True
             p = Path(str(it.get("desensitized_path") or "")).resolve()
-            if not _is_contained(p, des_root) or not p.is_file():
-                raise ProviderError(f"脱敏文件在磁盘上缺失：{it.get('file_name')}", status_code=409, code="bundle_hash_mismatch")
+            src_raw = str(it.get("source_path") or "").strip()
+            src_p = Path(src_raw).resolve() if src_raw else None
+            if (not _is_contained(p, des_root) or not p.is_file()
+                    or not str(it.get("desensitized_sha256") or "").strip()
+                    or (src_p is not None and p == src_p)):
+                undesensitized_names.append(str(it.get("file_name") or it.get("item_id")))
+                continue
             live_sha = _sha256_file(p)
             if live_sha.lower() != str(it.get("desensitized_sha256") or "").lower():
                 raise ProviderError(
@@ -2337,6 +2445,14 @@ async def confirm_document_desensitization(
                     status_code=409, code="bundle_hash_mismatch",
                 )
             verified_items.append(it)
+        if not has_report:
+            undesensitized_names.insert(0, str(document.get("file_name") or "待审核主文档"))
+        if undesensitized_names:
+            raise ProviderError(
+                f"审核前校验未通过：以下文档尚未完成脱敏，已中止审核：{'、'.join(undesensitized_names)}",
+                status_code=409,
+                code="undesensitized_documents",
+            )
         return _recompute_bundle_sha(verified_items), verified_items
 
     live_bundle_sha, _ = await asyncio.to_thread(_verify_live_hashes)
@@ -2364,6 +2480,7 @@ async def confirm_document_desensitization(
 
     if not any(standards_service.material_type(r) == "audit_rules" for r in std_records_by_id.values()):
         raise ProviderError("至少需要保留一份已授权的审核规范。", status_code=422, code="audit_rules_required")
+    await asyncio.to_thread(assert_standards_desensitized, host, list(std_records_by_id.values()))
 
     attempt_id = str(manifest["attempt_id"])
     attempt_dir = des_root.parent
@@ -2487,11 +2604,11 @@ def verify_confirmation_id_for_audit(
     *,
     retry_snapshot_id: str = "",
 ) -> dict[str, Any]:
-    """Verify a confirmation_id supplied to POST /documents/{id}/audit (zero-bypass gate)."""
+    """Verify confirmation_id AND ensure every participating document is desensitized on disk."""
     cid = str(confirmation_id or "").strip()
     if not cid:
         raise ProviderError(
-            "发起 AI 审核前必须完成全量脱敏预览与人工确认，请先进入脱敏确认工作台。",
+            "审核前校验未通过：文档尚未完成脱敏确认，请先完成所有待审核文档及参考资料的脱敏确认后再审核。",
             status_code=409,
             code="desensitization_confirmation_required",
         )
@@ -2507,7 +2624,7 @@ def verify_confirmation_id_for_audit(
                 matched = cand
     if matched is None:
         raise ProviderError(
-            "脱敏确认凭证无效或已失效，请重新完成脱敏确认。",
+            "审核前校验未通过：脱敏确认凭证无效或已失效，请重新完成所有文档的脱敏确认。",
             status_code=409,
             code="desensitization_confirmation_required",
         )
@@ -2515,6 +2632,46 @@ def verify_confirmation_id_for_audit(
         raise ProviderError("脱敏确认凭证与当前文档不匹配。", status_code=409, code="desensitization_confirmation_required")
     if user_id and str(matched.get("owner_id") or "") and str(matched.get("owner_id")) != user_id:
         raise ProviderError("脱敏确认凭证不属于当前用户。", status_code=403, code="confirmation_forbidden")
+
+    # Verify live desensitized report & confirmed hashes when recorded on the receipt
+    raw_file = Path(str(document.get("file_path") or "")).resolve() if document.get("file_path") else None
+    report_des = str(matched.get("report_desensitized_path") or "").strip()
+    if report_des:
+        rp = Path(report_des).resolve()
+        if not rp.is_file() or (raw_file is not None and rp == raw_file):
+            raise ProviderError(
+                f"审核前校验未通过：主文档「{document.get('file_name') or doc_id}」缺少有效的脱敏副本，请重新脱敏后再审核。",
+                status_code=409,
+                code="undesensitized_documents",
+            )
+    confirmed_hashes = matched.get("confirmed_file_hashes")
+    if isinstance(confirmed_hashes, dict) and confirmed_hashes:
+        missing_or_changed: list[str] = []
+        for fpath_str, expected_sha in confirmed_hashes.items():
+            fp = Path(str(fpath_str)).resolve()
+            if not fp.is_file() or (raw_file is not None and fp == raw_file):
+                missing_or_changed.append(fp.name)
+                continue
+            if expected_sha and _sha256_file(fp).lower() != str(expected_sha).strip().lower():
+                missing_or_changed.append(fp.name)
+        if missing_or_changed:
+            raise ProviderError(
+                f"审核前校验未通过：以下脱敏文档缺失或已变更，请重新完成脱敏确认：{'、'.join(missing_or_changed[:6])}",
+                status_code=409,
+                code="undesensitized_documents",
+            )
+
+    if retry_snapshot_id:
+        snap_path = _doc_dir(host, doc_id) / "runs" / retry_snapshot_id / "library" / "audit-library-snapshot.json"
+        if snap_path.is_file():
+            snap_data = _read_json(snap_path)
+            snap_cid = str(snap_data.get("desensitization_confirmation_id") or "").strip()
+            if snap_cid and snap_cid != cid:
+                raise ProviderError(
+                    "审核前校验未通过：历史审核快照与当前脱敏确认凭证不一致，请重新执行脱敏确认后再审核。",
+                    status_code=409,
+                    code="undesensitized_documents",
+                )
     return matched
 
 

@@ -9,21 +9,21 @@ export function desensitizationBadgeInfo(standard) {
   const summary = (standard && typeof standard.desensitization_summary === 'object' && standard.desensitization_summary) || {};
   const warnings = Number(summary.residual_warning_count || 0);
   if (status === 'preparing') {
-    return { cls: 'desens-pill-preparing', text: '预脱敏中…', ready: false };
+    return { cls: 'desens-pill-preparing', text: '脱敏中…', ready: false };
   }
   if (status === 'failed') {
-    return { cls: 'desens-pill-failed', text: '预脱敏失败', ready: false };
+    return { cls: 'desens-pill-failed', text: '脱敏失败', ready: false };
   }
   if (summary.library_confirmed) {
-    return { cls: 'desens-pill-confirmed', text: '已预脱敏确认', ready: true };
+    return { cls: 'desens-pill-confirmed', text: '已脱敏', ready: true };
   }
   if (status === 'pending_review' || warnings > 0) {
-    return { cls: 'desens-pill-warn', text: warnings > 0 ? `待复核(${warnings}告警)` : '待复核', ready: false };
+    return { cls: 'desens-pill-warn', text: warnings > 0 ? `待核对(${warnings}告警)` : '待核对', ready: false };
   }
   if (status === 'ready') {
-    return { cls: 'desens-pill-ready', text: '已预脱敏', ready: true };
+    return { cls: 'desens-pill-ready', text: '已脱敏', ready: true };
   }
-  return { cls: 'desens-pill-none', text: '未预脱敏', ready: false };
+  return { cls: 'desens-pill-none', text: '未脱敏', ready: false };
 }
 
 export function summarizeBundleProgress(manifest) {
@@ -999,13 +999,26 @@ export function createDesensitizationController(deps) {
 
   async function triggerStandardsBackfill() {
     try {
+      const selectedIds = state.selectedStandards ? [...state.selectedStandards] : [];
+      const payload = selectedIds.length
+        ? { force: false, standard_ids: selectedIds }
+        : { force: false };
       const res = await api('/standards/desensitization/backfill', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ force: false }),
+        body: JSON.stringify(payload),
       });
-      showToast(res.queued ? `已启动 ${res.queued} 份存量标准的后台预脱敏` : '所有共享标准均已完成预脱敏', 'success');
-      window.setTimeout(() => void loadStandards(), 2000);
+      const queued = Number(res.queued || 0);
+      const skipped = Number(res.skipped_already_desensitized || 0);
+      if (queued > 0 && skipped > 0) {
+        showToast(`已对 ${queued} 份未脱敏文档启动脱敏并编译（已跳过 ${skipped} 份已脱敏文档）`, 'success');
+      } else if (queued > 0) {
+        showToast(`已对 ${queued} 份未脱敏文档启动脱敏并编译`, 'success');
+      } else {
+        showToast('所选或当前文档均已脱敏，脱敏操作仅对未脱敏文档生效', 'info');
+      }
+      if (queued > 0 && state.selectedStandards) state.selectedStandards.clear();
+      await loadStandards();
     } catch (error) {
       showToast(error.message, 'error');
     }

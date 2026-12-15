@@ -3,7 +3,7 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=1';
+import { createDesensitizationController } from './desensitization.js?v=2';
 
 let desensCtrl = null;
 
@@ -23,7 +23,11 @@ const MESSAGES = {
     viewDesensitization: '查看脱敏进度',
     viewReceipt: '脱敏确认凭证',
     colStandardDesensitization: '脱敏状态',
-    backfillDesensitization: '存量一键预脱敏',
+    backfillDesensitization: '脱敏',
+    standardPendingDesensitization: '待脱敏',
+    standardDesensitizing: '脱敏中',
+    standardDesensitizeFailed: '脱敏失败',
+    undesensitizedMaterialsBlocked: '审核前校验未通过：以下共享资料尚未脱敏（{names}），请先在「共享检测标准库」点击「脱敏」后再审核。',
     colName: '文档名称',
     colUploadedAt: '上传时间',
     colAuditAttachments: '补充材料',
@@ -297,7 +301,11 @@ const MESSAGES = {
     viewDesensitization: 'View desensitization',
     viewReceipt: 'Confirmation receipt',
     colStandardDesensitization: 'Desensitization',
-    backfillDesensitization: 'Pre-desensitize legacy',
+    backfillDesensitization: 'Desensitize',
+    standardPendingDesensitization: 'Pending desensitization',
+    standardDesensitizing: 'Desensitizing',
+    standardDesensitizeFailed: 'Desensitization failed',
+    undesensitizedMaterialsBlocked: 'Cannot start audit: some selected shared materials are not desensitized ({names}). Please desensitize them first.',
     colName: 'Document',
     colUploadedAt: 'Uploaded',
     colAuditAttachments: 'Additional materials',
@@ -1005,6 +1013,12 @@ function reportPreviewUrl(document, embedded = false) {
 }
 
 function standardStatusLabel(standard) {
+  const ds = String(standard?.desensitization_status || '');
+  const dSum = (standard?.desensitization_summary && typeof standard.desensitization_summary === 'object') ? standard.desensitization_summary : {};
+  const isDesens = ds === 'ready' || ds === 'pending_review' || Boolean(dSum.library_confirmed);
+  if (ds === 'preparing') return t('standardDesensitizing');
+  if (ds === 'failed') return t('standardDesensitizeFailed');
+  if (!isDesens) return t('standardPendingDesensitization');
   if (standard.read_status === 'reading' || standard.status === 'compiling') return t('standardProcessing');
   if (standard.read_status === 'failed' || standard.status === 'failed') return t('standardNeedsReview');
   if (standard.read_status === 'ready') return t('standardAvailable');
@@ -1012,6 +1026,12 @@ function standardStatusLabel(standard) {
 }
 
 function standardBadge(standard) {
+  const ds = String(standard?.desensitization_status || '');
+  const dSum = (standard?.desensitization_summary && typeof standard.desensitization_summary === 'object') ? standard.desensitization_summary : {};
+  const isDesens = ds === 'ready' || ds === 'pending_review' || Boolean(dSum.library_confirmed);
+  if (ds === 'preparing') return 'preparing';
+  if (ds === 'failed') return 'failed';
+  if (!isDesens) return 'pending';
   if (standard.read_status === 'reading') return 'pending';
   if (standard.read_status === 'failed') return 'failed';
   if (standard.status === 'compiling') return 'pending';
@@ -1060,7 +1080,29 @@ function renderLibraryToolbar(access, selectedCount) {
   const buttons = [];
   if (operations['library.access.manage']) buttons.push(`<button type="button" class="btn" data-library-action="assign" ${selectedCount && !state.libraryBusy ? '' : 'disabled'}>${escapeHtml(t('authorize'))}</button>`);
   if (operations['library.manage']) {
-    buttons.push(`<button type="button" class="btn" data-library-action="backfill-desensitization" ${state.libraryBusy ? 'disabled' : ''}>${escapeHtml(t('backfillDesensitization'))}</button>`);
+    const selectedIds = state.selectedStandards ? [...state.selectedStandards] : [];
+    const loadedById = new Map((state.standards || []).map(row => [String(row.id), row]));
+    const isRowDesens = row => {
+      const s = String(row?.desensitization_status || '');
+      return s === 'ready' || s === 'pending_review' || Boolean(row?.desensitization_summary?.library_confirmed);
+    };
+    let desensDisabled = Boolean(state.libraryBusy);
+    let desensTitle = '仅对未脱敏的文档执行脱敏并编译';
+    if (!desensDisabled) {
+      if (selectedIds.length > 0) {
+        const known = selectedIds.map(id => loadedById.get(id)).filter(Boolean);
+        if (known.length === selectedIds.length && known.every(isRowDesens)) {
+          desensDisabled = true;
+          desensTitle = '所选文档均已脱敏，脱敏操作仅对未脱敏文档生效';
+        }
+      } else if (Array.isArray(state.standards) && state.standards.length > 0
+          && Number(state.standardTotal || 0) <= state.standards.length
+          && state.standards.every(isRowDesens)) {
+        desensDisabled = true;
+        desensTitle = '当前标准库文档均已脱敏';
+      }
+    }
+    buttons.push(`<button type="button" class="btn" data-library-action="backfill-desensitization" title="${escapeHtml(desensTitle)}" ${desensDisabled ? 'disabled' : ''}>${escapeHtml(t('backfillDesensitization'))}</button>`);
     buttons.push(`<button type="button" class="btn" data-library-action="update-tags" ${selectedCount && !state.libraryBusy ? '' : 'disabled'}>${escapeHtml(t('updateTags'))}</button>`);
     buttons.push(`<button type="button" class="btn danger-button" data-library-action="delete" ${selectedCount && !state.libraryBusy ? '' : 'disabled'}>${escapeHtml(t('delete'))}</button>`);
     buttons.push(`<button type="button" class="btn btn-primary" data-library-action="upload" ${state.libraryBusy ? 'disabled' : ''}>${escapeHtml(t('uploadStandard'))}</button>`);
@@ -1097,16 +1139,25 @@ function renderMaterialStandardRow(standard) {
   const status = available ? standardStatusLabel(standard) : t('unavailable');
   const dSummary = (standard.desensitization_summary && typeof standard.desensitization_summary === 'object') ? standard.desensitization_summary : {};
   const dStatus = String(standard.desensitization_status || '');
-  const dTag = dSummary.library_confirmed || dStatus === 'ready'
-    ? '<span class="desens-mini-badge is-ready" title="已预脱敏，送审时零等待复用">⚡ 已预脱敏</span>'
-    : (dStatus === 'pending_review' ? '<span class="desens-mini-badge is-warn">待核对</span>' : '');
+  const dWarn = Number(dSummary.residual_warning_count || 0);
+  const dCls = dStatus === 'preparing' ? 'desens-pill-preparing'
+    : (dStatus === 'failed' ? 'desens-pill-failed'
+      : (dSummary.library_confirmed ? 'desens-pill-confirmed'
+        : ((dStatus === 'pending_review' || dWarn > 0) ? 'desens-pill-warn'
+          : (dStatus === 'ready' ? 'desens-pill-ready' : 'desens-pill-none'))));
+  const dTxt = dStatus === 'preparing' ? '脱敏中…'
+    : (dStatus === 'failed' ? '脱敏失败'
+      : (dSummary.library_confirmed ? '已脱敏'
+        : ((dStatus === 'pending_review' || dWarn > 0) ? (dWarn > 0 ? `待核对(${dWarn}告警)` : '待核对')
+          : (dStatus === 'ready' ? '已脱敏' : '未脱敏'))));
   return `<tr class="${available ? '' : 'unavailable'}">
     <td><label class="checkbox-hit-area"><input type="checkbox" data-material-kind="standard" data-id="${escapeHtml(id)}" ${standard.selected ? 'checked' : ''} aria-label="${escapeHtml(t('selectDocument', { name: standard.file_name }))}"></label></td>
     <td class="name-cell"><a class="standard-download" href="${apiBase()}/standards/${encodeURIComponent(id)}/file" data-material-download="${escapeHtml(id)}">${escapeHtml(standard.file_name)}</a></td>
     <td>${escapeHtml(materialTypeLabel(standard.material_type))}</td>
     <td class="standard-tags-cell"><div class="tag-list">${chips}${more || (!tags.length ? `<span class="muted">${escapeHtml(t('untagged'))}</span>` : '')}</div></td>
     <td>${escapeHtml(standard.uploaded_by || '')}</td>
-    <td><span class="status status-${available ? standardBadge(standard) : 'failed'}">${escapeHtml(status)}</span>${dTag}</td>
+    <td><span class="desens-pill ${dCls}">${escapeHtml(dTxt)}</span></td>
+    <td><span class="status status-${available ? standardBadge(standard) : 'failed'}">${escapeHtml(status)}</span></td>
     <td>${escapeHtml(formatTime(standard.created_at))}</td>
   </tr>`;
 }
@@ -1173,18 +1224,19 @@ function renderStandardRow(standard) {
       : (dSum.library_confirmed ? 'desens-pill-confirmed'
         : ((ds === 'pending_review' || dWarn > 0) ? 'desens-pill-warn'
           : (ds === 'ready' ? 'desens-pill-ready' : 'desens-pill-none'))));
-  const dTxt = ds === 'preparing' ? '预脱敏中…'
-    : (ds === 'failed' ? '预脱敏失败'
-      : (dSum.library_confirmed ? '已预脱敏确认'
-        : ((ds === 'pending_review' || dWarn > 0) ? (dWarn > 0 ? `待复核(${dWarn}告警)` : '待复核')
-          : (ds === 'ready' ? '已预脱敏' : '未预脱敏'))));
-  const desensCell = `<button type="button" class="desens-pill ${dCls}" data-standard-desens="${escapeHtml(standard.id)}" title="查看/核验预脱敏结果">${escapeHtml(dTxt)}</button>`;
+  const dTxt = ds === 'preparing' ? '脱敏中…'
+    : (ds === 'failed' ? '脱敏失败'
+      : (dSum.library_confirmed ? '已脱敏'
+        : ((ds === 'pending_review' || dWarn > 0) ? (dWarn > 0 ? `待核对(${dWarn}告警)` : '待核对')
+          : (ds === 'ready' ? '已脱敏' : '未脱敏'))));
+  const dTitle = dSum.library_confirmed ? '已脱敏（已人工确认），点击查看/精修' : '点击查看/核验脱敏结果';
+  const desensCell = `<button type="button" class="desens-pill ${dCls}" data-standard-desens="${escapeHtml(standard.id)}" title="${escapeHtml(dTitle)}">${escapeHtml(dTxt)}</button>`;
   return `<tr>${canSelect ? `<td><label class="checkbox-hit-area"><input type="checkbox" data-library-select="${escapeHtml(standard.id)}" ${selected ? 'checked' : ''} ${state.libraryBusy ? 'disabled' : ''} aria-label="${escapeHtml(t('selectDocument', { name: standard.file_name }))}"></label></td>` : ''}
     <td class="name-cell"><a class="standard-download" href="${apiBase()}/standards/${encodeURIComponent(standard.id)}/file" data-standard-action="download" data-id="${escapeHtml(standard.id)}">${escapeHtml(standard.file_name)}</a></td>
     <td>${escapeHtml(materialTypeLabel(standard.material_type))}</td>
     <td class="standard-tags-cell"><div class="tag-list">${tagContent}</div></td>
     ${state.operations['library.access.manage'] ? `<td><div class="role-chip-list">${roleLabels(standard)}</div></td>` : ''}<td>${escapeHtml(standard.uploaded_by || '')}</td>
-    <td><span class="status status-${standardBadge(standard)}"${error}>${escapeHtml(standardStatusLabel(standard))}</span></td><td>${desensCell}</td><td>${escapeHtml(formatTime(standard.created_at))}</td></tr>`;
+    <td>${desensCell}</td><td><span class="status status-${standardBadge(standard)}"${error}>${escapeHtml(standardStatusLabel(standard))}</span></td><td>${escapeHtml(formatTime(standard.created_at))}</td></tr>`;
 }
 
 function renderLibraryPage() {
@@ -1792,8 +1844,14 @@ function renderMaterialSetup() {
   els.attachmentUploadErrors.innerHTML = draft.failedAttachmentUploads.map((item, index) => `<div class="attachment-upload-error"><span>${escapeHtml(t('attachmentFileError', { name: item.file.name, message: item.error }))}</span>${item.retryable ? `<button type="button" class="action" data-retry-attachment-index="${index}">${escapeHtml(t('retry'))}</button>` : ''}</div>`).join('');
   els.attachmentUploadErrors.hidden = draft.failedAttachmentUploads.length === 0;
   const selectedUnavailable = draft.invalidSelectionCount > 0 || draft.invalidAttachmentCount > 0;
+  const selectedUndesensitized = availableStandards.filter(item => {
+    if (!item.selected) return false;
+    const ds = String(item.desensitization_status || '');
+    return ds !== 'ready' && ds !== 'pending_review' && !item.desensitization_summary?.library_confirmed;
+  });
   if (state.materialLoadError) setMaterialError(state.materialLoadError);
   else if (draft.invalidSelectionCount || draft.invalidAttachmentCount) setMaterialError(t('invalidMaterials', { count: draft.invalidSelectionCount + draft.invalidAttachmentCount }), true);
+  else if (selectedUndesensitized.length) setMaterialError(t('undesensitizedMaterialsBlocked', { names: selectedUndesensitized.slice(0, 4).map(i => i.file_name).join('、') }), true);
   else if (selectedUnavailable) setMaterialError(t('unavailableMaterials'), true);
   else setMaterialError('');
   els.setupSelectionSummary.textContent = t('selectionSummary', { standards: draft.selectedCount, attachments: draft.attachmentIds.length });
@@ -2082,6 +2140,18 @@ async function startConfiguredAudit() {
   const documentId = state.setupDocumentId;
   if (draft.invalidSelectionCount || draft.invalidAttachmentCount) {
     setMaterialError(t('invalidMaterials', { count: draft.invalidSelectionCount + draft.invalidAttachmentCount }), true);
+    return;
+  }
+  const pageItems = (state.materialPages && state.materialPages[documentId]?.items) || [];
+  const undesensitizedOnPage = pageItems.filter(item => {
+    if (!item.selected) return false;
+    const ds = String(item.desensitization_status || '');
+    return ds !== 'ready' && ds !== 'pending_review' && !item.desensitization_summary?.library_confirmed;
+  });
+  if (undesensitizedOnPage.length) {
+    const msg = t('undesensitizedMaterialsBlocked', { names: undesensitizedOnPage.slice(0, 4).map(i => i.file_name).join('、') });
+    setMaterialError(msg, false);
+    showToast(msg, 'error');
     return;
   }
   state.auditStarting = true;
@@ -3104,6 +3174,7 @@ function applyLocale() {
   els.materialTypeHeading.textContent = t('colStandardType');
   els.materialTagsHeading.textContent = t('colStandardTags');
   els.materialUploaderHeading.textContent = t('colStandardUploadedBy');
+  els.materialDesensHeading.textContent = t('colStandardDesensitization');
   els.materialStatusHeading.textContent = t('colStandardStatus');
   els.materialUploadedHeading.textContent = t('colStandardUploadedAt');
   els.materialPageSize.setAttribute('aria-label', t('pageSize'));
@@ -3213,6 +3284,7 @@ function start() {
     materialTypeHeading: document.getElementById('materialTypeHeading'),
     materialTagsHeading: document.getElementById('materialTagsHeading'),
     materialUploaderHeading: document.getElementById('materialUploaderHeading'),
+    materialDesensHeading: document.getElementById('materialDesensHeading'),
     materialStatusHeading: document.getElementById('materialStatusHeading'),
     materialUploadedHeading: document.getElementById('materialUploadedHeading'),
     materialClearSelection: document.getElementById('materialClearSelection'),

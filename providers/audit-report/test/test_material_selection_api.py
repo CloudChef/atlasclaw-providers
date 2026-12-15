@@ -301,6 +301,7 @@ async def test_missing_selected_attachment_fails_explicitly_without_saving_selec
     context = _context(tmp_path)
     document = await _create_document(context)
     rule = await _create_audit_rule(context)
+    await standards_service.prepare_standard(context.host, rule["id"])
     context.path_params = {"document_id": document["id"]}
     attachment = await handlers.upload_attachment(
         Request({"file": Upload("plan.txt", b"plan")}), context,
@@ -326,6 +327,7 @@ async def test_concurrent_starts_reserve_document_before_snapshot_io(tmp_path: P
     context = _context(tmp_path)
     document = await _create_document(context)
     rule = await _create_audit_rule(context)
+    await standards_service.prepare_standard(context.host, rule["id"])
     context.path_params = {"document_id": document["id"]}
     entered = threading.Event()
     release = threading.Event()
@@ -379,6 +381,7 @@ async def test_retry_reuses_frozen_attachment_after_current_attachment_is_remove
     context = _context(tmp_path)
     document = await _create_document(context)
     rule = await _create_audit_rule(context)
+    await standards_service.prepare_standard(context.host, rule["id"])
     context.path_params = {"document_id": document["id"]}
     attachment = await handlers.upload_attachment(
         Request({"file": Upload("plan.txt", b"frozen retry plan")}), context,
@@ -505,6 +508,7 @@ async def test_attachment_snapshot_survives_current_attachment_removal(tmp_path:
     context = _context(tmp_path)
     document = await _create_document(context)
     rule = await _create_audit_rule(context)
+    await standards_service.prepare_standard(context.host, rule["id"])
     context.path_params = {"document_id": document["id"]}
     attachment = await handlers.upload_attachment(
         Request({"file": Upload("plan.txt", b"frozen plan")}), context,

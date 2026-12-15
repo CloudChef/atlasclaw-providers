@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=27" />
+  <link rel="stylesheet" href="style.css?v=28" />
 </head>
 <body>
   <main class="audit-page">
@@ -119,6 +119,7 @@
                 <th id="materialTypeHeading">资料类别</th>
                 <th id="materialTagsHeading">标签</th>
                 <th id="materialUploaderHeading">上传用户</th>
+                <th id="materialDesensHeading">脱敏状态</th>
                 <th id="materialStatusHeading">状态</th>
                 <th id="materialUploadedHeading">上传时间</th>
               </tr></thead>
@@ -192,7 +193,7 @@
           <strong id="desensPreparingTitle">正在本地生成全量脱敏包（零外部模型调用）…</strong>
         </div>
         <div class="progress-bar"><span id="desensPreparingBar" style="width:15%"></span></div>
-        <p class="muted" id="desensPreparingMessage">共享标准库直接零等待复用预脱敏件，主报告与补充附件正在实时脱敏与扫描…</p>
+        <p class="muted" id="desensPreparingMessage">共享标准库复用已脱敏文件，主报告与补充附件正在实时脱敏与扫描…</p>
         <div class="modal-actions">
           <button type="button" class="btn" id="desensCancelPreparing">取消并返回</button>
         </div>
@@ -251,8 +252,8 @@
               <th id="thStandardTags">标签</th>
               <th id="thStandardRoles">适用角色</th>
               <th id="thStandardUploadedBy">上传用户</th>
-              <th id="thStandardStatus">状态</th>
               <th id="thStandardDesensitization">脱敏状态</th>
+              <th id="thStandardStatus">状态</th>
               <th id="thStandardUploadedAt">上传时间</th>
             </tr>
           </thead>
@@ -341,7 +342,7 @@
     <div class="modal-card desens-modal-card" role="dialog" aria-modal="true" aria-labelledby="standardDesensTitle">
       <div class="modal-header modal-header-sticky">
         <div>
-          <h2 id="standardDesensTitle">标准库预脱敏核验</h2>
+          <h2 id="standardDesensTitle">标准库脱敏核验</h2>
           <p class="progress-modal-subtitle" id="standardDesensSubtitle"></p>
         </div>
         <button type="button" class="modal-close-btn" id="closeStandardDesensIcon" aria-label="关闭">&times;</button>
@@ -390,6 +391,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=37"></script>
+  <script type="module" src="app.js?v=38"></script>
 </body>
 </html>

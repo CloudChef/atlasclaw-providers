@@ -694,6 +694,9 @@ async def _run_document_audit(
             raise ProviderError("Prepared PDF is outside provider storage", status_code=500, code="prepared_path_invalid") from exc
         if not prepared_pdf.is_file():
             raise ProviderError("Desensitized PDF was not created", status_code=500, code="desensitize_failed")
+        raw_source_path = Path(str(document.get("file_path") or "")).resolve() if document.get("file_path") else None
+        if raw_source_path is not None and prepared_pdf == raw_source_path:
+            raise ProviderError("主文档尚未脱敏，禁止将原始文件发送给大模型审核。", status_code=409, code="undesensitized_documents")
         await store.update(document_id, desensitized_path=str(prepared_pdf),
             desensitized_name=f"{Path(str(document.get('file_name') or 'report')).stem}_脱敏.pdf",
             progress=10, progress_text="脱敏 PDF 已就绪，正在读取共享资料",

@@ -890,11 +890,13 @@ async def prepare_standard(
     category = material_type(record)
     try:
         await _update_read_state(host, standard_id, category,
-                                record.get("rule_sheets"), read_status=READ_READING, read_error="")
+                                record.get("rule_sheets"), read_status=READ_READING, read_error="",
+                                desensitization_status="preparing")
     except asyncio.CancelledError:
         await asyncio.shield(_update_read_state(host, standard_id, category,
                                                record.get("rule_sheets"),
-                                               read_status=READ_FAILED, read_error="读取任务已取消"))
+                                               read_status=READ_FAILED, read_error="读取任务已取消",
+                                               desensitization_status="failed"))
         raise
     source = Path(str(record.get("file_path") or ""))
     try:
@@ -909,10 +911,8 @@ async def prepare_standard(
         if expected and actual_source_sha != expected:
             raise ValueError("source SHA-256 differs from the uploaded record")
 
-        # Track A: upload-time local pre-desensitization before building derived indexes/plans.
+        # Strict order: local desensitization MUST succeed BEFORE any compilation/parsing/indexing.
         desens_fields: dict[str, Any] = {}
-        effective_source = source
-        desensitized_sha = ""
         try:
             import desensitization_service
             des_manifest = await asyncio.to_thread(
@@ -922,20 +922,33 @@ async def prepare_standard(
                 str(record.get("file_name") or source.name),
                 ocr_cache_dir=shared_root(host) / ".ocr-cache",
             )
-            candidate_des = Path(str(des_manifest.get("desensitized_path") or ""))
-            if candidate_des.is_file():
-                effective_source = candidate_des
-                desensitized_sha = str(des_manifest.get("desensitized_sha256") or "")
-                desens_fields = {
-                    "desensitization_status": str(des_manifest.get("desensitization_status") or "ready"),
-                    "desensitized_sha256": desensitized_sha,
-                    "desensitization_summary": desensitization_service._standard_db_summary(des_manifest),
-                }
-        except Exception as des_exc:
+            candidate_des = Path(str(des_manifest.get("desensitized_path") or "")).resolve()
+            if not candidate_des.is_file() or candidate_des == source.resolve():
+                raise RuntimeError("脱敏未生成有效的脱敏副本文件")
+            effective_source = candidate_des
+            desensitized_sha = str(des_manifest.get("desensitized_sha256") or "")
+            if not desensitized_sha:
+                raise RuntimeError("脱敏副本缺少有效哈希摘要")
             desens_fields = {
-                "desensitization_status": "failed",
-                "desensitization_summary": {"error": f"{type(des_exc).__name__}: {des_exc}"[:300]},
+                "desensitization_status": str(des_manifest.get("desensitization_status") or "ready"),
+                "desensitized_sha256": desensitized_sha,
+                "desensitization_summary": desensitization_service._standard_db_summary(des_manifest),
             }
+            # Persist desensitized state immediately before compilation/parsing begins.
+            await _update_read_state(
+                host, standard_id, category, record.get("rule_sheets"),
+                read_status=READ_READING, read_error="", **desens_fields,
+            )
+        except Exception as des_exc:
+            err_msg = f"文档脱敏失败，未执行编译解析：{type(des_exc).__name__}: {des_exc}"[:500]
+            return await _update_read_state(
+                host, standard_id, category, record.get("rule_sheets"),
+                read_status=READ_FAILED,
+                read_error=err_msg,
+                desensitization_status="failed",
+                desensitized_sha256="",
+                desensitization_summary={"error": f"{type(des_exc).__name__}: {des_exc}"[:300]},
+            )
 
         scripts = skill_root() / "scripts"
         if str(scripts) not in sys.path:
@@ -1083,7 +1096,7 @@ def deactivate_pack(host: Any, pack_name: str) -> None:
 
 
 async def compile_standard(host: Any, standard_id: str) -> None:
-    """Compile one uploaded standard into an active rule pack."""
+    """Desensitize first, then compile one uploaded standard into an active rule pack."""
     record = await get_standard(host, standard_id)
     if record is None:
         return
@@ -1092,15 +1105,48 @@ async def compile_standard(host: Any, standard_id: str) -> None:
     if not source.is_file():
         await update_standard(host, standard_id, status=STATUS_FAILED, error_message="原始标准文件已丢失")
         return
+
+    # Strict order: desensitize BEFORE compiling the rule pack.
+    record_dir = standard_dir(host, standard_id)
+    try:
+        source = _contained_file(source, record_dir)
+        await update_standard(host, standard_id, desensitization_status="preparing", status=STATUS_COMPILING, error_message="")
+        import desensitization_service
+        des_manifest = await asyncio.to_thread(
+            desensitization_service.pre_desensitize_standard_sync,
+            record_dir,
+            source,
+            str(record.get("file_name") or source.name),
+            ocr_cache_dir=shared_root(host) / ".ocr-cache",
+        )
+        compile_source = Path(str(des_manifest.get("desensitized_path") or "")).resolve()
+        if not compile_source.is_file() or compile_source == source.resolve():
+            raise RuntimeError("脱敏未生成有效的脱敏副本文件")
+        await update_standard(
+            host, standard_id,
+            desensitization_status=str(des_manifest.get("desensitization_status") or "ready"),
+            desensitized_sha256=str(des_manifest.get("desensitized_sha256") or ""),
+            desensitization_summary=desensitization_service._standard_db_summary(des_manifest),
+        )
+    except Exception as des_exc:
+        await update_standard(
+            host, standard_id,
+            desensitization_status="failed",
+            desensitized_sha256="",
+            desensitization_summary={"error": f"{type(des_exc).__name__}: {des_exc}"[:300]},
+            status=STATUS_FAILED,
+            error_message=f"文档脱敏失败，未执行编译：{type(des_exc).__name__}: {des_exc}"[:500],
+        )
+        return
+
     # Build a fresh revision so failed recompiles cannot remove an active pack.
     pack_name = f"standard-{uuid.uuid4().hex}"
     pack_dir = rules_root(host) / "packs" / pack_name
     pack_path = pack_dir / "pack.json"
-    await update_standard(host, standard_id, status=STATUS_COMPILING, error_message="")
 
     scripts = skill_root() / "scripts"
     compile_cmd = [
-        sys.executable, str(scripts / "rules_compile.py"), str(source),
+        sys.executable, str(scripts / "rules_compile.py"), str(compile_source),
         "--pack", pack_name,
         "--out", str(pack_dir),
         "--title", str(record.get("file_name") or pack_name),

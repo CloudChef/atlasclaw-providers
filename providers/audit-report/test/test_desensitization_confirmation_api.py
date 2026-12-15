@@ -499,6 +499,7 @@ async def test_document_confirmation_full_lifecycle_and_zero_bypass(tmp_path: Pa
 async def test_mutation_invalidates_awaiting_confirmation_and_cancel_works(tmp_path: Path) -> None:
     ctx = _context(tmp_path)
     await _create_standard_record(ctx, "std-r", "rules.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+    await standards_service.prepare_standard(ctx.host, "std-r")
     doc = await _create_document_record(ctx, "sample.pdf", _make_pdf_bytes(["Report No.: R-1"]))
     ctx.path_params = {"document_id": doc["id"]}
 
@@ -520,6 +521,77 @@ async def test_mutation_invalidates_awaiting_confirmation_and_cancel_works(tmp_p
     cancel_resp = await handlers.cancel_document_desensitization(_Request(), ctx)
     assert cancel_resp["cancelled"] is True
     assert (await store.get(doc["id"], "alice"))["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_strict_pre_audit_blocks_undesensitized_standards_and_backfill_targets_only_undesensitized(
+    tmp_path: Path,
+) -> None:
+    ctx = _context(tmp_path)
+    await _create_standard_record(ctx, "std-clean", "clean-rules.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+    await standards_service.prepare_standard(ctx.host, "std-clean")
+    # Legacy standard without desensitization yet
+    await _create_standard_record(ctx, "std-raw", "raw-rules.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+    doc = await _create_document_record(ctx, "sample.pdf", _make_pdf_bytes(["Report No.: R-9"]))
+    ctx.path_params = {"document_id": doc["id"]}
+
+    # 1. Attempting prepare with un-desensitized shared standard MUST immediately error listing filename
+    with pytest.raises(ProviderError) as prep_err:
+        await handlers.prepare_document_desensitization(
+            _Request(payload={"standard_ids": ["std-raw"], "attachment_ids": [], "sync": True}), ctx,
+        )
+    assert prep_err.value.status_code == 409
+    assert prep_err.value.code == "undesensitized_documents"
+    assert "raw-rules.md" in prep_err.value.detail
+
+    # 2. Attempting direct start_audit with un-desensitized shared standard MUST also error immediately
+    with pytest.raises(ProviderError) as start_err:
+        await handlers.start_audit(
+            _Request(payload={"standard_ids": ["std-raw"], "attachment_ids": [], "confirmation_id": "any"}), ctx,
+        )
+    assert start_err.value.status_code == 409
+    assert start_err.value.code == "undesensitized_documents"
+    assert "raw-rules.md" in start_err.value.detail
+
+    # 3. Clicking 脱敏 on already-desensitized doc only -> skips it (0 queued)
+    skip_res = await handlers.backfill_standards_desensitization(
+        _Request(payload={"standard_ids": ["std-clean"], "sync": True}), ctx,
+    )
+    assert skip_res["queued"] == 0
+    assert skip_res["skipped_already_desensitized"] == 1
+
+    # 4. Clicking 脱敏 on mixed selection -> ONLY processes std-raw (desensitizes first, then compiles/reads)
+    mixed_res = await handlers.backfill_standards_desensitization(
+        _Request(payload={"standard_ids": ["std-clean", "std-raw"], "sync": True}), ctx,
+    )
+    assert mixed_res["queued"] == 1
+    assert mixed_res["skipped_already_desensitized"] == 1
+    assert mixed_res["succeeded"] == 1
+    raw_after = await standards_service.get_standard(ctx.host, "std-raw")
+    assert raw_after["desensitization_status"] == "ready"
+    assert raw_after["read_status"] == standards_service.READ_READY
+
+    # 5. Once desensitized, prepare succeeds cleanly
+    ok_prep = await handlers.prepare_document_desensitization(
+        _Request(payload={"standard_ids": ["std-raw"], "attachment_ids": [], "sync": True}), ctx,
+    )
+    assert ok_prep["status"] == "awaiting_confirmation"
+
+
+@pytest.mark.asyncio
+async def test_desensitize_failure_blocks_standard_compilation(tmp_path: Path, monkeypatch) -> None:
+    ctx = _context(tmp_path)
+    await _create_standard_record(ctx, "std-fail", "broken-rules.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("simulated desensitize crash")
+
+    monkeypatch.setattr(desensitization_service, "pre_desensitize_standard_sync", boom)
+    res = await standards_service.prepare_standard(ctx.host, "std-fail")
+    assert res is not None
+    assert res["desensitization_status"] == "failed"
+    assert res["read_status"] == standards_service.READ_FAILED
+    assert "脱敏失败" in str(res.get("read_error") or "")
 
 
 # ---------------------------------------------------------------------------
