@@ -316,3 +316,21 @@ def test_bundle_builder_and_visual_pdf_compliance(tmp_path: Path) -> None:
     assert vis["desensitized"] is True
     assert Path(vis["pdf"]).resolve() == Path(rpt_item["desensitized_path"]).resolve()
     assert vis["source_sha256"] == rpt_item["desensitized_sha256"]
+
+
+def test_skill_loader_works_in_fresh_python_process() -> None:
+    import subprocess
+    import sys
+
+    script_dir = str(Path(__file__).resolve().parents[1] / "skills" / "audit-report" / "scripts")
+    code = (
+        f"import sys; sys.path.insert(0, {script_dir!r}); "
+        "import desensitize_skill_loader as loader; "
+        "m = loader.load_desensitize_module('desensitize_bundle'); "
+        "assert hasattr(m, 'build_desensitization_bundle'); "
+        "print(loader.resolve_desensitize_skill_dir())"
+    )
+    proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, f"Fresh python import failed: {proc.stderr}"
+    assert "document-desensitize" in proc.stdout
+
