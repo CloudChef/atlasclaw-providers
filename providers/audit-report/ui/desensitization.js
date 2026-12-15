@@ -270,6 +270,10 @@ export function createDesensitizationController(deps) {
     wb.sheetIndex = 0;
     wb.busy = false;
     if (els.desensDeclarationCheck) els.desensDeclarationCheck.checked = false;
+    if (els.desensDownloadZip) {
+      els.desensDownloadZip.hidden = true;
+      els.desensDownloadZip.disabled = true;
+    }
 
     els.auditView.hidden = true;
     els.standardsView.hidden = true;
@@ -304,6 +308,10 @@ export function createDesensitizationController(deps) {
       if (wb.documentId !== docId || els.desensitizationConfirmView.hidden) return;
       els.desensDocName.textContent = data.file_name || els.desensDocName.textContent || '';
       if (data.status === 'preparing') {
+        if (els.desensDownloadZip) {
+          els.desensDownloadZip.hidden = true;
+          els.desensDownloadZip.disabled = true;
+        }
         els.desensPreparingPanel.hidden = false;
         els.desensWorkbenchBody.hidden = true;
         els.desensPreparingBar.style.width = `${Math.max(8, Math.min(98, Number(data.progress) || 15))}%`;
@@ -318,8 +326,26 @@ export function createDesensitizationController(deps) {
         wb.pollTimer = window.setTimeout(fetchWorkbenchState, 1500);
         return;
       }
+      if (data.status === 'failed') {
+        if (els.desensDownloadZip) {
+          els.desensDownloadZip.hidden = true;
+          els.desensDownloadZip.disabled = true;
+        }
+        els.desensPreparingPanel.hidden = true;
+        els.desensWorkbenchBody.hidden = false;
+        const errMsg = data.error || '脱敏生成失败，请返回检查文档后重试。';
+        els.desensGateBanner.innerHTML = `<span class="error-line">脱敏生成失败：${escapeHtml(errMsg)}</span>`;
+        if (els.desensItemGroups) els.desensItemGroups.innerHTML = '';
+        if (els.desensPreviewBody) els.desensPreviewBody.innerHTML = `<p class="error-line" style="padding:16px;">${escapeHtml(errMsg)}</p>`;
+        showToast(errMsg, 'error');
+        return;
+      }
       els.desensPreparingPanel.hidden = true;
       els.desensWorkbenchBody.hidden = false;
+      if (els.desensDownloadZip) {
+        els.desensDownloadZip.hidden = false;
+        els.desensDownloadZip.disabled = false;
+      }
       wb.manifest = data;
       if (!wb.selectedItemId || !data.items.some(i => i.item_id === wb.selectedItemId)) {
         const firstReport = data.items.find(i => i.category === 'report');
@@ -1212,7 +1238,10 @@ export function createDesensitizationController(deps) {
     els.desensSpecModal?.addEventListener('click', e => { if (e.target === els.desensSpecModal) closeSpecModal(); });
 
     els.desensDownloadZip?.addEventListener('click', () => {
-      if (!wb.documentId) return;
+      if (!wb.documentId || !wb.manifest) {
+        showToast('脱敏包尚未生成完成，请等待脱敏预览就绪后再下载。', 'info');
+        return;
+      }
       window.open(`${apiBase()}/documents/${encodeURIComponent(wb.documentId)}/desensitization/download-zip`, '_blank', 'noopener');
     });
 

@@ -38,7 +38,6 @@ html, body {
   gap: 16px;
   padding-bottom: 18px;
 }
-.audit-page.is-library .page-header { display: none; }
 
 .page-header h1 {
   margin: 0;
@@ -1414,7 +1413,7 @@ button.is-loading::before {
   font-size: 11px; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; color: #334155;
 }
 .library-desens-hint .action {
-  margin-left: 6px; font-size: 12px; vertical-align: baseline;
+  display: inline; padding: 0; margin-left: 6px; font-size: 12px; vertical-align: baseline;
 }
 
 .desens-scope-dialog-intro {

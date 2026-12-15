@@ -1351,6 +1351,8 @@ def _build_embedded_image_items(
     parent_file_name: str,
     parent_kind: str,
     extracted_images: list[dict[str, Any]],
+    *,
+    target_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for idx, img in enumerate(extracted_images or [], 1):
@@ -1360,6 +1362,21 @@ def _build_embedded_image_items(
         orig_p = Path(str(img.get("original_path") or ""))
         if not des_p.is_file():
             continue
+        ext = des_p.suffix.lower() or ".png"
+        final_des_p = des_p.resolve()
+        final_orig_p = orig_p.resolve() if orig_p.is_file() else None
+        if target_dir is not None:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            staged_des = (target_dir / f"img_{idx}_desens{ext}").resolve()
+            if staged_des != final_des_p:
+                _link_or_copy(final_des_p, staged_des)
+                final_des_p = staged_des
+            if final_orig_p is not None and final_orig_p.is_file():
+                orig_ext = final_orig_p.suffix.lower() or ext
+                staged_orig = (target_dir / f"img_{idx}_orig{orig_ext}").resolve()
+                if staged_orig != final_orig_p:
+                    _link_or_copy(final_orig_p, staged_orig)
+                    final_orig_p = staged_orig
         sheet = str(img.get("sheet") or "")
         boxes = list(img.get("boxes") or [])
         items.append({
@@ -1368,11 +1385,11 @@ def _build_embedded_image_items(
             "parent_item_id": parent_item_id,
             "parent_kind": parent_kind,
             "file_name": f"{parent_file_name} ({sheet or '嵌图'} #{idx})",
-            "extension": des_p.suffix.lower() or ".png",
-            "source_path": str(orig_p.resolve()) if orig_p.is_file() else str(des_p.resolve()),
-            "desensitized_path": str(des_p.resolve()),
-            "source_sha256": str(img.get("source_sha256") or (_sha256_file(orig_p) if orig_p.is_file() else "")),
-            "desensitized_sha256": str(img.get("desensitized_sha256") or _sha256_file(des_p)),
+            "extension": ext,
+            "source_path": str(final_orig_p) if (final_orig_p is not None and final_orig_p != final_des_p) else "",
+            "desensitized_path": str(final_des_p),
+            "source_sha256": str(img.get("source_sha256") or (_sha256_file(final_orig_p) if final_orig_p is not None else "")),
+            "desensitized_sha256": str(img.get("desensitized_sha256") or _sha256_file(final_des_p)),
             "page_count": 1,
             "reused_pre_desensitized": False,
             "library_confirmed": False,
@@ -1566,6 +1583,7 @@ async def start_prepare_document_desensitization(
                 items.append(att_item)
                 items.extend(_build_embedded_image_items(
                     item_id, att_name, "attachment", res.get("extracted_images") or [],
+                    target_dir=item_dir / "embedded_images",
                 ))
 
             # 3. Shared Standards (zero-wait reuse < 50ms when pre-desensitized!)
@@ -1656,6 +1674,7 @@ async def start_prepare_document_desensitization(
                 items.append(std_item)
                 items.extend(_build_embedded_image_items(
                     item_id, s_name, "standard", std_manifest.get("extracted_images") or [],
+                    target_dir=item_dir / "embedded_images",
                 ))
 
             # Verify every active item has a valid on-disk desensitized file distinct from source
@@ -1772,6 +1791,20 @@ async def get_document_desensitization(
             "message": str(state.get("message") or document.get("progress_text") or "正在本地脱敏"),
             "policy_info": get_policy_info(),
         }
+    if attempt_id and Path(attempt_id).name == attempt_id:
+        state_file = _attempt_desens_dir(host, doc_id, attempt_id) / "state.json"
+        manifest_file = _attempt_desens_dir(host, doc_id, attempt_id) / "bundle-manifest.json"
+        if not manifest_file.is_file() and state_file.is_file():
+            state = _read_json(state_file)
+            if str(state.get("status") or "") == "failed":
+                return {
+                    "document_id": doc_id,
+                    "file_name": document.get("file_name") or "",
+                    "status": "failed",
+                    "attempt_id": attempt_id,
+                    "error": str(state.get("error") or document.get("error_message") or "脱敏准备失败"),
+                    "policy_info": get_policy_info(),
+                }
     _des_root, manifest = _load_active_manifest(host, document)
     return _public_manifest(base_url, document, manifest, host)
 
