@@ -725,3 +725,91 @@ async def test_engine_confirmation_gate_blocks_missing_or_tampered_files_before_
             require_confirmation=True, confirmation_receipt=valid_receipt,
         )
     assert llm_called is False
+
+
+@pytest.mark.asyncio
+async def test_material_draft_defaults_to_desensitized_standards_and_surfaces_cross_page_undesensitized(
+    tmp_path: Path,
+) -> None:
+    ctx = _context(tmp_path)
+    await _create_standard_record(ctx, "std-rules", "AI报告审核规则_final.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+    await standards_service.prepare_standard(ctx.host, "std-rules")
+    await _create_standard_record(ctx, "std-ledger", "2026年度仪器设备台账.xlsx", _make_ledger_xlsx_bytes(), material_type="equipment_ledger")
+    await standards_service.prepare_standard(ctx.host, "std-ledger")
+    # Two legacy un-desensitized standards sitting in the library
+    await _create_standard_record(ctx, "std-raw-1", "未脱敏历史标准1.md", b"# Raw 1\n", material_type="test_standard")
+    await _create_standard_record(ctx, "std-raw-2", "未脱敏历史标准2.xlsx", _make_ledger_xlsx_bytes(), material_type="reference")
+
+    report_pdf = _make_pdf_bytes(["Report No.: GDTSQ2502519C01C", "Client Name: Demo Client"])
+    doc = await _create_document_record(ctx, "GDTSQ2502519C01C 正式报告.pdf", report_pdf)
+    ctx.path_params = {"document_id": doc["id"]}
+
+    # 1. Default material draft auto-selects ONLY the 2 desensitized standards (skipping un-desensitized ones)
+    draft = await handlers.create_or_load_material_draft(_Request(), ctx)
+    assert draft["selected_count"] == 2
+    assert draft["undesensitized_selected_count"] == 0
+    assert draft["undesensitized_selected_ids"] == []
+
+    page1 = await handlers.list_draft_standards(
+        _Request(query={"draft_id": draft["draft_id"], "page": "1", "page_size": "1"}), ctx,
+    )
+    assert page1["total"] == 4
+    assert page1["filtered_selectable_count"] == 2
+    assert page1["filtered_selectable_selected_count"] == 2
+    assert page1["undesensitized_selected_count"] == 0
+
+    # 2. Proceeding directly with default draft succeeds without 409 undesensitized_documents
+    prep = await handlers.prepare_document_desensitization(
+        _Request(payload={
+            "draft_id": draft["draft_id"],
+            "revision": draft["revision"],
+            "attachment_ids": [],
+            "sync": True,
+        }),
+        ctx,
+    )
+    assert prep["status"] == "awaiting_confirmation"
+    await handlers.cancel_document_desensitization(_Request(), ctx)
+
+    # 3. Explicitly selecting an un-desensitized standard surfaces cross-page summary even on page 1 (page_size=1)
+    updated = await handlers.update_material_draft(
+        _Request(payload={
+            "draft_id": draft["draft_id"],
+            "revision": draft["revision"],
+            "add_ids": ["std-raw-2"],
+        }),
+        ctx,
+    )
+    assert updated["selected_count"] == 3
+    assert updated["undesensitized_selected_count"] == 1
+    assert updated["undesensitized_selected_ids"] == ["std-raw-2"]
+    assert updated["undesensitized_selected_names"] == ["未脱敏历史标准2.xlsx"]
+
+    page1_after = await handlers.list_draft_standards(
+        _Request(query={"draft_id": draft["draft_id"], "page": "1", "page_size": "1"}), ctx,
+    )
+    assert page1_after["undesensitized_selected_count"] == 1
+    assert page1_after["undesensitized_selected_ids"] == ["std-raw-2"]
+
+    # 4. In-place 1-click backfill from Setup view clears the un-desensitized blocker
+    await handlers.backfill_standards_desensitization(
+        _Request(payload={"standard_ids": ["std-raw-2"], "sync": True}), ctx,
+    )
+    page1_fixed = await handlers.list_draft_standards(
+        _Request(query={"draft_id": draft["draft_id"], "page": "1", "page_size": "1"}), ctx,
+    )
+    assert page1_fixed["undesensitized_selected_count"] == 0
+    assert page1_fixed["filtered_selectable_count"] == 3
+
+    # 5. Select-all filter actions (replace_with_filter / add_with_filter) skip remaining un-desensitized std-raw-1
+    replaced = await handlers.update_material_draft(
+        _Request(payload={
+            "draft_id": draft["draft_id"],
+            "revision": updated["revision"],
+            "replace_with_filter": {},
+        }),
+        ctx,
+    )
+    assert replaced["selected_count"] == 3
+    assert replaced["undesensitized_selected_count"] == 0
+
