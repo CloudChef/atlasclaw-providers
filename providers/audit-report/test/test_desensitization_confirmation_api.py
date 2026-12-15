@@ -594,6 +594,56 @@ async def test_desensitize_failure_blocks_standard_compilation(tmp_path: Path, m
     assert "脱敏失败" in str(res.get("read_error") or "")
 
 
+@pytest.mark.asyncio
+async def test_reused_standard_embedded_images_staged_inside_bundle_and_downloadable_in_zip(tmp_path: Path) -> None:
+    import io
+    import zipfile
+    import openpyxl
+    from openpyxl.drawing.image import Image as XLImage
+    from PIL import Image
+
+    ctx = _context(tmp_path)
+    # Build an Excel audit-rules standard with a real embedded PNG image
+    img_buf = io.BytesIO()
+    Image.new("RGB", (80, 40), color=(220, 230, 240)).save(img_buf, format="PNG")
+    img_buf.seek(0)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["编号", "审核项目", "审核规则", "级别"])
+    ws.append(["R01", "报告编号一致性", "封面与正文报告编号应一致", "A"])
+    ws.add_image(XLImage(img_buf), "E2")
+    xlsx_buf = io.BytesIO()
+    wb.save(xlsx_buf)
+
+    await _create_standard_record(
+        ctx, "std-emb", "rules-with-img.xlsx", xlsx_buf.getvalue(), material_type="audit_rules",
+    )
+    prepared_std = await standards_service.prepare_standard(ctx.host, "std-emb")
+    assert prepared_std is not None
+    assert prepared_std["desensitization_status"] in {"ready", "pending_review"}
+
+    doc = await _create_document_record(ctx, "report.pdf", _make_pdf_bytes(["Report No.: R-100"]))
+    ctx.path_params = {"document_id": doc["id"]}
+
+    prep = await handlers.prepare_document_desensitization(
+        _Request(payload={"standard_ids": ["std-emb"], "attachment_ids": [], "sync": True}), ctx,
+    )
+    assert prep["status"] == "awaiting_confirmation"
+    manifest = await handlers.get_document_desensitization(_Request(), ctx)
+    img_items = [it for it in manifest["items"] if it["category"] == "image"]
+    assert len(img_items) >= 1
+
+    # Download ZIP must succeed and contain report PDF + standard XLSX + embedded image
+    zip_resp = await handlers.download_document_desensitization_zip(_Request(), ctx)
+    assert zip_resp.media_type == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(zip_resp.body), "r") as zf:
+        names = zf.namelist()
+    assert any(n.endswith(".pdf") for n in names)
+    assert any(n.endswith(".xlsx") for n in names)
+    assert any(n.endswith(".png") for n in names)
+
+
 # ---------------------------------------------------------------------------
 # Engine-Layer Hard Gate Tests (`run_document_audit.audit_prepared`)
 # ---------------------------------------------------------------------------

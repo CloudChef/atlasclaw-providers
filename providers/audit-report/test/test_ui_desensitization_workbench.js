@@ -391,6 +391,10 @@ test('desensitization scope description is rendered for 脱敏 button dialog, li
   assert.match(html, /id="desensWorkbenchScope"/);
   assert.match(desensSource, /文档脱敏说明与确认/);
   assert.match(desensSource, /开始脱敏并编译/);
+  // Keep top page header visible when switching to shared standards library tab
+  assert.doesNotMatch(css, /\.audit-page\.is-library\s+\.page-header\s*\{\s*display:\s*none/);
+  // ZIP download button must remain hidden/disabled until bundle manifest is ready
+  assert.match(html, /id="desensDownloadZip"\s+hidden\s+disabled/);
 });
 
 
