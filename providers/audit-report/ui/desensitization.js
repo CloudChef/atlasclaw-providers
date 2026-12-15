@@ -1,0 +1,1352 @@
+/*
+ * Copyright 2026 Qianyun, Inc., All rights reserved.
+ * Desensitization preview, OCR box editor, manual redaction canvas,
+ * library pre-desensitization modal, and human confirmation workbench.
+ */
+
+export function desensitizationBadgeInfo(standard) {
+  const status = String(standard?.desensitization_status || '');
+  const summary = (standard && typeof standard.desensitization_summary === 'object' && standard.desensitization_summary) || {};
+  const warnings = Number(summary.residual_warning_count || 0);
+  if (status === 'preparing') {
+    return { cls: 'desens-pill-preparing', text: '预脱敏中…', ready: false };
+  }
+  if (status === 'failed') {
+    return { cls: 'desens-pill-failed', text: '预脱敏失败', ready: false };
+  }
+  if (summary.library_confirmed) {
+    return { cls: 'desens-pill-confirmed', text: '已预脱敏确认', ready: true };
+  }
+  if (status === 'pending_review' || warnings > 0) {
+    return { cls: 'desens-pill-warn', text: warnings > 0 ? `待复核(${warnings}告警)` : '待复核', ready: false };
+  }
+  if (status === 'ready') {
+    return { cls: 'desens-pill-ready', text: '已预脱敏', ready: true };
+  }
+  return { cls: 'desens-pill-none', text: '未预脱敏', ready: false };
+}
+
+export function summarizeBundleProgress(manifest) {
+  const items = Array.isArray(manifest?.items) ? manifest.items : [];
+  const active = items.filter(i => !i.excluded);
+  const excluded = items.filter(i => i.excluded);
+  const countCat = cat => {
+    const list = active.filter(i => i.category === cat);
+    return { total: list.length, reviewed: list.filter(i => i.reviewed).length };
+  };
+  const report = countCat('report');
+  const attachment = countCat('attachment');
+  const image = countCat('image');
+  const standard = countCat('standard');
+  const standardReused = active.filter(i => i.category === 'standard' && i.reused_pre_desensitized).length;
+  const totalWarnings = active.reduce((acc, i) => acc + (Array.isArray(i.residual_warnings) ? i.residual_warnings.length : 0), 0);
+  const totalRedactions = active.reduce((acc, i) => acc + (Number(i.redaction_count) || 0), 0);
+  const unreviewed = active.filter(i => !i.reviewed);
+  return {
+    total: items.length,
+    active: active.length,
+    excluded: excluded.length,
+    report,
+    attachment,
+    image,
+    standard,
+    standardReused,
+    totalWarnings,
+    totalRedactions,
+    unreviewedCount: unreviewed.length,
+    allReviewed: report.total >= 1 && unreviewed.length === 0,
+  };
+}
+
+export function canConfirmBundle(manifest, declarationChecked) {
+  if (!manifest || !declarationChecked) return false;
+  const prog = summarizeBundleProgress(manifest);
+  return prog.allReviewed;
+}
+
+export function createDesensitizationController(deps) {
+  const {
+    api,
+    apiBase,
+    escapeHtml,
+    formatTime,
+    showToast,
+    notifyCore,
+    showConfirm,
+    openManagementDialog,
+    closeManagementDialog,
+    loadDocuments,
+    loadStandards,
+    switchView,
+    openMaterialSetup,
+    findDocument,
+    state,
+    els,
+  } = deps;
+
+  const wb = {
+    documentId: '',
+    queue: [],
+    manifest: null,
+    pollTimer: null,
+    filter: 'all', // all | warnings | unreviewed
+    selectedItemId: '',
+    viewMode: 'item', // item | image_wall
+    compareMode: false,
+    showOcrBoxes: true,
+    drawMode: false,
+    page: 1,
+    zoom: 100,
+    sheetIndex: 0,
+    busy: false,
+    previewRequestVersion: 0,
+    cachedPreview: null,
+    // Standard modal state
+    stdId: '',
+    stdData: null,
+    stdMode: 'desensitized',
+    stdPage: 1,
+    stdSheetIndex: 0,
+    stdDrawMode: false,
+    stdShowOcr: true,
+    stdBusy: false,
+    // Receipt modal state
+    receiptDocId: '',
+  };
+
+  function clearPoll() {
+    if (wb.pollTimer) {
+      window.clearTimeout(wb.pollTimer);
+      wb.pollTimer = null;
+    }
+  }
+
+  function currentItem() {
+    if (!wb.manifest?.items) return null;
+    return wb.manifest.items.find(i => i.item_id === wb.selectedItemId) || null;
+  }
+
+  function itemPreviewUrl(documentId, itemId, { mode = 'desensitized', page = 1, sha = '' } = {}) {
+    const params = new URLSearchParams({ mode, page: String(page) });
+    if (sha) params.set('v', sha.slice(0, 12));
+    return `${apiBase()}/documents/${encodeURIComponent(documentId)}/desensitization/items/${encodeURIComponent(itemId)}/preview?${params}`;
+  }
+
+  function standardPreviewUrl(standardId, { mode = 'desensitized', page = 1, imageId = '', sha = '' } = {}) {
+    const params = new URLSearchParams({ mode, page: String(page) });
+    if (imageId) params.set('image_id', imageId);
+    if (sha) params.set('v', sha.slice(0, 12));
+    return `${apiBase()}/standards/${encodeURIComponent(standardId)}/desensitization/preview?${params}`;
+  }
+
+  function openSpecModal(policyInfo = null) {
+    const info = policyInfo || wb.manifest?.policy_info || wb.stdData?.policy_info || null;
+    const forced = info?.forced_categories || [
+      { title: '1. 委托方与客户身份', examples: '委托单位、生产单位、客户名称、受检方等' },
+      { title: '2. 供应链与供应商身份', examples: '材质/材料/表面处理/一级供应商等' },
+      { title: '3. 联系信息与客户地址', examples: '客户地址、联系人、手机、座机、传真、邮箱等' },
+      { title: '4. 主机厂与保密车型/项目', examples: '车厂、OEM、车型、项目名称、保密代号等' },
+      { title: '5. 样品/零件保密名称与描述', examples: '样品名称、规格、零件名称、被测件名称等' },
+      { title: '6. 个人身份与手写签名', examples: '编制/审核/批准人姓名与手写签名、身份证号、工号等' },
+      { title: '7. 图片与视觉敏感元素', examples: '客户 Logo、手写签名图、扫描件/照片敏感文字与车标、EXIF 路径' },
+      { title: '8. 文档隐藏元数据与批注', examples: '作者/公司属性、批注/修订者姓名、源本地路径' },
+    ];
+    const retained = info?.retained_whitelist || [
+      { title: '试验/检测机构自身信息', examples: '实验室名称、试验单位地址等' },
+      { title: '编号与版本标识', examples: '报告编号、委托单号、合同号、软硬件版本号' },
+      { title: '样品与零件编码', examples: '样品编号、零件号（Part No.）、批次号、样品数量' },
+      { title: '标准与测试技术内容', examples: '检测项目、标准号与版本、方法、评判要求、工艺' },
+      { title: '设备与日期时间链', examples: '设备名称/内部编号、校准有效期、收样/检测/签发日期' },
+      { title: '实测数据、印章与照片主体', examples: '实测数值/单位/结论、检测章、照片中样品标签与缺陷主体' },
+    ];
+    els.desensSpecBody.innerHTML = `
+      <p class="muted" style="margin:0 0 12px;">策略版本：<code>${escapeHtml(info?.policy_version || '2.0.0')}</code> · 任何送审文本、表格、页面图与嵌图在发送给外部大模型前，均须满足以下脱敏规范并由人工核验确认。</p>
+      <div class="desens-spec-grid">
+        <div class="desens-spec-col desens-spec-forced">
+          <h3>必须脱敏范围（8 大类 · 物理擦除）</h3>
+          <ul>${forced.map(c => `<li><strong>${escapeHtml(c.title)}</strong><span>${escapeHtml(c.examples)}</span></li>`).join('')}</ul>
+        </div>
+        <div class="desens-spec-col desens-spec-retained">
+          <h3>明确保留白名单（保障审核准确率）</h3>
+          <ul>${retained.map(c => `<li><strong>${escapeHtml(c.title)}</strong><span>${escapeHtml(c.examples)}</span></li>`).join('')}</ul>
+          <div class="desens-spec-tip"><strong>目视兜底提示：</strong>纯图形车标、强反光潦草手写字或保密外观轮廓，请使用工作台「拖框涂黑」或对单张图片点击「排除出送审」。</div>
+        </div>
+      </div>
+    `;
+    els.desensSpecModal.hidden = false;
+  }
+
+  function closeSpecModal() {
+    if (els.desensSpecModal) els.desensSpecModal.hidden = true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Confirmation Workbench (Track B)
+  // -------------------------------------------------------------------------
+
+  async function openConfirmWorkbench(documentId, queue = []) {
+    clearPoll();
+    wb.documentId = String(documentId);
+    wb.queue = Array.isArray(queue) ? queue.filter(id => String(id) !== wb.documentId) : [];
+    wb.manifest = null;
+    wb.filter = 'all';
+    wb.selectedItemId = '';
+    wb.viewMode = 'item';
+    wb.compareMode = false;
+    wb.drawMode = false;
+    wb.page = 1;
+    wb.zoom = 100;
+    wb.sheetIndex = 0;
+    wb.busy = false;
+    if (els.desensDeclarationCheck) els.desensDeclarationCheck.checked = false;
+
+    els.auditView.hidden = true;
+    els.standardsView.hidden = true;
+    els.setupView.hidden = true;
+    els.desensitizationConfirmView.hidden = false;
+    els.page.classList.add('is-setup');
+    els.page.classList.remove('is-library');
+    state.view = 'audit';
+
+    const doc = findDocument(wb.documentId);
+    els.desensDocName.textContent = doc?.file_name || '';
+    updateQueueBadge();
+    await fetchWorkbenchState();
+  }
+
+  function updateQueueBadge() {
+    if (!els.desensQueueBadge) return;
+    if (wb.queue.length > 0) {
+      els.desensQueueBadge.hidden = false;
+      els.desensQueueBadge.textContent = `批量队列：剩余 ${wb.queue.length} 份待确认`;
+    } else {
+      els.desensQueueBadge.hidden = true;
+    }
+  }
+
+  async function fetchWorkbenchState() {
+    clearPoll();
+    const docId = wb.documentId;
+    if (!docId || els.desensitizationConfirmView.hidden) return;
+    try {
+      const data = await api(`/documents/${encodeURIComponent(docId)}/desensitization`);
+      if (wb.documentId !== docId || els.desensitizationConfirmView.hidden) return;
+      els.desensDocName.textContent = data.file_name || els.desensDocName.textContent || '';
+      if (data.status === 'preparing') {
+        els.desensPreparingPanel.hidden = false;
+        els.desensWorkbenchBody.hidden = true;
+        els.desensPreparingBar.style.width = `${Math.max(8, Math.min(98, Number(data.progress) || 15))}%`;
+        els.desensPreparingMessage.textContent = data.message || '正在本地执行脱敏与敏感残留扫描…';
+        wb.pollTimer = window.setTimeout(fetchWorkbenchState, 1500);
+        return;
+      }
+      els.desensPreparingPanel.hidden = true;
+      els.desensWorkbenchBody.hidden = false;
+      wb.manifest = data;
+      if (!wb.selectedItemId || !data.items.some(i => i.item_id === wb.selectedItemId)) {
+        const firstReport = data.items.find(i => i.category === 'report');
+        wb.selectedItemId = firstReport ? firstReport.item_id : (data.items[0]?.item_id || '');
+      }
+      renderWorkbench();
+      await loadSelectedItemPreview();
+    } catch (error) {
+      if (wb.documentId !== docId) return;
+      els.desensPreparingPanel.hidden = true;
+      els.desensWorkbenchBody.hidden = false;
+      els.desensGateBanner.innerHTML = `<span class="error-line">加载脱敏确认清单失败：${escapeHtml(error.message)}</span>`;
+      showToast(error.message, 'error');
+    }
+  }
+
+  function renderWorkbench() {
+    const m = wb.manifest;
+    if (!m) return;
+    const prog = summarizeBundleProgress(m);
+
+    // Top security gate banner
+    els.desensGateBanner.innerHTML = `
+      <div class="desens-gate-title">⚠️ 安全门禁：以下为本次将发送给大模型的【全部】内容（主报告、共享检测标准、补充附件及图片）。未点击底部「确认符合脱敏规范并开始 AI 审核」前，系统不会向任何外部大模型发送任何数据。</div>
+      <div class="desens-gate-stats">
+        <span>主报告 <strong>${prog.report.total}</strong></span>
+        <span>补充附件 <strong>${prog.attachment.total}</strong></span>
+        <span>视觉图片 <strong>${prog.image.total}</strong></span>
+        <span>共享标准 <strong>${prog.standard.total}</strong>（${prog.standardReused} 份预脱敏零等待）</span>
+        <span>已脱敏 <strong>${prog.totalRedactions}</strong> 处</span>
+        <span class="${prog.totalWarnings ? 'desens-stat-warn' : 'desens-stat-ok'}">残留告警 <strong>${prog.totalWarnings}</strong> 处</span>
+        <span>锁定摘要 <code>${escapeHtml((m.bundle_sha256 || '').slice(0, 12))}</code></span>
+      </div>
+    `;
+
+    // OCR degraded notice
+    if (m.summary?.ocr_models_unavailable) {
+      els.desensOcrBanner.hidden = false;
+      els.desensOcrBanner.innerHTML = '⚠️ 离线 OCR 模型文件尚未部署，扫描件与照片需在右侧通过「目视核验 + 拖框涂黑」或「排除出送审」完成兜底确认。';
+    } else {
+      els.desensOcrBanner.hidden = true;
+    }
+
+    // Prior identical bundle confirmation reuse banner
+    if (m.matches_prior_confirmation && m.prior_confirmation) {
+      const p = m.prior_confirmation;
+      els.desensPriorBanner.hidden = false;
+      els.desensPriorBanner.innerHTML = `
+        <div><strong>检测到完全一致的已确认脱敏包</strong>（校验码 <code>${escapeHtml((p.bundle_sha256 || '').slice(0, 12))}</code>，曾由 ${escapeHtml(p.confirmed_by || '当前用户')} 于 ${escapeHtml(formatTime(p.confirmed_at))} 确认）。如复审无需修改，可直接复用上次确认。</div>
+        <button type="button" class="btn btn-primary btn-sm" id="desensReusePriorBtn">复用上次确认并立即审核</button>
+      `;
+    } else {
+      els.desensPriorBanner.hidden = true;
+    }
+
+    // Filter tabs
+    const allItems = m.items || [];
+    const warnCount = allItems.filter(i => !i.excluded && (i.residual_warnings || []).length > 0).length;
+    const unrevCount = allItems.filter(i => !i.excluded && !i.reviewed).length;
+    els.desensFilterTabs.innerHTML = [
+      ['all', `全部 (${allItems.length})`],
+      ['warnings', `有告警 (${warnCount})`],
+      ['unreviewed', `未核对 (${unrevCount})`],
+    ].map(([key, label]) => `<button type="button" class="desens-tab${wb.filter === key ? ' is-active' : ''}" data-desens-filter="${key}">${escapeHtml(label)}</button>`).join('');
+
+    const matchesFilter = item => {
+      if (wb.filter === 'warnings') return !item.excluded && (item.residual_warnings || []).length > 0;
+      if (wb.filter === 'unreviewed') return !item.excluded && !item.reviewed;
+      return true;
+    };
+
+    const renderItemRow = item => {
+      const active = wb.viewMode === 'item' && item.item_id === wb.selectedItemId;
+      const warns = (item.residual_warnings || []).length;
+      let icon = '○';
+      let iconCls = 'is-pending';
+      if (item.excluded) { icon = '🚫'; iconCls = 'is-excluded'; }
+      else if (item.reviewed) { icon = '✓'; iconCls = 'is-done'; }
+      else if (warns > 0) { icon = '⚠'; iconCls = 'is-warn'; }
+      else if (item.reused_pre_desensitized && item.library_confirmed) { icon = '⚡'; iconCls = 'is-reused'; }
+      const subParts = [];
+      if (item.page_count) subParts.push(`${item.page_count} 页`);
+      if (item.redaction_count) subParts.push(`脱敏 ${item.redaction_count} 处`);
+      if (warns > 0) subParts.push(`${warns} 告警`);
+      if (item.excluded) subParts.push('已排除');
+      else if (item.replaced_by_user) subParts.push('人工替换版');
+      else if (item.reused_pre_desensitized) subParts.push(item.library_confirmed ? '已预脱敏确认' : '已预脱敏复用');
+      return `
+        <button type="button" class="desens-item-row${active ? ' is-selected' : ''}${item.excluded ? ' is-excluded' : ''}" data-desens-item="${escapeHtml(item.item_id)}">
+          <span class="desens-item-icon ${iconCls}">${icon}</span>
+          <span class="desens-item-meta">
+            <strong title="${escapeHtml(item.file_name)}">${escapeHtml(item.file_name)}</strong>
+            <small>${escapeHtml(subParts.join(' · ') || '待核对')}</small>
+          </span>
+        </button>
+      `;
+    };
+
+    const groups = [
+      { cat: 'report', title: '一、待审核主文档（必核）' },
+      { cat: 'attachment', title: '二、补充附件（必核）' },
+      { cat: 'image', title: '三、图片视觉核验墙' },
+      { cat: 'standard', title: '四、共享检测标准（零等待复用）' },
+    ];
+
+    els.desensItemGroups.innerHTML = groups.map(g => {
+      const groupItems = allItems.filter(i => i.category === g.cat);
+      const visibleItems = groupItems.filter(matchesFilter);
+      if (!groupItems.length && g.cat !== 'report') return '';
+      let extraBtn = '';
+      if (g.cat === 'image' && groupItems.length > 0) {
+        extraBtn = `<button type="button" class="action desens-group-btn" data-open-image-wall>${wb.viewMode === 'image_wall' ? '当前：缩略图墙' : '网格缩略图墙'}</button>`;
+      }
+      if (g.cat === 'standard' && groupItems.some(i => !i.excluded && i.reused_pre_desensitized && !(i.residual_warnings || []).length && !i.reviewed)) {
+        extraBtn = '<button type="button" class="action desens-group-btn" data-bulk-mark-standards>一键标记已预脱敏标准已核对</button>';
+      }
+      return `
+        <div class="desens-group">
+          <div class="desens-group-head">
+            <span>${escapeHtml(g.title)} (${groupItems.length})</span>
+            ${extraBtn}
+          </div>
+          <div class="desens-group-list">
+            ${visibleItems.length ? visibleItems.map(renderItemRow).join('') : '<p class="desens-group-empty">当前筛选无项目</p>'}
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    renderPreviewChrome();
+    renderSignoffBar();
+  }
+
+  function renderPreviewChrome() {
+    if (wb.viewMode === 'image_wall') {
+      const imgs = (wb.manifest?.items || []).filter(i => i.category === 'image');
+      els.desensPreviewHeader.innerHTML = `<div><strong>图片视觉核验墙（共 ${imgs.length} 张）</strong><p class="muted" style="margin:2px 0 0;">快速目视扫视所有送审图片；点击任一图片进入单图 OCR 框编辑与拖框涂黑，或直接排除非必需图片。</p></div>`;
+      els.desensPreviewToolbar.innerHTML = `<button type="button" class="btn btn-sm" data-desens-action="add-terms">+ 追加全局敏感词</button>`;
+      els.desensWarningsBar.hidden = true;
+      els.desensPreviewPager.hidden = true;
+      els.desensItemFooter.innerHTML = '';
+      return;
+    }
+
+    const item = currentItem();
+    if (!item) {
+      els.desensPreviewHeader.innerHTML = '<strong>请选择左侧待核验文件</strong>';
+      els.desensPreviewToolbar.innerHTML = '';
+      els.desensWarningsBar.hidden = true;
+      els.desensPreviewPager.hidden = true;
+      els.desensItemFooter.innerHTML = '';
+      return;
+    }
+
+    const catLabels = { report: '待审核主文档', attachment: '补充附件', image: '视觉图片', standard: '共享检测标准' };
+    const ocrCount = (item.ocr_boxes || []).length;
+    const manualCount = (item.manual_boxes || []).length;
+    const warns = item.residual_warnings || [];
+    els.desensPreviewHeader.innerHTML = `
+      <div>
+        <strong>${escapeHtml(item.file_name)}</strong>
+        <span class="desens-cat-tag">${escapeHtml(catLabels[item.category] || item.category)}</span>
+        ${item.reused_pre_desensitized ? '<span class="desens-reuse-tag">⚡ 预脱敏复用</span>' : ''}
+        ${item.replaced_by_user ? '<span class="desens-replace-tag">人工替换版</span>' : ''}
+        <p class="muted" style="margin:3px 0 0;">脱敏 ${item.redaction_count || 0} 处 · OCR 框 ${ocrCount} · 手动涂黑框 ${manualCount} · 疑似残留 ${warns.length} 处 · SHA256 <code>${escapeHtml((item.desensitized_sha256 || '').slice(0, 12))}</code></p>
+      </div>
+    `;
+
+    const isVisual = item.extension === '.pdf' || item.category === 'image';
+    const tools = [];
+    if (item.has_original_compare) {
+      tools.push(`<button type="button" class="btn btn-sm${!wb.compareMode ? ' btn-primary' : ''}" data-desens-action="mode-single">脱敏结果</button>`);
+      tools.push(`<button type="button" class="btn btn-sm${wb.compareMode ? ' btn-primary' : ''}" data-desens-action="mode-compare">原件/脱敏对照</button>`);
+    }
+    if (isVisual && !item.excluded) {
+      tools.push(`<button type="button" class="btn btn-sm${wb.drawMode ? ' btn-warn-active' : ''}" data-desens-action="toggle-draw">${wb.drawMode ? '🖌️ 拖框涂黑中（松手即涂黑）' : '🖌️ 拖框涂黑'}</button>`);
+      if (ocrCount > 0) {
+        tools.push(`<button type="button" class="btn btn-sm${wb.showOcrBoxes ? ' is-toggled' : ''}" data-desens-action="toggle-ocr">👁 ${wb.showOcrBoxes ? '隐藏' : '显示'}OCR框 (${ocrCount})</button>`);
+      }
+    }
+    tools.push(`<button type="button" class="btn btn-sm" data-desens-action="add-terms">+ 追加敏感词${(wb.manifest?.custom_terms || []).length ? ` (${wb.manifest.custom_terms.length})` : ''}</button>`);
+    tools.push(`<button type="button" class="btn btn-sm" data-desens-action="download-item">⬇ 下载脱敏件</button>`);
+    if (!item.excluded) {
+      tools.push(`<button type="button" class="btn btn-sm" data-desens-action="replace-item">⬆ 上传替换版</button>`);
+    }
+    els.desensPreviewToolbar.innerHTML = tools.join('');
+
+    // Residual warnings bar
+    if (warns.length > 0 && !item.excluded) {
+      els.desensWarningsBar.hidden = false;
+      els.desensWarningsBar.innerHTML = `
+        <div class="desens-warnings-head">⚠️ 检测到 ${warns.length} 处疑似敏感残留（请核实或一键加入敏感词涂黑）：</div>
+        <ul class="desens-warnings-list">
+          ${warns.slice(0, 12).map((w, idx) => `
+            <li>
+              <span>${w.page ? `<button type="button" class="action" data-jump-page="${Number(w.page)}">第 ${Number(w.page)} 页</button> · ` : (w.location ? `${escapeHtml(w.location)} · ` : '')}${escapeHtml(w.reason || '')}：<code>${escapeHtml(w.snippet || '')}</code></span>
+              ${w.suggested_term ? `<button type="button" class="action" data-quick-term="${escapeHtml(w.suggested_term)}" data-warn-idx="${idx}">[一键加入敏感词]</button>` : ''}
+            </li>
+          `).join('')}
+        </ul>
+      `;
+    } else {
+      els.desensWarningsBar.hidden = true;
+    }
+
+    // PDF pagination bar
+    if (item.extension === '.pdf' && (item.page_count || 0) > 1) {
+      const warnPages = [...new Set(warns.map(w => Number(w.page)).filter(p => p >= 1))].sort((a, b) => a - b);
+      els.desensPreviewPager.hidden = false;
+      els.desensPreviewPager.innerHTML = `
+        <button type="button" class="btn btn-sm" data-page-nav="prev" ${wb.page <= 1 ? 'disabled' : ''}>◀ 上一页</button>
+        <span>第 <input type="number" id="desensPageInput" class="desens-page-input" min="1" max="${item.page_count}" value="${wb.page}"> / ${item.page_count} 页</span>
+        <button type="button" class="btn btn-sm" data-page-nav="next" ${wb.page >= item.page_count ? 'disabled' : ''}>下一页 ▶</button>
+        ${warnPages.length ? `<button type="button" class="action" data-jump-page="${warnPages[0]}">跳至有告警页 (P${warnPages[0]})</button>` : ''}
+        <span class="desens-zoom-group">
+          <button type="button" class="action" data-zoom="-20">－</button>
+          <span>${wb.zoom}%</span>
+          <button type="button" class="action" data-zoom="20">＋</button>
+        </span>
+      `;
+    } else {
+      els.desensPreviewPager.hidden = true;
+    }
+
+    // Per-item footer
+    const footerBtns = [];
+    if (!item.excluded) {
+      footerBtns.push(`<button type="button" class="btn ${item.reviewed ? '' : 'btn-primary'}" data-desens-action="toggle-reviewed">${item.reviewed ? '✓ 已标记符合脱敏规范（点击撤销）' : '✓ 标记本项符合脱敏规范'}</button>`);
+    }
+    if (item.excludable) {
+      footerBtns.push(`<button type="button" class="btn ${item.excluded ? '' : 'danger-button'}" data-desens-action="toggle-excluded">${item.excluded ? '↩ 恢复参与本次送审' : '🚫 排除出本次送审'}</button>`);
+    }
+    els.desensItemFooter.innerHTML = footerBtns.join('');
+  }
+
+  function renderSignoffBar() {
+    const m = wb.manifest;
+    if (!m) return;
+    const prog = summarizeBundleProgress(m);
+    const parts = [
+      `主报告 ${prog.report.reviewed}/${prog.report.total}${prog.report.reviewed === prog.report.total ? ' ✓' : ''}`,
+      prog.attachment.total ? `补充附件 ${prog.attachment.reviewed}/${prog.attachment.total}` : '',
+      prog.image.total ? `图片核验 ${prog.image.reviewed}/${prog.image.total}` : '',
+      `共享标准 ${prog.standard.reviewed}/${prog.standard.total}${prog.standardReused ? `（${prog.standardReused} 份零等待）` : ''}`,
+      prog.excluded ? `已排除 ${prog.excluded} 项` : '',
+    ].filter(Boolean);
+    els.desensSignoffProgress.innerHTML = `核对进度：${escapeHtml(parts.join(' · '))}`;
+    const ready = canConfirmBundle(m, Boolean(els.desensDeclarationCheck?.checked));
+    els.desensConfirmButton.disabled = !ready || wb.busy;
+  }
+
+  async function loadSelectedItemPreview() {
+    if (!wb.manifest) return;
+    if (wb.viewMode === 'image_wall') {
+      renderImageWall();
+      return;
+    }
+    const item = currentItem();
+    if (!item) return;
+    if (item.excluded) {
+      els.desensPreviewBody.innerHTML = '<div class="desens-excluded-placeholder"><strong>本项已标记为「排除出本次送审」</strong><p class="muted">确认放行后，本文件不会被发送给任何外部大模型。如需恢复，请点击下方「恢复参与本次送审」。</p></div>';
+      return;
+    }
+    const reqVer = ++wb.previewRequestVersion;
+    const isVisual = item.extension === '.pdf' || item.category === 'image';
+    if (isVisual) {
+      renderVisualPreviewStage(item);
+      return;
+    }
+    els.desensPreviewBody.innerHTML = '<p class="muted" style="padding:24px;">正在加载脱敏预览…</p>';
+    try {
+      const fetchJson = async mode => {
+        const res = await fetch(itemPreviewUrl(wb.documentId, item.item_id, { mode, sha: item.desensitized_sha256 }), { credentials: 'same-origin' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      };
+      const desData = await fetchJson('desensitized');
+      const origData = wb.compareMode ? await fetchJson('original') : null;
+      if (reqVer !== wb.previewRequestVersion) return;
+      wb.cachedPreview = { desData, origData };
+      renderStructuredPreview(desData, origData);
+    } catch (error) {
+      if (reqVer !== wb.previewRequestVersion) return;
+      els.desensPreviewBody.innerHTML = `<p class="error-line" style="padding:20px;">预览加载失败：${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  function renderImageWall() {
+    const imgs = (wb.manifest?.items || []).filter(i => i.category === 'image');
+    if (!imgs.length) {
+      els.desensPreviewBody.innerHTML = '<p class="muted" style="padding:24px;">本次送审无独立图片或嵌图。</p>';
+      return;
+    }
+    els.desensPreviewBody.innerHTML = `
+      <div class="desens-image-wall">
+        ${imgs.map(img => {
+          const url = itemPreviewUrl(wb.documentId, img.item_id, { mode: 'desensitized', sha: img.desensitized_sha256 });
+          const ocrCount = (img.ocr_boxes || []).filter(b => b.enabled !== false).length;
+          return `
+            <div class="desens-wall-card${img.excluded ? ' is-excluded' : ''}${img.reviewed ? ' is-reviewed' : ''}">
+              <div class="desens-wall-thumb" data-desens-item="${escapeHtml(img.item_id)}">
+                <img src="${escapeHtml(url)}" alt="${escapeHtml(img.file_name)}" loading="lazy" />
+                ${img.excluded ? '<span class="desens-wall-mask">已排除</span>' : ''}
+              </div>
+              <div class="desens-wall-info">
+                <strong title="${escapeHtml(img.file_name)}">${escapeHtml(img.file_name)}</strong>
+                <small>OCR遮挡 ${ocrCount} 处 · 手动框 ${(img.manual_boxes || []).length}</small>
+                <div class="desens-wall-actions">
+                  <button type="button" class="action" data-desens-item="${escapeHtml(img.item_id)}">精修涂黑</button>
+                  ${!img.excluded ? `<button type="button" class="action" data-wall-review="${escapeHtml(img.item_id)}">${img.reviewed ? '已核对✓' : '标记已核对'}</button>` : ''}
+                  <button type="button" class="action danger" data-wall-exclude="${escapeHtml(img.item_id)}">${img.excluded ? '恢复' : '排除'}</button>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  function buildBoxesOverlayHtml(item, pageNo) {
+    const overlays = [];
+    const disabledSet = new Set(item.disabled_box_ids || []);
+    if (wb.showOcrBoxes) {
+      for (const box of (item.ocr_boxes || [])) {
+        if (item.extension === '.pdf' && Number(box.page || 1) !== Number(pageNo)) continue;
+        if (!Array.isArray(box.bbox) || box.bbox.length !== 4) continue;
+        const [x0, y0, x1, y1] = box.bbox;
+        const isDisabled = disabledSet.has(box.box_id) || box.enabled === false;
+        const title = `${box.reason || 'OCR 命中'}${isDisabled ? '（已撤销，点击恢复遮挡）' : '（点击撤销误遮）'}`;
+        overlays.push(`
+          <button type="button" class="desens-box desens-box-ocr${isDisabled ? ' is-disabled' : ''}"
+            data-toggle-ocr-box="${escapeHtml(box.box_id)}"
+            title="${escapeHtml(title)}"
+            style="left:${(x0 * 100).toFixed(2)}%;top:${(y0 * 100).toFixed(2)}%;width:${((x1 - x0) * 100).toFixed(2)}%;height:${((y1 - y0) * 100).toFixed(2)}%;">
+            <span class="desens-box-label">${isDisabled ? '已撤销' : 'OCR'}</span>
+          </button>
+        `);
+      }
+    }
+    for (const mb of (item.manual_boxes || [])) {
+      if (item.extension === '.pdf' && Number(mb.page || 1) !== Number(pageNo)) continue;
+      if (!Array.isArray(mb.bbox) || mb.bbox.length !== 4) continue;
+      const [x0, y0, x1, y1] = mb.bbox;
+      overlays.push(`
+        <div class="desens-box desens-box-manual"
+          style="left:${(x0 * 100).toFixed(2)}%;top:${(y0 * 100).toFixed(2)}%;width:${((x1 - x0) * 100).toFixed(2)}%;height:${((y1 - y0) * 100).toFixed(2)}%;">
+          <span class="desens-box-label">手动涂黑</span>
+          <button type="button" class="desens-box-del" data-remove-manual-box="${escapeHtml(mb.box_id)}" title="删除此手动涂黑框">&times;</button>
+        </div>
+      `);
+    }
+    return overlays.join('');
+  }
+
+  function renderVisualPreviewStage(item) {
+    const desUrl = itemPreviewUrl(wb.documentId, item.item_id, { mode: 'desensitized', page: wb.page, sha: item.desensitized_sha256 });
+    const origUrl = wb.compareMode ? itemPreviewUrl(wb.documentId, item.item_id, { mode: 'original', page: wb.page, sha: item.source_sha256 }) : '';
+    const overlaysHtml = buildBoxesOverlayHtml(item, wb.page);
+    const widthStyle = `width:${wb.zoom}%;`;
+
+    const desPane = `
+      <div class="desens-visual-col">
+        ${wb.compareMode ? '<div class="desens-col-label">脱敏后送审版（可点 OCR 框撤销 / 拖框补涂黑）</div>' : ''}
+        <div class="desens-canvas-stage${wb.drawMode ? ' is-drawing' : ''}" id="desensCanvasStage" style="${widthStyle}">
+          <img src="${escapeHtml(desUrl)}" alt="${escapeHtml(item.file_name)}" draggable="false" />
+          <div class="desens-box-layer" id="desensBoxLayer">${overlaysHtml}</div>
+          <div class="desens-drag-rect" id="desensDragRect" hidden></div>
+        </div>
+      </div>
+    `;
+    const origPane = wb.compareMode ? `
+      <div class="desens-visual-col">
+        <div class="desens-col-label">原始文件（仅本地对照，永不发给模型）</div>
+        <div class="desens-canvas-stage" style="${widthStyle}">
+          <img src="${escapeHtml(origUrl)}" alt="原件" draggable="false" />
+        </div>
+      </div>
+    ` : '';
+
+    els.desensPreviewBody.innerHTML = `<div class="desens-visual-grid${wb.compareMode ? ' is-compare' : ''}">${origPane}${desPane}</div>`;
+    bindCanvasDrag(document.getElementById('desensCanvasStage'), async bbox => {
+      await mutateRedactions({
+        item_id: item.item_id,
+        add_manual_box: { page: wb.page, bbox, reason: '人工框选涂黑' },
+      });
+    });
+  }
+
+  function renderStructuredPreview(desData, origData) {
+    const renderOne = (data, label) => {
+      if (!data) return '';
+      if (data.preview_type === 'spreadsheet') {
+        const sheets = data.sheets || [];
+        const sIdx = Math.min(wb.sheetIndex, Math.max(0, sheets.length - 1));
+        const sheet = sheets[sIdx];
+        const tabs = sheets.map((s, i) => `<button type="button" class="desens-sheet-tab${i === sIdx ? ' is-active' : ''}" data-sheet-index="${i}">${escapeHtml(s.name)}</button>`).join('');
+        const rowsHtml = sheet ? (sheet.rows || []).map(r => `<tr>${r.map(c => `<td class="${String(c).includes('[已脱敏]') ? 'desens-cell-masked' : ''}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('') : '';
+        return `
+          <div class="desens-struct-col">
+            ${label ? `<div class="desens-col-label">${escapeHtml(label)}</div>` : ''}
+            <div class="desens-sheet-tabs">${tabs}</div>
+            <div class="desens-sheet-scroll"><table class="desens-sheet-table"><tbody>${rowsHtml}</tbody></table></div>
+            ${sheet?.truncated ? `<p class="muted" style="font-size:12px;">仅预览前 120 行（共 ${sheet.total_rows} 行），可点击上方「下载脱敏件」查看完整工作簿。</p>` : ''}
+          </div>
+        `;
+      }
+      return `
+        <div class="desens-struct-col">
+          ${label ? `<div class="desens-col-label">${escapeHtml(label)}</div>` : ''}
+          <pre class="desens-text-pre">${escapeHtml(data.content || '')}</pre>
+          ${data.truncated ? `<p class="muted" style="font-size:12px;">内容较长，仅展示前 60,000 字符。</p>` : ''}
+        </div>
+      `;
+    };
+    const diffs = (desData.diff_preview || []).slice(0, 40);
+    const diffHtml = diffs.length ? `
+      <details class="desens-diff-details">
+        <summary>查看脱敏变更明细（${diffs.length} 处）</summary>
+        <ul>${diffs.map(d => `<li>${escapeHtml([d.sheet, d.cell, d.line ? `第${d.line}行` : ''].filter(Boolean).join(' '))} · ${escapeHtml(d.reason || '')} → <code>${escapeHtml(d.after || '[已脱敏]')}</code></li>`).join('')}</ul>
+      </details>
+    ` : '';
+    els.desensPreviewBody.innerHTML = `
+      <div class="desens-struct-grid${origData ? ' is-compare' : ''}">
+        ${origData ? renderOne(origData, '原始文件（本地对照）') : ''}
+        ${renderOne(desData, origData ? '脱敏后送审版' : '')}
+      </div>
+      ${diffHtml}
+    `;
+  }
+
+  function bindCanvasDrag(stageEl, onBoxDrawn) {
+    if (!stageEl || !wb.drawMode) return;
+    let startX = 0;
+    let startY = 0;
+    let dragging = false;
+    const dragRect = stageEl.querySelector('#desensDragRect');
+
+    const getRel = evt => {
+      const rect = stageEl.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.min(1, (evt.clientX - rect.left) / Math.max(1, rect.width))),
+        y: Math.max(0, Math.min(1, (evt.clientY - rect.top) / Math.max(1, rect.height))),
+      };
+    };
+
+    stageEl.onmousedown = evt => {
+      if (evt.button !== 0 || evt.target.closest('button')) return;
+      evt.preventDefault();
+      const pt = getRel(evt);
+      startX = pt.x;
+      startY = pt.y;
+      dragging = true;
+      if (dragRect) {
+        dragRect.hidden = false;
+        dragRect.style.left = `${startX * 100}%`;
+        dragRect.style.top = `${startY * 100}%`;
+        dragRect.style.width = '0%';
+        dragRect.style.height = '0%';
+      }
+    };
+    stageEl.onmousemove = evt => {
+      if (!dragging || !dragRect) return;
+      const pt = getRel(evt);
+      const x0 = Math.min(startX, pt.x);
+      const y0 = Math.min(startY, pt.y);
+      dragRect.style.left = `${x0 * 100}%`;
+      dragRect.style.top = `${y0 * 100}%`;
+      dragRect.style.width = `${Math.abs(pt.x - startX) * 100}%`;
+      dragRect.style.height = `${Math.abs(pt.y - startY) * 100}%`;
+    };
+    stageEl.onmouseup = async evt => {
+      if (!dragging) return;
+      dragging = false;
+      if (dragRect) dragRect.hidden = true;
+      const pt = getRel(evt);
+      const x0 = Math.min(startX, pt.x);
+      const y0 = Math.min(startY, pt.y);
+      const x1 = Math.max(startX, pt.x);
+      const y1 = Math.max(startY, pt.y);
+      if ((x1 - x0) >= 0.01 && (y1 - y0) >= 0.01) {
+        await onBoxDrawn([x0, y0, x1, y1]);
+      }
+    };
+  }
+
+  async function mutateRedactions(payload) {
+    if (wb.busy || !wb.documentId) return;
+    wb.busy = true;
+    renderSignoffBar();
+    showToast('正在本地重新脱敏并刷新校验码…', 'info');
+    try {
+      wb.manifest = await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/redactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      renderWorkbench();
+      await loadSelectedItemPreview();
+      showToast('已更新脱敏结果并刷新锁定摘要', 'success');
+    } catch (error) {
+      showToast(error.message, 'error');
+    } finally {
+      wb.busy = false;
+      renderSignoffBar();
+    }
+  }
+
+  async function patchItem(itemId, payload) {
+    if (wb.busy || !wb.documentId) return;
+    wb.busy = true;
+    try {
+      wb.manifest = await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/items/${encodeURIComponent(itemId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      renderWorkbench();
+      if (payload.excluded !== undefined) await loadSelectedItemPreview();
+    } catch (error) {
+      showToast(error.message, 'error');
+    } finally {
+      wb.busy = false;
+      renderSignoffBar();
+    }
+  }
+
+  function openCustomTermsDialog(currentTerms, onSave) {
+    const body = `
+      <label>自定义敏感词（每行或逗号分隔，将全量物理擦除）：
+        <textarea id="desensCustomTermsInput" rows="5" placeholder="例如：某主机厂简称&#10;保密车型代号&#10;项目内部名称">${escapeHtml((currentTerms || []).join('\n'))}</textarea>
+      </label>
+      <p class="muted" style="margin:6px 0 0;">保存后将自动重新脱敏并刷新锁定哈希，请勿填入标准号、样品编号或设备编号。</p>
+    `;
+    openManagementDialog('追加自定义敏感词', body, async () => {
+      const raw = els.managementBody.querySelector('#desensCustomTermsInput')?.value || '';
+      const terms = raw.split(/[\r\n,，;；]+/).map(s => s.trim()).filter(s => s.length >= 2);
+      closeManagementDialog();
+      await onSave(terms);
+    }, '应用并重新脱敏');
+  }
+
+  async function submitConfirm({ acknowledgedResidualRisks = false, reusePrior = false } = {}) {
+    if (wb.busy || !wb.manifest) return;
+    const m = wb.manifest;
+    const prog = summarizeBundleProgress(m);
+    if (!reusePrior && prog.totalWarnings > 0 && !acknowledgedResidualRisks) {
+      const warnItems = (m.items || []).filter(i => !i.excluded && (i.residual_warnings || []).length > 0);
+      const listHtml = warnItems.map(i => `<li><strong>${escapeHtml(i.file_name)}</strong>：${(i.residual_warnings || []).slice(0, 5).map(w => `${escapeHtml(w.reason || '')}（<code>${escapeHtml(w.snippet || '')}</code>）`).join('；')}</li>`).join('');
+      openManagementDialog(
+        '确认疑似敏感残留项',
+        `<p>当前仍有 <strong>${prog.totalWarnings}</strong> 处疑似敏感残留告警未清除，请逐项确认是否均为非敏感技术信息：</p><ul class="desens-confirm-warn-list">${listHtml}</ul><p class="muted">如确认均为非敏感信息，点击「已核实非敏感，确认放行」将正式启动 AI 审核；否则请取消并返回继续脱敏。</p>`,
+        async () => {
+          closeManagementDialog();
+          await submitConfirm({ acknowledgedResidualRisks: true, reusePrior });
+        },
+        '已核实非敏感，确认放行',
+      );
+      return;
+    }
+
+    wb.busy = true;
+    els.desensConfirmButton.disabled = true;
+    els.desensConfirmButton.textContent = '正在校验并启动 AI 审核…';
+    try {
+      const confirmedItems = (m.items || []).filter(i => !i.excluded).map(i => ({
+        item_id: i.item_id,
+        desensitized_sha256: i.desensitized_sha256,
+      }));
+      await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          attempt_id: m.attempt_id,
+          bundle_sha256: m.bundle_sha256,
+          confirmed_items: confirmedItems,
+          acknowledged_declaration: true,
+          acknowledged_residual_risks: acknowledgedResidualRisks || prog.totalWarnings === 0,
+          reuse_prior_confirmation: reusePrior,
+        }),
+      });
+      showToast('脱敏已人工确认并正式开始 AI 审核', 'success');
+      notifyCore('脱敏已人工确认并正式开始 AI 审核', 'success');
+      clearPoll();
+      const nextId = wb.queue.shift();
+      if (nextId) {
+        void loadDocuments();
+        await openMaterialSetup(nextId, wb.queue);
+      } else {
+        els.desensitizationConfirmView.hidden = true;
+        switchView('audit');
+        void loadDocuments();
+      }
+    } catch (error) {
+      showToast(error.message, 'error');
+      await fetchWorkbenchState();
+    } finally {
+      wb.busy = false;
+      els.desensConfirmButton.textContent = '确认符合脱敏规范并开始 AI 审核';
+      renderSignoffBar();
+    }
+  }
+
+  async function cancelWorkbench(returnToSetup = false) {
+    clearPoll();
+    const docId = wb.documentId;
+    if (docId) {
+      try {
+        await api(`/documents/${encodeURIComponent(docId)}/desensitization/cancel`, { method: 'POST' });
+      } catch (_) {
+        // Non-fatal if already cancelled
+      }
+    }
+    els.desensitizationConfirmView.hidden = true;
+    if (returnToSetup && docId) {
+      await openMaterialSetup(docId, wb.queue);
+    } else {
+      wb.queue = [];
+      switchView('audit');
+      void loadDocuments();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Track A: Standard Library Pre-Desensitization Modal
+  // -------------------------------------------------------------------------
+
+  async function openStandardDesensModal(standardId) {
+    wb.stdId = String(standardId);
+    wb.stdData = null;
+    wb.stdMode = 'desensitized';
+    wb.stdPage = 1;
+    wb.stdSheetIndex = 0;
+    wb.stdDrawMode = false;
+    wb.stdShowOcr = true;
+    wb.stdBusy = false;
+    els.standardDesensTitle.textContent = '标准库预脱敏核验';
+    els.standardDesensSubtitle.textContent = '正在加载预脱敏状态…';
+    els.standardDesensBody.innerHTML = '<p class="muted" style="padding:20px;">正在读取或生成预脱敏结果…</p>';
+    els.confirmStandardDesensBtn.hidden = true;
+    els.standardDesensModal.hidden = false;
+    await reloadStandardDesens(true);
+  }
+
+  async function reloadStandardDesens(autoPrepare = false) {
+    const sid = wb.stdId;
+    if (!sid || els.standardDesensModal.hidden) return;
+    try {
+      const data = await api(`/standards/${encodeURIComponent(sid)}/desensitization${autoPrepare ? '?prepare=1' : ''}`);
+      if (wb.stdId !== sid || els.standardDesensModal.hidden) return;
+      wb.stdData = data;
+      els.standardDesensTitle.textContent = `标准库预脱敏：${data.file_name || ''}`;
+      const badge = desensitizationBadgeInfo({
+        desensitization_status: data.desensitization_status,
+        desensitization_summary: {
+          library_confirmed: data.library_confirmed,
+          residual_warning_count: (data.residual_warnings || []).length,
+        },
+      });
+      els.standardDesensSubtitle.textContent = `${badge.text} · 脱敏 ${data.redaction_count || 0} 处 · 告警 ${(data.residual_warnings || []).length} 处${data.confirmed_by ? ` · 库级确认：${data.confirmed_by} (${formatTime(data.confirmed_at)})` : ''}`;
+      els.confirmStandardDesensBtn.hidden = !data.can_manage || !data.prepared;
+      els.confirmStandardDesensBtn.textContent = data.library_confirmed ? '重新确认库级脱敏合规' : '确认库级脱敏合规';
+      await renderStandardDesensBody();
+    } catch (error) {
+      els.standardDesensBody.innerHTML = `<p class="error-line">加载失败：${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  async function renderStandardDesensBody() {
+    const d = wb.stdData;
+    if (!d) return;
+    const warns = d.residual_warnings || [];
+    const isPdf = d.extension === '.pdf';
+    const isImg = ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif'].includes(d.extension);
+
+    const toolbar = `
+      <div class="desens-preview-toolbar" style="margin-bottom:10px;">
+        <button type="button" class="btn btn-sm${wb.stdMode === 'desensitized' ? ' btn-primary' : ''}" data-std-action="mode-des">脱敏结果</button>
+        <button type="button" class="btn btn-sm${wb.stdMode === 'original' ? ' btn-primary' : ''}" data-std-action="mode-orig">原件对照</button>
+        ${d.can_manage ? `<button type="button" class="btn btn-sm" data-std-action="add-terms">+ 自定义敏感词${(d.custom_terms || []).length ? ` (${d.custom_terms.length})` : ''}</button>` : ''}
+        ${d.can_manage && (isPdf || isImg) ? `<button type="button" class="btn btn-sm${wb.stdDrawMode ? ' btn-warn-active' : ''}" data-std-action="toggle-draw">${wb.stdDrawMode ? '🖌️ 拖框涂黑中' : '🖌️ 拖框涂黑'}</button>` : ''}
+        ${d.can_manage ? '<button type="button" class="btn btn-sm" data-std-action="replace">⬆ 上传替换版</button>' : ''}
+      </div>
+    `;
+    const warnHtml = warns.length ? `
+      <div class="desens-warnings-bar" style="margin-bottom:10px;">
+        <div class="desens-warnings-head">⚠️ 检测到 ${warns.length} 处疑似敏感残留：</div>
+        <ul class="desens-warnings-list">
+          ${warns.slice(0, 10).map(w => `<li><span>${escapeHtml(w.location || '')} · ${escapeHtml(w.reason || '')}：<code>${escapeHtml(w.snippet || '')}</code></span>${d.can_manage && w.suggested_term ? `<button type="button" class="action" data-std-quick-term="${escapeHtml(w.suggested_term)}">[一键加入敏感词]</button>` : ''}</li>`).join('')}
+        </ul>
+      </div>
+    ` : '';
+
+    let previewHtml = '';
+    if (isPdf || isImg) {
+      const url = standardPreviewUrl(d.standard_id, { mode: wb.stdMode, page: wb.stdPage, sha: wb.stdMode === 'original' ? d.source_sha256 : d.desensitized_sha256 });
+      const pager = isPdf && (d.page_count || 0) > 1 ? `
+        <div class="desens-preview-pager" style="margin-top:8px;">
+          <button type="button" class="btn btn-sm" data-std-page="prev" ${wb.stdPage <= 1 ? 'disabled' : ''}>◀ 上一页</button>
+          <span>第 ${wb.stdPage} / ${d.page_count} 页</span>
+          <button type="button" class="btn btn-sm" data-std-page="next" ${wb.stdPage >= d.page_count ? 'disabled' : ''}>下一页 ▶</button>
+        </div>
+      ` : '';
+      previewHtml = `
+        <div class="desens-canvas-stage${wb.stdDrawMode ? ' is-drawing' : ''}" id="stdCanvasStage" style="max-width:720px;margin:0 auto;">
+          <img src="${escapeHtml(url)}" alt="${escapeHtml(d.file_name)}" draggable="false" />
+          <div class="desens-drag-rect" id="desensDragRect" hidden></div>
+        </div>
+        ${pager}
+      `;
+    } else {
+      const res = await fetch(standardPreviewUrl(d.standard_id, { mode: wb.stdMode, sha: d.desensitized_sha256 }), { credentials: 'same-origin' });
+      const j = await res.json();
+      if (j.preview_type === 'spreadsheet') {
+        const sheets = j.sheets || [];
+        const sIdx = Math.min(wb.stdSheetIndex, Math.max(0, sheets.length - 1));
+        const sh = sheets[sIdx];
+        previewHtml = `
+          <div class="desens-sheet-tabs">${sheets.map((s, i) => `<button type="button" class="desens-sheet-tab${i === sIdx ? ' is-active' : ''}" data-std-sheet="${i}">${escapeHtml(s.name)}</button>`).join('')}</div>
+          <div class="desens-sheet-scroll"><table class="desens-sheet-table"><tbody>${(sh?.rows || []).map(r => `<tr>${r.map(c => `<td class="${String(c).includes('[已脱敏]') ? 'desens-cell-masked' : ''}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+        `;
+      } else {
+        previewHtml = `<pre class="desens-text-pre">${escapeHtml(j.content || '')}</pre>`;
+      }
+    }
+
+    els.standardDesensBody.innerHTML = `${toolbar}${warnHtml}<div class="standard-desens-preview">${previewHtml}</div>`;
+    if (d.can_manage && (isPdf || isImg) && wb.stdDrawMode) {
+      bindCanvasDrag(document.getElementById('stdCanvasStage'), async bbox => {
+        const boxes = [...(d.manual_boxes || []), { page: wb.stdPage, bbox, reason: '库级手动涂黑' }];
+        await applyStandardRedaction({ manual_boxes: boxes });
+      });
+    }
+  }
+
+  async function applyStandardRedaction(payload) {
+    if (wb.stdBusy || !wb.stdId) return;
+    wb.stdBusy = true;
+    showToast('正在更新标准库预脱敏缓存…', 'info');
+    try {
+      wb.stdData = await api(`/standards/${encodeURIComponent(wb.stdId)}/desensitization/redactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      await renderStandardDesensBody();
+      void loadStandards();
+      showToast('标准预脱敏已更新', 'success');
+    } catch (error) {
+      showToast(error.message, 'error');
+    } finally {
+      wb.stdBusy = false;
+    }
+  }
+
+  async function triggerStandardsBackfill() {
+    try {
+      const res = await api('/standards/desensitization/backfill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      });
+      showToast(res.queued ? `已启动 ${res.queued} 份存量标准的后台预脱敏` : '所有共享标准均已完成预脱敏', 'success');
+      window.setTimeout(() => void loadStandards(), 2000);
+    } catch (error) {
+      showToast(error.message, 'error');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Confirmation Receipt Modal
+  // -------------------------------------------------------------------------
+
+  async function openReceiptModal(documentId) {
+    wb.receiptDocId = String(documentId);
+    els.receiptModalBody.innerHTML = '<p class="muted">正在加载脱敏确认凭证…</p>';
+    els.receiptDownloadZip.hidden = true;
+    els.receiptModal.hidden = false;
+    try {
+      const data = await api(`/documents/${encodeURIComponent(documentId)}/desensitization/receipt`);
+      const r = data.receipt;
+      if (!r) throw new Error('未找到脱敏确认凭证');
+      els.receiptDownloadZip.hidden = false;
+      els.receiptModalBody.innerHTML = `
+        <div class="desens-receipt-meta">
+          <div><span>确认编号：</span><code>${escapeHtml(r.confirmation_id)}</code></div>
+          <div><span>确认人：</span><strong>${escapeHtml(r.confirmed_by || '')}</strong></div>
+          <div><span>确认时间：</span>${escapeHtml(formatTime(r.confirmed_at))}</div>
+          <div><span>脱敏策略：</span><code>${escapeHtml(r.policy_version || '')}</code></div>
+          <div><span>全包校验码：</span><code>${escapeHtml(r.bundle_sha256 || '')}</code></div>
+          <div><span>送审文件数：</span>${Number(r.included_count || 0)} 份（排除 ${Number(r.excluded_count || 0)} 项）</div>
+          ${(r.custom_terms || []).length ? `<div><span>自定义敏感词：</span>${escapeHtml(r.custom_terms.join('、'))}</div>` : ''}
+        </div>
+        <table class="result-table" style="margin-top:12px;">
+          <thead><tr><th>类别</th><th>文件名</th><th>状态</th><th>脱敏处数</th><th>SHA-256（前12位）</th></tr></thead>
+          <tbody>
+            ${(r.items || []).map(i => `
+              <tr>
+                <td>${escapeHtml({ report: '主报告', attachment: '补充附件', image: '图片', standard: '共享标准' }[i.category] || i.category)}</td>
+                <td>${escapeHtml(i.file_name)}</td>
+                <td>${i.excluded ? '<span class="verdict verdict-na">已排除</span>' : '<span class="verdict verdict-pass">已放行</span>'}</td>
+                <td>${Number(i.redaction_count || 0)}</td>
+                <td><code>${escapeHtml((i.desensitized_sha256 || '').slice(0, 12))}</code></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+    } catch (error) {
+      els.receiptModalBody.innerHTML = `<p class="error-line">${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Event Binding
+  // -------------------------------------------------------------------------
+
+  function bindDesensitizationEvents() {
+    els.desensBackToSetup?.addEventListener('click', () => cancelWorkbench(true));
+    els.desensCancelButton?.addEventListener('click', () => cancelWorkbench(false));
+    els.desensCancelPreparing?.addEventListener('click', () => cancelWorkbench(false));
+    els.desensSpecButton?.addEventListener('click', () => openSpecModal());
+    els.closeDesensSpec?.addEventListener('click', closeSpecModal);
+    els.closeDesensSpecIcon?.addEventListener('click', closeSpecModal);
+    els.desensSpecModal?.addEventListener('click', e => { if (e.target === els.desensSpecModal) closeSpecModal(); });
+
+    els.desensDownloadZip?.addEventListener('click', () => {
+      if (!wb.documentId) return;
+      window.open(`${apiBase()}/documents/${encodeURIComponent(wb.documentId)}/desensitization/download-zip`, '_blank', 'noopener');
+    });
+
+    els.desensDeclarationCheck?.addEventListener('change', () => renderSignoffBar());
+    els.desensConfirmButton?.addEventListener('click', () => submitConfirm());
+
+    els.desensPriorBanner?.addEventListener('click', e => {
+      if (e.target.closest('#desensReusePriorBtn')) {
+        if (els.desensDeclarationCheck) els.desensDeclarationCheck.checked = true;
+        renderSignoffBar();
+        submitConfirm({ reusePrior: true, acknowledgedResidualRisks: true });
+      }
+    });
+
+    els.desensFilterTabs?.addEventListener('click', e => {
+      const btn = e.target.closest('[data-desens-filter]');
+      if (!btn) return;
+      wb.filter = btn.dataset.desensFilter;
+      renderWorkbench();
+    });
+
+    els.desensItemGroups?.addEventListener('click', async e => {
+      if (e.target.closest('[data-open-image-wall]')) {
+        wb.viewMode = 'image_wall';
+        renderWorkbench();
+        await loadSelectedItemPreview();
+        return;
+      }
+      if (e.target.closest('[data-bulk-mark-standards]')) {
+        await patchItem('_bulk_standards', { mark_clean_standards_reviewed: true });
+        return;
+      }
+      const row = e.target.closest('[data-desens-item]');
+      if (!row) return;
+      wb.viewMode = 'item';
+      wb.selectedItemId = row.dataset.desensItem;
+      wb.page = 1;
+      wb.sheetIndex = 0;
+      wb.drawMode = false;
+      renderWorkbench();
+      await loadSelectedItemPreview();
+    });
+
+    els.desensPreviewToolbar?.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-desens-action]');
+      if (!btn) return;
+      const action = btn.dataset.desensAction;
+      const item = currentItem();
+      if (action === 'mode-single') { wb.compareMode = false; renderPreviewChrome(); await loadSelectedItemPreview(); }
+      else if (action === 'mode-compare') { wb.compareMode = true; renderPreviewChrome(); await loadSelectedItemPreview(); }
+      else if (action === 'toggle-draw') { wb.drawMode = !wb.drawMode; renderPreviewChrome(); await loadSelectedItemPreview(); }
+      else if (action === 'toggle-ocr') { wb.showOcrBoxes = !wb.showOcrBoxes; renderPreviewChrome(); await loadSelectedItemPreview(); }
+      else if (action === 'add-terms') {
+        openCustomTermsDialog(wb.manifest?.custom_terms || [], terms => mutateRedactions({ custom_terms: terms }));
+      } else if (action === 'download-item' && item) {
+        window.open(`${apiBase()}/documents/${encodeURIComponent(wb.documentId)}/desensitization/items/${encodeURIComponent(item.item_id)}/download`, '_blank', 'noopener');
+      } else if (action === 'replace-item' && item) {
+        els.desensReplaceFileInput.value = '';
+        els.desensReplaceFileInput.accept = item.extension || '';
+        els.desensReplaceFileInput.click();
+      }
+    });
+
+    els.desensReplaceFileInput?.addEventListener('change', async () => {
+      const file = els.desensReplaceFileInput.files?.[0];
+      const item = currentItem();
+      if (!file || !item) return;
+      const form = new FormData();
+      form.append('file', file);
+      showToast('正在上传替换脱敏件并扫描残留风险…', 'info');
+      try {
+        wb.manifest = await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/items/${encodeURIComponent(item.item_id)}/replace`, {
+          method: 'POST',
+          body: form,
+        });
+        wb.page = 1;
+        renderWorkbench();
+        await loadSelectedItemPreview();
+        showToast('已替换为人工精修脱敏件并刷新校验码', 'success');
+      } catch (error) {
+        showToast(error.message, 'error');
+      }
+    });
+
+    els.desensWarningsBar?.addEventListener('click', async e => {
+      const jump = e.target.closest('[data-jump-page]');
+      if (jump) {
+        wb.page = Number(jump.dataset.jumpPage) || 1;
+        renderPreviewChrome();
+        await loadSelectedItemPreview();
+        return;
+      }
+      const quick = e.target.closest('[data-quick-term]');
+      if (quick) {
+        await mutateRedactions({ add_terms: [quick.dataset.quickTerm] });
+      }
+    });
+
+    els.desensPreviewBody?.addEventListener('click', async e => {
+      const sheetBtn = e.target.closest('[data-sheet-index]');
+      if (sheetBtn && wb.cachedPreview) {
+        wb.sheetIndex = Number(sheetBtn.dataset.sheetIndex) || 0;
+        renderStructuredPreview(wb.cachedPreview.desData, wb.cachedPreview.origData);
+        return;
+      }
+      const ocrBtn = e.target.closest('[data-toggle-ocr-box]');
+      if (ocrBtn && currentItem()) {
+        await mutateRedactions({ item_id: currentItem().item_id, toggle_box_id: ocrBtn.dataset.toggleOcrBox });
+        return;
+      }
+      const delManual = e.target.closest('[data-remove-manual-box]');
+      if (delManual && currentItem()) {
+        await mutateRedactions({ item_id: currentItem().item_id, remove_manual_box_id: delManual.dataset.removeManualBox });
+        return;
+      }
+      const wallReview = e.target.closest('[data-wall-review]');
+      if (wallReview) {
+        const target = (wb.manifest?.items || []).find(i => i.item_id === wallReview.dataset.wallReview);
+        if (target) await patchItem(target.item_id, { reviewed: !target.reviewed });
+        renderImageWall();
+        return;
+      }
+      const wallExc = e.target.closest('[data-wall-exclude]');
+      if (wallExc) {
+        const target = (wb.manifest?.items || []).find(i => i.item_id === wallExc.dataset.wallExclude);
+        if (target) await patchItem(target.item_id, { excluded: !target.excluded });
+        renderImageWall();
+        return;
+      }
+      const openItem = e.target.closest('[data-desens-item]');
+      if (openItem) {
+        wb.viewMode = 'item';
+        wb.selectedItemId = openItem.dataset.desensItem;
+        wb.page = 1;
+        renderWorkbench();
+        await loadSelectedItemPreview();
+      }
+    });
+
+    els.desensPreviewPager?.addEventListener('click', async e => {
+      const item = currentItem();
+      if (!item) return;
+      const nav = e.target.closest('[data-page-nav]');
+      if (nav) {
+        wb.page = nav.dataset.pageNav === 'prev' ? Math.max(1, wb.page - 1) : Math.min(item.page_count || 1, wb.page + 1);
+        renderPreviewChrome();
+        await loadSelectedItemPreview();
+        return;
+      }
+      const jump = e.target.closest('[data-jump-page]');
+      if (jump) {
+        wb.page = Number(jump.dataset.jumpPage) || 1;
+        renderPreviewChrome();
+        await loadSelectedItemPreview();
+        return;
+      }
+      const zoomBtn = e.target.closest('[data-zoom]');
+      if (zoomBtn) {
+        wb.zoom = Math.max(60, Math.min(180, wb.zoom + Number(zoomBtn.dataset.zoom)));
+        renderPreviewChrome();
+        await loadSelectedItemPreview();
+      }
+    });
+
+    els.desensPreviewPager?.addEventListener('change', async e => {
+      if (e.target.id === 'desensPageInput' && currentItem()) {
+        wb.page = Math.max(1, Math.min(currentItem().page_count || 1, Number(e.target.value) || 1));
+        renderPreviewChrome();
+        await loadSelectedItemPreview();
+      }
+    });
+
+    els.desensItemFooter?.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-desens-action]');
+      const item = currentItem();
+      if (!btn || !item) return;
+      if (btn.dataset.desensAction === 'toggle-reviewed') {
+        await patchItem(item.item_id, { reviewed: !item.reviewed });
+      } else if (btn.dataset.desensAction === 'toggle-excluded') {
+        await patchItem(item.item_id, { excluded: !item.excluded });
+      }
+    });
+
+    // Standard Pre-Desensitization Modal events
+    const closeStdModal = () => { if (els.standardDesensModal) els.standardDesensModal.hidden = true; };
+    els.closeStandardDesens?.addEventListener('click', closeStdModal);
+    els.closeStandardDesensIcon?.addEventListener('click', closeStdModal);
+    els.standardDesensModal?.addEventListener('click', e => { if (e.target === els.standardDesensModal) closeStdModal(); });
+
+    els.standardDesensBody?.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-std-action]');
+      if (btn && wb.stdData) {
+        const act = btn.dataset.stdAction;
+        if (act === 'mode-des') { wb.stdMode = 'desensitized'; await renderStandardDesensBody(); }
+        else if (act === 'mode-orig') { wb.stdMode = 'original'; await renderStandardDesensBody(); }
+        else if (act === 'toggle-draw') { wb.stdDrawMode = !wb.stdDrawMode; await renderStandardDesensBody(); }
+        else if (act === 'add-terms') {
+          openCustomTermsDialog(wb.stdData.custom_terms || [], terms => applyStandardRedaction({ custom_terms: terms }));
+        } else if (act === 'replace') {
+          els.standardDesensReplaceInput.value = '';
+          els.standardDesensReplaceInput.accept = wb.stdData.extension || '';
+          els.standardDesensReplaceInput.click();
+        }
+        return;
+      }
+      const quick = e.target.closest('[data-std-quick-term]');
+      if (quick && wb.stdData) {
+        const merged = [...new Set([...(wb.stdData.custom_terms || []), quick.dataset.stdQuickTerm])];
+        await applyStandardRedaction({ custom_terms: merged });
+        return;
+      }
+      const pNav = e.target.closest('[data-std-page]');
+      if (pNav && wb.stdData) {
+        wb.stdPage = pNav.dataset.stdPage === 'prev' ? Math.max(1, wb.stdPage - 1) : Math.min(wb.stdData.page_count || 1, wb.stdPage + 1);
+        await renderStandardDesensBody();
+        return;
+      }
+      const sBtn = e.target.closest('[data-std-sheet]');
+      if (sBtn) {
+        wb.stdSheetIndex = Number(sBtn.dataset.stdSheet) || 0;
+        await renderStandardDesensBody();
+      }
+    });
+
+    els.standardDesensReplaceInput?.addEventListener('change', async () => {
+      const file = els.standardDesensReplaceInput.files?.[0];
+      if (!file || !wb.stdId) return;
+      const form = new FormData();
+      form.append('file', file);
+      showToast('正在上传替换标准预脱敏件…', 'info');
+      try {
+        wb.stdData = await api(`/standards/${encodeURIComponent(wb.stdId)}/desensitization/replace`, { method: 'POST', body: form });
+        await renderStandardDesensBody();
+        void loadStandards();
+        showToast('已更新标准预脱敏件', 'success');
+      } catch (error) {
+        showToast(error.message, 'error');
+      }
+    });
+
+    els.confirmStandardDesensBtn?.addEventListener('click', async () => {
+      if (!wb.stdId || !wb.stdData) return;
+      try {
+        wb.stdData = await api(`/standards/${encodeURIComponent(wb.stdId)}/desensitization/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            desensitized_sha256: wb.stdData.desensitized_sha256,
+            acknowledged_residual_risks: true,
+          }),
+        });
+        showToast('已确认该标准库级脱敏合规，后续审核将零等待复用', 'success');
+        void loadStandards();
+        await reloadStandardDesens(false);
+      } catch (error) {
+        showToast(error.message, 'error');
+      }
+    });
+
+    // Receipt Modal events
+    const closeReceiptModal = () => { if (els.receiptModal) els.receiptModal.hidden = true; };
+    els.closeReceipt?.addEventListener('click', closeReceiptModal);
+    els.closeReceiptIcon?.addEventListener('click', closeReceiptModal);
+    els.receiptModal?.addEventListener('click', e => { if (e.target === els.receiptModal) closeReceiptModal(); });
+    els.receiptDownloadZip?.addEventListener('click', () => {
+      if (!wb.receiptDocId) return;
+      window.open(`${apiBase()}/documents/${encodeURIComponent(wb.receiptDocId)}/desensitization/download-zip`, '_blank', 'noopener');
+    });
+  }
+
+  return {
+    bindDesensitizationEvents,
+    openConfirmWorkbench,
+    openStandardDesensModal,
+    openReceiptModal,
+    openSpecModal,
+    triggerStandardsBackfill,
+    clearPoll,
+  };
+}
