@@ -368,3 +368,29 @@ test('startConfiguredAudit immediately blocks when selected shared standard is n
   assert.match(toastShown, /LegacyRules\.xlsx/);
 });
 
+test('desensitization scope description is rendered for 脱敏 button dialog, library hint, and workbench views', async () => {
+  const mod = await import(pathToFileURL(path.join(uiPath, 'desensitization.js')).href);
+  const expanded = mod.renderDesensScopeSummaryHtml(null, { collapsible: false });
+  assert.match(expanded, /document-desensitize/);
+  assert.match(expanded, /委托方与客户身份/);
+  assert.match(expanded, /供应链与供应商身份/);
+  assert.match(expanded, /联系信息与客户地址/);
+  assert.match(expanded, /主机厂与保密车型\/项目/);
+  assert.match(expanded, /样品\/零件保密名称与描述/);
+  assert.match(expanded, /个人身份与手写签名/);
+  assert.match(expanded, /图片与视觉敏感元素/);
+  assert.match(expanded, /文档隐藏元数据与批注/);
+  assert.match(expanded, /明确保留的内容/);
+
+  const collapsible = mod.renderDesensScopeSummaryHtml(null, { collapsible: true, open: false });
+  assert.match(collapsible, /<details class="desens-scope-details">/);
+
+  // HTML hooks exist in library heading, preparing panel, and workbench
+  assert.match(html, /id="libraryDesensSpecLink"/);
+  assert.match(html, /id="desensPreparingScope"/);
+  assert.match(html, /id="desensWorkbenchScope"/);
+  assert.match(desensSource, /文档脱敏说明与确认/);
+  assert.match(desensSource, /开始脱敏并编译/);
+});
+
+
