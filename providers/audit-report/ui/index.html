@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=28" />
+  <link rel="stylesheet" href="style.css?v=29" />
 </head>
 <body>
   <main class="audit-page">
@@ -194,6 +194,7 @@
         </div>
         <div class="progress-bar"><span id="desensPreparingBar" style="width:15%"></span></div>
         <p class="muted" id="desensPreparingMessage">共享标准库复用已脱敏文件，主报告与补充附件正在实时脱敏与扫描…</p>
+        <div id="desensPreparingScope"></div>
         <div class="modal-actions">
           <button type="button" class="btn" id="desensCancelPreparing">取消并返回</button>
         </div>
@@ -201,6 +202,7 @@
 
       <div id="desensWorkbenchBody" hidden>
         <div class="desens-gate-banner" id="desensGateBanner"></div>
+        <div id="desensWorkbenchScope"></div>
         <div class="desens-ocr-banner" id="desensOcrBanner" hidden></div>
         <div class="desens-prior-banner" id="desensPriorBanner" hidden></div>
         <div class="desens-split">
@@ -233,7 +235,12 @@
     </section>
 
     <section id="standardsView" hidden>
-      <header class="library-heading"><h2 id="libraryTitle">共享检测标准库</h2></header>
+      <header class="library-heading">
+        <div>
+          <h2 id="libraryTitle">共享检测标准库</h2>
+          <p class="library-desens-hint">脱敏技能（<code>document-desensitize</code>）将自动本地脱敏<strong>客户/供应商、联系方式与地址、车型/项目代号、样品保密名、个人签名、图片敏感文字及文档元数据</strong>等 8 类信息，保留标准号、设备与实测技术数据。<button type="button" class="action" id="libraryDesensSpecLink">查看完整脱敏内容说明</button></p>
+        </div>
+      </header>
       <section class="library-toolbar">
         <label class="search-field"><span class="search-icon" aria-hidden="true">⌕</span><input type="search" id="librarySearch" placeholder="搜索文件名" autocomplete="off"></label>
         <div class="tag-filter-wrap">
@@ -391,6 +398,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=38"></script>
+  <script type="module" src="app.js?v=39"></script>
 </body>
 </html>

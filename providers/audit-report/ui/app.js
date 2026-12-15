@@ -3,7 +3,7 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=2';
+import { createDesensitizationController } from './desensitization.js?v=3';
 
 let desensCtrl = null;
 
@@ -1087,7 +1087,7 @@ function renderLibraryToolbar(access, selectedCount) {
       return s === 'ready' || s === 'pending_review' || Boolean(row?.desensitization_summary?.library_confirmed);
     };
     let desensDisabled = Boolean(state.libraryBusy);
-    let desensTitle = '仅对未脱敏的文档执行脱敏并编译';
+    let desensTitle = '调用 document-desensitize 技能仅对未脱敏文档执行本地脱敏并编译（自动擦除客户/供应商、联系方式、车型项目、样品保密名、个人签名、图片敏感文字及文档元数据；保留标准号、设备与实测技术数据）';
     if (!desensDisabled) {
       if (selectedIds.length > 0) {
         const known = selectedIds.map(id => loadedById.get(id)).filter(Boolean);
@@ -3319,9 +3319,12 @@ function start() {
     desensPreparingTitle: document.getElementById('desensPreparingTitle'),
     desensPreparingBar: document.getElementById('desensPreparingBar'),
     desensPreparingMessage: document.getElementById('desensPreparingMessage'),
+    desensPreparingScope: document.getElementById('desensPreparingScope'),
     desensCancelPreparing: document.getElementById('desensCancelPreparing'),
     desensWorkbenchBody: document.getElementById('desensWorkbenchBody'),
     desensGateBanner: document.getElementById('desensGateBanner'),
+    desensWorkbenchScope: document.getElementById('desensWorkbenchScope'),
+    libraryDesensSpecLink: document.getElementById('libraryDesensSpecLink'),
     desensOcrBanner: document.getElementById('desensOcrBanner'),
     desensPriorBanner: document.getElementById('desensPriorBanner'),
     desensFilterTabs: document.getElementById('desensFilterTabs'),

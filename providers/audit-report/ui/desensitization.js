@@ -4,6 +4,77 @@
  * library pre-desensitization modal, and human confirmation workbench.
  */
 
+export const DEFAULT_DESENS_POLICY = {
+  policy_version: '1.0.0',
+  forced_categories: [
+    { title: '1. 委托方与客户身份', examples: '委托单位、生产单位、客户名称、受检方等' },
+    { title: '2. 供应链与供应商身份', examples: '材质/材料/表面处理/一级供应商等' },
+    { title: '3. 联系信息与客户地址', examples: '客户地址、联系人、手机、座机、传真、邮箱等' },
+    { title: '4. 主机厂与保密车型/项目', examples: '车厂、OEM、车型、项目名称、保密代号等' },
+    { title: '5. 样品/零件保密名称与描述', examples: '样品名称、规格、零件名称、被测件名称等' },
+    { title: '6. 个人身份与手写签名', examples: '编制/审核/批准人姓名与手写签名、身份证号、工号等' },
+    { title: '7. 图片与视觉敏感元素', examples: '客户 Logo、手写签名图、扫描件/照片敏感文字与车标、EXIF 路径' },
+    { title: '8. 文档隐藏元数据与批注', examples: '作者/公司属性、批注/修订者姓名、源本地路径' },
+  ],
+  retained_whitelist: [
+    { title: '试验/检测机构自身信息', examples: '实验室名称、试验单位地址等' },
+    { title: '编号与版本标识', examples: '报告编号、委托单号、合同号、软硬件版本号' },
+    { title: '样品与零件编码', examples: '样品编号、零件号（Part No.）、批次号、样品数量' },
+    { title: '标准与测试技术内容', examples: '检测项目、标准号与版本、方法、评判要求、工艺' },
+    { title: '设备与日期时间链', examples: '设备名称/内部编号、校准有效期、收样/检测/签发日期' },
+    { title: '实测数据、印章与照片主体', examples: '实测数值/单位/结论、检测章、照片中样品标签与缺陷主体' },
+  ],
+};
+
+function defaultEscapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function renderDesensScopeSummaryHtml(policyInfo = null, options = {}) {
+  const esc = options.escapeHtml || defaultEscapeHtml;
+  const info = policyInfo && Array.isArray(policyInfo.forced_categories) ? policyInfo : DEFAULT_DESENS_POLICY;
+  const forced = info.forced_categories || DEFAULT_DESENS_POLICY.forced_categories;
+  const retained = info.retained_whitelist || DEFAULT_DESENS_POLICY.retained_whitelist;
+  const summaryTitle = options.summaryTitle
+    || '脱敏技能（document-desensitize）脱敏内容说明：自动脱敏 8 大类敏感信息，保留 6 类检测技术白名单';
+  const bodyHtml = `
+    <div class="desens-scope-grid">
+      <div class="desens-scope-col desens-scope-forced">
+        <h4>将自动本地脱敏的内容（${forced.length} 大类 · 物理擦除/打码）</h4>
+        <ul>${forced.map(c => `<li><strong>${esc(c.title)}</strong>：<span>${esc(c.examples)}</span></li>`).join('')}</ul>
+      </div>
+      <div class="desens-scope-col desens-scope-retained">
+        <h4>明确保留的内容（${retained.length} 大类 · 保障审核准确）</h4>
+        <ul>${retained.map(c => `<li><strong>${esc(c.title)}</strong>：<span>${esc(c.examples)}</span></li>`).join('')}</ul>
+      </div>
+    </div>
+  `;
+  if (options.collapsible === false) {
+    return `
+      <div class="desens-scope-box">
+        <div class="desens-scope-head">
+          <strong>${esc(summaryTitle)}</strong>
+          <span class="desens-scope-tag">本地零出网执行</span>
+        </div>
+        ${bodyHtml}
+      </div>
+    `;
+  }
+  return `
+    <details class="desens-scope-details"${options.open ? ' open' : ''}>
+      <summary>
+        <span>${esc(summaryTitle)}</span>
+        <span class="desens-scope-toggle-hint">点击展开/收起明细</span>
+      </summary>
+      ${bodyHtml}
+    </details>
+  `;
+}
+
 export function desensitizationBadgeInfo(standard) {
   const status = String(standard?.desensitization_status || '');
   const summary = (standard && typeof standard.desensitization_summary === 'object' && standard.desensitization_summary) || {};
@@ -112,7 +183,23 @@ export function createDesensitizationController(deps) {
     stdBusy: false,
     // Receipt modal state
     receiptDocId: '',
+    // Cached authoritative policy info from GET /desensitization/policy
+    policyInfo: null,
   };
+
+  async function ensurePolicyInfo() {
+    if (wb.policyInfo) return wb.policyInfo;
+    try {
+      const data = await api('/desensitization/policy');
+      if (data && Array.isArray(data.forced_categories)) {
+        wb.policyInfo = data;
+        return wb.policyInfo;
+      }
+    } catch (_) {
+      // Fall back to canonical bundled policy summary
+    }
+    return DEFAULT_DESENS_POLICY;
+  }
 
   function clearPoll() {
     if (wb.pollTimer) {
@@ -139,28 +226,12 @@ export function createDesensitizationController(deps) {
     return `${apiBase()}/standards/${encodeURIComponent(standardId)}/desensitization/preview?${params}`;
   }
 
-  function openSpecModal(policyInfo = null) {
-    const info = policyInfo || wb.manifest?.policy_info || wb.stdData?.policy_info || null;
-    const forced = info?.forced_categories || [
-      { title: '1. 委托方与客户身份', examples: '委托单位、生产单位、客户名称、受检方等' },
-      { title: '2. 供应链与供应商身份', examples: '材质/材料/表面处理/一级供应商等' },
-      { title: '3. 联系信息与客户地址', examples: '客户地址、联系人、手机、座机、传真、邮箱等' },
-      { title: '4. 主机厂与保密车型/项目', examples: '车厂、OEM、车型、项目名称、保密代号等' },
-      { title: '5. 样品/零件保密名称与描述', examples: '样品名称、规格、零件名称、被测件名称等' },
-      { title: '6. 个人身份与手写签名', examples: '编制/审核/批准人姓名与手写签名、身份证号、工号等' },
-      { title: '7. 图片与视觉敏感元素', examples: '客户 Logo、手写签名图、扫描件/照片敏感文字与车标、EXIF 路径' },
-      { title: '8. 文档隐藏元数据与批注', examples: '作者/公司属性、批注/修订者姓名、源本地路径' },
-    ];
-    const retained = info?.retained_whitelist || [
-      { title: '试验/检测机构自身信息', examples: '实验室名称、试验单位地址等' },
-      { title: '编号与版本标识', examples: '报告编号、委托单号、合同号、软硬件版本号' },
-      { title: '样品与零件编码', examples: '样品编号、零件号（Part No.）、批次号、样品数量' },
-      { title: '标准与测试技术内容', examples: '检测项目、标准号与版本、方法、评判要求、工艺' },
-      { title: '设备与日期时间链', examples: '设备名称/内部编号、校准有效期、收样/检测/签发日期' },
-      { title: '实测数据、印章与照片主体', examples: '实测数值/单位/结论、检测章、照片中样品标签与缺陷主体' },
-    ];
+  async function openSpecModal(policyInfo = null) {
+    const info = policyInfo || wb.manifest?.policy_info || wb.stdData?.policy_info || await ensurePolicyInfo();
+    const forced = info?.forced_categories || DEFAULT_DESENS_POLICY.forced_categories;
+    const retained = info?.retained_whitelist || DEFAULT_DESENS_POLICY.retained_whitelist;
     els.desensSpecBody.innerHTML = `
-      <p class="muted" style="margin:0 0 12px;">策略版本：<code>${escapeHtml(info?.policy_version || '2.0.0')}</code> · 任何送审文本、表格、页面图与嵌图在发送给外部大模型前，均须满足以下脱敏规范并由人工核验确认。</p>
+      <p class="muted" style="margin:0 0 12px;">脱敏技能：<code>document-desensitize</code> · 策略版本：<code>${escapeHtml(info?.policy_version || '1.0.0')}</code> · 任何送审文本、表格、页面图与嵌图在发送给外部大模型前，均须完成以下本地脱敏并由人工核验确认。</p>
       <div class="desens-spec-grid">
         <div class="desens-spec-col desens-spec-forced">
           <h3>必须脱敏范围（8 大类 · 物理擦除）</h3>
@@ -237,6 +308,13 @@ export function createDesensitizationController(deps) {
         els.desensWorkbenchBody.hidden = true;
         els.desensPreparingBar.style.width = `${Math.max(8, Math.min(98, Number(data.progress) || 15))}%`;
         els.desensPreparingMessage.textContent = data.message || '正在本地执行脱敏与敏感残留扫描…';
+        if (els.desensPreparingScope && !els.desensPreparingScope.innerHTML) {
+          els.desensPreparingScope.innerHTML = renderDesensScopeSummaryHtml(wb.policyInfo, {
+            collapsible: false,
+            escapeHtml,
+            summaryTitle: '脱敏技能（document-desensitize）正在本地脱敏以下内容',
+          });
+        }
         wb.pollTimer = window.setTimeout(fetchWorkbenchState, 1500);
         return;
       }
@@ -270,12 +348,19 @@ export function createDesensitizationController(deps) {
         <span>主报告 <strong>${prog.report.total}</strong></span>
         <span>补充附件 <strong>${prog.attachment.total}</strong></span>
         <span>视觉图片 <strong>${prog.image.total}</strong></span>
-        <span>共享标准 <strong>${prog.standard.total}</strong>（${prog.standardReused} 份预脱敏零等待）</span>
+        <span>共享标准 <strong>${prog.standard.total}</strong>（${prog.standardReused} 份已脱敏复用）</span>
         <span>已脱敏 <strong>${prog.totalRedactions}</strong> 处</span>
         <span class="${prog.totalWarnings ? 'desens-stat-warn' : 'desens-stat-ok'}">残留告警 <strong>${prog.totalWarnings}</strong> 处</span>
         <span>锁定摘要 <code>${escapeHtml((m.bundle_sha256 || '').slice(0, 12))}</code></span>
       </div>
     `;
+    if (els.desensWorkbenchScope) {
+      els.desensWorkbenchScope.innerHTML = renderDesensScopeSummaryHtml(m.policy_info || wb.policyInfo, {
+        collapsible: true,
+        open: false,
+        escapeHtml,
+      });
+    }
 
     // OCR degraded notice
     if (m.summary?.ocr_models_unavailable) {
@@ -878,11 +963,12 @@ export function createDesensitizationController(deps) {
     wb.stdDrawMode = false;
     wb.stdShowOcr = true;
     wb.stdBusy = false;
-    els.standardDesensTitle.textContent = '标准库预脱敏核验';
-    els.standardDesensSubtitle.textContent = '正在加载预脱敏状态…';
-    els.standardDesensBody.innerHTML = '<p class="muted" style="padding:20px;">正在读取或生成预脱敏结果…</p>';
+    els.standardDesensTitle.textContent = '标准库脱敏核验';
+    els.standardDesensSubtitle.textContent = '正在加载脱敏状态…';
+    els.standardDesensBody.innerHTML = '<p class="muted" style="padding:20px;">正在读取脱敏结果…</p>';
     els.confirmStandardDesensBtn.hidden = true;
     els.standardDesensModal.hidden = false;
+    await ensurePolicyInfo();
     await reloadStandardDesens(true);
   }
 
@@ -893,7 +979,7 @@ export function createDesensitizationController(deps) {
       const data = await api(`/standards/${encodeURIComponent(sid)}/desensitization${autoPrepare ? '?prepare=1' : ''}`);
       if (wb.stdId !== sid || els.standardDesensModal.hidden) return;
       wb.stdData = data;
-      els.standardDesensTitle.textContent = `标准库预脱敏：${data.file_name || ''}`;
+      els.standardDesensTitle.textContent = `标准库脱敏：${data.file_name || ''}`;
       const badge = desensitizationBadgeInfo({
         desensitization_status: data.desensitization_status,
         desensitization_summary: {
@@ -968,7 +1054,12 @@ export function createDesensitizationController(deps) {
       }
     }
 
-    els.standardDesensBody.innerHTML = `${toolbar}${warnHtml}<div class="standard-desens-preview">${previewHtml}</div>`;
+    const scopeHtml = renderDesensScopeSummaryHtml(d.policy_info || wb.policyInfo, {
+      collapsible: true,
+      open: !d.prepared || warns.length > 0,
+      escapeHtml,
+    });
+    els.standardDesensBody.innerHTML = `${scopeHtml}${toolbar}${warnHtml}<div class="standard-desens-preview">${previewHtml}</div>`;
     if (d.can_manage && (isPdf || isImg) && wb.stdDrawMode) {
       bindCanvasDrag(document.getElementById('stdCanvasStage'), async bbox => {
         const boxes = [...(d.manual_boxes || []), { page: wb.stdPage, bbox, reason: '库级手动涂黑' }];
@@ -980,7 +1071,7 @@ export function createDesensitizationController(deps) {
   async function applyStandardRedaction(payload) {
     if (wb.stdBusy || !wb.stdId) return;
     wb.stdBusy = true;
-    showToast('正在更新标准库预脱敏缓存…', 'info');
+    showToast('正在更新标准库脱敏缓存…', 'info');
     try {
       wb.stdData = await api(`/standards/${encodeURIComponent(wb.stdId)}/desensitization/redactions`, {
         method: 'POST',
@@ -989,7 +1080,7 @@ export function createDesensitizationController(deps) {
       });
       await renderStandardDesensBody();
       void loadStandards();
-      showToast('标准预脱敏已更新', 'success');
+      showToast('标准脱敏已更新', 'success');
     } catch (error) {
       showToast(error.message, 'error');
     } finally {
@@ -997,9 +1088,8 @@ export function createDesensitizationController(deps) {
     }
   }
 
-  async function triggerStandardsBackfill() {
+  async function executeStandardsBackfill(selectedIds) {
     try {
-      const selectedIds = state.selectedStandards ? [...state.selectedStandards] : [];
       const payload = selectedIds.length
         ? { force: false, standard_ids: selectedIds }
         : { force: false };
@@ -1022,6 +1112,45 @@ export function createDesensitizationController(deps) {
     } catch (error) {
       showToast(error.message, 'error');
     }
+  }
+
+  async function triggerStandardsBackfill() {
+    const selectedIds = state.selectedStandards ? [...state.selectedStandards] : [];
+    const loadedById = new Map((state.standards || []).map(row => [String(row.id), row]));
+    const isRowDesens = row => {
+      const s = String(row?.desensitization_status || '');
+      return s === 'ready' || s === 'pending_review' || Boolean(row?.desensitization_summary?.library_confirmed);
+    };
+    let scopeSummary = '将对标准库中所有<strong>未脱敏</strong>文档执行「先脱敏、再编译」（已脱敏文档将自动跳过）。';
+    if (selectedIds.length > 0) {
+      const known = selectedIds.map(id => loadedById.get(id)).filter(Boolean);
+      const knownUndesens = known.filter(r => !isRowDesens(r)).length;
+      const knownSkip = known.length - knownUndesens;
+      if (known.length === selectedIds.length) {
+        scopeSummary = `将对已勾选的 <strong>${knownUndesens}</strong> 份未脱敏文档执行「先脱敏、再编译」${knownSkip ? `（自动跳过 ${knownSkip} 份已脱敏文档）` : ''}。`;
+      } else {
+        scopeSummary = `将对已勾选的 ${selectedIds.length} 份文档中的<strong>未脱敏</strong>文档执行「先脱敏、再编译」（已脱敏文档将自动跳过）。`;
+      }
+    }
+    const policy = await ensurePolicyInfo();
+    const dialogHtml = `
+      <p class="desens-scope-dialog-intro">${scopeSummary}</p>
+      ${renderDesensScopeSummaryHtml(policy, {
+        collapsible: false,
+        escapeHtml,
+        summaryTitle: '脱敏技能（document-desensitize）将对以下内容执行本地脱敏',
+      })}
+      <p class="muted" style="margin:8px 0 0;font-size:12px;">注：仅完成脱敏且编译通过的文档会标记为「可使用」并允许参与审核；脱敏完成后可点击「已脱敏」标签预览或追加自定义敏感词。</p>
+    `;
+    openManagementDialog(
+      '文档脱敏说明与确认',
+      dialogHtml,
+      async () => {
+        closeManagementDialog();
+        await executeStandardsBackfill(selectedIds);
+      },
+      '开始脱敏并编译',
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -1077,6 +1206,7 @@ export function createDesensitizationController(deps) {
     els.desensCancelButton?.addEventListener('click', () => cancelWorkbench(false));
     els.desensCancelPreparing?.addEventListener('click', () => cancelWorkbench(false));
     els.desensSpecButton?.addEventListener('click', () => openSpecModal());
+    els.libraryDesensSpecLink?.addEventListener('click', () => openSpecModal());
     els.closeDesensSpec?.addEventListener('click', closeSpecModal);
     els.closeDesensSpecIcon?.addEventListener('click', closeSpecModal);
     els.desensSpecModal?.addEventListener('click', e => { if (e.target === els.desensSpecModal) closeSpecModal(); });
