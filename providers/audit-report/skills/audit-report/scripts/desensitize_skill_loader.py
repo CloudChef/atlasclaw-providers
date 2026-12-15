@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Deterministic 4-tier loader for the reusable `document-desensitize` skill.
+"""Deterministic loader for the reusable `document-desensitize` skill.
 
-Supports BOTH deployment topologies seamlessly:
+Canonical location: `providers/audit-report/skills/document-desensitize`.
+Resolution priority:
   1. Explicit override via env var `ATLASCLAW_DESENSITIZE_SKILL_DIR`
-  2. Built-in inside the `audit-report` provider (`providers/audit-report/skills/document-desensitize`)
-  3. Standalone skill installed in AtlasClaw host (`<atlasclaw_root>/extensions/skills/document-desensitize`)
-  4. Monorepo top-level canonical skill (`<repo_root>/skills/document-desensitize`)
+  2. Provider-bundled skill (`providers/audit-report/skills/document-desensitize`)
+  3. Optional host-level override (`<atlasclaw_root>/extensions/skills/document-desensitize`)
 """
 from __future__ import annotations
 
@@ -21,26 +21,19 @@ _PROVIDER_ROOT = _SCRIPT_DIR.parents[2]  # providers/audit-report
 
 
 def resolve_desensitize_skill_dir() -> Path:
-    """Resolve the active `document-desensitize` skill directory using 4-tier priority."""
+    """Resolve the active `document-desensitize` skill directory."""
     candidates: list[Path] = []
     env_dir = os.environ.get("ATLASCLAW_DESENSITIZE_SKILL_DIR", "").strip()
     if env_dir:
         candidates.append(Path(env_dir).resolve())
 
-    # Tier 2: Built-in inside audit-report provider
+    # Canonical location inside audit-report provider
     candidates.append(_PROVIDER_ROOT / "skills" / "document-desensitize")
 
-    # Tier 3: Host standalone skill under <atlasclaw_root>/extensions/skills/document-desensitize
+    # Optional host standalone skill fallback if installed separately
     for parent in _PROVIDER_ROOT.parents:
         if parent.name == "providers" and parent.parent.name == "extensions":
             candidates.append(parent.parent / "skills" / "document-desensitize")
-            break
-
-    # Tier 4: Monorepo top-level canonical skills/document-desensitize
-    for parent in _PROVIDER_ROOT.parents:
-        cand = parent / "skills" / "document-desensitize"
-        if cand.is_dir():
-            candidates.append(cand)
             break
 
     for cand in candidates:

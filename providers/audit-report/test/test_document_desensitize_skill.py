@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tests for the dual-layout `document-desensitize` skill and audit-report integration (PR-1)."""
+"""Tests for the `document-desensitize` skill under providers/audit-report/skills and audit-report integration."""
 from __future__ import annotations
 
 import hashlib
@@ -15,30 +15,30 @@ from PIL import Image
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PROVIDER_ROOT = Path(__file__).resolve().parents[1]
 AUDIT_SCRIPTS = PROVIDER_ROOT / "skills" / "audit-report" / "scripts"
-CANONICAL_SKILL = REPO_ROOT / "skills" / "document-desensitize"
+TOP_LEVEL_DUPLICATE = REPO_ROOT / "skills" / "document-desensitize"
 BUNDLED_SKILL = PROVIDER_ROOT / "skills" / "document-desensitize"
 
 if str(AUDIT_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(AUDIT_SCRIPTS))
 
 
-def _tree_shas(root: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for p in sorted(root.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(root).as_posix()
-        if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".pyo")):
-            continue
-        out[rel] = hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-    return out
-
-
-def test_canonical_and_provider_bundled_desensitize_skill_stay_in_sync() -> None:
-    """Prevent drift between top-level skills/document-desensitize and provider-bundled copy."""
-    assert CANONICAL_SKILL.is_dir(), f"Missing canonical skill: {CANONICAL_SKILL}"
-    assert BUNDLED_SKILL.is_dir(), f"Missing provider-bundled skill: {BUNDLED_SKILL}"
-    assert _tree_shas(CANONICAL_SKILL) == _tree_shas(BUNDLED_SKILL)
+def test_desensitize_skill_lives_canonically_under_audit_report_provider() -> None:
+    """Ensure document-desensitize is maintained in a single canonical copy under providers/audit-report/skills."""
+    assert BUNDLED_SKILL.is_dir(), f"Missing skill directory: {BUNDLED_SKILL}"
+    assert not TOP_LEVEL_DUPLICATE.exists(), f"Unexpected duplicate top-level skill directory: {TOP_LEVEL_DUPLICATE}"
+    required_files = [
+        "SKILL.md",
+        "references/desensitization-policy.json",
+        "references/ocr-model-guide.md",
+        "scripts/desensitize_core.py",
+        "scripts/desensitize_report.py",
+        "scripts/desensitize_spreadsheet.py",
+        "scripts/desensitize_text.py",
+        "scripts/desensitize_visual.py",
+        "scripts/desensitize_bundle.py",
+    ]
+    for rel in required_files:
+        assert (BUNDLED_SKILL / rel).is_file(), f"Missing required skill file: {rel}"
 
 
 def test_skill_loader_priority_and_backward_compatible_shim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
