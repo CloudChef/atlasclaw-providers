@@ -3,7 +3,7 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=4';
+import { createDesensitizationController } from './desensitization.js?v=5';
 
 let desensCtrl = null;
 
@@ -1380,7 +1380,7 @@ function switchView(view) {
   els.setupView.hidden = true;
   if (els.desensitizationConfirmView) els.desensitizationConfirmView.hidden = true;
   if (typeof desensCtrl !== 'undefined' && desensCtrl?.clearPoll) desensCtrl.clearPoll();
-  els.page.classList.remove('is-setup');
+  els.page.classList.remove('is-setup', 'is-workbench');
   els.page.classList.toggle('is-library', view === 'standards');
   els.auditView.hidden = view !== 'audit';
   els.standardsView.hidden = view !== 'standards';

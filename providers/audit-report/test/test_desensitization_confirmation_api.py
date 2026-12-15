@@ -643,6 +643,19 @@ async def test_reused_standard_embedded_images_staged_inside_bundle_and_download
     assert any(n.endswith(".xlsx") for n in names)
     assert any(n.endswith(".png") for n in names)
 
+    # Atomic _bulk_group confirm works per category (image, standard, all)
+    ctx.path_params = {"document_id": doc["id"], "item_id": "_bulk_group"}
+    m_img = await handlers.patch_document_desensitization_item(
+        _Request(payload={"category": "image", "reviewed": True}), ctx,
+    )
+    assert all(i["reviewed"] for i in m_img["items"] if i["category"] == "image")
+    assert not all(i["reviewed"] for i in m_img["items"] if i["category"] == "report")
+
+    m_all = await handlers.patch_document_desensitization_item(
+        _Request(payload={"category": "all", "reviewed": True}), ctx,
+    )
+    assert all(i["reviewed"] for i in m_all["items"] if not i.get("excluded"))
+
 
 # ---------------------------------------------------------------------------
 # Engine-Layer Hard Gate Tests (`run_document_audit.audit_prepared`)

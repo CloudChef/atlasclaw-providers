@@ -395,6 +395,16 @@ test('desensitization scope description is rendered for 脱敏 button dialog, li
   assert.doesNotMatch(css, /\.audit-page\.is-library\s+\.page-header\s*\{\s*display:\s*none/);
   // ZIP download button must remain hidden/disabled until bundle manifest is ready
   assert.match(html, /id="desensDownloadZip"\s+hidden\s+disabled/);
+  // Updated workbench banner copy, section order (三、共享检测标准 before 四、文档嵌图), bulk confirm, and wide layout
+  assert.match(desensSource, /脱敏确认：以下为本次将发送给大模型的【全部】内容。未点击底部「确认符合脱敏规范并开始 AI 审核」前，系统不会向任何外部大模型发送任何数据进行审核。/);
+  assert.ok(
+    desensSource.indexOf("三、共享检测标准") < desensSource.indexOf("四、文档嵌图"),
+    '三、共享检测标准 must precede 四、文档嵌图',
+  );
+  assert.match(desensSource, /data-bulk-confirm-group/);
+  assert.match(desensSource, /全部完成脱敏确认/);
+  assert.doesNotMatch(desensSource, /一键标记已预脱敏标准已核对|图片视觉核验墙/);
+  assert.match(css, /\.audit-page\.is-workbench\b/);
 });
 
 

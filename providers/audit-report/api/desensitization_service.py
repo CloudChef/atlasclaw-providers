@@ -2167,7 +2167,22 @@ async def patch_document_desensitization_item(
     host = context.host
     des_root, manifest = _load_active_manifest(host, document)
 
-    # Special batch shortcut: item_id == "_bulk_standards" marks all clean pre-desensitized standards reviewed!
+    # Batch shortcut: mark an entire category (or all non-excluded items) reviewed in one atomic write
+    if item_id == "_bulk_group":
+        target_cat = str(payload.get("category") or "all").strip().lower()
+        if target_cat not in {"report", "attachment", "standard", "image", "all"}:
+            raise ProviderError("无效的分组类型。", status_code=422, code="invalid_category")
+        want_reviewed = bool(payload.get("reviewed", True))
+        for it in manifest["items"]:
+            if it.get("excluded"):
+                continue
+            if target_cat == "all" or str(it.get("category") or "") == target_cat:
+                it["reviewed"] = want_reviewed
+        manifest["updated_at"] = _now()
+        await asyncio.to_thread(_write_json, des_root / "bundle-manifest.json", manifest)
+        return _public_manifest(base_url, document, manifest, host)
+
+    # Backward-compatible batch shortcut for clean pre-desensitized standards
     if item_id == "_bulk_standards" and payload.get("mark_clean_standards_reviewed"):
         for it in manifest["items"]:
             if (it.get("category") == "standard" and not it.get("excluded")
