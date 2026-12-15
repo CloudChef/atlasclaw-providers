@@ -291,13 +291,14 @@ select {
 .result-summary { display: block; margin-bottom: 4px; }
 .result-actions { display: flex; align-items: center; gap: 2px 8px; flex-wrap: wrap; }
 
-#auditView .document-table { table-layout: fixed; min-width: 1120px; }
-#auditView .document-table th:nth-child(1) { width: 26%; }
-#auditView .document-table th:nth-child(2) { width: 14%; }
-#auditView .document-table th:nth-child(3) { width: 17%; }
-#auditView .document-table th:nth-child(4) { width: 12%; }
-#auditView .document-table th:nth-child(5) { width: 17%; }
-#auditView .document-table th:nth-child(6) { width: 14%; }
+#auditView .document-table { table-layout: fixed; min-width: 1200px; }
+#auditView .document-table th:nth-child(1) { width: 22%; }
+#auditView .document-table th:nth-child(2) { width: 13%; }
+#auditView .document-table th:nth-child(3) { width: 13%; }
+#auditView .document-table th:nth-child(4) { width: 15%; }
+#auditView .document-table th:nth-child(5) { width: 11%; }
+#auditView .document-table th:nth-child(6) { width: 13%; }
+#auditView .document-table th:nth-child(7) { width: 13%; }
 #auditView .name-cell { display: table-cell; min-width: 0; }
 #auditView .name-cell .file-badge { vertical-align: middle; margin: 0 8px; }
 #auditView .name-cell .file-name { display: inline; white-space: normal; overflow-wrap: anywhere; }
@@ -1396,7 +1397,8 @@ button.is-loading::before {
 .desens-signoff-actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
 
 .desens-modal-card { max-width: 920px; width: 94vw; }
-.desens-receipt-card { max-width: 780px; width: 94vw; }
+.desens-receipt-card { max-width: 960px; width: 94vw; max-height: 86vh; display: flex; flex-direction: column; }
+#receiptModalBody { overflow-y: auto; max-height: 64vh; }
 .desens-spec-card { max-width: 860px; width: 94vw; }
 .desens-receipt-meta {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px 16px;
@@ -1463,8 +1465,41 @@ button.is-loading::before {
 .desens-scope-col li span { color: #475569; }
 #managementDialog .modal-card:has(.desens-scope-box) { max-width: 780px; width: 92vw; }
 
-.progress-desens-inline {
-  margin-top: 6px; padding-left: 34px; font-size: 12px;
+.desens-confirm-cell { vertical-align: middle; }
+.desens-confirm-meta {
+  display: flex; flex-direction: column; gap: 2px; margin-top: 5px;
+  font-size: 12px; line-height: 1.35; color: var(--audit-muted);
+  font-variant-numeric: tabular-nums;
+}
+.status-legacy { background: #f1f5f9; color: #64748b; }
+
+.progress-prereq-details,
+.progress-prereq-static {
+  margin: 0 0 12px; border: 1px solid #bbf7d0; border-radius: 10px;
+  background: #f0fdf4; font-size: 12px; color: #166534;
+}
+.progress-prereq-static {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 12px;
+}
+.progress-prereq-details > summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center;
+  justify-content: space-between; gap: 10px; padding: 9px 12px; user-select: none;
+}
+.progress-prereq-details > summary::-webkit-details-marker { display: none; }
+.progress-prereq-summary-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.progress-prereq-tag {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  background: #dcfce7; color: #15803d; font-weight: 700; font-size: 11px; white-space: nowrap;
+}
+.progress-prereq-meta { color: #14532d; line-height: 1.4; }
+.progress-prereq-action {
+  color: var(--audit-accent); font-weight: 600; white-space: nowrap; flex-shrink: 0;
+}
+.progress-prereq-details[open] .progress-prereq-action::after { content: ' ▴'; }
+.progress-prereq-details:not([open]) .progress-prereq-action::after { content: ' ▾'; }
+.progress-prereq-body {
+  padding: 2px 12px 10px; border-top: 1px solid #dcfce7; background: #ffffff;
+  border-radius: 0 0 10px 10px; color: #334155;
 }
 .progress-desens-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
@@ -1474,7 +1509,8 @@ button.is-loading::before {
   color: var(--audit-accent); text-decoration: none; font-weight: 500; white-space: nowrap;
 }
 .progress-doc-link:hover { text-decoration: underline; }
-.progress-rules-table td.pr-actions { white-space: nowrap; }
+.progress-rules-table td.pr-actions,
+.pr-nowrap { white-space: nowrap; }
 
 @media (max-width: 960px) {
   .desens-split { grid-template-columns: 1fr; }

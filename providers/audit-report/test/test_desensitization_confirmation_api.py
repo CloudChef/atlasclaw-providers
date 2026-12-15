@@ -489,10 +489,21 @@ async def test_document_confirmation_full_lifecycle_and_zero_bypass(tmp_path: Pa
     assert receipt_api["receipt"]["excluded_count"] == 1
 
     prog = await handlers.document_progress(_Request(), ctx)
-    confirm_stage = next((s for s in prog["stages"] if s["key"] == "desensitization_confirm"), None)
-    assert confirm_stage is not None
-    assert confirm_stage["status"] == "complete"
-    assert sha_after_exc[:8] in confirm_stage["detail"]
+    assert all(s["key"] != "desensitization_confirm" for s in prog["stages"])
+    prep_stage = next((s for s in prog["stages"] if s["key"] == "prepare"), None)
+    assert prep_stage is not None
+    assert prep_stage["label"] == "脱敏文档内容解析"
+    basis = prog.get("desensitization_basis")
+    assert basis is not None
+    assert basis["confirmed_by"] == "alice"
+    assert basis["bundle_sha256"] == sha_after_exc
+    assert basis["excluded_count"] == 1
+    assert len(basis["items"]) >= 2
+
+    doc_detail = await handlers.get_document(_Request(), ctx)
+    assert doc_detail["desensitization_status"] == "confirmed"
+    assert doc_detail["confirmed_by"] == "alice"
+    assert doc_detail["confirmed_included_count"] == basis["included_count"]
 
 
 @pytest.mark.asyncio

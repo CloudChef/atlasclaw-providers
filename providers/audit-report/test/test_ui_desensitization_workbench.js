@@ -112,47 +112,101 @@ test('desensitization workbench and modals exist in HTML and match every els.* r
   }
 });
 
-test('document statusActions and resultActions expose confirmation and receipt triggers', () => {
+test('document desensConfirmCell, statusActions, and resultActions separate desensitization gate from audit status', () => {
+  assert.match(html, /<th id="thDesensConfirm">脱敏确认<\/th>\s*<th id="thStatus">处理状态<\/th>/);
   const escapeHtml = extractFunction('escapeHtml');
+  const formatTime = extractFunction('formatTime');
   const locale = {
     startAudit: '开始审核',
     confirmDesensitization: '去确认脱敏',
     viewDesensitization: '查看脱敏进度',
     viewReceipt: '脱敏确认凭证',
+    viewReceiptHint: '点击查看脱敏确认凭证与全部送审脱敏文件',
     previewDesensitizedPdf: '脱敏文档',
     auditFindingsReport: '审核问题报告',
     retry: '重试',
     reaudit: '重新审核',
+    desensStatusConfirmed: '已确认',
+    desensStatusPendingConfirm: '待确认',
+    desensStatusPreparing: '脱敏中',
+    desensStatusFailed: '脱敏失败',
+    desensStatusNone: '未脱敏',
+    desensStatusLegacy: '旧版已脱敏',
+    desensStatusLegacyNone: '历史未记录',
+    desensRetry: '重新脱敏',
+    desensMetaFiles: '{count} 份文件',
   };
+  const t = (key, params = {}) => (locale[key] || key).replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? ''));
+  const desensConfirmCell = extractFunction('desensConfirmCell', { escapeHtml, t, formatTime });
   const statusActions = extractFunction('statusActions', {
     escapeHtml,
-    t: key => locale[key] || key,
+    t,
     state: { operations: { 'audit.execute': true } },
   });
   const resultActions = extractFunction('resultActions', {
     escapeHtml,
-    t: key => locale[key] || key,
+    t,
     serverUrl: url => url || '',
     reportPreviewUrl: doc => doc.urls?.report || '',
   });
 
-  const awaitHtml = statusActions({ id: 'd1', status: 'awaiting_confirmation', actions: ['confirm_desensitization'] });
-  assert.match(awaitHtml, /data-action="confirm-desensitization"/);
-  assert.match(awaitHtml, /去确认脱敏/);
+  // Desensitization actions live in desensConfirmCell, not statusActions
+  const awaitCell = desensConfirmCell({ id: 'd1', status: 'awaiting_confirmation', actions: ['confirm_desensitization'] });
+  assert.match(awaitCell, /待确认/);
+  assert.match(awaitCell, /data-action="confirm-desensitization"/);
+  assert.match(awaitCell, /去确认脱敏/);
+  assert.equal(statusActions({ id: 'd1', status: 'awaiting_confirmation', actions: ['confirm_desensitization'] }), '');
 
-  const prepHtml = statusActions({ id: 'd2', status: 'preparing', actions: [] });
-  assert.match(prepHtml, /data-action="confirm-desensitization"/);
-  assert.match(prepHtml, /查看脱敏进度/);
+  const prepCell = desensConfirmCell({ id: 'd2', status: 'preparing', progress: 65, actions: [] });
+  assert.match(prepCell, /脱敏中[\s\S]*65%/);
+  assert.match(prepCell, /data-action="confirm-desensitization"/);
+  assert.match(prepCell, /查看脱敏进度/);
+  assert.equal(statusActions({ id: 'd2', status: 'preparing', actions: [] }), '');
 
+  const failDesensCell = desensConfirmCell({ id: 'd-fail', status: 'pending', error_code: 'desensitization_prepare_failed', actions: [] });
+  assert.match(failDesensCell, /脱敏失败/);
+  assert.match(failDesensCell, /data-action="reaudit"[\s\S]*重新脱敏/);
+
+  const pendingCell = desensConfirmCell({ id: 'd-pend', status: 'pending', actions: ['start_audit'] });
+  assert.match(pendingCell, /未脱敏/);
+
+  const confirmedCell = desensConfirmCell({
+    id: 'd3',
+    status: 'running',
+    has_confirmation_receipt: true,
+    confirmed_by: 'admin',
+    confirmed_included_count: 10,
+    confirmed_at: '2026-12-15T17:38:00+08:00',
+    actions: ['view_progress', 'view_receipt'],
+  });
+  assert.match(confirmedCell, /data-action="view-receipt"[\s\S]*已确认/);
+  assert.match(confirmedCell, /admin · 10 份文件/);
+  assert.match(confirmedCell, /2026年12月15日 17:38/);
+
+  const legacyCell = desensConfirmCell({
+    id: 'd-old',
+    status: 'completed',
+    has_confirmation_receipt: false,
+    desensitized_available: true,
+    actions: ['preview_desensitized', 'view_result'],
+  });
+  assert.match(legacyCell, /data-action="preview-desensitized"[\s\S]*旧版已脱敏/);
+
+  // Result column focuses strictly on audit artifacts without duplicate receipt button
   const resHtml = resultActions({
     id: 'd3',
     status: 'completed',
     has_confirmation_receipt: true,
-    actions: ['preview_desensitized', 'view_result'],
+    actions: ['preview_desensitized', 'view_result', 'view_receipt'],
     urls: { desensitized: '/d', report: '/r' },
   });
-  assert.match(resHtml, /data-action="view-receipt"/);
-  assert.match(resHtml, /脱敏确认凭证/);
+  assert.doesNotMatch(resHtml, /data-action="view-receipt"/);
+  assert.match(resHtml, /data-action="preview-desensitized"/);
+  assert.match(resHtml, /data-action="preview-report"/);
+
+  // Receipt modal in desensitization.js exposes per-file preview and download links
+  assert.match(desensSource, /desensitization\/items\/\$\{encodeURIComponent\(iid\)\}\/download/);
+  assert.match(desensSource, /查看 \/ 下载/);
 });
 
 test('shared library toolbar and rows expose desensitization-first headers, strict status, and un-desensitized-only button', () => {
@@ -407,7 +461,7 @@ test('desensitization scope description is rendered for 脱敏 button dialog, li
   assert.match(css, /\.audit-page\.is-workbench\b/);
 });
 
-test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress modal renders desensitized docs', () => {
+test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress modal renders pre-audit desensitization basis outside stages', () => {
   const formatTime = extractFunction('formatTime');
   assert.equal(formatTime('2026-12-15T15:18:00+08:00'), '2026年12月15日 15:18');
   assert.equal(formatTime(''), '');
@@ -415,6 +469,7 @@ test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress mod
   const escapeHtml = extractFunction('escapeHtml');
   const renderProgressPayload = extractFunction('renderProgressPayload', {
     escapeHtml,
+    formatTime,
     apiBase: () => '/api/providers/audit-report/default',
     state: { currentProgressId: 'doc-99', progressLoadedAtMs: 0 },
     t: key => key,
@@ -428,27 +483,33 @@ test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress mod
     status: 'running',
     progress: 38,
     has_run_data: true,
+    desensitization_basis: {
+      confirmation_id: 'cfm-1',
+      confirmed_by: 'admin',
+      confirmed_at: '2026-12-15T17:38:00+08:00',
+      included_count: 2,
+      excluded_count: 0,
+      bundle_sha256: '2d24f814abcdef',
+      items: [
+        { item_id: 'report_main', category: 'report', file_name: 'report.docx', redaction_count: 10, excluded: false },
+        { item_id: 'std_1', category: 'standard', file_name: 'rules.xlsx', redaction_count: 2, excluded: false },
+      ],
+    },
     stages: [
-      { key: 'prepare', label: '文档脱敏与内容解析', status: 'complete', completed: 72, total: 72, detail: '已完成 72 页脱敏与解析' },
-      {
-        key: 'desensitization_confirm',
-        label: '人工脱敏确认',
-        status: 'complete',
-        completed: 1,
-        total: 1,
-        detail: '确认人：admin · 覆盖 2 份送审文件',
-        desensitized_items: [
-          { item_id: 'report_main', category: 'report', file_name: 'report.docx', redaction_count: 10, excluded: false },
-          { item_id: 'std_1', category: 'standard', file_name: 'rules.xlsx', redaction_count: 2, excluded: false },
-        ],
-      },
+      { key: 'snapshot', label: '审核资料与规则准备', status: 'complete', completed: 1, total: 1, detail: '规则文件：rules.xlsx' },
+      { key: 'prepare', label: '脱敏文档内容解析', status: 'complete', completed: 72, total: 72, detail: '已完成 72 页内容解析' },
     ],
   });
-  assert.match(htmlOut, /查看主报告脱敏 PDF/);
-  assert.match(htmlOut, /查看本次已脱敏文档（共 2 份）/);
+  assert.match(htmlOut, /前置脱敏已确认/);
+  assert.match(htmlOut, /确认人 admin · 2026年12月15日 17:38 · 覆盖 2 份送审文件 · 校验码 2d24f814/);
+  assert.match(htmlOut, /查看脱敏文档（2份）/);
   assert.match(htmlOut, /打包下载全部脱敏文档/);
   assert.match(htmlOut, /\/documents\/doc-99\/desensitized/);
   assert.match(htmlOut, /\/documents\/doc-99\/desensitization\/items\/std_1\/download/);
+  assert.match(htmlOut, /脱敏文档内容解析/);
+  assert.doesNotMatch(htmlOut, /人工脱敏确认|文档脱敏与内容解析/);
+  // Pre-audit desensitization bar must appear BEFORE <ol class="progress-timeline">
+  assert.ok(htmlOut.indexOf('progress-prereq-details') < htmlOut.indexOf('progress-timeline'));
 });
 
 

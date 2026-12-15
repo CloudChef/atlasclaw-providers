@@ -2725,12 +2725,15 @@ def verify_confirmation_id_for_audit(
 
 def load_document_desensitization_meta(host: Any, document: dict[str, Any]) -> dict[str, Any]:
     """Lightweight summary fields attached to document list/detail DTOs."""
-    receipt = load_document_receipt(host, document)
+    receipt = sanitize_receipt_for_client(load_document_receipt(host, document))
     status = str(document.get("status") or "pending")
+    error_code = str(document.get("error_code") or "")
     if status == "preparing":
         d_status = "preparing"
     elif status == "awaiting_confirmation":
         d_status = "awaiting_confirmation"
+    elif error_code == "desensitization_prepare_failed" and status != "running":
+        d_status = "failed"
     elif receipt is not None:
         d_status = "confirmed"
     else:
@@ -2741,5 +2744,6 @@ def load_document_desensitization_meta(host: Any, document: dict[str, Any]) -> d
         "confirmed_bundle_sha256": str((receipt or {}).get("bundle_sha256") or ""),
         "confirmed_by": str((receipt or {}).get("confirmed_by") or ""),
         "confirmed_at": str((receipt or {}).get("confirmed_at") or ""),
+        "confirmed_included_count": int((receipt or {}).get("included_count") or 0),
         "has_confirmation_receipt": receipt is not None,
     }

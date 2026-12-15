@@ -65,9 +65,10 @@ test('document row puts previews in Result and workflow actions under Status', (
   const resultIndicator = extractFunction('resultIndicator', { escapeHtml, t });
   const auditAttachmentNames = extractFunction('auditAttachmentNames', { escapeHtml });
   const fileBadge = extractFunction('fileBadge', { escapeHtml });
+  const desensConfirmCell = extractFunction('desensConfirmCell', { escapeHtml, t, formatTime: value => `time:${value}` });
   const renderDocumentRow = extractFunction('renderDocumentRow', {
     state: { selectedDocuments: new Set() },
-    statusActions, resultIndicator, auditAttachmentNames, resultActions, escapeHtml, fileBadge,
+    statusActions, resultIndicator, auditAttachmentNames, resultActions, desensConfirmCell, escapeHtml, fileBadge,
     t,
     formatTime: value => `time:${value}`, statusLabel: () => 'Completed',
   });

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=32" />
+  <link rel="stylesheet" href="style.css?v=33" />
 </head>
 <body>
   <main class="audit-page">
@@ -54,6 +54,7 @@
             <th id="thName">文档名称</th>
             <th id="thUploadedAt">上传时间</th>
             <th id="thAuditAttachments">补充材料</th>
+            <th id="thDesensConfirm">脱敏确认</th>
             <th id="thStatus">处理状态</th>
             <th id="thResult">审核结果</th>
             <th id="thAuditTime">审核时间</th>
@@ -366,12 +367,12 @@
   <div class="modal" id="receiptModal" hidden>
     <div class="modal-card desens-receipt-card" role="dialog" aria-modal="true" aria-labelledby="receiptModalTitle">
       <div class="modal-header modal-header-sticky">
-        <h2 id="receiptModalTitle">脱敏确认凭证</h2>
+        <h2 id="receiptModalTitle">脱敏确认凭证与送审文件</h2>
         <button type="button" class="modal-close-btn" id="closeReceiptIcon" aria-label="关闭">&times;</button>
       </div>
       <div id="receiptModalBody"></div>
       <div class="modal-actions">
-        <button type="button" class="btn" id="receiptDownloadZip" hidden>⬇ 打包下载脱敏包</button>
+        <button type="button" class="btn" id="receiptDownloadZip" hidden>⬇ 打包下载全部脱敏文档</button>
         <button type="button" class="btn btn-primary" id="closeReceipt">关闭</button>
       </div>
     </div>
@@ -398,6 +399,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=42"></script>
+  <script type="module" src="app.js?v=43"></script>
 </body>
 </html>
