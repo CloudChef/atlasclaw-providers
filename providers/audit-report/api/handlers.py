@@ -358,6 +358,7 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
         "confirmed_bundle_sha256": "",
         "confirmed_by": "",
         "confirmed_at": "",
+        "confirmed_included_count": 0,
         "has_confirmation_receipt": False,
     }
     response = {
@@ -386,6 +387,7 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
         "confirmed_bundle_sha256": desens_meta["confirmed_bundle_sha256"],
         "confirmed_by": desens_meta["confirmed_by"],
         "confirmed_at": desens_meta["confirmed_at"],
+        "confirmed_included_count": desens_meta["confirmed_included_count"],
         "has_confirmation_receipt": desens_meta["has_confirmation_receipt"],
         "audit_attachments": await _audit_attachment_dto(context, document, snapshot),
         "actions": _actions({
@@ -1571,21 +1573,21 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     else:
         snap_stage = {"key": "snapshot", "label": "审核资料与规则准备", "status": "pending", "completed": 0, "total": 1, "duration_seconds": None, "detail": ""}
 
-    # 2. PDF desensitization / preparation
+    # 2. Desensitized PDF content parsing / preparation
     has_desens = bool(document.get("desensitized_path")) or prep_data is not None
     page_count = int(wf.get("page_count") or (prep_data or {}).get("prepared_page_count") or (prep_data or {}).get("pages") or document.get("pages") or 0)
     if has_desens:
         prep_dur = (prep_data or {}).get("duration_seconds")
         prep_stage = {
-            "key": "prepare", "label": "文档脱敏与内容解析", "status": "complete",
+            "key": "prepare", "label": "脱敏文档内容解析", "status": "complete",
             "completed": page_count or 1, "total": page_count or 1,
             "duration_seconds": round(float(prep_dur), 2) if isinstance(prep_dur, (int, float)) else None,
-            "detail": f"已完成 {page_count} 页脱敏与解析" if page_count else "脱敏文档已就绪",
+            "detail": f"已完成 {page_count} 页内容解析" if page_count else "脱敏文档已解析就绪",
         }
     elif doc_status == "running" and snap_stage["status"] == "complete":
-        prep_stage = {"key": "prepare", "label": "文档脱敏与内容解析", "status": "running", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": "正在本地脱敏并解析文档内容"}
+        prep_stage = {"key": "prepare", "label": "脱敏文档内容解析", "status": "running", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": "正在解析已确认的脱敏文档内容"}
     else:
-        prep_stage = {"key": "prepare", "label": "文档脱敏与内容解析", "status": "pending", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": ""}
+        prep_stage = {"key": "prepare", "label": "脱敏文档内容解析", "status": "pending", "completed": 0, "total": page_count or 1, "duration_seconds": None, "detail": ""}
 
     # 3. Material embedded image visual
     if mat_vis_data is not None:
@@ -1939,52 +1941,24 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     else:
         sd_stage = {"key": "summary_delivery", "label": "综合复核与报告生成", "status": "pending", "completed": 0, "total": 2, "duration_seconds": None, "detail": ""}
 
-    # 2b. Human desensitization confirmation gate
+    # Pre-audit human desensitization confirmation basis (not an execution step inside AI audit)
     receipt_raw = desensitization_service.load_document_receipt(
         context.host, document, attempt_id=run_dir.name if run_dir else "",
     ) if getattr(context, "host", None) is not None else None
     receipt_pub = desensitization_service.sanitize_receipt_for_client(receipt_raw)
+    desensitization_basis: dict[str, Any] | None = None
     if receipt_pub is not None:
-        short_hash = str(receipt_pub.get("bundle_sha256") or "")[:8]
-        inc = int(receipt_pub.get("included_count") or 0)
-        exc = int(receipt_pub.get("excluded_count") or 0)
-        conf_by = str(receipt_pub.get("confirmed_by") or "")
-        conf_at = str(receipt_pub.get("confirmed_at") or "")
-        detail_bits = [f"确认人：{conf_by}" if conf_by else "已人工确认", f"覆盖 {inc} 份送审文件"]
-        if exc:
-            detail_bits.append(f"排除 {exc} 项")
-        if short_hash:
-            detail_bits.append(f"校验码 {short_hash}")
-        confirm_stage: dict[str, Any] | None = {
-            "key": "desensitization_confirm",
-            "label": "人工脱敏确认",
-            "status": "complete",
-            "completed": 1,
-            "total": 1,
-            "duration_seconds": None,
-            "detail": " · ".join(detail_bits),
-            "confirmed_by": conf_by,
-            "confirmed_at": conf_at,
+        desensitization_basis = {
+            "confirmation_id": str(receipt_pub.get("confirmation_id") or ""),
+            "confirmed_by": str(receipt_pub.get("confirmed_by") or ""),
+            "confirmed_at": str(receipt_pub.get("confirmed_at") or ""),
+            "included_count": int(receipt_pub.get("included_count") or 0),
+            "excluded_count": int(receipt_pub.get("excluded_count") or 0),
             "bundle_sha256": str(receipt_pub.get("bundle_sha256") or ""),
-            "desensitized_items": list(receipt_pub.get("items") or []),
+            "items": list(receipt_pub.get("items") or []),
         }
-    elif doc_status == "awaiting_confirmation":
-        confirm_stage = {
-            "key": "desensitization_confirm",
-            "label": "人工脱敏确认",
-            "status": "running",
-            "completed": 0,
-            "total": 1,
-            "duration_seconds": None,
-            "detail": "等待人工在脱敏确认工作台核对并放行",
-        }
-    else:
-        confirm_stage = None
 
-    stages = [snap_stage, prep_stage]
-    if confirm_stage is not None:
-        stages.append(confirm_stage)
-    stages.extend([mv_stage, vis_stage, idx_stage, pre_stage, proj_stage, cg_stage, sd_stage])
+    stages = [snap_stage, prep_stage, mv_stage, vis_stage, idx_stage, pre_stage, proj_stage, cg_stage, sd_stage]
     if doc_status == "failed":
         # Mark the first active stage as failed so users immediately see where it stopped
         for st in stages:
@@ -2034,6 +2008,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         "incomplete_projects": incomplete_projects,
         "can_retry_incomplete_projects": _can_retry_incomplete_projects(wf, document),
         "warnings": raw_warnings[:12],
+        "desensitization_basis": desensitization_basis,
         "stages": stages,
     }
 

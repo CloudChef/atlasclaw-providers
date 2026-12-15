@@ -1197,6 +1197,8 @@ export function createDesensitizationController(deps) {
       const data = await api(`/documents/${encodeURIComponent(documentId)}/desensitization/receipt`);
       const r = data.receipt;
       if (!r) throw new Error('未找到脱敏确认凭证');
+      const docBase = `${apiBase()}/documents/${encodeURIComponent(documentId)}`;
+      const catMap = { report: '主报告', attachment: '补充附件', image: '文档嵌图', standard: '共享标准' };
       els.receiptDownloadZip.hidden = false;
       els.receiptModalBody.innerHTML = `
         <div class="desens-receipt-meta">
@@ -1204,22 +1206,38 @@ export function createDesensitizationController(deps) {
           <div><span>确认人：</span><strong>${escapeHtml(r.confirmed_by || '')}</strong></div>
           <div><span>确认时间：</span>${escapeHtml(formatTime(r.confirmed_at))}</div>
           <div><span>脱敏策略：</span><code>${escapeHtml(r.policy_version || '')}</code></div>
-          <div><span>全包校验码：</span><code>${escapeHtml(r.bundle_sha256 || '')}</code></div>
+          <div><span>全包校验码：</span><code>${escapeHtml((r.bundle_sha256 || '').slice(0, 16))}</code></div>
           <div><span>送审文件数：</span>${Number(r.included_count || 0)} 份（排除 ${Number(r.excluded_count || 0)} 项）</div>
           ${(r.custom_terms || []).length ? `<div><span>自定义敏感词：</span>${escapeHtml(r.custom_terms.join('、'))}</div>` : ''}
         </div>
         <table class="result-table" style="margin-top:12px;">
-          <thead><tr><th>类别</th><th>文件名</th><th>状态</th><th>脱敏处数</th><th>SHA-256（前12位）</th></tr></thead>
+          <thead><tr><th class="pr-nowrap">类别</th><th>脱敏文档名称</th><th class="pr-nowrap">状态</th><th class="pr-nowrap">脱敏处理</th><th class="pr-nowrap">SHA-256</th><th class="pr-nowrap">查看 / 下载</th></tr></thead>
           <tbody>
-            ${(r.items || []).map(i => `
-              <tr>
-                <td>${escapeHtml({ report: '主报告', attachment: '补充附件', image: '图片', standard: '共享标准' }[i.category] || i.category)}</td>
-                <td>${escapeHtml(i.file_name)}</td>
-                <td>${i.excluded ? '<span class="verdict verdict-na">已排除</span>' : '<span class="verdict verdict-pass">已放行</span>'}</td>
-                <td>${Number(i.redaction_count || 0)}</td>
-                <td><code>${escapeHtml((i.desensitized_sha256 || '').slice(0, 12))}</code></td>
-              </tr>
-            `).join('')}
+            ${(r.items || []).map(i => {
+              const iid = String(i.item_id || '');
+              const redCnt = Number(i.redaction_count || 0);
+              const redTxt = i.excluded ? '—' : (redCnt > 0 ? `脱敏 ${redCnt} 处` : '已脱敏');
+              const dlUrl = iid ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download` : '';
+              const previewUrl = i.excluded ? '' : (
+                i.category === 'report'
+                  ? `${docBase}/desensitized`
+                  : (i.category === 'image' && iid ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized` : '')
+              );
+              const links = i.excluded ? '' : [
+                previewUrl ? `<a class="progress-doc-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener">${i.category === 'report' ? '在线预览' : '预览'}</a>` : '',
+                dlUrl ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
+              ].filter(Boolean).join(' · ');
+              return `
+                <tr>
+                  <td class="pr-nowrap">${escapeHtml(catMap[i.category] || i.category)}</td>
+                  <td>${escapeHtml(i.file_name)}</td>
+                  <td class="pr-nowrap">${i.excluded ? '<span class="verdict verdict-na">已排除</span>' : '<span class="verdict verdict-pass">已放行</span>'}</td>
+                  <td class="pr-nowrap">${escapeHtml(redTxt)}</td>
+                  <td class="pr-nowrap"><code>${escapeHtml((i.desensitized_sha256 || '').slice(0, 12))}</code></td>
+                  <td class="pr-nowrap">${links || '—'}</td>
+                </tr>
+              `;
+            }).join('')}
           </tbody>
         </table>
       `;

@@ -3,7 +3,7 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=5';
+import { createDesensitizationController } from './desensitization.js?v=6';
 
 let desensCtrl = null;
 
@@ -31,9 +31,20 @@ const MESSAGES = {
     colName: '文档名称',
     colUploadedAt: '上传时间',
     colAuditAttachments: '补充材料',
+    colDesensConfirm: '脱敏确认',
     colStatus: '处理状态',
     colResult: '审核结果',
     colAuditTime: '审核时间',
+    desensStatusConfirmed: '已确认',
+    desensStatusPendingConfirm: '待确认',
+    desensStatusPreparing: '脱敏中',
+    desensStatusFailed: '脱敏失败',
+    desensStatusNone: '未脱敏',
+    desensStatusLegacy: '旧版已脱敏',
+    desensStatusLegacyNone: '历史未记录',
+    desensRetry: '重新脱敏',
+    desensMetaFiles: '{count} 份文件',
+    viewReceiptHint: '点击查看脱敏确认凭证与全部送审脱敏文件',
     emptyTitle: '还没有文档',
     emptyBody: '点击上方工具栏中的“上传文档”开始审核。',
     count: '共 {count} 份文档',
@@ -309,9 +320,20 @@ const MESSAGES = {
     colName: 'Document',
     colUploadedAt: 'Uploaded',
     colAuditAttachments: 'Additional materials',
+    colDesensConfirm: 'Desensitization',
     colStatus: 'Status',
     colResult: 'Result',
     colAuditTime: 'Audit time',
+    desensStatusConfirmed: 'Confirmed',
+    desensStatusPendingConfirm: 'Awaiting confirmation',
+    desensStatusPreparing: 'Desensitizing',
+    desensStatusFailed: 'Desensitization failed',
+    desensStatusNone: 'Not desensitized',
+    desensStatusLegacy: 'Legacy desensitized',
+    desensStatusLegacyNone: 'Unrecorded',
+    desensRetry: 'Re-desensitize',
+    desensMetaFiles: '{count} file(s)',
+    viewReceiptHint: 'Click to view desensitization receipt and files',
     emptyTitle: 'No documents yet',
     emptyBody: 'Use “Upload” in the toolbar above to start an audit.',
     count: '{count} document(s)',
@@ -823,9 +845,6 @@ function resultActions(document) {
   if (actions.includes('view_result') && reportPreviewUrl(document)) {
     add('preview-report', t('auditFindingsReport'));
   }
-  if (document.has_confirmation_receipt || actions.includes('view_receipt')) {
-    add('view-receipt', t('viewReceipt'));
-  }
   return buttons.join('');
 }
 
@@ -835,16 +854,44 @@ function statusActions(document) {
   const add = (action, label, style = '') => buttons.push(
     `<button type="button" class="action ${style}" data-action="${action}" data-id="${escapeHtml(document.id)}">${escapeHtml(label)}</button>`
   );
-  if (document.status === 'awaiting_confirmation' || actions.includes('confirm_desensitization')) {
-    add('confirm-desensitization', t('confirmDesensitization'));
-  }
-  if (document.status === 'preparing' || actions.includes('view_desensitization')) {
-    add('confirm-desensitization', t('viewDesensitization'));
-  }
   if (['pending', 'failed'].includes(document.status) && actions.includes('start_audit')) add('audit', t('startAudit'));
   if (document.status === 'failed' && actions.includes('retry')) add('retry', t('retry'));
   if (document.status === 'completed' && actions.includes('reaudit')) add('reaudit', t('reaudit'));
   return buttons.join('');
+}
+
+function desensConfirmCell(document) {
+  const actions = document.actions || [];
+  const dStatus = String(document.desensitization_status || '');
+  const docStatus = String(document.status || 'pending');
+  const id = escapeHtml(document.id);
+  if (docStatus === 'preparing' || dStatus === 'preparing' || actions.includes('view_desensitization')) {
+    const pct = Math.min(100, Math.max(0, Number(document.progress) || 0));
+    return `<span class="status status-preparing">${escapeHtml(t('desensStatusPreparing'))}<b class="document-progress-value">${pct}%</b><i class="document-progress-spinner" aria-hidden="true"></i></span><div class="status-actions"><button type="button" class="action" data-action="confirm-desensitization" data-id="${id}">${escapeHtml(t('viewDesensitization'))}</button></div>`;
+  }
+  if (docStatus === 'awaiting_confirmation' || dStatus === 'awaiting_confirmation' || actions.includes('confirm_desensitization')) {
+    return `<span class="status status-awaiting_confirmation status-clickable" role="button" tabindex="0" data-action="confirm-desensitization" data-id="${id}">${escapeHtml(t('desensStatusPendingConfirm'))}<span class="status-chevron" aria-hidden="true">›</span></span><div class="status-actions"><button type="button" class="action" data-action="confirm-desensitization" data-id="${id}">${escapeHtml(t('confirmDesensitization'))}</button></div>`;
+  }
+  if (dStatus === 'failed' || document.error_code === 'desensitization_prepare_failed') {
+    return `<span class="status status-failed">${escapeHtml(t('desensStatusFailed'))}</span><div class="status-actions"><button type="button" class="action" data-action="reaudit" data-id="${id}">${escapeHtml(t('desensRetry'))}</button></div>`;
+  }
+  if (document.has_confirmation_receipt || dStatus === 'confirmed' || actions.includes('view_receipt')) {
+    const by = String(document.confirmed_by || '').trim();
+    const cnt = Number(document.confirmed_included_count) || 0;
+    const line1 = [by, cnt > 0 ? t('desensMetaFiles', { count: cnt }) : ''].filter(Boolean).join(' · ');
+    const line2 = document.confirmed_at ? formatTime(document.confirmed_at) : '';
+    const meta = (line1 || line2)
+      ? `<div class="desens-confirm-meta">${line1 ? `<span>${escapeHtml(line1)}</span>` : ''}${line2 ? `<span>${escapeHtml(line2)}</span>` : ''}</div>`
+      : '';
+    return `<span class="status status-completed status-clickable" role="button" tabindex="0" data-action="view-receipt" data-id="${id}" title="${escapeHtml(t('viewReceiptHint'))}">${escapeHtml(t('desensStatusConfirmed'))}<span class="status-chevron" aria-hidden="true">›</span></span>${meta}`;
+  }
+  if (docStatus === 'pending') {
+    return `<span class="status status-pending">${escapeHtml(t('desensStatusNone'))}</span>`;
+  }
+  if (document.desensitized_available || actions.includes('preview_desensitized')) {
+    return `<span class="status status-legacy status-clickable" role="button" tabindex="0" data-action="preview-desensitized" data-id="${id}">${escapeHtml(t('desensStatusLegacy'))}<span class="status-chevron" aria-hidden="true">›</span></span>`;
+  }
+  return `<span class="status status-legacy">${escapeHtml(t('desensStatusLegacyNone'))}</span>`;
 }
 
 function resultIndicator(document) {
@@ -870,16 +917,19 @@ function renderDocumentRow(document) {
   const reportTime = document.status === 'completed' && document.report_generated_at ? formatTime(document.report_generated_at) : '';
   const statusActionButtons = statusActions(document);
   const progress = Math.min(100, Math.max(0, Number(document.progress) || 0));
-  const canOpenProgress = ['running', 'completed', 'failed'].includes(String(document.status || ''));
-  const progressText = document.status === 'running' && String(document.progress_text || '').trim()
+  const rawStatus = String(document.status || 'pending');
+  const auditStatus = (rawStatus === 'preparing' || rawStatus === 'awaiting_confirmation') ? 'pending' : rawStatus;
+  const canOpenProgress = ['running', 'completed', 'failed'].includes(auditStatus);
+  const progressText = auditStatus === 'running' && String(document.progress_text || '').trim()
     ? String(document.progress_text).trim() : '';
   const runningProgress = progressText
     ? `<small class="document-progress-text${canOpenProgress ? ' document-progress-text-clickable' : ''}"${canOpenProgress ? ` data-action="progress" data-id="${escapeHtml(document.id)}"` : ''} title="${escapeHtml(progressText)}">${escapeHtml(progressText)}</small>` : '';
-  const isRunningOrPreparing = document.status === 'running' || document.status === 'preparing';
-  const statusInner = `${escapeHtml(statusLabel(document.status))}${isRunningOrPreparing ? `<b class="document-progress-value">${progress}%</b><i class="document-progress-spinner" aria-hidden="true"></i>` : ''}${canOpenProgress ? '<span class="status-chevron" aria-hidden="true">›</span>' : ''}`;
+  const isAuditRunning = auditStatus === 'running';
+  const statusInner = `${escapeHtml(statusLabel(auditStatus))}${isAuditRunning ? `<b class="document-progress-value">${progress}%</b><i class="document-progress-spinner" aria-hidden="true"></i>` : ''}${canOpenProgress ? '<span class="status-chevron" aria-hidden="true">›</span>' : ''}`;
   const statusBadge = canOpenProgress
-    ? `<span class="status status-${escapeHtml(document.status)} status-clickable" role="button" tabindex="0" data-action="progress" data-id="${escapeHtml(document.id)}" title="${escapeHtml(t('viewProgressHint'))}" aria-label="${escapeHtml(t('viewProgressAria', { name: document.file_name || '' }))}">${statusInner}</span>`
-    : `<span class="status status-${escapeHtml(document.status)}">${statusInner}</span>`;
+    ? `<span class="status status-${escapeHtml(auditStatus)} status-clickable" role="button" tabindex="0" data-action="progress" data-id="${escapeHtml(document.id)}" title="${escapeHtml(t('viewProgressHint'))}" aria-label="${escapeHtml(t('viewProgressAria', { name: document.file_name || '' }))}">${statusInner}</span>`
+    : `<span class="status status-${escapeHtml(auditStatus)}">${statusInner}</span>`;
+  const desensHtml = typeof desensConfirmCell === 'function' ? desensConfirmCell(document) : '';
   return `
     <tr>
       <td class="name-cell">
@@ -888,6 +938,7 @@ function renderDocumentRow(document) {
       </td>
       <td>${escapeHtml(formatTime(document.created_at))}</td>
       <td class="audit-attachments-cell">${auditAttachmentNames(document)}</td>
+      <td class="desens-confirm-cell">${desensHtml}</td>
       <td>${statusBadge}${runningProgress}${statusActionButtons ? `<div class="status-actions">${statusActionButtons}</div>` : ''}</td>
       <td class="result-cell"><div class="result-content">${document.status === 'completed' ? resultIndicator(document) : ''}<div class="result-actions">${resultActions(document)}</div></div></td>
       <td class="audit-time-cell">${escapeHtml(reportTime)}</td>
@@ -2538,8 +2589,82 @@ function renderProgressPayload(payload) {
     alerts += `<div class="progress-alert progress-alert-warn">${escapeHtml(t('progressNoRunData'))}</div>`;
   }
 
-  const stagesHtml = (payload.stages || []).map(st => {
+  const docId = String(payload.document_id || state.currentProgressId || '');
+  const docBase = docId ? `${apiBase()}/documents/${encodeURIComponent(docId)}` : '';
+  const legacyConfirmStage = (payload.stages || []).find(st => st.key === 'desensitization_confirm' && st.status === 'complete');
+  const basis = payload.desensitization_basis || (legacyConfirmStage ? {
+    confirmed_by: legacyConfirmStage.confirmed_by || '',
+    confirmed_at: legacyConfirmStage.confirmed_at || '',
+    bundle_sha256: legacyConfirmStage.bundle_sha256 || '',
+    items: legacyConfirmStage.desensitized_items || [],
+  } : null);
+  let prereqBasisHtml = '';
+  if (basis) {
+    const rawItems = Array.isArray(basis.items) ? basis.items : [];
+    const activeDesensItems = rawItems.filter(it => it && !it.excluded);
+    const incCount = Number(basis.included_count) || activeDesensItems.length;
+    const shortHash = String(basis.bundle_sha256 || '').slice(0, 8);
+    const confTime = basis.confirmed_at
+      ? (typeof formatTime === 'function' ? formatTime(basis.confirmed_at) : String(basis.confirmed_at))
+      : '';
+    const summaryBits = [
+      basis.confirmed_by ? `确认人 ${basis.confirmed_by}` : '人工核对放行',
+      confTime,
+      incCount ? `覆盖 ${incCount} 份送审文件` : '',
+      shortHash ? `校验码 ${shortHash}` : '',
+    ].filter(Boolean).join(' · ');
+    const catLabelMap = { report: '主报告', attachment: '补充附件', standard: '共享标准', image: '文档嵌图' };
+    if (docBase && activeDesensItems.length) {
+      prereqBasisHtml = `
+        <details class="progress-prereq-details" data-progress-details="desens">
+          <summary>
+            <span class="progress-prereq-summary-left">
+              <span class="progress-prereq-tag">前置脱敏已确认</span>
+              <span class="progress-prereq-meta">${escapeHtml(summaryBits)}</span>
+            </span>
+            <span class="progress-prereq-action">查看脱敏文档（${activeDesensItems.length}份）</span>
+          </summary>
+          <div class="progress-prereq-body">
+            <div class="progress-desens-bar">
+              <span class="muted">以下为启动 AI 审核前已确认锁定的全部送审脱敏副本</span>
+              <a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitization/download-zip`)}" target="_blank" rel="noopener">⬇ 打包下载全部脱敏文档</a>
+            </div>
+            <div class="progress-rules-scroll">
+              <table class="progress-rules-table">
+                <thead><tr><th class="pr-nowrap">类别</th><th>脱敏文档名称</th><th class="pr-nowrap">脱敏处理</th><th class="pr-nowrap">查看 / 下载</th></tr></thead>
+                <tbody>${activeDesensItems.map(it => {
+                  const iid = String(it.item_id || '');
+                  const catTxt = catLabelMap[it.category] || it.category || '';
+                  const redTxt = Number(it.redaction_count || 0) > 0 ? `脱敏 ${Number(it.redaction_count)} 处` : '已脱敏';
+                  const dlUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download`;
+                  const previewUrl = it.category === 'report'
+                    ? `${docBase}/desensitized`
+                    : (it.category === 'image' ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized` : '');
+                  const links = [
+                    previewUrl ? `<a class="progress-doc-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener">${it.category === 'report' ? '在线预览' : '预览'}</a>` : '',
+                    iid ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
+                  ].filter(Boolean).join(' · ');
+                  return `<tr><td class="pr-nowrap"><span class="progress-track-badge track-semantic">${escapeHtml(catTxt)}</span></td><td>${escapeHtml(it.file_name || iid)}</td><td class="pr-nowrap">${escapeHtml(redTxt)}</td><td class="pr-actions">${links || '—'}</td></tr>`;
+                }).join('')}</tbody>
+              </table>
+            </div>
+          </div>
+        </details>`;
+    } else {
+      prereqBasisHtml = `
+        <div class="progress-prereq-static">
+          <span class="progress-prereq-tag">前置脱敏已确认</span>
+          <span class="progress-prereq-meta">${escapeHtml(summaryBits)}</span>
+        </div>`;
+    }
+  }
+
+  const stagesHtml = (payload.stages || []).filter(st => st.key !== 'desensitization_confirm').map(st => {
     const stKey = escapeHtml(st.status || 'pending');
+    const stageLabel = (st.key === 'prepare' && st.label === '文档脱敏与内容解析') ? '脱敏文档内容解析' : (st.label || st.key);
+    const stageDetail = (st.key === 'prepare' && typeof st.detail === 'string')
+      ? st.detail.replace('脱敏与解析', '内容解析')
+      : (st.detail || '');
     const countTxt = st.total > 0 && st.key !== 'snapshot' && st.key !== 'summary_delivery'
       ? `<span>${Number(st.completed || 0)}/${Number(st.total)}</span>` : '';
     const durTxt = st.duration_seconds != null
@@ -2559,50 +2684,14 @@ function renderProgressPayload(payload) {
     const parsedRulesHtml = Array.isArray(st.parsed_rules) && st.parsed_rules.length
       ? `<details class="progress-rules-details" data-progress-details="rules"><summary>查看已解析的 ${st.parsed_rules.length} 条审核规则${Array.isArray(st.rule_files) && st.rule_files.length ? `（来源：${escapeHtml(st.rule_files.join('、'))}）` : ''}</summary><div class="progress-rules-scroll"><table class="progress-rules-table"><thead><tr><th>编号</th><th>分类</th><th>检查项</th><th>等级</th><th>审核方式</th></tr></thead><tbody>${st.parsed_rules.map(r => `<tr><td class="pr-id">${escapeHtml(r.id || '')}</td><td>${escapeHtml(r.module || '—')}</td><td>${escapeHtml(r.title || '')}</td><td class="pr-sev">${escapeHtml(r.severity || '—')}</td><td><span class="progress-track-badge track-${escapeHtml(r.track || 'semantic')}">${escapeHtml(r.track_label || '内容审核')}</span></td></tr>`).join('')}</tbody></table></div></details>`
       : '';
-    const docId = String(payload.document_id || state.currentProgressId || '');
-    const docBase = docId ? `${apiBase()}/documents/${encodeURIComponent(docId)}` : '';
-    const prepLinkHtml = st.key === 'prepare' && st.status === 'complete' && docBase
-      ? `<div class="progress-desens-inline"><a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitized`)}" target="_blank" rel="noopener">查看主报告脱敏 PDF ↗</a></div>`
-      : '';
-    const rawDesensItems = Array.isArray(st.desensitized_items) ? st.desensitized_items : [];
-    const activeDesensItems = rawDesensItems.filter(it => it && !it.excluded);
-    const catLabelMap = { report: '主报告', attachment: '补充附件', standard: '共享标准', image: '文档嵌图' };
-    const desensDocsHtml = st.key === 'desensitization_confirm' && st.status === 'complete' && docBase && activeDesensItems.length
-      ? `<details class="progress-rules-details progress-desens-details" data-progress-details="desens">
-          <summary>查看本次已脱敏文档（共 ${activeDesensItems.length} 份）</summary>
-          <div class="progress-desens-bar">
-            <span class="muted">以下为已确认发给大模型审核的脱敏副本</span>
-            <a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitization/download-zip`)}" target="_blank" rel="noopener">⬇ 打包下载全部脱敏文档</a>
-          </div>
-          <div class="progress-rules-scroll">
-            <table class="progress-rules-table">
-              <thead><tr><th>类别</th><th>脱敏文档名称</th><th>脱敏处理</th><th>查看 / 下载</th></tr></thead>
-              <tbody>${activeDesensItems.map(it => {
-                const iid = String(it.item_id || '');
-                const catTxt = catLabelMap[it.category] || it.category || '';
-                const redTxt = Number(it.redaction_count || 0) > 0 ? `脱敏 ${Number(it.redaction_count)} 处` : '已脱敏';
-                const dlUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download`;
-                const previewUrl = it.category === 'report'
-                  ? `${docBase}/desensitized`
-                  : (it.category === 'image' ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized` : '');
-                const links = [
-                  previewUrl ? `<a class="progress-doc-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener">${it.category === 'report' ? '在线预览' : '预览'}</a>` : '',
-                  iid ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
-                ].filter(Boolean).join(' · ');
-                return `<tr><td><span class="progress-track-badge track-semantic">${escapeHtml(catTxt)}</span></td><td>${escapeHtml(it.file_name || iid)}</td><td>${escapeHtml(redTxt)}</td><td class="pr-actions">${links || '—'}</td></tr>`;
-              }).join('')}</tbody>
-            </table>
-          </div>
-        </details>`
-      : '';
     return `
       <li class="progress-stage stage-${stKey}">
         <div class="progress-stage-row">
           <div class="progress-stage-left">
             <span class="progress-stage-icon" aria-hidden="true">${stageStatusIcon(st.status)}</span>
             <div>
-              <div class="progress-stage-name">${escapeHtml(st.label || st.key)}</div>
-              ${st.detail ? `<div class="progress-stage-detail">${escapeHtml(st.detail)}</div>` : ''}
+              <div class="progress-stage-name">${escapeHtml(stageLabel)}</div>
+              ${stageDetail ? `<div class="progress-stage-detail">${escapeHtml(stageDetail)}</div>` : ''}
               ${st.error_hint ? `<div class="progress-stage-error">${escapeHtml(st.error_hint)}</div>` : ''}
             </div>
           </div>
@@ -2613,9 +2702,7 @@ function renderProgressPayload(payload) {
           </div>
         </div>
         ${chips}
-        ${prepLinkHtml}
         ${parsedRulesHtml}
-        ${desensDocsHtml}
       </li>`;
   }).join('');
 
@@ -2630,6 +2717,7 @@ function renderProgressPayload(payload) {
       ${stats.length ? `<div class="progress-stats">${stats.join('')}</div>` : ''}
     </div>
     ${alerts}
+    ${prereqBasisHtml}
     <ol class="progress-timeline">${stagesHtml}</ol>
   `;
 }
@@ -2643,22 +2731,36 @@ async function fetchDocumentProgress(documentId, { silent = false } = {}) {
     const prevStatus = state.progressLastPayload?.status;
     const payload = await api(`/documents/${encodeURIComponent(documentId)}/progress`);
     if (version !== state.progressRequestVersion || state.currentProgressId !== documentId || els.progressModal.hidden) return;
-    const confirmStage = (payload.stages || []).find(s => s.key === 'desensitization_confirm' && s.status === 'complete');
-    if (confirmStage && (!Array.isArray(confirmStage.desensitized_items) || !confirmStage.desensitized_items.length)) {
-      const cacheKey = `${documentId}:${confirmStage.bundle_sha256 || ''}`;
-      let cached = state.progressReceiptCache[cacheKey];
-      if (!cached) {
-        try {
-          const recResp = await api(`/documents/${encodeURIComponent(documentId)}/desensitization/receipt`);
-          if (Array.isArray(recResp?.receipt?.items)) {
-            cached = recResp.receipt.items;
-            state.progressReceiptCache[cacheKey] = cached;
+    const legacyConfirm = (payload.stages || []).find(s => s.key === 'desensitization_confirm' && s.status === 'complete');
+    if (!payload.desensitization_basis || !Array.isArray(payload.desensitization_basis.items) || !payload.desensitization_basis.items.length) {
+      const shaHint = payload.desensitization_basis?.bundle_sha256 || legacyConfirm?.bundle_sha256 || '';
+      const docRecord = findDocument(documentId);
+      if (payload.desensitization_basis || legacyConfirm || docRecord?.has_confirmation_receipt) {
+        const cacheKey = `${documentId}:${shaHint || 'latest'}`;
+        let cached = state.progressReceiptCache[cacheKey];
+        if (!cached) {
+          try {
+            const recResp = await api(`/documents/${encodeURIComponent(documentId)}/desensitization/receipt`);
+            if (recResp?.receipt) {
+              cached = recResp.receipt;
+              state.progressReceiptCache[cacheKey] = cached;
+            }
+          } catch (_) {
+            // Receipt not available (legacy run)
           }
-        } catch (_) {
-          // Receipt not available (legacy run)
+        }
+        if (cached) {
+          payload.desensitization_basis = {
+            confirmation_id: cached.confirmation_id || '',
+            confirmed_by: cached.confirmed_by || '',
+            confirmed_at: cached.confirmed_at || '',
+            included_count: Number(cached.included_count) || 0,
+            excluded_count: Number(cached.excluded_count) || 0,
+            bundle_sha256: cached.bundle_sha256 || '',
+            items: Array.isArray(cached.items) ? cached.items : [],
+          };
         }
       }
-      if (Array.isArray(cached) && cached.length) confirmStage.desensitized_items = cached;
     }
     if (version !== state.progressRequestVersion || state.currentProgressId !== documentId || els.progressModal.hidden) return;
     const openDetails = new Set(
@@ -2949,10 +3051,14 @@ function bindEvents() {
   });
   els.rows.addEventListener('keydown', event => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
-    const trigger = event.target.closest('[data-action="progress"]');
+    const trigger = event.target.closest('[role="button"][data-action]');
     if (!trigger) return;
     event.preventDefault();
-    openProgressModal(trigger.dataset.id);
+    const { action, id } = trigger.dataset;
+    if (action === 'progress') openProgressModal(id);
+    else if (action === 'view-receipt') desensCtrl?.openReceiptModal(id);
+    else if (action === 'confirm-desensitization') desensCtrl?.openConfirmWorkbench(id);
+    else if (action === 'preview-desensitized') downloadDocumentArtifact(id, 'desensitized');
   });
   if (els.closeProgress) els.closeProgress.addEventListener('click', closeProgressModal);
   if (els.closeProgressIcon) els.closeProgressIcon.addEventListener('click', closeProgressModal);
@@ -3191,6 +3297,7 @@ function applyLocale() {
   document.getElementById('thName').textContent = t('colName');
   document.getElementById('thUploadedAt').textContent = t('colUploadedAt');
   document.getElementById('thAuditAttachments').textContent = t('colAuditAttachments');
+  document.getElementById('thDesensConfirm').textContent = t('colDesensConfirm');
   document.getElementById('thStatus').textContent = t('colStatus');
   document.getElementById('thResult').textContent = t('colResult');
   document.getElementById('thAuditTime').textContent = t('colAuditTime');
