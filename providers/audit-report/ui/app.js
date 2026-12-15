@@ -3,6 +3,10 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
+import { createDesensitizationController } from './desensitization.js?v=1';
+
+let desensCtrl = null;
+
 const MESSAGES = {
   'zh-CN': {
     pageDescription: '您可以上传待检查的文档或报告，选择共享规范、标准、台账或其他参考资料进行核查，平台会生成包含结论、问题说明及依据的审核报告。',
@@ -10,9 +14,16 @@ const MESSAGES = {
     search: '搜索文档名称',
     allStatus: '全部状态',
     statusPending: '待审核',
+    statusPreparing: '脱敏处理中',
+    statusAwaitingConfirmation: '待脱敏确认',
     statusRunning: '审核中',
     statusCompleted: '审核完成',
     statusFailed: '审核失败',
+    confirmDesensitization: '去确认脱敏',
+    viewDesensitization: '查看脱敏进度',
+    viewReceipt: '脱敏确认凭证',
+    colStandardDesensitization: '脱敏状态',
+    backfillDesensitization: '存量一键预脱敏',
     colName: '文档名称',
     colUploadedAt: '上传时间',
     colAuditAttachments: '补充材料',
@@ -171,8 +182,8 @@ const MESSAGES = {
     attachmentDeleted: '附件已移除',
     attachmentDeleteConfirm: '确定移除这份本次报告附件？',
     attachmentRemoveFailed: '附件移除失败：{message}',
-    startConfiguredAudit: '开始审核',
-    startingAudit: '正在启动…',
+    startConfiguredAudit: '下一步：生成脱敏预览',
+    startingAudit: '正在生成脱敏预览…',
     setupCancelled: '取消',
     setupSavedFailed: '审核未能启动，已保留当前选择。{message}',
     nextReport: '已开始审核，继续配置下一份报告',
@@ -277,9 +288,16 @@ const MESSAGES = {
     search: 'Search document name',
     allStatus: 'All statuses',
     statusPending: 'Pending',
+    statusPreparing: 'Desensitizing',
+    statusAwaitingConfirmation: 'Awaiting confirmation',
     statusRunning: 'Auditing',
     statusCompleted: 'Completed',
     statusFailed: 'Audit failed',
+    confirmDesensitization: 'Confirm desensitization',
+    viewDesensitization: 'View desensitization',
+    viewReceipt: 'Confirmation receipt',
+    colStandardDesensitization: 'Desensitization',
+    backfillDesensitization: 'Pre-desensitize legacy',
     colName: 'Document',
     colUploadedAt: 'Uploaded',
     colAuditAttachments: 'Additional materials',
@@ -438,8 +456,8 @@ const MESSAGES = {
     attachmentDeleted: 'Attachment removed',
     attachmentDeleteConfirm: 'Remove this attachment from the current report?',
     attachmentRemoveFailed: 'Could not remove attachment: {message}',
-    startConfiguredAudit: 'Start audit',
-    startingAudit: 'Starting...',
+    startConfiguredAudit: 'Next: Preview desensitization',
+    startingAudit: 'Preparing preview...',
     setupCancelled: 'Cancel',
     setupSavedFailed: 'The audit could not start. Your current selections are saved here. {message}',
     nextReport: 'Audit started. Configure the next report.',
@@ -746,6 +764,8 @@ function formatTime(value) {
 function statusLabel(status) {
   return {
     pending: t('statusPending'),
+    preparing: t('statusPreparing'),
+    awaiting_confirmation: t('statusAwaitingConfirmation'),
     running: t('statusRunning'),
     completed: t('statusCompleted'),
     failed: t('statusFailed'),
@@ -794,6 +814,9 @@ function resultActions(document) {
   if (actions.includes('view_result') && reportPreviewUrl(document)) {
     add('preview-report', t('auditFindingsReport'));
   }
+  if (document.has_confirmation_receipt || actions.includes('view_receipt')) {
+    add('view-receipt', t('viewReceipt'));
+  }
   return buttons.join('');
 }
 
@@ -803,6 +826,12 @@ function statusActions(document) {
   const add = (action, label, style = '') => buttons.push(
     `<button type="button" class="action ${style}" data-action="${action}" data-id="${escapeHtml(document.id)}">${escapeHtml(label)}</button>`
   );
+  if (document.status === 'awaiting_confirmation' || actions.includes('confirm_desensitization')) {
+    add('confirm-desensitization', t('confirmDesensitization'));
+  }
+  if (document.status === 'preparing' || actions.includes('view_desensitization')) {
+    add('confirm-desensitization', t('viewDesensitization'));
+  }
   if (['pending', 'failed'].includes(document.status) && actions.includes('start_audit')) add('audit', t('startAudit'));
   if (document.status === 'failed' && actions.includes('retry')) add('retry', t('retry'));
   if (document.status === 'completed' && actions.includes('reaudit')) add('reaudit', t('reaudit'));
@@ -837,7 +866,8 @@ function renderDocumentRow(document) {
     ? String(document.progress_text).trim() : '';
   const runningProgress = progressText
     ? `<small class="document-progress-text${canOpenProgress ? ' document-progress-text-clickable' : ''}"${canOpenProgress ? ` data-action="progress" data-id="${escapeHtml(document.id)}"` : ''} title="${escapeHtml(progressText)}">${escapeHtml(progressText)}</small>` : '';
-  const statusInner = `${escapeHtml(statusLabel(document.status))}${document.status === 'running' ? `<b class="document-progress-value">${progress}%</b><i class="document-progress-spinner" aria-hidden="true"></i>` : ''}${canOpenProgress ? '<span class="status-chevron" aria-hidden="true">›</span>' : ''}`;
+  const isRunningOrPreparing = document.status === 'running' || document.status === 'preparing';
+  const statusInner = `${escapeHtml(statusLabel(document.status))}${isRunningOrPreparing ? `<b class="document-progress-value">${progress}%</b><i class="document-progress-spinner" aria-hidden="true"></i>` : ''}${canOpenProgress ? '<span class="status-chevron" aria-hidden="true">›</span>' : ''}`;
   const statusBadge = canOpenProgress
     ? `<span class="status status-${escapeHtml(document.status)} status-clickable" role="button" tabindex="0" data-action="progress" data-id="${escapeHtml(document.id)}" title="${escapeHtml(t('viewProgressHint'))}" aria-label="${escapeHtml(t('viewProgressAria', { name: document.file_name || '' }))}">${statusInner}</span>`
     : `<span class="status status-${escapeHtml(document.status)}">${statusInner}</span>`;
@@ -920,7 +950,7 @@ async function loadDocuments() {
         }
       }
     }
-    if (state.items.some(item => item.status === 'running')) {
+    if (state.items.some(item => item.status === 'running' || item.status === 'preparing')) {
       state.pollTimer = window.setTimeout(loadDocuments, 3000);
     }
   } catch (error) {
@@ -1030,6 +1060,7 @@ function renderLibraryToolbar(access, selectedCount) {
   const buttons = [];
   if (operations['library.access.manage']) buttons.push(`<button type="button" class="btn" data-library-action="assign" ${selectedCount && !state.libraryBusy ? '' : 'disabled'}>${escapeHtml(t('authorize'))}</button>`);
   if (operations['library.manage']) {
+    buttons.push(`<button type="button" class="btn" data-library-action="backfill-desensitization" ${state.libraryBusy ? 'disabled' : ''}>${escapeHtml(t('backfillDesensitization'))}</button>`);
     buttons.push(`<button type="button" class="btn" data-library-action="update-tags" ${selectedCount && !state.libraryBusy ? '' : 'disabled'}>${escapeHtml(t('updateTags'))}</button>`);
     buttons.push(`<button type="button" class="btn danger-button" data-library-action="delete" ${selectedCount && !state.libraryBusy ? '' : 'disabled'}>${escapeHtml(t('delete'))}</button>`);
     buttons.push(`<button type="button" class="btn btn-primary" data-library-action="upload" ${state.libraryBusy ? 'disabled' : ''}>${escapeHtml(t('uploadStandard'))}</button>`);
@@ -1064,13 +1095,18 @@ function renderMaterialStandardRow(standard) {
   const chips = tags.slice(0, 3).map(name => `<span class="tag-chip" title="${escapeHtml(name)}">${escapeHtml(name)}</span>`).join('');
   const more = tags.length > 3 ? `<span class="tag-more" tabindex="0" title="${escapeHtml(tags.join('、'))}" aria-label="${escapeHtml(t('moreTags', { names: tags.join('、') }))}">…</span>` : '';
   const status = available ? standardStatusLabel(standard) : t('unavailable');
+  const dSummary = (standard.desensitization_summary && typeof standard.desensitization_summary === 'object') ? standard.desensitization_summary : {};
+  const dStatus = String(standard.desensitization_status || '');
+  const dTag = dSummary.library_confirmed || dStatus === 'ready'
+    ? '<span class="desens-mini-badge is-ready" title="已预脱敏，送审时零等待复用">⚡ 已预脱敏</span>'
+    : (dStatus === 'pending_review' ? '<span class="desens-mini-badge is-warn">待核对</span>' : '');
   return `<tr class="${available ? '' : 'unavailable'}">
     <td><label class="checkbox-hit-area"><input type="checkbox" data-material-kind="standard" data-id="${escapeHtml(id)}" ${standard.selected ? 'checked' : ''} aria-label="${escapeHtml(t('selectDocument', { name: standard.file_name }))}"></label></td>
     <td class="name-cell"><a class="standard-download" href="${apiBase()}/standards/${encodeURIComponent(id)}/file" data-material-download="${escapeHtml(id)}">${escapeHtml(standard.file_name)}</a></td>
     <td>${escapeHtml(materialTypeLabel(standard.material_type))}</td>
     <td class="standard-tags-cell"><div class="tag-list">${chips}${more || (!tags.length ? `<span class="muted">${escapeHtml(t('untagged'))}</span>` : '')}</div></td>
     <td>${escapeHtml(standard.uploaded_by || '')}</td>
-    <td><span class="status status-${available ? standardBadge(standard) : 'failed'}">${escapeHtml(status)}</span></td>
+    <td><span class="status status-${available ? standardBadge(standard) : 'failed'}">${escapeHtml(status)}</span>${dTag}</td>
     <td>${escapeHtml(formatTime(standard.created_at))}</td>
   </tr>`;
 }
@@ -1129,12 +1165,26 @@ function renderStandardRow(standard) {
   const remainingTags = tagNames.length > 3 ? `<span class="tag-more" tabindex="0" title="${escapeHtml(tagNames.join('、'))}" aria-label="${escapeHtml(t('moreTags', { names: tagNames.join('、') }))}">…</span>` : '';
   const tagContent = tagNames.length ? `${visibleTags}${remainingTags}` : `<span class="muted">${escapeHtml(t('untagged'))}</span>`;
   const error = standard.read_error || standard.error_message ? ` title="${escapeHtml(standard.read_error || standard.error_message)}"` : '';
+  const ds = String(standard.desensitization_status || '');
+  const dSum = (standard.desensitization_summary && typeof standard.desensitization_summary === 'object') ? standard.desensitization_summary : {};
+  const dWarn = Number(dSum.residual_warning_count || 0);
+  const dCls = ds === 'preparing' ? 'desens-pill-preparing'
+    : (ds === 'failed' ? 'desens-pill-failed'
+      : (dSum.library_confirmed ? 'desens-pill-confirmed'
+        : ((ds === 'pending_review' || dWarn > 0) ? 'desens-pill-warn'
+          : (ds === 'ready' ? 'desens-pill-ready' : 'desens-pill-none'))));
+  const dTxt = ds === 'preparing' ? '预脱敏中…'
+    : (ds === 'failed' ? '预脱敏失败'
+      : (dSum.library_confirmed ? '已预脱敏确认'
+        : ((ds === 'pending_review' || dWarn > 0) ? (dWarn > 0 ? `待复核(${dWarn}告警)` : '待复核')
+          : (ds === 'ready' ? '已预脱敏' : '未预脱敏'))));
+  const desensCell = `<button type="button" class="desens-pill ${dCls}" data-standard-desens="${escapeHtml(standard.id)}" title="查看/核验预脱敏结果">${escapeHtml(dTxt)}</button>`;
   return `<tr>${canSelect ? `<td><label class="checkbox-hit-area"><input type="checkbox" data-library-select="${escapeHtml(standard.id)}" ${selected ? 'checked' : ''} ${state.libraryBusy ? 'disabled' : ''} aria-label="${escapeHtml(t('selectDocument', { name: standard.file_name }))}"></label></td>` : ''}
     <td class="name-cell"><a class="standard-download" href="${apiBase()}/standards/${encodeURIComponent(standard.id)}/file" data-standard-action="download" data-id="${escapeHtml(standard.id)}">${escapeHtml(standard.file_name)}</a></td>
     <td>${escapeHtml(materialTypeLabel(standard.material_type))}</td>
     <td class="standard-tags-cell"><div class="tag-list">${tagContent}</div></td>
     ${state.operations['library.access.manage'] ? `<td><div class="role-chip-list">${roleLabels(standard)}</div></td>` : ''}<td>${escapeHtml(standard.uploaded_by || '')}</td>
-    <td><span class="status status-${standardBadge(standard)}"${error}>${escapeHtml(standardStatusLabel(standard))}</span></td><td>${escapeHtml(formatTime(standard.created_at))}</td></tr>`;
+    <td><span class="status status-${standardBadge(standard)}"${error}>${escapeHtml(standardStatusLabel(standard))}</span></td><td>${desensCell}</td><td>${escapeHtml(formatTime(standard.created_at))}</td></tr>`;
 }
 
 function renderLibraryPage() {
@@ -1199,7 +1249,7 @@ async function loadStandards() {
       return loadStandards();
     }
     renderStandards();
-    if (state.standards.some(item => item.status === 'compiling' || item.read_status === 'reading')) {
+    if (state.standards.some(item => item.status === 'compiling' || item.read_status === 'reading' || item.desensitization_status === 'preparing')) {
       state.standardsTimer = window.setTimeout(loadStandards, 4000);
     }
   } catch (error) {
@@ -1276,6 +1326,8 @@ function downloadStandard(standardId) {
 function switchView(view) {
   state.view = view;
   els.setupView.hidden = true;
+  if (els.desensitizationConfirmView) els.desensitizationConfirmView.hidden = true;
+  if (typeof desensCtrl !== 'undefined' && desensCtrl?.clearPoll) desensCtrl.clearPoll();
   els.page.classList.remove('is-setup');
   els.page.classList.toggle('is-library', view === 'standards');
   els.auditView.hidden = view !== 'audit';
@@ -2039,7 +2091,7 @@ async function startConfiguredAudit() {
   els.startConfiguredAudit.textContent = t('startingAudit');
   els.startConfiguredAudit.classList?.add('is-loading');
   try {
-    await api(`/documents/${encodeURIComponent(documentId)}/audit`, {
+    await api(`/documents/${encodeURIComponent(documentId)}/desensitization/prepare`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(auditSelectionPayload(draft)),
@@ -2048,18 +2100,13 @@ async function startConfiguredAudit() {
     state.auditStarting = false;
     els.cancelSetup.disabled = false;
     els.setupBack.disabled = false;
-    showToast(t('auditStarted'), 'success');
-    notifyCore(t('auditStarted'), 'success');
-    const nextDocumentId = state.setupQueue.shift();
-    if (nextDocumentId) {
-      void loadDocuments();
-      showToast(t('nextReport'), 'success');
-      await openMaterialSetup(nextDocumentId, state.setupQueue);
+    const remainingQueue = [...(state.setupQueue || [])];
+    state.setupQueue = [];
+    void loadDocuments();
+    if (typeof desensCtrl !== 'undefined' && desensCtrl?.openConfirmWorkbench) {
+      await desensCtrl.openConfirmWorkbench(documentId, remainingQueue);
     } else {
-      state.setupQueue = [];
       switchView('audit');
-      if (state.reportUploadResults?.some(item => !item.success)) renderReportUploadResults();
-      void loadDocuments();
     }
   } catch (error) {
     if (state.setupDocumentId === documentId) {
@@ -2091,12 +2138,26 @@ async function startAudit(documentId) {
 
 async function retryAudit(documentId, incompleteOnly = false) {
   try {
+    const bodyObj = incompleteOnly
+      ? { retry: true, retry_incomplete_projects: true }
+      : { retry: true };
+    if (typeof findDocument === 'function') {
+      const doc = findDocument(documentId);
+      if (doc?.has_confirmation_receipt) {
+        try {
+          const recResp = await api(`/documents/${encodeURIComponent(documentId)}/desensitization/receipt`);
+          if (recResp?.receipt?.confirmation_id) {
+            bodyObj.confirmation_id = recResp.receipt.confirmation_id;
+          }
+        } catch (_) {
+          // Let backend enforce confirmation gate cleanly
+        }
+      }
+    }
     await api(`/documents/${encodeURIComponent(documentId)}/audit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: incompleteOnly
-        ? JSON.stringify({ retry: true, retry_incomplete_projects: true })
-        : JSON.stringify({ retry: true }),
+      body: JSON.stringify(bodyObj),
     });
     showToast(t('auditStarted'), 'success');
     notifyCore(t('auditStarted'), 'success');
@@ -2105,6 +2166,11 @@ async function retryAudit(documentId, incompleteOnly = false) {
       await fetchDocumentProgress(documentId, { silent: false });
     }
   } catch (error) {
+    if (error.status === 409 && String(error.message || '').includes('脱敏')) {
+      showToast(error.message, 'info');
+      if (typeof openMaterialSetup === 'function') await openMaterialSetup(documentId);
+      return;
+    }
     showToast(t('auditFailed', { message: error.message }), 'error');
   }
 }
@@ -2734,6 +2800,8 @@ function bindEvents() {
     if (!button) return;
     const { action, id } = button.dataset;
     if (action === 'audit') startAudit(id);
+    else if (action === 'confirm-desensitization') desensCtrl?.openConfirmWorkbench(id);
+    else if (action === 'view-receipt') desensCtrl?.openReceiptModal(id);
     else if (action === 'retry') retryAudit(id);
     else if (action === 'reaudit') openMaterialSetup(id);
     else if (action === 'progress') openProgressModal(id);
@@ -2778,7 +2846,10 @@ function bindEvents() {
   }
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
-    if (els.progressModal && !els.progressModal.hidden) closeProgressModal();
+    if (els.desensSpecModal && !els.desensSpecModal.hidden) els.desensSpecModal.hidden = true;
+    else if (els.receiptModal && !els.receiptModal.hidden) els.receiptModal.hidden = true;
+    else if (els.standardDesensModal && !els.standardDesensModal.hidden) els.standardDesensModal.hidden = true;
+    else if (els.progressModal && !els.progressModal.hidden) closeProgressModal();
     else if (els.resultModal && !els.resultModal.hidden) closeResultModal();
     else if (els.uploadModal && !els.uploadModal.hidden) closeUploadModal();
   });
@@ -2809,6 +2880,12 @@ function bindEvents() {
     tab.addEventListener('click', () => switchView(tab.dataset.view));
   });
   els.standardRows.addEventListener('click', event => {
+    const desensBtn = event.target.closest('[data-standard-desens]');
+    if (desensBtn) {
+      event.preventDefault();
+      desensCtrl?.openStandardDesensModal(desensBtn.dataset.standardDesens);
+      return;
+    }
     const button = event.target.closest('[data-standard-action]');
     if (button) {
       event.preventDefault();
@@ -2823,6 +2900,7 @@ function bindEvents() {
     else if (action === 'update-tags') openTagUpdateDialog();
     else if (action === 'assign') openRoleAssignment();
     else if (action === 'upload') openStandardUploadDialog();
+    else if (action === 'backfill-desensitization') desensCtrl?.triggerStandardsBackfill();
   });
   els.libraryTagFilterButton.addEventListener('click', () => {
     els.libraryTagFilterMenu.hidden = !els.libraryTagFilterMenu.hidden;
@@ -2953,6 +3031,7 @@ function bindEvents() {
   window.addEventListener('beforeunload', () => {
     window.clearTimeout(state.pollTimer);
     window.clearTimeout(state.standardsTimer);
+    desensCtrl?.clearPoll?.();
   });
 }
 
@@ -2966,9 +3045,11 @@ function applyLocale() {
   els.searchInput.placeholder = t('search');
   els.statusFilter.options[0].textContent = t('allStatus');
   els.statusFilter.options[1].textContent = t('statusPending');
-  els.statusFilter.options[2].textContent = t('statusRunning');
-  els.statusFilter.options[3].textContent = t('statusCompleted');
-  els.statusFilter.options[4].textContent = t('statusFailed');
+  els.statusFilter.options[2].textContent = t('statusPreparing');
+  els.statusFilter.options[3].textContent = t('statusAwaitingConfirmation');
+  els.statusFilter.options[4].textContent = t('statusRunning');
+  els.statusFilter.options[5].textContent = t('statusCompleted');
+  els.statusFilter.options[6].textContent = t('statusFailed');
   document.getElementById('thName').textContent = t('colName');
   document.getElementById('thUploadedAt').textContent = t('colUploadedAt');
   document.getElementById('thAuditAttachments').textContent = t('colAuditAttachments');
@@ -3005,6 +3086,7 @@ function applyLocale() {
   document.getElementById('thStandardRoles').textContent = t('colStandardRoles');
   document.getElementById('thStandardUploadedBy').textContent = t('colStandardUploadedBy');
   document.getElementById('thStandardStatus').textContent = t('colStandardStatus');
+  document.getElementById('thStandardDesensitization').textContent = t('colStandardDesensitization');
   document.getElementById('thStandardUploadedAt').textContent = t('colStandardUploadedAt');
   els.standardEmpty.querySelector('h2').textContent = t('standardEmptyTitle');
   els.standardEmpty.querySelector('p').textContent = t('standardEmptyBody');
@@ -3155,8 +3237,60 @@ function start() {
     confirmMessage: document.getElementById('confirmMessage'),
     confirmCancel: document.getElementById('confirmCancel'),
     confirmAccept: document.getElementById('confirmAccept'),
+    desensitizationConfirmView: document.getElementById('desensitizationConfirmView'),
+    desensBackToSetup: document.getElementById('desensBackToSetup'),
+    desensDocName: document.getElementById('desensDocName'),
+    desensQueueBadge: document.getElementById('desensQueueBadge'),
+    desensSpecButton: document.getElementById('desensSpecButton'),
+    desensDownloadZip: document.getElementById('desensDownloadZip'),
+    desensPreparingPanel: document.getElementById('desensPreparingPanel'),
+    desensPreparingTitle: document.getElementById('desensPreparingTitle'),
+    desensPreparingBar: document.getElementById('desensPreparingBar'),
+    desensPreparingMessage: document.getElementById('desensPreparingMessage'),
+    desensCancelPreparing: document.getElementById('desensCancelPreparing'),
+    desensWorkbenchBody: document.getElementById('desensWorkbenchBody'),
+    desensGateBanner: document.getElementById('desensGateBanner'),
+    desensOcrBanner: document.getElementById('desensOcrBanner'),
+    desensPriorBanner: document.getElementById('desensPriorBanner'),
+    desensFilterTabs: document.getElementById('desensFilterTabs'),
+    desensItemGroups: document.getElementById('desensItemGroups'),
+    desensPreviewHeader: document.getElementById('desensPreviewHeader'),
+    desensPreviewToolbar: document.getElementById('desensPreviewToolbar'),
+    desensWarningsBar: document.getElementById('desensWarningsBar'),
+    desensPreviewBody: document.getElementById('desensPreviewBody'),
+    desensPreviewPager: document.getElementById('desensPreviewPager'),
+    desensItemFooter: document.getElementById('desensItemFooter'),
+    desensSignoffBar: document.getElementById('desensSignoffBar'),
+    desensSignoffProgress: document.getElementById('desensSignoffProgress'),
+    desensDeclarationCheck: document.getElementById('desensDeclarationCheck'),
+    desensCancelButton: document.getElementById('desensCancelButton'),
+    desensConfirmButton: document.getElementById('desensConfirmButton'),
+    desensReplaceFileInput: document.getElementById('desensReplaceFileInput'),
+    standardDesensModal: document.getElementById('standardDesensModal'),
+    standardDesensTitle: document.getElementById('standardDesensTitle'),
+    standardDesensSubtitle: document.getElementById('standardDesensSubtitle'),
+    standardDesensBody: document.getElementById('standardDesensBody'),
+    standardDesensReplaceInput: document.getElementById('standardDesensReplaceInput'),
+    closeStandardDesens: document.getElementById('closeStandardDesens'),
+    closeStandardDesensIcon: document.getElementById('closeStandardDesensIcon'),
+    confirmStandardDesensBtn: document.getElementById('confirmStandardDesensBtn'),
+    receiptModal: document.getElementById('receiptModal'),
+    receiptModalBody: document.getElementById('receiptModalBody'),
+    receiptDownloadZip: document.getElementById('receiptDownloadZip'),
+    closeReceipt: document.getElementById('closeReceipt'),
+    closeReceiptIcon: document.getElementById('closeReceiptIcon'),
+    desensSpecModal: document.getElementById('desensSpecModal'),
+    desensSpecBody: document.getElementById('desensSpecBody'),
+    closeDesensSpec: document.getElementById('closeDesensSpec'),
+    closeDesensSpecIcon: document.getElementById('closeDesensSpecIcon'),
     toast: document.getElementById('toast'),
   });
+  desensCtrl = createDesensitizationController({
+    api, apiBase, escapeHtml, formatTime, showToast, notifyCore, showConfirm,
+    openManagementDialog, closeManagementDialog, loadDocuments, loadStandards,
+    switchView, openMaterialSetup, findDocument, state, els,
+  });
+  desensCtrl.bindDesensitizationEvents();
   bindEvents();
   applyLocale();
   switchView('audit');

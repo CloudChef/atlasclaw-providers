@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=26" />
+  <link rel="stylesheet" href="style.css?v=27" />
 </head>
 <body>
   <main class="audit-page">
@@ -29,6 +29,8 @@
       <select id="statusFilter" aria-label="全部状态">
         <option value="">全部状态</option>
         <option value="pending">待审核</option>
+        <option value="preparing">脱敏处理中</option>
+        <option value="awaiting_confirmation">待脱敏确认</option>
         <option value="running">审核中</option>
         <option value="completed">审核完成</option>
         <option value="failed">解析失败</option>
@@ -78,6 +80,13 @@
 
     <section id="setupView" class="audit-setup" hidden aria-labelledby="setupTitle">
       <button type="button" class="action setup-back" id="setupBack">← 返回文档审核</button>
+      <div class="wizard-steps" aria-label="审核流程步骤">
+        <div class="wizard-step is-current"><span class="wizard-step-num">1</span><span class="wizard-step-text"><strong>选择审核资料</strong><small>主报告 / 共享标准 / 附件</small></span></div>
+        <div class="wizard-step-line" aria-hidden="true"></div>
+        <div class="wizard-step"><span class="wizard-step-num">2</span><span class="wizard-step-text"><strong>脱敏预览与人工确认</strong><small>核验脱敏合规后放行</small></span></div>
+        <div class="wizard-step-line" aria-hidden="true"></div>
+        <div class="wizard-step"><span class="wizard-step-num">3</span><span class="wizard-step-text"><strong>AI 审核执行</strong><small>启动大模型审核</small></span></div>
+      </div>
       <header class="setup-heading">
         <div>
           <h1 id="setupTitle">审核资料</h1>
@@ -151,9 +160,75 @@
         <p id="setupSelectionSummary" class="muted"></p>
         <div class="modal-actions">
           <button type="button" class="btn" id="cancelSetup">取消</button>
-          <button type="button" class="btn btn-primary" id="startConfiguredAudit">开始审核</button>
+          <button type="button" class="btn btn-primary" id="startConfiguredAudit">下一步：生成脱敏预览</button>
         </div>
       </footer>
+    </section>
+
+    <section id="desensitizationConfirmView" class="desens-workbench" hidden aria-labelledby="desensConfirmTitle">
+      <div class="desens-topbar">
+        <div class="desens-topbar-left">
+          <button type="button" class="action" id="desensBackToSetup">← 返回修改资料</button>
+          <h1 id="desensConfirmTitle">脱敏预览与人工确认</h1>
+          <span class="desens-doc-badge" id="desensDocName"></span>
+          <span class="desens-queue-badge" id="desensQueueBadge" hidden></span>
+        </div>
+        <div class="desens-topbar-actions">
+          <button type="button" class="btn" id="desensSpecButton">脱敏规范说明</button>
+          <button type="button" class="btn" id="desensDownloadZip">⬇ 打包下载脱敏包</button>
+        </div>
+      </div>
+      <div class="wizard-steps" aria-label="审核流程步骤">
+        <div class="wizard-step is-done"><span class="wizard-step-num">✓</span><span class="wizard-step-text"><strong>选择审核资料</strong><small>已冻结本次资料范围</small></span></div>
+        <div class="wizard-step-line is-done" aria-hidden="true"></div>
+        <div class="wizard-step is-current"><span class="wizard-step-num">2</span><span class="wizard-step-text"><strong>脱敏预览与人工确认</strong><small>核验脱敏合规后放行</small></span></div>
+        <div class="wizard-step-line" aria-hidden="true"></div>
+        <div class="wizard-step"><span class="wizard-step-num">3</span><span class="wizard-step-text"><strong>AI 审核执行</strong><small>仅发送锁定脱敏包</small></span></div>
+      </div>
+
+      <div id="desensPreparingPanel" class="desens-preparing-card" hidden>
+        <div class="desens-preparing-head">
+          <i class="document-progress-spinner" aria-hidden="true"></i>
+          <strong id="desensPreparingTitle">正在本地生成全量脱敏包（零外部模型调用）…</strong>
+        </div>
+        <div class="progress-bar"><span id="desensPreparingBar" style="width:15%"></span></div>
+        <p class="muted" id="desensPreparingMessage">共享标准库直接零等待复用预脱敏件，主报告与补充附件正在实时脱敏与扫描…</p>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="desensCancelPreparing">取消并返回</button>
+        </div>
+      </div>
+
+      <div id="desensWorkbenchBody" hidden>
+        <div class="desens-gate-banner" id="desensGateBanner"></div>
+        <div class="desens-ocr-banner" id="desensOcrBanner" hidden></div>
+        <div class="desens-prior-banner" id="desensPriorBanner" hidden></div>
+        <div class="desens-split">
+          <aside class="desens-sidebar">
+            <div class="desens-filter-tabs" id="desensFilterTabs"></div>
+            <div class="desens-item-groups" id="desensItemGroups"></div>
+          </aside>
+          <section class="desens-preview-pane">
+            <div class="desens-preview-header" id="desensPreviewHeader"></div>
+            <div class="desens-preview-toolbar" id="desensPreviewToolbar"></div>
+            <div class="desens-warnings-bar" id="desensWarningsBar" hidden></div>
+            <div class="desens-preview-body" id="desensPreviewBody"></div>
+            <div class="desens-preview-pager" id="desensPreviewPager" hidden></div>
+            <div class="desens-item-footer" id="desensItemFooter"></div>
+          </section>
+        </div>
+        <footer class="desens-signoff-bar" id="desensSignoffBar">
+          <div class="desens-signoff-progress" id="desensSignoffProgress"></div>
+          <label class="desens-declaration">
+            <input type="checkbox" id="desensDeclarationCheck" />
+            <span id="desensDeclarationText">我已按《脱敏数据规范》逐项核对上述全部送审脱敏文件（含主报告、补充附件、视觉图片及所选审核标准），确认无未脱敏的客户/供应商/联系方式/手写签名及保密信息，同意将当前锁定脱敏包发给 AI 审核。</span>
+          </label>
+          <div class="desens-signoff-actions">
+            <button type="button" class="btn" id="desensCancelButton">取消并返回</button>
+            <button type="button" class="btn btn-primary" id="desensConfirmButton" disabled>确认符合脱敏规范并开始 AI 审核</button>
+          </div>
+        </footer>
+      </div>
+      <input type="file" id="desensReplaceFileInput" hidden />
     </section>
 
     <section id="standardsView" hidden>
@@ -177,6 +252,7 @@
               <th id="thStandardRoles">适用角色</th>
               <th id="thStandardUploadedBy">上传用户</th>
               <th id="thStandardStatus">状态</th>
+              <th id="thStandardDesensitization">脱敏状态</th>
               <th id="thStandardUploadedAt">上传时间</th>
             </tr>
           </thead>
@@ -261,6 +337,51 @@
     </div>
   </div>
 
+  <div class="modal" id="standardDesensModal" hidden>
+    <div class="modal-card desens-modal-card" role="dialog" aria-modal="true" aria-labelledby="standardDesensTitle">
+      <div class="modal-header modal-header-sticky">
+        <div>
+          <h2 id="standardDesensTitle">标准库预脱敏核验</h2>
+          <p class="progress-modal-subtitle" id="standardDesensSubtitle"></p>
+        </div>
+        <button type="button" class="modal-close-btn" id="closeStandardDesensIcon" aria-label="关闭">&times;</button>
+      </div>
+      <div id="standardDesensBody" class="standard-desens-body"></div>
+      <input type="file" id="standardDesensReplaceInput" hidden />
+      <div class="modal-actions">
+        <button type="button" class="btn" id="closeStandardDesens">关闭</button>
+        <button type="button" class="btn btn-primary" id="confirmStandardDesensBtn" hidden>确认库级脱敏合规</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="receiptModal" hidden>
+    <div class="modal-card desens-receipt-card" role="dialog" aria-modal="true" aria-labelledby="receiptModalTitle">
+      <div class="modal-header modal-header-sticky">
+        <h2 id="receiptModalTitle">脱敏确认凭证</h2>
+        <button type="button" class="modal-close-btn" id="closeReceiptIcon" aria-label="关闭">&times;</button>
+      </div>
+      <div id="receiptModalBody"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="receiptDownloadZip" hidden>⬇ 打包下载脱敏包</button>
+        <button type="button" class="btn btn-primary" id="closeReceipt">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="desensSpecModal" hidden>
+    <div class="modal-card desens-spec-card" role="dialog" aria-modal="true" aria-labelledby="desensSpecTitle">
+      <div class="modal-header modal-header-sticky">
+        <h2 id="desensSpecTitle">检测报告 AI 审核脱敏数据规范</h2>
+        <button type="button" class="modal-close-btn" id="closeDesensSpecIcon" aria-label="关闭">&times;</button>
+      </div>
+      <div id="desensSpecBody"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" id="closeDesensSpec">我知道了</button>
+      </div>
+    </div>
+  </div>
+
   <div class="modal" id="managementDialog" hidden>
     <div class="modal-card"><h2 id="managementTitle"></h2><div id="managementBody"></div><div class="modal-actions"><button type="button" class="btn" id="managementCancel">取消</button><button type="button" class="btn btn-primary" id="managementSave">保存</button></div></div>
   </div>
@@ -269,6 +390,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=36"></script>
+  <script type="module" src="app.js?v=37"></script>
 </body>
 </html>

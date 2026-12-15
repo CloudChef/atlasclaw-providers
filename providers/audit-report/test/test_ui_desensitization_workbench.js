@@ -1,0 +1,278 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const { pathToFileURL } = require('node:url');
+
+const uiPath = path.join(__dirname, '..', 'ui');
+const appSource = fs.readFileSync(path.join(uiPath, 'app.js'), 'utf8');
+const desensSource = fs.readFileSync(path.join(uiPath, 'desensitization.js'), 'utf8');
+const html = fs.readFileSync(path.join(uiPath, 'index.html'), 'utf8');
+const css = fs.readFileSync(path.join(uiPath, 'style.css'), 'utf8');
+
+function extractFunction(name, dependencies = {}, asyncFn = false) {
+  const signature = `${asyncFn ? 'async ' : ''}function ${name}(`;
+  const start = appSource.indexOf(signature);
+  assert.notEqual(start, -1, `${name} must exist in app.js`);
+  const open = appSource.indexOf('{', start);
+  let depth = 0;
+  for (let index = open; index < appSource.length; index += 1) {
+    if (appSource[index] === '{') depth += 1;
+    if (appSource[index] === '}') depth -= 1;
+    if (depth === 0) {
+      return new Function(...Object.keys(dependencies), `return (${appSource.slice(start, index + 1)});`)(...Object.values(dependencies));
+    }
+  }
+  assert.fail(`${name} must have a complete body`);
+}
+
+test('desensitizationBadgeInfo classifies all pre-desensitization states accurately', async () => {
+  const mod = await import(pathToFileURL(path.join(uiPath, 'desensitization.js')).href);
+  assert.equal(mod.desensitizationBadgeInfo({ desensitization_status: 'preparing' }).cls, 'desens-pill-preparing');
+  assert.equal(mod.desensitizationBadgeInfo({ desensitization_status: 'failed' }).cls, 'desens-pill-failed');
+  assert.equal(mod.desensitizationBadgeInfo({
+    desensitization_status: 'ready',
+    desensitization_summary: { library_confirmed: true },
+  }).cls, 'desens-pill-confirmed');
+  const warn = mod.desensitizationBadgeInfo({
+    desensitization_status: 'pending_review',
+    desensitization_summary: { residual_warning_count: 3 },
+  });
+  assert.equal(warn.cls, 'desens-pill-warn');
+  assert.match(warn.text, /3/);
+  assert.equal(mod.desensitizationBadgeInfo({ desensitization_status: 'ready' }).ready, true);
+  assert.equal(mod.desensitizationBadgeInfo({}).cls, 'desens-pill-none');
+});
+
+test('summarizeBundleProgress and canConfirmBundle enforce all-reviewed + declaration gate', async () => {
+  const mod = await import(pathToFileURL(path.join(uiPath, 'desensitization.js')).href);
+  const manifest = {
+    items: [
+      { item_id: 'report_main', category: 'report', reviewed: true, excluded: false, redaction_count: 12, residual_warnings: [] },
+      { item_id: 'att_1', category: 'attachment', reviewed: false, excluded: false, redaction_count: 2, residual_warnings: [{ reason: 'phone' }] },
+      { item_id: 'att_2', category: 'attachment', reviewed: false, excluded: true, redaction_count: 0, residual_warnings: [] },
+      { item_id: 'std_1', category: 'standard', reviewed: true, excluded: false, reused_pre_desensitized: true, redaction_count: 5, residual_warnings: [] },
+    ],
+  };
+
+  const prog = mod.summarizeBundleProgress(manifest);
+  assert.equal(prog.active, 3);
+  assert.equal(prog.excluded, 1);
+  assert.equal(prog.standardReused, 1);
+  assert.equal(prog.totalRedactions, 19);
+  assert.equal(prog.totalWarnings, 1);
+  assert.equal(prog.unreviewedCount, 1);
+  assert.equal(prog.allReviewed, false);
+  assert.equal(mod.canConfirmBundle(manifest, true), false);
+
+  manifest.items[1].reviewed = true;
+  assert.equal(mod.canConfirmBundle(manifest, false), false);
+  assert.equal(mod.canConfirmBundle(manifest, true), true);
+
+  // Removing main report must still block confirmation
+  manifest.items[0].excluded = true;
+  assert.equal(mod.canConfirmBundle(manifest, true), false);
+});
+
+test('desensitization workbench and modals exist in HTML and match every els.* reference', () => {
+  for (const id of [
+    'desensitizationConfirmView',
+    'desensBackToSetup',
+    'desensPreparingPanel',
+    'desensWorkbenchBody',
+    'desensGateBanner',
+    'desensOcrBanner',
+    'desensPriorBanner',
+    'desensFilterTabs',
+    'desensItemGroups',
+    'desensPreviewBody',
+    'desensDeclarationCheck',
+    'desensConfirmButton',
+    'standardDesensModal',
+    'confirmStandardDesensBtn',
+    'receiptModal',
+    'receiptDownloadZip',
+    'desensSpecModal',
+    'thStandardDesensitization',
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `Missing #${id} in index.html`);
+  }
+  assert.match(html, /value="preparing"/);
+  assert.match(html, /value="awaiting_confirmation"/);
+  assert.match(html, /class="wizard-steps"/);
+  assert.match(css, /\.desens-workbench\b/);
+  assert.match(css, /\.desens-box-ocr\b/);
+  assert.match(css, /\.desens-box-manual\b/);
+
+  // Every els.<prop> referenced in desensitization.js must be registered in app.js start()
+  const referenced = new Set([...desensSource.matchAll(/\bels\.([A-Za-z0-9_]+)/g)].map(m => m[1]));
+  assert.ok(referenced.size > 15, 'expected desensitization.js to bind multiple els.* elements');
+  for (const prop of referenced) {
+    assert.match(appSource, new RegExp(`\\b${prop}:\\s*document\\.`), `els.${prop} used in desensitization.js is not wired in app.js`);
+  }
+});
+
+test('document statusActions and resultActions expose confirmation and receipt triggers', () => {
+  const escapeHtml = extractFunction('escapeHtml');
+  const locale = {
+    startAudit: '开始审核',
+    confirmDesensitization: '去确认脱敏',
+    viewDesensitization: '查看脱敏进度',
+    viewReceipt: '脱敏确认凭证',
+    previewDesensitizedPdf: '脱敏文档',
+    auditFindingsReport: '审核问题报告',
+    retry: '重试',
+    reaudit: '重新审核',
+  };
+  const statusActions = extractFunction('statusActions', {
+    escapeHtml,
+    t: key => locale[key] || key,
+    state: { operations: { 'audit.execute': true } },
+  });
+  const resultActions = extractFunction('resultActions', {
+    escapeHtml,
+    t: key => locale[key] || key,
+    serverUrl: url => url || '',
+    reportPreviewUrl: doc => doc.urls?.report || '',
+  });
+
+  const awaitHtml = statusActions({ id: 'd1', status: 'awaiting_confirmation', actions: ['confirm_desensitization'] });
+  assert.match(awaitHtml, /data-action="confirm-desensitization"/);
+  assert.match(awaitHtml, /去确认脱敏/);
+
+  const prepHtml = statusActions({ id: 'd2', status: 'preparing', actions: [] });
+  assert.match(prepHtml, /data-action="confirm-desensitization"/);
+  assert.match(prepHtml, /查看脱敏进度/);
+
+  const resHtml = resultActions({
+    id: 'd3',
+    status: 'completed',
+    has_confirmation_receipt: true,
+    actions: ['preview_desensitized', 'view_result'],
+    urls: { desensitized: '/d', report: '/r' },
+  });
+  assert.match(resHtml, /data-action="view-receipt"/);
+  assert.match(resHtml, /脱敏确认凭证/);
+});
+
+test('shared library toolbar and rows expose pre-desensitization badge and admin backfill', () => {
+  const escapeHtml = extractFunction('escapeHtml');
+  const locale = {
+    uploadStandard: '上传检测标准',
+    backfillDesensitization: '存量一键预脱敏',
+    updateTags: '更新',
+    authorize: '授权',
+    batchDelete: '删除',
+    clearSelection: '清空选择',
+    selectedCount: '已选 0 项',
+    colStandardName: '资料文件',
+    unassigned: '未授权',
+    standardAvailable: '可使用',
+    materialTypeTestStandard: '检测标准',
+  };
+  const state = {
+    libraryBusy: false,
+    operations: {},
+    selectedStandards: new Set(),
+    standards: [],
+    accessRoles: [],
+    standardRoleAssignments: {},
+  };
+  const renderLibraryToolbar = extractFunction('renderLibraryToolbar', {
+    escapeHtml,
+    state,
+    t: key => locale[key] || key,
+  });
+  const adminToolbar = renderLibraryToolbar({ operations: { 'library.manage': true } }, 0);
+  assert.match(adminToolbar, /data-library-action="backfill-desensitization"/);
+
+  // Readonly user must not see backfill button
+  const readonlyToolbar = renderLibraryToolbar({ operations: {} }, 0);
+  assert.doesNotMatch(readonlyToolbar, /backfill-desensitization/);
+
+  const renderStandardRow = extractFunction('renderStandardRow', {
+    escapeHtml,
+    apiBase: () => '/api/providers/audit-report/default',
+    state: { libraryBusy: false, operations: {}, selectedStandards: new Set(), accessRoles: [], standardRoleAssignments: {} },
+    t: key => locale[key] || key,
+    formatTime: () => '2026-12-15',
+    materialTypeLabel: () => '检测标准',
+    roleLabels: () => '',
+    standardBadge: () => 'completed',
+    standardStatusLabel: () => '可使用',
+  });
+  const rowHtml = renderStandardRow({
+    id: 'std-1',
+    file_name: 'GB-T-1234.pdf',
+    desensitization_status: 'pending_review',
+    desensitization_summary: { residual_warning_count: 2 },
+  });
+  assert.match(rowHtml, /data-standard-desens="std-1"/);
+  assert.match(rowHtml, /desens-pill-warn/);
+  assert.match(rowHtml, /待复核\(2告警\)/);
+
+  const renderMaterialStandardRow = extractFunction('renderMaterialStandardRow', {
+    escapeHtml,
+    apiBase: () => '/api/providers/audit-report/default',
+    t: key => locale[key] || key,
+    formatTime: () => '2026-12-15',
+    materialTypeLabel: () => '检测标准',
+    materialIsAvailable: () => true,
+    standardBadge: () => 'completed',
+    standardStatusLabel: () => '可使用',
+  });
+  const matRow = renderMaterialStandardRow({
+    id: 'std-2',
+    file_name: 'Rules.xlsx',
+    desensitization_status: 'ready',
+    desensitization_summary: { library_confirmed: true },
+  });
+  assert.match(matRow, /desens-mini-badge/);
+  assert.match(matRow, /已预脱敏/);
+});
+
+test('retryAudit forwards confirmation_id from receipt and redirects to setup on 409 gate block', async () => {
+  const calls = [];
+  const retry = extractFunction('retryAudit', {
+    api: async (url, options) => {
+      calls.push({ url, options });
+      if (url.endsWith('/desensitization/receipt')) {
+        return { receipt: { confirmation_id: 'conf_abc123' } };
+      }
+      return {};
+    },
+    findDocument: () => ({ id: 'doc-1', has_confirmation_receipt: true }),
+    showToast() {},
+    notifyCore() {},
+    loadDocuments: async () => {},
+    openMaterialSetup: async () => {},
+    state: { currentProgressId: '' },
+    t: key => key,
+  }, true);
+
+  await retry('doc-1');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, '/documents/doc-1/desensitization/receipt');
+  assert.equal(calls[1].url, '/documents/doc-1/audit');
+  assert.deepEqual(JSON.parse(calls[1].options.body), { retry: true, confirmation_id: 'conf_abc123' });
+
+  // 409 desensitization confirmation required must redirect cleanly to openMaterialSetup
+  let redirectedTo = '';
+  const retryBlocked = extractFunction('retryAudit', {
+    api: async () => {
+      const err = new Error('需先完成脱敏确认');
+      err.status = 409;
+      throw err;
+    },
+    findDocument: () => ({ id: 'doc-2', has_confirmation_receipt: false }),
+    showToast() {},
+    notifyCore() {},
+    loadDocuments: async () => {},
+    openMaterialSetup: async id => { redirectedTo = id; },
+    state: { currentProgressId: '' },
+    t: key => key,
+  }, true);
+
+  await retryBlocked('doc-2');
+  assert.equal(redirectedTo, 'doc-2');
+});

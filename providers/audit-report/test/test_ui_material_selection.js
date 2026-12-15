@@ -227,7 +227,8 @@ test('new setup copy has English translations', () => {
 test('audit action uses setup for new audits and frozen retry for failures', () => {
   assert.match(appSource, /function openMaterialSetup\(/);
   assert.match(appSource, /function retryAudit\(/);
-  assert.match(appSource, /JSON\.stringify\(\{ retry: true \}\)/);
+  assert.match(appSource, /const bodyObj = incompleteOnly[\s\S]*?\{ retry: true \}/);
+  assert.match(appSource, /\/desensitization\/prepare/);
   assert.match(appSource, /JSON\.stringify\(auditSelectionPayload\(draft\)\)/);
   assert.match(appSource, /\/documents\/\$\{encodeURIComponent\(documentId\)\}\/material-draft/);
   assert.match(appSource, /els\.setupBack\.addEventListener\('click', cancelMaterialSetup\)/);
@@ -266,7 +267,7 @@ test('start handler sends live selections and keeps them after a failed request'
   await run();
 
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, '/documents/doc-1/audit');
+  assert.equal(calls[0].url, '/documents/doc-1/desensitization/prepare');
   assert.deepEqual(JSON.parse(calls[0].options.body), {
     draft_id: 'draft-1', revision: 4, attachment_ids: ['attachment-1'],
   });
