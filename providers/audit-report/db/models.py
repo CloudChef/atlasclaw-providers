@@ -33,8 +33,27 @@ library_tags = _table("library_tags", Column("id", String(128), primary_key=True
 library_document_tags = _table("library_document_tags", Column("document_id", String(128), ForeignKey("library_documents.id"), primary_key=True), Column("tag_id", String(128), ForeignKey("library_tags.id"), primary_key=True))
 library_document_roles = _table("library_document_roles", Column("document_id", String(128), ForeignKey("library_documents.id"), primary_key=True), Column("role_scope", String(128), primary_key=True), Column("role_id", String(128), primary_key=True), Column("granted_by", String(128), nullable=False), Column("granted_at", String(64), nullable=False))
 library_changes = _table("library_changes", Column("id", String(128), primary_key=True), Column("actor_id", String(128), nullable=False), Column("action", String(128), nullable=False), Column("affected_ids", Text, nullable=False), Column("created_at", String(64), nullable=False))
+report_audit = _table(
+    "report_audit",
+    Column("id", String(128), primary_key=True),
+    Column("tenant_id", String(128), nullable=False, default="default"),
+    Column("record_type", String(32), nullable=False, default="event"),
+    Column("actor_id", String(128), nullable=False, default=""),
+    Column("actor_name", String(256), nullable=False, default=""),
+    Column("client_ip", String(64), nullable=False, default=""),
+    Column("category", String(64), nullable=False, default=""),
+    Column("action", String(128), nullable=False, default=""),
+    Column("target_type", String(64), nullable=False, default=""),
+    Column("target_id", String(128), nullable=False, default=""),
+    Column("target_name", String(512), nullable=False, default=""),
+    Column("document_id", String(128), nullable=False, default=""),
+    Column("status", String(32), nullable=False, default="success"),
+    Column("summary", Text, nullable=False, default=""),
+    Column("payload", Text, nullable=False, default="{}"),
+    Column("created_at", String(64), nullable=False),
+)
 
-TABLES = {name: table for name, table in (("documents", documents), ("attachments", attachments), ("material_drafts", material_drafts), ("material_draft_items", material_draft_items), ("library_documents", library_documents), ("library_tags", library_tags), ("library_document_tags", library_document_tags), ("library_document_roles", library_document_roles), ("library_changes", library_changes))}
+TABLES = {name: table for name, table in (("documents", documents), ("attachments", attachments), ("material_drafts", material_drafts), ("material_draft_items", material_draft_items), ("library_documents", library_documents), ("library_tags", library_tags), ("library_document_tags", library_document_tags), ("library_document_roles", library_document_roles), ("library_changes", library_changes), ("report_audit", report_audit))}
 
 Index("ix_documents_owner_created", documents.c.owner_id, documents.c.created_at, documents.c.id)
 Index("ix_documents_owner_status", documents.c.owner_id, documents.c.status)
@@ -42,3 +61,6 @@ Index("ix_attachments_document_owner", attachments.c.document_id, attachments.c.
 Index("ix_library_documents_order", library_documents.c.deleted_at, library_documents.c.created_at, library_documents.c.id)
 Index("ix_library_document_tags_tag", library_document_tags.c.tag_id, library_document_tags.c.document_id)
 Index("ix_library_document_roles_role", library_document_roles.c.role_scope, library_document_roles.c.role_id, library_document_roles.c.document_id)
+Index("ix_report_audit_type_created", report_audit.c.record_type, report_audit.c.created_at, report_audit.c.id)
+Index("ix_report_audit_doc_created", report_audit.c.document_id, report_audit.c.created_at)
+Index("ix_report_audit_cat_created", report_audit.c.category, report_audit.c.created_at)

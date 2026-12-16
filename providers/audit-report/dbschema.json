@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "schema_version": 2,
+  "schema_version": 3,
   "provider_type": "audit-report",
   "models": "db/models.py",
   "resources": [
@@ -276,6 +276,33 @@
       ],
       "namespace_alias": "audit-report-shared-library",
       "manager_operation": "library.access.manage"
+    },
+    {
+      "name": "report_audit",
+      "table": "report_audit",
+      "scope": "tenant",
+      "tenant_field": "tenant_id",
+      "operations": {
+        "read": "audit.trail.view",
+        "create": "@provider_user",
+        "update": "audit.trail.view",
+        "delete": "audit.trail.view"
+      },
+      "sortable": [
+        "created_at",
+        "id",
+        "category",
+        "action",
+        "document_id",
+        "record_type"
+      ],
+      "filters": [
+        "eq",
+        "in",
+        "contains",
+        "is_null",
+        "any_of"
+      ]
     }
   ],
   "legacy_mappings": [
@@ -531,7 +558,41 @@
       }
     }
   ],
-  "migrations": [{"from_version": 1, "to_version": 2, "operations": []}],
+  "migrations": [
+    {
+      "from_version": 1,
+      "to_version": 2,
+      "operations": []
+    },
+    {
+      "from_version": 2,
+      "to_version": 3,
+      "operations": [
+        {
+          "op": "create_table",
+          "resource": "report_audit"
+        },
+        {
+          "op": "create_index",
+          "resource": "report_audit",
+          "name": "ix_report_audit_type_created",
+          "columns": ["record_type", "created_at", "id"]
+        },
+        {
+          "op": "create_index",
+          "resource": "report_audit",
+          "name": "ix_report_audit_doc_created",
+          "columns": ["document_id", "created_at"]
+        },
+        {
+          "op": "create_index",
+          "resource": "report_audit",
+          "name": "ix_report_audit_cat_created",
+          "columns": ["category", "created_at"]
+        }
+      ]
+    }
+  ],
   "ignored_tables": {
     "audit_standards": "Obsolete legacy table; expected to be empty",
     "schema_migrations": "Provider schema migration bookkeeping is replaced by the core migration ledger",

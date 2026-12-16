@@ -97,6 +97,9 @@ class LazyCoreDB:
     async def create(self, *args: Any, **kwargs: Any) -> Any:
         return await (await self._get()).create(*args, **kwargs)
 
+    async def create_if_absent(self, *args: Any, **kwargs: Any) -> Any:
+        return await (await self._get()).create_if_absent(*args, **kwargs)
+
     async def update(self, *args: Any, **kwargs: Any) -> Any:
         return await (await self._get()).update(*args, **kwargs)
 
