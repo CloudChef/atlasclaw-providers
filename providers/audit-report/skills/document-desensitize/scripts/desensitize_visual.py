@@ -161,7 +161,12 @@ class LocalOnnxOcrEngine:
         # Index 0 is CTC blank token; append space at the end matching PP-OCRv4 convention
         self._chars = ["<blank>", *keys, " "]
 
-    def detect_and_recognize(self, image) -> list[dict[str, Any]]:
+    def detect_and_recognize(
+        self,
+        image,
+        *,
+        target_regions: list[tuple[float, float, float, float]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Run detection + recognition on a PIL RGB Image; return normalized boxes + text."""
         import numpy as np
         from PIL import Image
@@ -212,6 +217,14 @@ class LocalOnnxOcrEngine:
             oy1 = min(orig_h, int(math.ceil((y1 + pad_y) * scale_y)))
             if ox1 - ox0 < 6 or oy1 - oy0 < 6:
                 continue
+            if target_regions:
+                nx0, ny0 = ox0 / float(orig_w), oy0 / float(orig_h)
+                nx1, ny1 = ox1 / float(orig_w), oy1 / float(orig_h)
+                if not any(
+                    nx0 < rx1 and nx1 > rx0 and ny0 < ry1 and ny1 > ry0
+                    for rx0, ry0, rx1, ry1 in target_regions
+                ):
+                    continue
             crop = rgb.crop((ox0, oy0, ox1, oy1))
             text, conf = self._recognize_crop(crop)
             if not text or conf < 0.45:
@@ -474,10 +487,12 @@ def detect_pdf_page_ocr_boxes(
     disabled_box_ids: set[str] | None = None,
     ocr_runner: Callable[[Any], list[dict[str, Any]]] | None = None,
     dpi: int = 150,
+    image_regions: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Run L2 offline OCR on a scanned or image-bearing PDF page, returning normalized boxes."""
     from PIL import Image
 
+    engine = None
     runner = ocr_runner
     if runner is None:
         engine = get_ocr_engine(ocr_model_dir)
@@ -487,9 +502,13 @@ def detect_pdf_page_ocr_boxes(
 
     pix = page.get_pixmap(dpi=dpi, alpha=False)
     png_bytes = pix.tobytes("png")
+    region_tag = ""
+    if image_regions and ocr_runner is None:
+        region_sig = ";".join(f"{r[0]:.3f},{r[1]:.3f},{r[2]:.3f},{r[3]:.3f}" for r in image_regions)
+        region_tag = "-" + hashlib.sha256(region_sig.encode("ascii")).hexdigest()[:10]
     page_sha = hashlib.sha256(png_bytes).hexdigest()
     raw_items: list[dict[str, Any]] | None = None
-    cache_file = (ocr_cache_dir / f"pdfpage-{page_sha}-{OCR_CACHE_VERSION}.json") if ocr_cache_dir else None
+    cache_file = (ocr_cache_dir / f"pdfpage-{page_sha}{region_tag}-{OCR_CACHE_VERSION}.json") if ocr_cache_dir else None
     ocr_status = "ok"
     if cache_file and cache_file.is_file():
         try:
@@ -499,7 +518,11 @@ def detect_pdf_page_ocr_boxes(
             raw_items = None
     if raw_items is None:
         with Image.open(io.BytesIO(png_bytes)) as pil_img:
-            raw_items = list(runner(pil_img.convert("RGB")) or [])
+            rgb_img = pil_img.convert("RGB")
+            if engine is not None and ocr_runner is None and image_regions:
+                raw_items = list(engine.detect_and_recognize(rgb_img, target_regions=image_regions) or [])
+            else:
+                raw_items = list(runner(rgb_img) or [])
         if cache_file:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
             cache_file.write_text(json.dumps(raw_items, ensure_ascii=False), encoding="utf-8")

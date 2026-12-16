@@ -68,10 +68,44 @@ const MESSAGES = {
     progressModelTimeHint: 'AI 审核处理耗时（并发处理重叠时间仅计一次）。',
     progressModelTimeUnknown: '暂无耗时记录',
     progressEvidenceIncomplete: '部分证据截图需要人工核对',
+    progressWarnSummaryProvenance: '部分审核说明中的参考资料引用未自动关联原文位置，审核报告已正常生成，请结合原文核对',
+    progressWarnCrossProvenance: '跨项目核查中部分参考资料引用未自动关联原文位置，请结合原文核对',
+    progressWarnProjectProvenance: '检测项目 {projects} 的部分参考资料引用未自动关联原文位置，请结合原文核对',
+    progressWarnStageProvenance: '{stage}阶段部分参考资料引用未自动关联原文位置，请结合原文核对',
+    progressWarnProjectUnavailable: '检测项目 {projects} 未能完成自动审核，请重试或结合原文人工核查',
+    progressWarnEmbeddedVisualFailed: '参考资料中的部分嵌入图片未能自动识别，涉及图片内容的规则请结合资料核对',
+    progressWarnVisualStageFailed: '报告部分页面的图像核查未完全完成，涉及照片类的规则请结合原文核对',
+    progressWarnDeliveryFallback: '审核报告已按兼容排版生成，建议下载后核对文档格式',
+    progressWarnHtmlPreviewUnavailable: '在线预览暂不可用，请下载 Word 审核报告查看',
+    progressWarnOverallVerdictMissing: '报告未自动生成总体审核结论，请结合检查详情人工确认',
+    progressWarnCoverageTableMissing: '规则检查详情表未完整生成，请对照审核规则人工核对',
+    progressWarnCoverageRowsMissing: '规则 {rules} 未返回完整检查记录，请人工核对',
+    progressWarnCoverageRowsMissingMany: '规则 {rules} 等 {count} 条未返回完整检查记录，请人工核对',
+    progressWarnCoverageRowsDuplicated: '规则 {rules} 存在重复检查记录，系统已自动去重保留，请核对',
+    progressWarnInputDependencyMissing: '规则 {rule} 缺少配套参考资料（{deps}），相关项按未执行审核处理',
+    progressWarnProjectRuleIncomplete: '检测项目 {project} 的规则 {rule} 返回格式不完整，请结合原文人工核对',
+    progressWarnCrossRuleIncomplete: '跨项目规则 {rule} 返回格式不完整，请结合原文人工核对',
+    progressWarnDispositionIncomplete: '部分问题的复核状态或等级记录不完整，请对照检查详情核实',
+    progressWarnFindingRuleAdjusted: '部分问题编号的规则归属已自动修正，请结合检查详情核对',
+    progressWarnReportTextUnavailable: '文档正文文本未能完整提取，请确认文档可读后重新审核',
+    progressWarnDocxTableSupplement: '部分复杂表格采用兼容模式解析，涉及表格数据请对照原文核对',
+    progressWarnWorkflowIncomplete: '部分审核环节未完全结束，请查看下方阶段状态或重新审核',
+    progressWarnReferenceUnavailable: '参考资料《{name}》未能正常读取，涉及该资料的规则请人工核对',
+    progressWarnGenericReview: '部分审核细节建议结合原文人工核对',
+    progressError_host_restarted: '服务重启中断',
+    progressError_audit_coverage_limit: '超出单次审核范围',
+    progressError_text_model_failed: 'AI 模型服务异常',
+    progressError_vision_model_failed: '图像识别服务异常',
+    progressError_model_quota: 'AI 服务配额不足',
+    progressError_desensitization_prepare_failed: '文档脱敏处理失败',
+    progressError_desensitization_required: '需先完成脱敏确认',
+    progressError_report_regeneration_failed: '审核报告生成失败',
+    progressError_default: '审核执行异常',
     progressIncompleteProjects: '未完成的检测项目',
     progressReason_model_quota: 'AI 服务配额不足',
     progressReason_evidence_protocol: '资料核对格式异常',
     progressReason_cancelled: '审核已取消',
+    progressReason_timeout: '模型响应超时',
     progressReason_audit_incomplete: '未取得有效审核结果',
     progressRetryIncomplete: '重试未完成项目',
     progressRetryIncompleteHint: '复用已完成项目的审核结果，仅重审未完成项目并重新汇总报告。',
@@ -356,10 +390,44 @@ const MESSAGES = {
     progressModelTimeHint: 'Time with at least one model request in flight. Overlapping requests are counted once.',
     progressModelTimeUnknown: 'No timing data',
     progressEvidenceIncomplete: 'Some evidence screenshots need review',
+    progressWarnSummaryProvenance: 'Some reference citations were not automatically linked to source locations; the audit report is ready for review',
+    progressWarnCrossProvenance: 'Some cross-project reference citations were not automatically linked to source locations',
+    progressWarnProjectProvenance: 'Some reference citations in test item(s) {projects} were not automatically linked to source locations',
+    progressWarnStageProvenance: 'Some reference citations in {stage} were not automatically linked to source locations',
+    progressWarnProjectUnavailable: 'Test item(s) {projects} could not be audited automatically; please retry or review manually',
+    progressWarnEmbeddedVisualFailed: 'Some embedded images in reference materials could not be recognized automatically',
+    progressWarnVisualStageFailed: 'Visual inspection was incomplete for some report pages; please verify photo rules manually',
+    progressWarnDeliveryFallback: 'The audit report was generated using compatibility formatting',
+    progressWarnHtmlPreviewUnavailable: 'Online preview is unavailable; please download the Word report',
+    progressWarnOverallVerdictMissing: 'Overall audit conclusion is missing; please confirm from the rule check details',
+    progressWarnCoverageTableMissing: 'Rule check table is incomplete; please verify against the audit rules',
+    progressWarnCoverageRowsMissing: 'Rule(s) {rules} returned incomplete check records; please review manually',
+    progressWarnCoverageRowsMissingMany: '{count} rules including {rules} returned incomplete check records; please review manually',
+    progressWarnCoverageRowsDuplicated: 'Duplicate check records detected for rule(s) {rules}; deduplicated automatically',
+    progressWarnInputDependencyMissing: 'Rule {rule} is missing reference material ({deps}); marked as not audited',
+    progressWarnProjectRuleIncomplete: 'Rule {rule} in test item {project} returned an incomplete response; please review manually',
+    progressWarnCrossRuleIncomplete: 'Cross-item rule {rule} returned an incomplete response; please review manually',
+    progressWarnDispositionIncomplete: 'Some finding disposition or severity records are incomplete; please check the details',
+    progressWarnFindingRuleAdjusted: 'Some finding rule mappings were automatically normalized; please check the details',
+    progressWarnReportTextUnavailable: 'Document text could not be extracted completely; please verify readability and retry',
+    progressWarnDocxTableSupplement: 'Some complex tables were parsed in compatibility mode; please verify table data against the original',
+    progressWarnWorkflowIncomplete: 'Some audit steps did not finish completely; check stage details below or re-audit',
+    progressWarnReferenceUnavailable: 'Reference material "{name}" could not be read; please verify related rules manually',
+    progressWarnGenericReview: 'Some audit details should be verified against the source document',
+    progressError_host_restarted: 'Interrupted by service restart',
+    progressError_audit_coverage_limit: 'Audit coverage limit exceeded',
+    progressError_text_model_failed: 'AI model service error',
+    progressError_vision_model_failed: 'Vision model service error',
+    progressError_model_quota: 'Model quota exceeded',
+    progressError_desensitization_prepare_failed: 'Document desensitization failed',
+    progressError_desensitization_required: 'Desensitization confirmation required',
+    progressError_report_regeneration_failed: 'Audit report generation failed',
+    progressError_default: 'Audit execution error',
     progressIncompleteProjects: 'Incomplete test items',
     progressReason_model_quota: 'Model quota exceeded',
     progressReason_evidence_protocol: 'Invalid model evidence request',
     progressReason_cancelled: 'Audit cancelled',
+    progressReason_timeout: 'Model response timed out',
     progressReason_audit_incomplete: 'No valid audit result',
     progressRetryIncomplete: 'Retry incomplete items',
     progressRetryIncompleteHint: 'Reuse completed items with matching inputs, then rebuild the report.',
@@ -2683,6 +2751,182 @@ function stageStatusIcon(status) {
   return '○';
 }
 
+function safeDecodeUriPart(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function formatProgressErrorTitle(errorCode) {
+  const code = String(errorCode || '').trim();
+  const known = new Set([
+    'host_restarted',
+    'audit_coverage_limit',
+    'text_model_failed',
+    'vision_model_failed',
+    'model_quota',
+    'desensitization_prepare_failed',
+    'desensitization_required',
+    'report_regeneration_failed',
+  ]);
+  if (known.has(code)) return t(`progressError_${code}`);
+  return t('progressError_default');
+}
+
+function formatIncompleteProjectReason(reason) {
+  const code = String(reason || '').trim();
+  const known = new Set(['model_quota', 'evidence_protocol', 'cancelled', 'timeout', 'audit_incomplete']);
+  return t(`progressReason_${known.has(code) ? code : 'audit_incomplete'}`);
+}
+
+function formatDependencyLabels(rawDeps) {
+  const map = { standard: '检测标准', ledger: '设备台账', materials: '参考资料' };
+  return String(rawDeps || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean)
+    .map(k => map[k] || k)
+    .join('、') || '参考资料';
+}
+
+function formatProgressWarnings(rawWarnings, incompleteProjects = []) {
+  const list = Array.isArray(rawWarnings) ? rawWarnings.map(w => String(w || '').trim()).filter(Boolean) : [];
+  if (!list.length) return [];
+
+  const incompleteIds = new Set(
+    (Array.isArray(incompleteProjects) ? incompleteProjects : [])
+      .map(item => String(item?.id || '').trim())
+      .filter(Boolean)
+  );
+  const hasCoverageTableMissing = list.some(w => w === 'coverage_table_missing' || w === 'coverage_metadata_unavailable');
+  const out = [];
+  const addUnique = msg => {
+    const clean = String(msg || '').trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+
+  const provenanceProjects = [];
+  const unavailableProjects = [];
+  const missingCoverageRules = [];
+  let hasCrossProvenance = false;
+
+  for (const w of list) {
+    if (w === 'summary_provenance_pending') {
+      addUnique(t('progressWarnSummaryProvenance'));
+    } else if (w === 'cross_review_provenance_pending' || w.startsWith('跨项目核查的来源位置尚未完成核对')) {
+      hasCrossProvenance = true;
+    } else if (w.startsWith('project_provenance_pending:')) {
+      const pid = safeDecodeUriPart(w.slice('project_provenance_pending:'.length));
+      if (pid && !provenanceProjects.includes(pid)) provenanceProjects.push(pid);
+    } else if (/^项目\s*(.+?)的来源位置尚未完成核对/.test(w)) {
+      const m = w.match(/^项目\s*(.+?)的来源位置尚未完成核对/);
+      const pid = (m?.[1] || '').trim();
+      if (pid && !provenanceProjects.includes(pid)) provenanceProjects.push(pid);
+    } else if (w.startsWith('stage_provenance_pending:')) {
+      const parts = w.split(':');
+      const stage = safeDecodeUriPart(parts[1]) || '审核';
+      addUnique(t('progressWarnStageProvenance', { stage }));
+    } else if (w.startsWith('project_scope_unavailable:')) {
+      const pid = safeDecodeUriPart(w.slice('project_scope_unavailable:'.length));
+      if (pid && !incompleteIds.has(pid) && !unavailableProjects.includes(pid)) unavailableProjects.push(pid);
+    } else if (w === 'delivery_evidence_incomplete') {
+      addUnique(t('progressEvidenceIncomplete'));
+    } else if (w === 'embedded_material_visual_stage_failed') {
+      addUnique(t('progressWarnEmbeddedVisualFailed'));
+    } else if (w === 'required_visual_stage_failed' || w === 'required_visual_stage_unavailable' || w === 'local_image_facts_unavailable') {
+      addUnique(t('progressWarnVisualStageFailed'));
+    } else if (w === 'docx_delivery_failed' || w === 'docx_render_fallback' || w === 'pdf_delivery_failed' || w === 'pdf_render_fallback') {
+      addUnique(t('progressWarnDeliveryFallback'));
+    } else if (w === 'html_preview_unavailable') {
+      addUnique(t('progressWarnHtmlPreviewUnavailable'));
+    } else if (w === 'overall_verdict_missing') {
+      addUnique(t('progressWarnOverallVerdictMissing'));
+    } else if (w === 'coverage_table_missing' || w === 'coverage_metadata_unavailable') {
+      addUnique(t('progressWarnCoverageTableMissing'));
+    } else if (w.startsWith('coverage_row_missing:') || w.startsWith('coverage_rows_missing:')) {
+      const tail = w.slice(w.indexOf(':') + 1);
+      for (const rid of tail.split(',').map(s => s.trim()).filter(Boolean)) {
+        if (!missingCoverageRules.includes(rid)) missingCoverageRules.push(rid);
+      }
+    } else if (w.startsWith('coverage_rows_duplicated:')) {
+      const rules = w.slice('coverage_rows_duplicated:'.length).split(',').map(s => s.trim()).filter(Boolean).join('、');
+      if (rules) addUnique(t('progressWarnCoverageRowsDuplicated', { rules }));
+    } else if (w.startsWith('input_dependency_missing:')) {
+      const parts = w.split(':');
+      addUnique(t('progressWarnInputDependencyMissing', {
+        rule: parts[1] || '',
+        deps: formatDependencyLabels(parts.slice(2).join(':')),
+      }));
+    } else if (w.startsWith('project_rule_input_missing:')) {
+      const parts = w.split(':');
+      addUnique(t('progressWarnInputDependencyMissing', {
+        rule: parts[1] || '',
+        deps: formatDependencyLabels(parts.slice(3).join(':')),
+      }));
+    } else if (w.startsWith('project_rule_missing:') || w.startsWith('project_rule_malformed:')) {
+      const parts = w.split(':');
+      addUnique(t('progressWarnProjectRuleIncomplete', {
+        rule: parts[1] || '',
+        project: safeDecodeUriPart(parts[2]) || '',
+      }));
+    } else if (w.startsWith('cross_review_rule_missing:')) {
+      addUnique(t('progressWarnCrossRuleIncomplete', { rule: w.split(':')[1] || '' }));
+    } else if (
+      w === 'candidate_disposition_missing'
+      || w.startsWith('final_disposition_')
+      || w.startsWith('missing_final_dispositions:')
+      || w.startsWith('final_dispositions_')
+    ) {
+      addUnique(t('progressWarnDispositionIncomplete'));
+    } else if (
+      w.startsWith('finding_id_rule_unassigned:')
+      || w.startsWith('finding_id_rule_conflict:')
+      || w.startsWith('finding_id_duplicate_unassigned:')
+    ) {
+      addUnique(t('progressWarnFindingRuleAdjusted'));
+    } else if (w === 'report_text_unavailable') {
+      addUnique(t('progressWarnReportTextUnavailable'));
+    } else if (w.startsWith('docx_table_supplement_')) {
+      addUnique(t('progressWarnDocxTableSupplement'));
+    } else if (w === 'audit_workflow_incomplete' || w === 'incomplete_report_shell') {
+      addUnique(t('progressWarnWorkflowIncomplete'));
+    } else if (w.startsWith('reference_material_unavailable:')) {
+      const name = safeDecodeUriPart(w.slice('reference_material_unavailable:'.length));
+      addUnique(t('progressWarnReferenceUnavailable', { name: name || '附件' }));
+    } else if (/^[A-Za-z0-9_.:/%-]+$/.test(w) && /[_:]/.test(w)) {
+      addUnique(t('progressWarnGenericReview'));
+    } else {
+      addUnique(w);
+    }
+  }
+
+  if (unavailableProjects.length) {
+    addUnique(t('progressWarnProjectUnavailable', { projects: unavailableProjects.join('、') }));
+  }
+  if (provenanceProjects.length) {
+    addUnique(t('progressWarnProjectProvenance', { projects: provenanceProjects.join('、') }));
+  }
+  if (hasCrossProvenance) {
+    addUnique(t('progressWarnCrossProvenance'));
+  }
+  if (missingCoverageRules.length && !hasCoverageTableMissing) {
+    if (missingCoverageRules.length <= 6) {
+      addUnique(t('progressWarnCoverageRowsMissing', { rules: missingCoverageRules.join('、') }));
+    } else {
+      addUnique(t('progressWarnCoverageRowsMissingMany', {
+        rules: missingCoverageRules.slice(0, 5).join('、'),
+        count: missingCoverageRules.length,
+      }));
+    }
+  }
+
+  return out;
+}
+
 function renderProgressPayload(payload) {
   const status = String(payload.status || 'pending');
   const pct = status === 'completed' ? 100 : Math.min(100, Math.max(0, Number(payload.progress) || 0));
@@ -2721,17 +2965,18 @@ function renderProgressPayload(payload) {
 
   let alerts = '';
   if (payload.error_message) {
-    alerts += `<div class="progress-alert progress-alert-error"><strong>${escapeHtml(payload.error_code || 'ERROR')}：</strong>${escapeHtml(payload.error_message)}</div>`;
-  }
-  const warnings = Array.isArray(payload.warnings) ? payload.warnings.filter(Boolean) : [];
-  if (warnings.length) {
-    alerts += `<div class="progress-alert progress-alert-warn">${warnings.map(w =>
-      escapeHtml(w === 'delivery_evidence_incomplete' ? t('progressEvidenceIncomplete') : w)).join('；')}</div>`;
+    alerts += `<div class="progress-alert progress-alert-error"><strong>${escapeHtml(formatProgressErrorTitle(payload.error_code))}：</strong>${escapeHtml(payload.error_message)}</div>`;
   }
   const incompleteProjects = Array.isArray(payload.incomplete_projects) ? payload.incomplete_projects : [];
+  const friendlyWarnings = formatProgressWarnings(payload.warnings, incompleteProjects);
+  if (friendlyWarnings.length === 1) {
+    alerts += `<div class="progress-alert progress-alert-warn">${escapeHtml(friendlyWarnings[0])}</div>`;
+  } else if (friendlyWarnings.length > 1) {
+    alerts += `<div class="progress-alert progress-alert-warn"><ul>${friendlyWarnings.map(msg => `<li>${escapeHtml(msg)}</li>`).join('')}</ul></div>`;
+  }
   if (incompleteProjects.length) {
     alerts += `<div class="progress-alert progress-alert-warn"><strong>${escapeHtml(t('progressIncompleteProjects'))}</strong><ul>${incompleteProjects.map(item =>
-      `<li>${escapeHtml([item.id, item.title].filter(Boolean).join(' '))} · ${escapeHtml(t(`progressReason_${item.reason || 'audit_incomplete'}`))}</li>`).join('')}</ul>${
+      `<li>${escapeHtml([item.id, item.title].filter(Boolean).join(' '))} · ${escapeHtml(formatIncompleteProjectReason(item.reason))}</li>`).join('')}</ul>${
       payload.can_retry_incomplete_projects ? `<button type="button" class="btn" data-progress-retry-incomplete title="${escapeHtml(t('progressRetryIncompleteHint'))}">${escapeHtml(t('progressRetryIncomplete'))}</button>` : ''
     }</div>`;
   }

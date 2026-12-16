@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -142,34 +143,98 @@ def find_soffice() -> str | None:
     return None
 
 
+def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
+    """Inject `<w:doNotBreakWrappedTables/>` for floating-table DOCX files to avoid
+    LibreOffice 24.8+/26.8 `SplitFly` multi-page floating-table infinite layout loops.
+    Streams zip entries in 64 KB chunks so large photo-heavy DOCX files use minimal RAM.
+    """
+    if path.suffix.lower() != ".docx" or not path.is_file() or not zipfile.is_zipfile(path):
+        return path
+    try:
+        from lxml import etree as _etree
+
+        parser = _etree.XMLParser(resolve_entities=False, no_network=True)
+        with zipfile.ZipFile(path) as zin:
+            names = set(zin.namelist())
+            if "word/document.xml" not in names:
+                return path
+            doc_bytes = zin.read("word/document.xml")
+            if b"tblpPr" not in doc_bytes:
+                return path
+            del doc_bytes
+            settings_bytes = zin.read("word/settings.xml") if "word/settings.xml" in names else b""
+            if b"doNotBreakWrappedTables" in settings_bytes:
+                return path
+            if settings_bytes:
+                s_xml = _etree.fromstring(settings_bytes, parser)
+            else:
+                s_xml = _etree.Element(WORD_NS + "settings", nsmap={"w": WORD_NS[1:-1]})
+            compat = s_xml.find(WORD_NS + "compat")
+            if compat is None:
+                compat = _etree.SubElement(s_xml, WORD_NS + "compat")
+            if compat.find(WORD_NS + "doNotBreakWrappedTables") is None:
+                _etree.SubElement(compat, WORD_NS + "doNotBreakWrappedTables")
+            new_settings = _etree.tostring(s_xml, encoding="UTF-8", xml_declaration=True, standalone=True)
+
+            staged_docx = stage_dir / path.name
+            with zipfile.ZipFile(staged_docx, "w") as zout:
+                wrote_settings = False
+                for m in zin.infolist():
+                    if m.filename == "word/settings.xml":
+                        zout.writestr(m.filename, new_settings, compress_type=zipfile.ZIP_DEFLATED)
+                        wrote_settings = True
+                    else:
+                        with zin.open(m) as src_f, zout.open(m.filename, "w") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f, length=65536)
+                if not wrote_settings:
+                    zout.writestr("word/settings.xml", new_settings, compress_type=zipfile.ZIP_DEFLATED)
+            return staged_docx
+    except Exception:
+        return path
+
+
 def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, str]:
     """Convert with LibreOffice. Returns (output, note)."""
     exe = find_soffice()
     if not exe:
         return None, "LibreOffice (soffice) not found; conversion skipped"
     profile = tempfile.mkdtemp(prefix="lo-profile-")
-    cmd = [
-        exe,
-        f"-env:UserInstallation={Path(profile).as_uri()}",
-        "--headless",
-        "--convert-to",
-        target,
-        "--outdir",
-        str(outdir),
-        str(path),
-    ]
-    suffix = "." + target.split(":")[0]
-    output = outdir / (path.stem + suffix)
-    if output.exists():
-        output.unlink()
+    stage_dir = tempfile.mkdtemp(prefix="lo-stage-")
     try:
-        proc = subprocess.run(cmd, check=False, capture_output=True)
-    except OSError as exc:
-        return None, f"LibreOffice conversion failed: {exc}"
-    if proc.returncode != 0 or not output.exists():
-        detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")[:300]
-        return None, f"LibreOffice conversion failed: {detail}"
-    return output, ""
+        effective_input = _prepare_docx_for_libreoffice(path, Path(stage_dir))
+        cmd = [
+            exe,
+            f"-env:UserInstallation={Path(profile).as_uri()}",
+            "--headless",
+            "--norestore",
+            "--nolockcheck",
+            "--nofirststartwizard",
+            "--convert-to",
+            target,
+            "--outdir",
+            str(outdir),
+            str(effective_input),
+        ]
+        suffix = "." + target.split(":")[0]
+        output = outdir / (path.stem + suffix)
+        if output.exists():
+            output.unlink()
+        env = {
+            **os.environ,
+            "SAL_DISABLE_OPENCL": "1",
+            "SAL_DISABLE_SKIA": "1",
+        }
+        try:
+            proc = subprocess.run(cmd, check=False, capture_output=True, env=env)
+        except OSError as exc:
+            return None, f"LibreOffice conversion failed: {exc}"
+        if proc.returncode != 0 or not output.exists():
+            detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")[:300]
+            return None, f"LibreOffice conversion failed: {detail}"
+        return output, ""
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- #

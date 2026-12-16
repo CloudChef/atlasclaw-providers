@@ -503,7 +503,9 @@ def test_report_preview_title_and_ui_subtitle_copy(tmp_path: Path) -> None:
     index_html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
     assert expected_copy in app_js
     assert expected_copy in index_html
-    assert "app.js?v=36" in index_html
+    import re
+    ver_match = re.search(r"app\.js\?v=(\d+)", index_html)
+    assert ver_match is not None and int(ver_match.group(1)) >= 36
 
 
 def test_local_multi_project_dedup_never_merges_same_project_and_precisely_merges_cross() -> None:

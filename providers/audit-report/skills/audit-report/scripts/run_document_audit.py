@@ -1428,6 +1428,18 @@ def _pipeline_incomplete_block(
         elif warning.startswith("reference_material_unavailable:"):
             filename = warning.split(":", 1)[1].replace("\r", " ").replace("\n", " ").replace("|", "\\|")
             detail = _report_resource("pipeline-detail-reference.md", FILENAME=filename)
+        elif warning == "embedded_material_visual_stage_failed":
+            detail = "参考资料中的部分嵌入图片未能完成视觉识别，涉及图片内容的规则请结合原资料人工核对。"
+        elif warning == "summary_provenance_pending":
+            detail = "部分审核说明中的参考资料引用未自动关联原文位置，审核结论已生成，请结合原文核对。"
+        elif warning == "cross_review_provenance_pending":
+            detail = "跨项目核查中部分参考资料引用未自动关联原文位置，请结合原文核对。"
+        elif warning.startswith("project_provenance_pending:"):
+            proj = unquote(warning.split(":", 1)[1]) or "部分检测项目"
+            detail = f"检测项目 {proj} 的部分参考资料引用未自动关联原文位置，请结合原文核对。"
+        elif warning.startswith("project_scope_unavailable:"):
+            proj = unquote(warning.split(":", 1)[1]) or "部分检测项目"
+            detail = f"检测项目 {proj} 未能完成自动审核，请重试未完成项目或结合原文人工核查。"
         elif warning in {"delivery_evidence_incomplete", "pdf_delivery_failed", "pdf_render_fallback",
                          "docx_delivery_failed", "docx_render_fallback"}:
             detail = _report_resource("pipeline-detail-delivery.md")

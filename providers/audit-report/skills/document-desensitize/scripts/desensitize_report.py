@@ -816,6 +816,7 @@ def desensitize_pdf(
                 stats["redacted_regions"] += len(signature_regions)
 
             image_rects = []
+            body_image_regions: list[tuple[float, float, float, float]] = []
             seen_image_boxes = set()
             has_body_images = False
             # Header/footer logo images: redact images in the top/bottom bands.
@@ -833,6 +834,14 @@ def desensitize_pdf(
                         stats["removed_header_images"] += 1
                 else:
                     has_body_images = True
+                    clipped = rect & page.rect
+                    if not clipped.is_empty and page.rect.width > 0 and page.rect.height > 0:
+                        body_image_regions.append((
+                            max(0.0, clipped.x0 / page.rect.width),
+                            max(0.0, clipped.y0 / page.rect.height),
+                            min(1.0, clipped.x1 / page.rect.width),
+                            min(1.0, clipped.y1 / page.rect.height),
+                        ))
 
             for rect in image_rects:
                 page.add_redact_annot(rect, fill=(0, 0, 0))
@@ -849,6 +858,7 @@ def desensitize_pdf(
                     ocr_cache_dir=ocr_cache_dir,
                     disabled_box_ids=ocr_disabled_boxes,
                     ocr_runner=ocr_runner,
+                    image_regions=body_image_regions if lines else None,
                 )
                 ocr_statuses_seen.add(ocr_st)
                 if ocr_boxes:

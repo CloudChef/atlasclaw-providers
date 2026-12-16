@@ -488,6 +488,9 @@ test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress mod
     stageStatusLabel: s => s,
     stageStatusIcon: () => '✓',
     formatDurationHuman: s => `${s}s`,
+    formatProgressErrorTitle: code => code || '审核执行异常',
+    formatIncompleteProjectReason: reason => reason || '未取得有效审核结果',
+    formatProgressWarnings: list => Array.isArray(list) ? list : [],
   });
   const htmlOut = renderProgressPayload({
     document_id: 'doc-99',
@@ -588,6 +591,75 @@ test('setup view exposes inline desensitize button, cross-page undesensitized tr
   assert.doesNotMatch(html, /生成脱敏预览|脱敏预览与人工确认|AI 审核执行/);
   assert.doesNotMatch(appSource, /生成脱敏预览|脱敏预览与人工确认|AI 审核执行/);
   assert.doesNotMatch(desensSource, /生成脱敏预览|脱敏预览与人工确认|AI 审核执行/);
+});
+
+test('progress modal maps every internal warning and error code to user-friendly Chinese without leaking raw identifiers', () => {
+  const zhBlock = appSource.match(/'zh-CN':\s*\{([\s\S]*?)\r?\n  \},\r?\n  'en-US':/)?.[1] || '';
+  const zhDict = {};
+  for (const m of zhBlock.matchAll(/^\s*([A-Za-z0-9_]+):\s*'([^']*)'/gm)) {
+    zhDict[m[1]] = m[2];
+  }
+  const t = (key, vars = {}) => {
+    let text = zhDict[key] || key;
+    for (const [k, v] of Object.entries(vars)) {
+      text = text.replaceAll(`{${k}}`, String(v));
+    }
+    return text;
+  };
+  const safeDecodeUriPart = extractFunction('safeDecodeUriPart');
+  const formatDependencyLabels = extractFunction('formatDependencyLabels');
+  const formatProgressErrorTitle = extractFunction('formatProgressErrorTitle', { t });
+  const formatIncompleteProjectReason = extractFunction('formatIncompleteProjectReason', { t });
+  const formatProgressWarnings = extractFunction('formatProgressWarnings', {
+    t,
+    safeDecodeUriPart,
+    formatDependencyLabels,
+  });
+
+  // 1. Exact warning from user screenshot: summary_provenance_pending
+  const single = formatProgressWarnings(['summary_provenance_pending']);
+  assert.equal(single.length, 1);
+  assert.match(single[0], /参考资料引用未自动关联原文位置[\s\S]*审核报告已正常生成/);
+  assert.doesNotMatch(single[0], /summary_provenance_pending/);
+
+  // 2. Comprehensive batch of real production codes from 12.153 & 12.233
+  const allCodes = [
+    'summary_provenance_pending',
+    'cross_review_provenance_pending',
+    '跨项目核查的来源位置尚未完成核对：待复核：材料处置或引用位置未能对应。',
+    'project_provenance_pending:2.1',
+    '项目 2.1的来源位置尚未完成核对：待复核：材料处置或引用位置未能对应。',
+    'project_provenance_pending:3.3',
+    'project_scope_unavailable:2.7',
+    'project_scope_unavailable:2.8',
+    'embedded_material_visual_stage_failed',
+    'required_visual_stage_failed',
+    'delivery_evidence_incomplete',
+    'project_rule_malformed:R42:%E8%80%90%E5%88%AE%E6%93%A6',
+    'input_dependency_missing:R21:ledger,standard',
+    'reference_material_unavailable:2026%E5%8F%B0%E8%B4%A6.xlsx',
+    'coverage_row_missing:R01',
+    'coverage_row_missing:R02',
+    'final_disposition_without_evidence:F-001-001',
+    'finding_id_rule_unassigned:F-002-001',
+    'unknown_future_internal_code',
+  ];
+  const mapped = formatProgressWarnings(allCodes, [{ id: '2.7', title: '低温存储' }]);
+  const joined = mapped.join('\n');
+  assert.doesNotMatch(joined, /_provenance_pending|_stage_failed|_incomplete|_unavailable|_malformed|_missing|unknown_future_internal_code|%E8/);
+  assert.match(joined, /检测项目 2\.8 未能完成自动审核/);
+  assert.doesNotMatch(joined, /检测项目 2\.7 未能完成自动审核/); // already shown in incompleteProjects card
+  assert.match(joined, /检测项目 2\.1、3\.3 的部分参考资料引用/);
+  assert.match(joined, /检测项目 耐刮擦 的规则 R42/);
+  assert.match(joined, /规则 R21 缺少配套参考资料（设备台账、检测标准）/);
+  assert.match(joined, /参考资料《2026台账\.xlsx》/);
+  assert.match(joined, /规则 R01、R02 未返回完整检查记录/);
+
+  // 3. Error titles and incomplete project reasons never print raw English codes
+  assert.equal(formatProgressErrorTitle('text_model_failed'), 'AI 模型服务异常');
+  assert.equal(formatProgressErrorTitle('run_failed'), '审核执行异常');
+  assert.equal(formatProgressErrorTitle(''), '审核执行异常');
+  assert.equal(formatIncompleteProjectReason('unknown_reason'), '未取得有效审核结果');
 });
 
 
