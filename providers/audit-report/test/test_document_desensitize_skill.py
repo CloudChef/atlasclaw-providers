@@ -335,9 +335,13 @@ def test_skill_loader_works_in_fresh_python_process() -> None:
     assert "document-desensitize" in proc.stdout
 
 
-def test_floating_table_docx_injects_do_not_break_wrapped_tables_for_libreoffice(tmp_path: Path) -> None:
+def test_floating_table_docx_normalizes_body_and_nested_tblppr_for_libreoffice(tmp_path: Path) -> None:
+    import json
     import zipfile
+    import audit_preparation
+    import audit_project_prompts
     import extract_report
+    import run_document_audit
 
     # 1. Plain inline DOCX stays untouched
     inline_docx = tmp_path / "inline.docx"
@@ -352,21 +356,35 @@ def test_floating_table_docx_injects_do_not_break_wrapped_tables_for_libreoffice
     stage_1.mkdir()
     assert extract_report._prepare_docx_for_libreoffice(inline_docx, stage_1) == inline_docx
 
-    # 2. Floating-table (<w:tblpPr/>) DOCX receives <w:doNotBreakWrappedTables/> in word/settings.xml
+    # 2. Top-level AND nested <w:tc>//<w:tbl> <w:tblpPr/> are stripped so LibreOffice splits multi-page
+    #    tables before the page footer instead of overlapping footers or looping in SplitFly; any
+    #    <w:doNotBreakWrappedTables/> in word/settings.xml is also removed, while textbox <w:txbxContent>
+    #    tables and media binaries stay intact.
     floating_docx = tmp_path / "floating.docx"
     with zipfile.ZipFile(floating_docx, "w") as zf:
         zf.writestr(
             "word/document.xml",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-            '<w:body><w:tbl><w:tblPr><w:tblpPr w:tblpX="100" w:tblpY="200"/></w:tblPr>'
-            "<w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>",
+            "<w:body>"
+            '<w:tbl><w:tblPr><w:tblpPr w:tblpX="962" w:tblpY="100"/></w:tblPr>'
+            "<w:tr><w:tc>"
+            '<w:tbl><w:tblPr><w:tblpPr w:tblpX="1102" w:tblpY="225"/></w:tblPr>'
+            "<w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"
+            "</w:tc></w:tr></w:tbl>"
+            "<w:p><w:r><w:txbxContent>"
+            '<w:tbl><w:tblPr><w:tblpPr w:tblpX="50" w:tblpY="50"/></w:tblPr>'
+            "<w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"
+            "</w:txbxContent></w:r></w:p>"
+            "</w:body></w:document>",
         )
         zf.writestr(
             "word/settings.xml",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-            "<w:zoom w:percent=\"100\"/></w:settings>",
+            '<w:zoom w:percent="100"/>'
+            "<w:compat><w:doNotBreakWrappedTables/></w:compat>"
+            "</w:settings>",
         )
         zf.writestr("word/media/img1.bin", b"0123456789" * 100)
     stage_2 = tmp_path / "s2"
@@ -374,9 +392,70 @@ def test_floating_table_docx_injects_do_not_break_wrapped_tables_for_libreoffice
     prepared = extract_report._prepare_docx_for_libreoffice(floating_docx, stage_2)
     assert prepared != floating_docx and prepared.name == "floating.docx"
     with zipfile.ZipFile(prepared) as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8")
         settings_xml = zf.read("word/settings.xml").decode("utf-8")
-        assert "doNotBreakWrappedTables" in settings_xml
+        assert 'tblpX="962"' not in doc_xml
+        assert 'tblpX="1102"' not in doc_xml
+        assert 'tblpX="50"' in doc_xml
+        assert "doNotBreakWrappedTables" not in settings_xml
         assert zf.read("word/media/img1.bin") == b"0123456789" * 100
+
+    # 3. Stale v1 visual-source.meta.json (without visual_source_version == VISUAL_SOURCE_VERSION) regenerates
+    vis_cache = tmp_path / "vis-cache-stale"
+    vis_cache.mkdir()
+    old_pdf = vis_cache / "visual-source.pdf"
+    d_old = pymupdf.open()
+    d_old.new_page()
+    d_old.save(old_pdf)
+    d_old.close()
+    (vis_cache / "visual-source.meta.json").write_text(
+        json.dumps({
+            "source_sha256": audit_preparation.file_digest(floating_docx),
+            "page_count": 1,
+            "conversion_renderer": "LibreOffice",
+        }),
+        encoding="utf-8",
+    )
+    regen_calls = 0
+    orig_convert = extract_report.convert_office
+
+    def fake_convert(_src: Path, out_dir: Path, _target: str):
+        nonlocal regen_calls
+        regen_calls += 1
+        out_p = out_dir / "regen.pdf"
+        d_new = pymupdf.open()
+        d_new.new_page()
+        d_new.new_page()
+        d_new.save(out_p)
+        d_new.close()
+        return out_p, ""
+
+    extract_report.convert_office = fake_convert
+    try:
+        refreshed = audit_preparation.prepare_visual_pdf(floating_docx, vis_cache)
+        assert regen_calls == 1 and refreshed["cached"] is False and refreshed["page_count"] == 2
+        reused = audit_preparation.prepare_visual_pdf(floating_docx, vis_cache)
+        assert regen_calls == 1 and reused["cached"] is True and reused["page_count"] == 2
+    finally:
+        extract_report.convert_office = orig_convert
+
+    # 4. Source pagination context and review contracts guard against DOCX->PDF footer-overlap false positives
+    ctx = run_document_audit._source_pagination_context({
+        "source_format": "docx",
+        "conversion_renderer": "LibreOffice",
+        "pagination_matches_source": False,
+        "pagination_basis": "converted_docx_pdf_physical_page_index",
+        "prepared_page_count": 84,
+    })
+    assert "表格与页眉/页脚叠压" in ctx
+    assert "DOCX 转 PDF 渲染器" in ctx
+    vis_prompt = audit_project_prompts.build_visual_prompt("## Page 1\ntext", [1], [], page_count=1)
+    proj_prompt = audit_project_prompts.build_project_prompt(
+        {"id": "6.9", "title": "自由跌落", "page_start": 36, "page_end": 36},
+        "## Page 36\ntext", "", [], 84,
+    )
+    assert "表格与页眉/页脚文字叠压" in vis_prompt
+    assert "表格与页眉/页脚叠压" in proj_prompt
 
 
 def test_enterprise_standard_cover_company_names_auto_redacted_and_residual_deduped(tmp_path: Path) -> None:

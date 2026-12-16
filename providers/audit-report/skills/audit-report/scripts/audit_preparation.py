@@ -20,7 +20,8 @@ import pymupdf
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
-PREPARATION_VERSION = 15
+PREPARATION_VERSION = 16
+VISUAL_SOURCE_VERSION = 2
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _CACHED_UNAVAILABLE_SUPPLEMENT_REASONS = frozenset({
     "TimeoutExpired",
@@ -115,15 +116,18 @@ def prepare_visual_pdf(
     meta_path = output_dir / "visual-source.meta.json"
     cached_sha = ""
     cached_renderer = "LibreOffice"
+    cached_version = 0
     if meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if isinstance(meta, dict):
                 cached_sha = str(meta.get("source_sha256") or "")
                 cached_renderer = str(meta.get("conversion_renderer") or "LibreOffice")
+                raw_ver = meta.get("visual_source_version")
+                cached_version = int(raw_ver) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
         except (OSError, ValueError):
             cached_sha = ""
-    if cached_sha == source_sha:
+    if cached_sha == source_sha and cached_version == VISUAL_SOURCE_VERSION:
         cached_pages = _read_valid_pdf_pages(pdf)
         if cached_pages is not None:
             return {"pdf": str(pdf), "page_count": cached_pages, "source_sha256": source_sha,
@@ -153,6 +157,7 @@ def prepare_visual_pdf(
                 "source_sha256": source_sha,
                 "page_count": page_count,
                 "conversion_renderer": conversion_renderer,
+                "visual_source_version": VISUAL_SOURCE_VERSION,
             }),
             encoding="utf-8",
         )

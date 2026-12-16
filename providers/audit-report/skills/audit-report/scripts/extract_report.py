@@ -144,9 +144,18 @@ def find_soffice() -> str | None:
 
 
 def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
-    """Inject `<w:doNotBreakWrappedTables/>` for floating-table DOCX files to avoid
-    LibreOffice 24.8+/26.8 `SplitFly` multi-page floating-table infinite layout loops.
-    Streams zip entries in 64 KB chunks so large photo-heavy DOCX files use minimal RAM.
+    """Normalize floating body/nested tables (`<w:tblpPr>`) to inline tables for LibreOffice.
+
+    Why:
+      - LibreOffice 7.x renders `<w:tblpPr>` floating tables as unbreakable single-page fly frames,
+        causing multi-page project tables and nested sub-tables to overflow directly onto page footers
+        and clip rows off the bottom of the page.
+      - LibreOffice 24.8+/26.8 enters an infinite `SplitFly` layout oscillation loop on nested
+        `<w:tblpPr>` tables, and `<w:doNotBreakWrappedTables/>` brings back the same footer-overlap
+        and page-bottom clipping defect.
+      - Stripping `<w:tblpPr>` from `word/document.xml` body/cell tables (leaving headers, footers,
+        and drawing textboxes untouched) lets LibreOffice split multi-page tables cleanly before the
+        page footer while streaming media entries in 64 KB chunks.
     """
     if path.suffix.lower() != ".docx" or not path.is_file() or not zipfile.is_zipfile(path):
         return path
@@ -161,33 +170,48 @@ def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
             doc_bytes = zin.read("word/document.xml")
             if b"tblpPr" not in doc_bytes:
                 return path
+            doc_xml = _etree.fromstring(doc_bytes, parser)
             del doc_bytes
-            settings_bytes = zin.read("word/settings.xml") if "word/settings.xml" in names else b""
-            if b"doNotBreakWrappedTables" in settings_bytes:
+            removed = 0
+            txbx_tag = WORD_NS + "txbxContent"
+            for tp in list(doc_xml.iter(WORD_NS + "tblpPr")):
+                if any(anc.tag == txbx_tag for anc in tp.iterancestors()):
+                    continue
+                parent = tp.getparent()
+                if parent is not None:
+                    parent.remove(tp)
+                    removed += 1
+            if removed == 0:
                 return path
-            if settings_bytes:
-                s_xml = _etree.fromstring(settings_bytes, parser)
-            else:
-                s_xml = _etree.Element(WORD_NS + "settings", nsmap={"w": WORD_NS[1:-1]})
-            compat = s_xml.find(WORD_NS + "compat")
-            if compat is None:
-                compat = _etree.SubElement(s_xml, WORD_NS + "compat")
-            if compat.find(WORD_NS + "doNotBreakWrappedTables") is None:
-                _etree.SubElement(compat, WORD_NS + "doNotBreakWrappedTables")
-            new_settings = _etree.tostring(s_xml, encoding="UTF-8", xml_declaration=True, standalone=True)
+            new_doc = _etree.tostring(doc_xml, encoding="UTF-8", xml_declaration=True, standalone=True)
+            del doc_xml
+
+            new_settings: bytes | None = None
+            if "word/settings.xml" in names:
+                settings_bytes = zin.read("word/settings.xml")
+                if b"doNotBreakWrappedTables" in settings_bytes:
+                    s_xml = _etree.fromstring(settings_bytes, parser)
+                    changed_settings = False
+                    for node in list(s_xml.iter(WORD_NS + "doNotBreakWrappedTables")):
+                        parent = node.getparent()
+                        if parent is not None:
+                            parent.remove(node)
+                            changed_settings = True
+                    if changed_settings:
+                        new_settings = _etree.tostring(
+                            s_xml, encoding="UTF-8", xml_declaration=True, standalone=True
+                        )
 
             staged_docx = stage_dir / path.name
             with zipfile.ZipFile(staged_docx, "w") as zout:
-                wrote_settings = False
                 for m in zin.infolist():
-                    if m.filename == "word/settings.xml":
+                    if m.filename == "word/document.xml":
+                        zout.writestr(m.filename, new_doc, compress_type=zipfile.ZIP_DEFLATED)
+                    elif m.filename == "word/settings.xml" and new_settings is not None:
                         zout.writestr(m.filename, new_settings, compress_type=zipfile.ZIP_DEFLATED)
-                        wrote_settings = True
                     else:
                         with zin.open(m) as src_f, zout.open(m.filename, "w") as dst_f:
                             shutil.copyfileobj(src_f, dst_f, length=65536)
-                if not wrote_settings:
-                    zout.writestr("word/settings.xml", new_settings, compress_type=zipfile.ZIP_DEFLATED)
             return staged_docx
     except Exception:
         return path
