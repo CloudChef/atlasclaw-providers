@@ -1592,11 +1592,11 @@ def _build_embedded_image_items(
             "source_sha256": _sha256_file(final_orig_p) if (final_orig_p is not None and final_orig_p.is_file()) else str(img.get("source_sha256") or ""),
             "desensitized_sha256": _sha256_file(final_des_p),
             "page_count": 1,
-            "reused_pre_desensitized": False,
-            "library_confirmed": False,
+            "reused_pre_desensitized": parent_kind == "standard",
+            "library_confirmed": parent_kind == "standard",
             "excludable": True,
             "excluded": False,
-            "reviewed": False,
+            "reviewed": True,
             "replaced_by_user": False,
             "redaction_count": _count_redactions(img),
             "stats": {
@@ -1781,7 +1781,7 @@ async def start_prepare_document_desensitization(
                     "library_confirmed": False,
                     "excludable": True,
                     "excluded": False,
-                    "reviewed": False,
+                    "reviewed": bool(is_img),
                     "replaced_by_user": False,
                     "redaction_count": _count_redactions(stats),
                     "stats": stats,
@@ -1872,7 +1872,7 @@ async def start_prepare_document_desensitization(
                     "library_confirmed": bool(std_manifest.get("library_confirmed")),
                     "excludable": s_cat != "audit_rules",
                     "excluded": False,
-                    "reviewed": False,
+                    "reviewed": True,
                     "replaced_by_user": bool(std_manifest.get("replaced_by_user")),
                     "redaction_count": int(std_manifest.get("redaction_count") or 0),
                     "stats": std_manifest.get("stats") or {},
@@ -2208,8 +2208,10 @@ def _rederive_item_sync(
                 json.dumps(sig_presence, ensure_ascii=False, indent=2), encoding="utf-8",
             )
     elif cat == "image":
-        src = Path(str(item["source_path"])).resolve()
+        was_reviewed = bool(item.get("reviewed", True))
         out = Path(str(item["desensitized_path"])).resolve()
+        src_raw = str(item.get("source_path") or "").strip()
+        src = Path(src_raw).resolve() if (src_raw and Path(src_raw).is_file()) else out
         if out.exists() and out != src:
             out.unlink(missing_ok=True)
         res = skill["visual"].desensitize_image(
@@ -2221,7 +2223,7 @@ def _rederive_item_sync(
         item["ocr_status"] = str(res.get("ocr_status") or "not_applicable")
         item["residual_warnings"] = list(res.get("residual_warnings") or [])
         item["redaction_count"] = _count_redactions(res)
-        item["reviewed"] = False
+        item["reviewed"] = was_reviewed
         item["replaced_by_user"] = False
         # If this is an embedded image inside a spreadsheet, sync pixels back into parent workbook!
         parent_id = str(item.get("parent_item_id") or "")
@@ -2256,7 +2258,7 @@ def _rederive_item_sync(
         item["reused_pre_desensitized"] = False
         item["library_confirmed"] = False
         item["replaced_by_user"] = False
-        item["reviewed"] = False
+        item["reviewed"] = True if cat == "standard" else False
         item["redaction_count"] = _count_redactions(stats)
         item["stats"] = stats
         item["residual_warnings"] = list(res.get("residual_warnings") or [])
