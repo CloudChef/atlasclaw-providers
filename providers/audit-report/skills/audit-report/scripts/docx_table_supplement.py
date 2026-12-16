@@ -194,8 +194,10 @@ def write_table_supplement(sanitized: Path, audit_pdf: Path, output_dir: Path) -
         if not exe:
             return {"status": "unavailable", "reason": "renderer_unavailable"}
         for tid in {key[0] for key in candidates}:
-            anchor = floating[tid].find(_W + "tblPr/" + _W + "tblpPr")
-            anchor.getparent().remove(anchor)
+            for anchor in list(floating[tid].iter(_W + "tblpPr")):
+                parent = anchor.getparent()
+                if parent is not None:
+                    parent.remove(anchor)
         with tempfile.TemporaryDirectory(prefix="table-check-", dir=output_dir) as tmp:
             stage = Path(tmp)
             edited = stage / "inline.docx"
