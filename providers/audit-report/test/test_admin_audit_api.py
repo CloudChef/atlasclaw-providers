@@ -190,6 +190,10 @@ def test_admin_audit_permission_gate_blocks_regular_users_and_allows_delegated_r
             assert exc.value.status_code == 403
             assert exc.value.code == "operation_forbidden"
 
+        # Even direct Core ProviderDatabase access to `report_audit` must reject bob's read
+        with pytest.raises(PermissionError):
+            await bob.host.db.query("report_audit")
+
         # Both admin and delegated `audit.trail.view` user succeed
         ov_auditor = await handlers.admin_audit_overview(_Request(), auditor)
         ov_admin = await handlers.admin_audit_overview(_Request(), admin)
@@ -376,6 +380,23 @@ def test_cross_user_lifecycle_desensitized_content_and_post_delete_compliance_ar
         assert not raw_original_path.exists()
         assert not raw_original_path.parent.exists()
 
+        # Verify compliance archive is a SINGLE compressed `<doc_id>.zip` and ZERO json/jsonl files exist in `_admin_audit/`!
+        audit_fs_dir = tmp_path / "reports" / "tenant-a" / "_admin_audit"
+        expected_zip = audit_fs_dir / "archive" / f"{doc_id}.zip"
+        assert expected_zip.is_file(), "Deleted document must be archived as a single compressed .zip file"
+        assert not (audit_fs_dir / "archive" / doc_id).exists(), "Unpacked directory must not exist"
+        assert list(audit_fs_dir.rglob("*.json")) == [], "Zero .json files allowed under _admin_audit"
+        assert list(audit_fs_dir.rglob("*.jsonl")) == [], "Zero .jsonl files allowed under _admin_audit"
+        with zipfile.ZipFile(expected_zip, "r") as arch_zf:
+            infos = arch_zf.infolist()
+            assert any(info.compress_type == zipfile.ZIP_DEFLATED for info in infos)
+            assert not any("original" in info.filename for info in infos)
+
+        # Verify all audit records & deleted_doc snapshot are persisted in the `report_audit` SQL table
+        db_audit = await admin.host.db.query("report_audit", page=1, page_size=200)
+        assert db_audit["total"] >= 8
+        assert any(r["record_type"] == "deleted_doc" and r["document_id"] == doc_id for r in db_audit["items"])
+
         # 5. Admin STILL sees Bob's deleted document in the audit ledger and can inspect desensitized content & reports!
         docs_after_del = await handlers.admin_list_audit_documents(_Request(query={"lifecycle": "deleted"}), admin)
         assert docs_after_del["total"] == 1
@@ -395,12 +416,18 @@ def test_cross_user_lifecycle_desensitized_content_and_post_delete_compliance_ar
         # Ensure raw source_path is NEVER exposed in detail payload
         assert "source_path" not in json.dumps(detail, ensure_ascii=False)
 
-        # Verify desensitized PDF preview works and secret client name was redacted
+        # Verify desensitized PDF preview AND page PNG preview work directly from `<doc_id>.zip`
         pdf_resp = await handlers.admin_preview_desensitized_pdf(_Request(), admin)
         assert pdf_resp.status_code == 200
         with pymupdf.open(stream=pdf_resp.body, filetype="pdf") as pdoc:
             extracted_pdf_text = "\n".join(page.get_text("text") for page in pdoc)
         assert secret_client not in extracted_pdf_text
+
+        admin.path_params = {"document_id": doc_id, "item_id": "report_main"}
+        png_prev_resp = await handlers.admin_preview_desensitized_item(_Request(query={"page": "1"}), admin)
+        assert png_prev_resp.status_code == 200
+        assert png_prev_resp.media_type == "image/png"
+        assert png_prev_resp.body.startswith(b"\x89PNG")
 
         # Verify attachment text preview works and secret client + phone were redacted
         att_item = next(i for i in avail_items if i["category"] == "attachment")
@@ -535,5 +562,79 @@ def test_library_update_authorization_deletion_events_filters_backfill_and_csv_e
         ev_rows = list(csv.reader(io.StringIO(ev_csv_text)))
         assert ev_rows[0][0] == "事件ID"
         assert len(ev_rows) >= 6
+
+    asyncio.run(_run())
+
+
+def test_legacy_disk_json_and_unpacked_archive_migrate_to_report_audit_table_and_zip(tmp_path: Path) -> None:
+    async def _run() -> None:
+        admin = _make_context(tmp_path, user_id="admin", display_name="管理员", admin=True)
+        base = tmp_path / "reports" / "tenant-a" / "_admin_audit"
+        old_arch = base / "archive" / "old_doc_01"
+        (old_arch / "desensitization" / "items").mkdir(parents=True, exist_ok=True)
+        pdf_bytes = _make_pdf_bytes(["已脱敏归档报告"])
+        (old_arch / "desensitized.pdf").write_bytes(pdf_bytes)
+        (old_arch / "desensitization" / "items" / "report_main.pdf").write_bytes(pdf_bytes)
+        (old_arch / "desensitization" / "bundle-manifest.json").write_text(
+            json.dumps({
+                "items": [{
+                    "item_id": "report_main",
+                    "category": "report",
+                    "file_name": "旧版归档.pdf",
+                    "extension": ".pdf",
+                    "desensitized_path": str(old_arch / "desensitization" / "items" / "report_main.pdf"),
+                }],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (base / "events.jsonl").write_text(
+            json.dumps({
+                "event_id": "legacy_ev_001",
+                "timestamp": "2026-12-15T10:00:00Z",
+                "actor_id": "admin",
+                "actor_name": "管理员",
+                "category": "deletion",
+                "action": "document.delete",
+                "target_type": "document",
+                "target_id": "old_doc_01",
+                "target_name": "旧版归档.pdf",
+                "document_id": "old_doc_01",
+                "status": "success",
+                "summary": "删除待审文档「旧版归档.pdf」",
+                "details": {},
+            }, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        (base / "ledger.json").write_text(
+            json.dumps({
+                "old_doc_01": {
+                    "document_id": "old_doc_01",
+                    "file_name": "旧版归档.pdf",
+                    "owner_id": "admin",
+                    "owner_name": "管理员",
+                    "submitted_at": "2026-12-15T09:00:00Z",
+                    "deleted": True,
+                    "deleted_at": "2026-12-15T10:00:00Z",
+                    "deleted_by": "管理员",
+                    "desensitized": True,
+                    "desensitization_status": "confirmed",
+                    "has_desensitized_pdf": True,
+                    "has_desensitized_bundle": True,
+                },
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        ov = await handlers.admin_audit_overview(_Request(), admin)
+        assert ov["summary"]["deleted_documents"] == 1
+        assert not (base / "events.jsonl").exists()
+        assert not (base / "ledger.json").exists()
+        assert not old_arch.exists()
+        assert (base / "archive" / "old_doc_01.zip").is_file()
+
+        admin.path_params = {"document_id": "old_doc_01"}
+        resp = await handlers.admin_preview_desensitized_pdf(_Request(), admin)
+        assert resp.status_code == 200
+        assert resp.body == pdf_bytes
 
     asyncio.run(_run())

@@ -1,35 +1,32 @@
 # -*- coding: utf-8 -*-
 # Copyright 2026 Qianyun, Inc., www.cloudchef.io, All rights reserved.
-"""Administrator compliance & operations audit trail service for audit-report.
+"""Administrator compliance ledger & all-operations audit trail backed by the `report_audit` DB table.
 
-Provides:
-1. Tamper-evident append-only event logging (`events.jsonl`) across all user & admin operations:
-   document upload, attachment upload/delete, material selection updates, desensitization preparation,
-   redaction box/term edits, desensitization confirmation/cancellation, AI audit start/retry/complete/fail,
-   report regeneration, document deletion, shared standard upload/desensitize/update/delete, role access
-   authorization changes, and tag create/rename/delete.
-2. Tenant-wide Document Compliance & Audit Ledger (`ledger.json`) tracking every submitted document
-   (including user-deleted documents), who submitted it, whether it was desensitized, desensitized
-   artifact content preview & download, when it was audited, and the audit verdict & findings summary.
-3. Pre-deletion compliance archiving (`archive/<doc_id>/`) that retains ONLY desensitized artifacts,
-   confirmation receipts, and audit reports while allowing raw un-desensitized user uploads to be
-   physically destroyed on deletion.
-4. Automatic historical backfill of pre-existing documents, desensitization receipts, shared standards,
-   and `library_changes` records on existing deployments.
+Storage Architecture:
+  1. Database (`report_audit` table declared in `providers/audit-report/dbschema.json` & `db/models.py`):
+     - Stores ALL operation audit events (`record_type="event"`) and deleted-document ledger snapshots
+       (`record_type="deleted_doc"`).
+     - Zero JSON/JSONL audit files (`events.jsonl` / `ledger.json`) are written to the filesystem.
+     - Ordinary authenticated users (`@provider_user`) have append (`create`) permission only; reading,
+       updating, or deleting rows in `report_audit` requires `audit.trail.view` (or `is_admin=True`).
+  2. Compressed Post-Deletion Compliance Archive (`<tenant_report_root>/_admin_audit/archive/<doc_id>.zip`):
+     - When a user deletes a document, the raw un-desensitized `original.*` is physically destroyed as before,
+       while ONLY the desensitized artifacts, confirmation receipt, and generated HTML/Word audit reports
+       are packed into a single compressed `<doc_id>.zip` file (`ZIP_DEFLATED`) for on-demand admin inspection.
 """
 
 from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
 import io
 import json
 import logging
 import mimetypes
 import re
 import shutil
-import sys
-import threading
+import tempfile
 import time
 import uuid
 import zipfile
@@ -37,22 +34,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-_API_DIR = Path(__file__).resolve().parent
-if str(_API_DIR) not in sys.path:
-    sys.path.insert(0, str(_API_DIR))
+import pymupdf
 
 from errors import ProviderError
 import desensitization_service
 from library_repository import LibraryRepository
 from report_page_links import link_report_pages
 import standards_service
-from storage import resolve_owned_document_dir, tenant_report_root
+from storage import resolve_owned_document_dir, shared_data_dir, tenant_report_root
 
 logger = logging.getLogger(__name__)
 
 ADMIN_AUDIT_OPERATION = "audit.trail.view"
+AUDIT_RESOURCE = "report_audit"
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
-_WRITE_LOCK = threading.RLock()
 _USER_CACHE: dict[int, tuple[float, dict[str, str]]] = {}
 
 CATEGORY_LABELS: dict[str, str] = {
@@ -116,6 +111,15 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _deterministic_bf_id(backfill_key: str) -> str:
+    """Build a bounded, URL/SQL-safe primary key <= 96 chars for idempotent backfill rows."""
+    clean = re.sub(r"[^A-Za-z0-9_:-]", "_", backfill_key)
+    if len(clean) <= 88:
+        return clean
+    digest = hashlib.sha256(backfill_key.encode("utf-8")).hexdigest()[:16]
+    return f"{clean[:68]}_{digest}"
+
+
 def can_view_admin_audit(context: Any) -> bool:
     return standards_service.can_operation(context, ADMIN_AUDIT_OPERATION)
 
@@ -129,31 +133,30 @@ def admin_audit_dir(host: Any) -> Path:
     return tenant_report_root(host) / "_admin_audit"
 
 
-def _events_path(host: Any) -> Path:
-    return admin_audit_dir(host) / "events.jsonl"
+def archive_zip_path(host: Any, doc_id: str) -> Path:
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(doc_id or "")) or "unknown"
+    return admin_audit_dir(host) / "archive" / f"{safe_id}.zip"
 
 
-def _ledger_path(host: Any) -> Path:
-    return admin_audit_dir(host) / "ledger.json"
-
-
-def _archive_doc_dir(host: Any, document_id: str) -> Path:
-    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(document_id or ""))
-    if not safe_id:
-        raise ProviderError("无效的文档 ID。", status_code=400, code="invalid_document_id")
-    return admin_audit_dir(host) / "archive" / safe_id
-
-
-def _is_contained(path: Path, root: Path) -> bool:
+def _is_contained(target: Path, root: Path) -> bool:
     try:
-        path.resolve().relative_to(root.resolve())
+        target.resolve().relative_to(root.resolve())
         return True
     except (OSError, ValueError):
         return False
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+def _is_allowed_desensitized_path(target: Path, host: Any) -> bool:
+    if _is_contained(target, tenant_report_root(host)):
+        return True
+    try:
+        return _is_contained(target, shared_data_dir(host))
+    except Exception:
+        return False
+
+
+def _read_json_file(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -162,14 +165,16 @@ def _read_json(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
 
 
 def _extract_client_ip(request: Any) -> str:
@@ -199,119 +204,69 @@ async def _load_core_user_names(host: Any) -> dict[str, str]:
     cache_key = id(engine)
     now_ts = time.monotonic()
     cached = _USER_CACHE.get(cache_key)
-    if cached and now_ts - cached[0] < 45.0:
+    if cached and (now_ts - cached[0]) < 45.0:
         return cached[1]
     mapping: dict[str, str] = {}
     try:
         from sqlalchemy import text
-
         async with engine.connect() as conn:
             res = await conn.execute(text("SELECT id, username, display_name FROM users"))
             for row in res.mappings().all():
                 uid = str(row.get("id") or "").strip()
-                uname = str(row.get("display_name") or row.get("username") or "").strip()
-                if uid and uname:
-                    mapping[uid] = uname
-                    mapping[uid.lower()] = uname
+                uname = str(row.get("username") or "").strip()
+                dname = str(row.get("display_name") or "").strip()
+                label = dname or uname
+                if uid and label:
+                    mapping[uid] = label
+                    mapping[uid.lower()] = label
+                if uname and dname:
+                    mapping[uname] = dname
     except Exception:
         pass
     _USER_CACHE[cache_key] = (now_ts, mapping)
     return mapping
 
 
-def _clean_user_label(raw: Any, user_map: dict[str, str] | None = None, fallback_id: str = "") -> str:
-    val = str(raw or "").strip()
-    umap = user_map or {}
-    if val and val in umap:
-        return umap[val]
-    if val and val.lower() in umap:
-        return umap[val.lower()]
-    if val and not _UUID_RE.match(val):
-        return val
-    fid = str(fallback_id or val or "").strip()
-    if fid and (fid in umap or fid.lower() in umap):
-        return umap.get(fid) or umap.get(fid.lower()) or fid
-    if fid and not _UUID_RE.match(fid):
-        return fid
-    if fid and _UUID_RE.match(fid):
-        return f"用户({fid[:8]})"
-    return "未知用户"
+def _clean_user_label(raw_value: Any, user_map: dict[str, str], fallback: str = "") -> str:
+    val = str(raw_value or "").strip()
+    if not val:
+        val = str(fallback or "").strip()
+    if not val:
+        return "系统"
+    if val in user_map:
+        return user_map[val]
+    if val.lower() in user_map:
+        return user_map[val.lower()]
+    if _UUID_RE.match(val):
+        return f"用户({val[:8]})"
+    return val
 
 
 def actor_identity(context: Any, request: Any = None, user_map: dict[str, str] | None = None) -> dict[str, str]:
+    umap = user_map or {}
     host = getattr(context, "host", context)
-    host_user = getattr(host, "user", None)
-    actor_id = str(
-        getattr(host_user, "storage_user_id", "")
-        or getattr(host_user, "user_id", "")
-        or getattr(context, "user_id", "")
+    user = getattr(host, "user", None)
+    uid = str(
+        getattr(user, "user_id", None)
+        or getattr(context, "user_id", None)
+        or getattr(user, "storage_user_id", None)
         or ""
     ).strip()
-    display = ""
-    for obj in (context, host_user):
-        if obj is None:
-            continue
-        for attr in ("display_name", "username", "user_name"):
-            cand = str(getattr(obj, attr, "") or "").strip()
-            if cand and not _UUID_RE.match(cand):
-                display = cand
-                break
-        if display:
-            break
-    actor_name = display or _clean_user_label(actor_id, user_map, actor_id)
+    storage_uid = str(getattr(user, "storage_user_id", None) or "").strip()
+    display = str(getattr(user, "display_name", None) or "").strip()
+    if display and not _UUID_RE.match(display):
+        name = display
+    elif storage_uid and storage_uid in umap:
+        name = umap[storage_uid]
+    elif uid and uid in umap:
+        name = umap[uid]
+    else:
+        name = _clean_user_label(uid, umap, storage_uid)
     return {
-        "actor_id": actor_id or actor_name,
-        "actor_name": actor_name,
+        "actor_id": uid or storage_uid or "system",
+        "actor_name": name,
         "client_ip": _extract_client_ip(request),
     }
-
-
-def _load_ledger_sync(host: Any) -> dict[str, dict[str, Any]]:
-    raw = _read_json(_ledger_path(host))
-    docs = raw.get("documents")
-    return dict(docs) if isinstance(docs, dict) else {}
-
-
-def _save_ledger_sync(host: Any, docs: dict[str, dict[str, Any]]) -> None:
-    _write_json_atomic(_ledger_path(host), {
-        "schema_version": 1,
-        "updated_at": _now(),
-        "documents": docs,
-    })
-
-
-def _append_events_sync(host: Any, events: list[dict[str, Any]]) -> None:
-    if not events:
-        return
-    ep = _events_path(host)
-    ep.parent.mkdir(parents=True, exist_ok=True)
-    with _WRITE_LOCK:
-        with ep.open("a", encoding="utf-8") as stream:
-            for ev in events:
-                stream.write(json.dumps(ev, ensure_ascii=False) + "\n")
-
-
-def _read_all_events_sync(host: Any) -> list[dict[str, Any]]:
-    ep = _events_path(host)
-    if not ep.is_file():
-        return []
-    items: list[dict[str, Any]] = []
-    with _WRITE_LOCK:
-        try:
-            lines = ep.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return []
-    for line in lines:
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            items.append(obj)
-    return items
 
 
 def _inspect_doc_artifacts_sync(
@@ -319,9 +274,15 @@ def _inspect_doc_artifacts_sync(
     doc_record: dict[str, Any],
     user_map: dict[str, str],
 ) -> dict[str, Any]:
-    """Extract desensitization, confirmation, materials, and audit result metadata from disk + DB row."""
-    doc_id = str(doc_record.get("id") or doc_dir.name)
-    attempt_id = str(doc_record.get("snapshot_attempt_id") or "").strip()
+    """Inspect a document's DB record + desensitization/report files on disk to build a ledger summary."""
+    doc_id = str(doc_record.get("id") or doc_record.get("document_id") or doc_dir.name)
+    attempt_id = str(
+        doc_record.get("snapshot_attempt_id")
+        or doc_record.get("latest_attempt_id")
+        or doc_record.get("attempt_id")
+        or ""
+    ).strip()
+
     runs_dir = doc_dir / "runs"
     run_dir: Path | None = None
     if attempt_id and (runs_dir / attempt_id).is_dir():
@@ -339,15 +300,15 @@ def _inspect_doc_artifacts_sync(
     receipt: dict[str, Any] = {}
     bundle_manifest: dict[str, Any] = {}
     if run_dir is not None:
-        receipt = _read_json(run_dir / "desensitization" / "confirmation-receipt.json")
-        bundle_manifest = _read_json(run_dir / "desensitization" / "bundle-manifest.json")
+        receipt = _read_json_file(run_dir / "desensitization" / "confirmation-receipt.json")
+        bundle_manifest = _read_json_file(run_dir / "desensitization" / "bundle-manifest.json")
     if not receipt and runs_dir.is_dir():
         for cand in sorted([p for p in runs_dir.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True):
-            r = _read_json(cand / "desensitization" / "confirmation-receipt.json")
+            r = _read_json_file(cand / "desensitization" / "confirmation-receipt.json")
             if r.get("confirmation_id"):
                 receipt = r
                 if not bundle_manifest:
-                    bundle_manifest = _read_json(cand / "desensitization" / "bundle-manifest.json")
+                    bundle_manifest = _read_json_file(cand / "desensitization" / "bundle-manifest.json")
                 break
 
     des_pdf_str = str(doc_record.get("desensitized_path") or receipt.get("report_desensitized_path") or "").strip()
@@ -387,7 +348,6 @@ def _inspect_doc_artifacts_sync(
         else sum(len(i.get("residual_warnings") or []) for i in active_items)
     )
 
-    # Audit result metadata
     report_path_str = str(doc_record.get("report_path") or "").strip()
     report_path = Path(report_path_str) if report_path_str else None
     if (report_path is None or not report_path.exists()) and run_dir is not None:
@@ -397,9 +357,9 @@ def _inspect_doc_artifacts_sync(
             report_path = run_dir / "audit-report.html"
 
     ver_dir = report_path.parent if (report_path and report_path.exists()) else run_dir
-    verification = _read_json(ver_dir / "verification.json") if ver_dir else {}
-    workflow = _read_json(ver_dir / "workflow.json") if ver_dir else {}
-    lib_snap = _read_json(ver_dir / "library" / "audit-library-snapshot.json") if ver_dir else {}
+    verification = _read_json_file(ver_dir / "verification.json") if ver_dir else {}
+    workflow = _read_json_file(ver_dir / "workflow.json") if ver_dir else {}
+    lib_snap = _read_json_file(ver_dir / "library" / "audit-library-snapshot.json") if ver_dir else {}
 
     materials_used: list[str] = []
     for mat in lib_snap.get("materials") or []:
@@ -418,13 +378,13 @@ def _inspect_doc_artifacts_sync(
         or (doc_record.get("updated_at") if raw_status in {"completed", "failed"} else "")
         or ""
     )
-    audit_duration = workflow.get("duration_seconds")
+    audit_duration = workflow.get("elapsed_seconds")
     if not isinstance(audit_duration, (int, float)) and audit_started_at and audit_completed_at:
         try:
-            t1 = datetime.fromisoformat(audit_started_at.replace("Z", "+00:00"))
-            t2 = datetime.fromisoformat(audit_completed_at.replace("Z", "+00:00"))
-            diff = (t2 - t1).total_seconds()
-            if 0 < diff < 86400 * 7:
+            t0 = datetime.fromisoformat(audit_started_at.replace("Z", "+00:00"))
+            t1 = datetime.fromisoformat(audit_completed_at.replace("Z", "+00:00"))
+            diff = (t1 - t0).total_seconds()
+            if 0 <= diff < 86400 * 7:
                 audit_duration = round(diff, 1)
         except ValueError:
             audit_duration = None
@@ -509,6 +469,30 @@ def _inspect_doc_artifacts_sync(
     }
 
 
+def _db_row_to_event(row: dict[str, Any]) -> dict[str, Any]:
+    payload_obj = _parse_json_obj(row.get("payload"))
+    cat = str(row.get("category") or "")
+    act = str(row.get("action") or "")
+    return {
+        "event_id": str(row.get("id") or ""),
+        "timestamp": str(row.get("created_at") or ""),
+        "actor_id": str(row.get("actor_id") or ""),
+        "actor_name": str(row.get("actor_name") or ""),
+        "client_ip": str(row.get("client_ip") or ""),
+        "category": cat,
+        "category_label": CATEGORY_LABELS.get(cat, cat),
+        "action": act,
+        "action_label": ACTION_LABELS.get(act, act),
+        "target_type": str(row.get("target_type") or ""),
+        "target_id": str(row.get("target_id") or ""),
+        "target_name": str(row.get("target_name") or ""),
+        "document_id": str(row.get("document_id") or ""),
+        "status": str(row.get("status") or "success"),
+        "summary": str(row.get("summary") or ""),
+        "details": payload_obj.get("details") if isinstance(payload_obj.get("details"), dict) else {},
+    }
+
+
 async def record_event(
     context: Any,
     *,
@@ -524,81 +508,72 @@ async def record_event(
     details: dict[str, Any] | None = None,
     document_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Append an immutable audit event and optionally refresh the document ledger entry."""
+    """Insert an immutable audit event directly into the `report_audit` DB table."""
     try:
         host = getattr(context, "host", context)
+        db = getattr(host, "db", None)
+        if db is None:
+            return None
         user_map = await _load_core_user_names(host)
         actor = actor_identity(context, request=request, user_map=user_map)
-        ev = {
-            "event_id": uuid.uuid4().hex,
-            "timestamp": _now(),
-            "actor_id": actor["actor_id"],
-            "actor_name": actor["actor_name"],
-            "client_ip": actor["client_ip"],
-            "category": category,
-            "category_label": CATEGORY_LABELS.get(category, category),
-            "action": action,
-            "action_label": ACTION_LABELS.get(action, action),
-            "target_type": target_type,
-            "target_id": str(target_id or ""),
-            "target_name": str(target_name or ""),
-            "document_id": str(document_id or (target_id if target_type == "document" else "")),
-            "status": status,
-            "summary": summary,
-            "details": details or {},
-        }
+        eff_map = dict(user_map)
+        if actor["actor_id"] and actor["actor_name"] and not actor["actor_name"].startswith("用户("):
+            eff_map[actor["actor_id"]] = actor["actor_name"]
 
-        def _persist() -> None:
-            _append_events_sync(host, [ev])
-            if document_snapshot is not None and document_snapshot.get("id"):
-                with _WRITE_LOCK:
-                    ledger = _load_ledger_sync(host)
-                    did = str(document_snapshot["id"])
-                    doc_dir = resolve_owned_document_dir(host, document_snapshot, did)
-                    eff_map = dict(user_map)
-                    if actor["actor_id"] and actor["actor_name"] and not actor["actor_name"].startswith("用户("):
-                        eff_map[actor["actor_id"]] = actor["actor_name"]
-                    entry = _inspect_doc_artifacts_sync(doc_dir, document_snapshot, eff_map)
-                    existing = ledger.get(did) or {}
-                    if existing.get("owner_name") and not existing["owner_name"].startswith("用户(") and (
-                        entry["owner_name"].startswith("用户(") or entry["owner_name"] in {"", entry["owner_id"]}
-                    ):
-                        entry["owner_name"] = existing["owner_name"]
-                    if not entry["owner_id"] and existing.get("owner_id"):
-                        entry["owner_id"] = existing["owner_id"]
-                    ledger[did] = {**existing, **entry}
-                    _save_ledger_sync(host, ledger)
+        payload_body: dict[str, Any] = {"details": details or {}}
+        if document_snapshot is not None and document_snapshot.get("id"):
+            did = str(document_snapshot["id"])
+            doc_dir = resolve_owned_document_dir(host, document_snapshot, did)
+            inspected = await asyncio.to_thread(_inspect_doc_artifacts_sync, doc_dir, document_snapshot, eff_map)
+            payload_body["ledger_snapshot"] = {k: v for k, v in inspected.items() if not k.startswith("_")}
 
-        await asyncio.to_thread(_persist)
-        return ev
+        event_id = uuid.uuid4().hex
+        now_iso = _now()
+        doc_id_val = str(document_id or (target_id if target_type == "document" else ""))[:128]
+        row = await db.create(
+            AUDIT_RESOURCE,
+            {
+                "id": event_id,
+                "record_type": "event",
+                "actor_id": str(actor["actor_id"])[:128],
+                "actor_name": str(actor["actor_name"])[:256],
+                "client_ip": str(actor["client_ip"])[:64],
+                "category": str(category or "")[:64],
+                "action": str(action or "")[:128],
+                "target_type": str(target_type or "")[:64],
+                "target_id": str(target_id or "")[:128],
+                "target_name": str(target_name or "")[:512],
+                "document_id": doc_id_val,
+                "status": str(status or "success")[:32],
+                "summary": str(summary or ""),
+                "payload": json.dumps(payload_body, ensure_ascii=False),
+                "created_at": now_iso,
+            },
+        )
+        return _db_row_to_event(row)
     except Exception:
-        logger.warning("Failed to write admin audit event action=%s target=%s", action, target_id, exc_info=True)
+        logger.warning("Failed to insert report_audit event action=%s target=%s", action, target_id, exc_info=True)
         return None
 
 
-async def archive_document_before_delete(
-    context: Any,
-    document: dict[str, Any],
-    *,
-    request: Any = None,
-) -> None:
-    """Retain ONLY desensitized artifacts & audit reports under _admin_audit/archive/<doc_id>/ before user delete."""
+def _pack_deleted_doc_zip_sync(host: Any, doc_dir: Path, document: dict[str, Any], entry: dict[str, Any]) -> tuple[Path | None, dict[str, bool]]:
+    """Pack ONLY desensitized copies, receipt, and generated audit reports into a single `<doc_id>.zip`."""
+    doc_id = str(document["id"])
+    zip_dest = archive_zip_path(host, doc_id)
+    zip_dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = zip_dest.with_name(f".{zip_dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+
+    flags = {
+        "has_desensitized_pdf": False,
+        "has_desensitized_bundle": False,
+        "has_report_html": False,
+        "has_report_docx": False,
+    }
+    written_entries = 0
+
     try:
-        host = getattr(context, "host", context)
-        user_map = await _load_core_user_names(host)
-        actor = actor_identity(context, request=request, user_map=user_map)
-        doc_id = str(document["id"])
-        doc_dir = resolve_owned_document_dir(host, document, doc_id)
-
-        def _archive_sync() -> dict[str, Any]:
-            entry = _inspect_doc_artifacts_sync(doc_dir, document, user_map)
-            arch_dir = _archive_doc_dir(host, doc_id)
-            if arch_dir.exists():
-                shutil.rmtree(arch_dir, ignore_errors=True)
-            arch_dir.mkdir(parents=True, exist_ok=True)
-
-            # 1. Archive desensitized main report PDF (NEVER copy original.<ext>!)
-            archived_pdf = False
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            # 1. Desensitized main report PDF (NEVER copy original.<ext>!)
             des_pdf_candidates: list[Path] = []
             if document.get("desensitized_path"):
                 des_pdf_candidates.append(Path(str(document["desensitized_path"])))
@@ -610,13 +585,14 @@ async def archive_document_before_delete(
             if doc_dir.is_dir():
                 des_pdf_candidates.extend(sorted(doc_dir.glob("prepared-v*/desensitized.pdf"), reverse=True))
             for cand in des_pdf_candidates:
-                if cand.is_file() and _is_contained(cand, tenant_report_root(host)):
-                    shutil.copy2(cand, arch_dir / "desensitized.pdf")
-                    archived_pdf = True
+                if cand.is_file() and _is_allowed_desensitized_path(cand, host):
+                    zf.write(cand, "desensitized.pdf")
+                    flags["has_desensitized_pdf"] = True
+                    flags["has_desensitized_bundle"] = True
+                    written_entries += 1
                     break
 
-            # 2. Archive desensitized bundle items & confirmation receipt (strip original source paths!)
-            archived_bundle = False
+            # 2. Desensitized bundle items & confirmation receipt (strip all raw original paths!)
             runs_dir = doc_dir / "runs"
             target_run: Path | None = None
             if entry.get("attempt_id") and (runs_dir / str(entry["attempt_id"])).is_dir():
@@ -629,15 +605,19 @@ async def archive_document_before_delete(
             if target_run is not None:
                 des_src = target_run / "desensitization"
                 if des_src.is_dir():
-                    arch_des = arch_dir / "desensitization"
-                    items_out_dir = arch_des / "items"
-                    items_out_dir.mkdir(parents=True, exist_ok=True)
                     rec_file = des_src / "confirmation-receipt.json"
                     if rec_file.is_file():
-                        shutil.copy2(rec_file, arch_des / "confirmation-receipt.json")
+                        rec_obj = _read_json_file(rec_file)
+                        rec_obj.pop("report_desensitized_path", None)
+                        rec_obj.pop("preparation_dir", None)
+                        rec_obj.pop("signature_presence_path", None)
+                        rec_obj.pop("confirmed_file_hashes", None)
+                        zf.writestr("desensitization/confirmation-receipt.json", json.dumps(rec_obj, ensure_ascii=False, indent=2))
+                        written_entries += 1
+
                     bm_file = des_src / "bundle-manifest.json"
                     if bm_file.is_file():
-                        bm = _read_json(bm_file)
+                        bm = _read_json_file(bm_file)
                         rebased_items: list[dict[str, Any]] = []
                         for it in bm.get("items") or []:
                             if not isinstance(it, dict):
@@ -645,61 +625,260 @@ async def archive_document_before_delete(
                             it_copy = dict(it)
                             it_copy["source_path"] = ""
                             it_copy["source_pdf_path"] = ""
-                            dp = Path(str(it.get("desensitized_path") or ""))
-                            if not it.get("excluded") and dp.is_file() and _is_contained(dp, tenant_report_root(host)):
+                            it_copy["desensitized_path"] = ""
+                            dp_raw = str(it.get("desensitized_path") or "").strip()
+                            dp = Path(dp_raw) if dp_raw else None
+                            if not it.get("excluded") and dp and dp.is_file() and _is_allowed_desensitized_path(dp, host):
                                 ext = dp.suffix.lower() or str(it.get("extension") or ".bin")
                                 safe_iid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(it.get("item_id") or "item"))
-                                dest_it = items_out_dir / f"{safe_iid}{ext}"
-                                shutil.copy2(dp, dest_it)
-                                it_copy["desensitized_path"] = str(dest_it.resolve())
-                                archived_bundle = True
+                                arcname = f"desensitization/items/{safe_iid}{ext}"
+                                zf.write(dp, arcname)
+                                it_copy["archive_arcname"] = arcname
+                                flags["has_desensitized_bundle"] = True
+                                written_entries += 1
                             else:
-                                it_copy["desensitized_path"] = ""
+                                it_copy["archive_arcname"] = ""
                             rebased_items.append(it_copy)
                         bm["items"] = rebased_items
-                        _write_json_atomic(arch_des / "bundle-manifest.json", bm)
+                        zf.writestr("desensitization/bundle-manifest.json", json.dumps(bm, ensure_ascii=False, indent=2))
+                        written_entries += 1
 
-                # 3. Archive generated HTML/Word audit report & verification metadata
-                arch_rep = arch_dir / "report"
+                # 3. Generated HTML/Word audit report & verification metadata
                 for fname in ("audit-report.html", "audit-report.docx", "verification.json", "delivery.json", "workflow.json"):
                     src_f = target_run / fname
                     if src_f.is_file():
-                        arch_rep.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(src_f, arch_rep / fname)
+                        zf.write(src_f, f"report/{fname}")
+                        written_entries += 1
+                        if fname == "audit-report.html":
+                            flags["has_report_html"] = True
+                        elif fname == "audit-report.docx":
+                            flags["has_report_docx"] = True
                 snap_f = target_run / "library" / "audit-library-snapshot.json"
                 if snap_f.is_file():
-                    arch_rep.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(snap_f, arch_rep / "audit-library-snapshot.json")
+                    zf.write(snap_f, "report/audit-library-snapshot.json")
+                    written_entries += 1
 
-            now_iso = _now()
-            with _WRITE_LOCK:
-                ledger = _load_ledger_sync(host)
-                prev = ledger.get(doc_id) or {}
-                merged = {
-                    **prev,
-                    **entry,
-                    "deleted": True,
-                    "deleted_at": now_iso,
-                    "deleted_by": actor["actor_name"],
-                    "deleted_by_id": actor["actor_id"],
-                    "has_desensitized_pdf": archived_pdf or (arch_dir / "desensitized.pdf").is_file(),
-                    "has_desensitized_bundle": archived_bundle or archived_pdf,
-                    "has_report_html": (arch_dir / "report" / "audit-report.html").is_file(),
-                    "has_report_docx": (arch_dir / "report" / "audit-report.docx").is_file(),
-                    "_doc_dir": "",
-                    "_archive_dir": str(arch_dir.resolve()),
-                }
-                if prev.get("owner_name") and not prev["owner_name"].startswith("用户(") and (
-                    merged["owner_name"].startswith("用户(") or merged["owner_name"] in {"", merged.get("owner_id")}
-                ):
-                    merged["owner_name"] = prev["owner_name"]
-                ledger[doc_id] = merged
-                _save_ledger_sync(host, ledger)
-            return merged
-
-        await asyncio.to_thread(_archive_sync)
+        if written_entries > 0:
+            tmp_zip.replace(zip_dest)
+            return zip_dest, flags
+        tmp_zip.unlink(missing_ok=True)
+        return None, flags
     except Exception:
-        logger.warning("Failed to archive desensitized snapshot before deleting %s", document.get("id"), exc_info=True)
+        tmp_zip.unlink(missing_ok=True)
+        raise
+
+
+async def archive_document_before_delete(
+    context: Any,
+    document: dict[str, Any],
+    *,
+    request: Any = None,
+) -> None:
+    """Compress desensitized artifacts into `<doc_id>.zip` and record deleted ledger snapshot in `report_audit`."""
+    try:
+        host = getattr(context, "host", context)
+        db = getattr(host, "db", None)
+        if db is None:
+            return
+        user_map = await _load_core_user_names(host)
+        actor = actor_identity(context, request=request, user_map=user_map)
+        eff_map = dict(user_map)
+        if actor["actor_id"] and actor["actor_name"] and not actor["actor_name"].startswith("用户("):
+            eff_map[actor["actor_id"]] = actor["actor_name"]
+
+        doc_id = str(document["id"])
+        doc_dir = resolve_owned_document_dir(host, document, doc_id)
+
+        def _build_archive() -> tuple[dict[str, Any], int]:
+            entry = _inspect_doc_artifacts_sync(doc_dir, document, eff_map)
+            zip_file, flags = _pack_deleted_doc_zip_sync(host, doc_dir, document, entry)
+            now_iso = _now()
+            clean_ledger = {k: v for k, v in entry.items() if not k.startswith("_")}
+            clean_ledger.update({
+                "deleted": True,
+                "deleted_at": now_iso,
+                "deleted_by": actor["actor_name"],
+                "deleted_by_id": actor["actor_id"],
+                **flags,
+            })
+            z_size = zip_file.stat().st_size if (zip_file and zip_file.is_file()) else 0
+            return clean_ledger, z_size
+
+        deleted_ledger, zip_size = await asyncio.to_thread(_build_archive)
+        now_iso = deleted_ledger["deleted_at"]
+        await db.create(
+            AUDIT_RESOURCE,
+            {
+                "id": f"del_{doc_id[:48]}_{uuid.uuid4().hex[:12]}",
+                "record_type": "deleted_doc",
+                "actor_id": str(actor["actor_id"])[:128],
+                "actor_name": str(actor["actor_name"])[:256],
+                "client_ip": str(actor["client_ip"])[:64],
+                "category": "deletion",
+                "action": "document.archive",
+                "target_type": "document",
+                "target_id": doc_id[:128],
+                "target_name": str(deleted_ledger.get("file_name") or doc_id)[:512],
+                "document_id": doc_id[:128],
+                "status": "success",
+                "summary": f"已归档删除文档「{deleted_ledger.get('file_name') or doc_id}」的脱敏副本包",
+                "payload": json.dumps({"ledger": deleted_ledger, "archive_zip_bytes": zip_size}, ensure_ascii=False),
+                "created_at": now_iso,
+            },
+        )
+    except Exception:
+        logger.warning("Failed to archive desensitized ZIP before deleting %s", document.get("id"), exc_info=True)
+
+
+async def _migrate_legacy_disk_audit_files_once(host: Any) -> None:
+    """One-time cleanup/import if legacy `_admin_audit/events.jsonl`, `ledger.json`, or unpacked `archive/<id>/` exist."""
+    base = admin_audit_dir(host)
+    if not base.is_dir():
+        return
+    legacy_events_file = base / "events.jsonl"
+    legacy_ledger_file = base / "ledger.json"
+    arch_root = base / "archive"
+    preview_cache = base / "preview-cache"
+
+    has_unpacked_dirs = arch_root.is_dir() and any(p.is_dir() for p in arch_root.iterdir())
+    if not legacy_events_file.is_file() and not legacy_ledger_file.is_file() and not has_unpacked_dirs and not preview_cache.is_dir():
+        return
+
+    db = getattr(host, "db", None)
+    if db is None:
+        return
+
+    rows_to_import: list[dict[str, Any]] = []
+
+    def _collect_and_compress_sync() -> None:
+        if preview_cache.is_dir():
+            shutil.rmtree(preview_cache, ignore_errors=True)
+        # Compress any unpacked legacy archive/<doc_id>/ directories into archive/<doc_id>.zip
+        if arch_root.is_dir():
+            for child in list(arch_root.iterdir()):
+                if not child.is_dir():
+                    continue
+                zdest = arch_root / f"{child.name}.zip"
+                if not zdest.is_file():
+                    with zipfile.ZipFile(zdest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                        bm_path = child / "desensitization" / "bundle-manifest.json"
+                        bm = _read_json_file(bm_path) if bm_path.is_file() else {}
+                        for p in sorted(child.rglob("*")):
+                            if not p.is_file():
+                                continue
+                            rel = p.relative_to(child).as_posix()
+                            if rel == "desensitization/bundle-manifest.json" and bm:
+                                for it in bm.get("items") or []:
+                                    if isinstance(it, dict):
+                                        dp = Path(str(it.get("desensitized_path") or ""))
+                                        if dp.name and (child / "desensitization" / "items" / dp.name).is_file():
+                                            it["archive_arcname"] = f"desensitization/items/{dp.name}"
+                                        it["desensitized_path"] = ""
+                                        it["source_path"] = ""
+                                        it["source_pdf_path"] = ""
+                                zf.writestr(rel, json.dumps(bm, ensure_ascii=False, indent=2))
+                            else:
+                                zf.write(p, rel)
+                shutil.rmtree(child, ignore_errors=True)
+
+        if legacy_events_file.is_file():
+            try:
+                for line in legacy_events_file.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    e = json.loads(line)
+                    if not isinstance(e, dict) or e.get("backfill_key"):
+                        continue
+                    eid = str(e.get("event_id") or uuid.uuid4().hex)[:128]
+                    rows_to_import.append({
+                        "id": eid,
+                        "record_type": "event",
+                        "actor_id": str(e.get("actor_id") or "")[:128],
+                        "actor_name": str(e.get("actor_name") or "")[:256],
+                        "client_ip": str(e.get("client_ip") or "")[:64],
+                        "category": str(e.get("category") or "")[:64],
+                        "action": str(e.get("action") or "")[:128],
+                        "target_type": str(e.get("target_type") or "")[:64],
+                        "target_id": str(e.get("target_id") or "")[:128],
+                        "target_name": str(e.get("target_name") or "")[:512],
+                        "document_id": str(e.get("document_id") or "")[:128],
+                        "status": str(e.get("status") or "success")[:32],
+                        "summary": str(e.get("summary") or ""),
+                        "payload": json.dumps({"details": e.get("details") or {}}, ensure_ascii=False),
+                        "created_at": str(e.get("timestamp") or _now()),
+                    })
+            except Exception:
+                pass
+
+        if legacy_ledger_file.is_file():
+            leg = _read_json_file(legacy_ledger_file)
+            for did, dentry in leg.items():
+                if isinstance(dentry, dict) and dentry.get("deleted"):
+                    clean = {k: v for k, v in dentry.items() if not k.startswith("_")}
+                    rows_to_import.append({
+                        "id": f"del_migrated_{str(did)[:64]}",
+                        "record_type": "deleted_doc",
+                        "actor_id": str(dentry.get("deleted_by_id") or "")[:128],
+                        "actor_name": str(dentry.get("deleted_by") or "")[:256],
+                        "client_ip": "",
+                        "category": "deletion",
+                        "action": "document.archive",
+                        "target_type": "document",
+                        "target_id": str(did)[:128],
+                        "target_name": str(dentry.get("file_name") or did)[:512],
+                        "document_id": str(did)[:128],
+                        "status": "success",
+                        "summary": f"迁移归档文档「{dentry.get('file_name') or did}」",
+                        "payload": json.dumps({"ledger": clean}, ensure_ascii=False),
+                        "created_at": str(dentry.get("deleted_at") or _now()),
+                    })
+
+    await asyncio.to_thread(_collect_and_compress_sync)
+    for row in rows_to_import:
+        try:
+            await db.create_if_absent(AUDIT_RESOURCE, row)
+        except Exception:
+            pass
+
+    def _remove_legacy_json_sync() -> None:
+        legacy_events_file.unlink(missing_ok=True)
+        legacy_ledger_file.unlink(missing_ok=True)
+        # Remove _admin_audit directory completely if archive/ is empty
+        if arch_root.is_dir() and not any(arch_root.iterdir()):
+            try:
+                arch_root.rmdir()
+            except OSError:
+                pass
+        if base.is_dir() and not any(base.iterdir()):
+            try:
+                base.rmdir()
+            except OSError:
+                pass
+
+    await asyncio.to_thread(_remove_legacy_json_sync)
+
+
+async def _fetch_all_report_audit_rows(host: Any) -> list[dict[str, Any]]:
+    """Query all tenant rows in `report_audit` using Core's scoped ProviderDatabase."""
+    db = getattr(host, "db", None)
+    if db is None:
+        return []
+    rows: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        res = await db.query(
+            AUDIT_RESOURCE,
+            order_by=[("created_at", "asc"), ("id", "asc")],
+            page=page,
+            page_size=500,
+        )
+        batch = res.get("items") or []
+        rows.extend(batch)
+        if len(rows) >= int(res.get("total", 0)) or not batch:
+            break
+        page += 1
+    return rows
 
 
 async def _fetch_all_tenant_db_documents(host: Any) -> list[dict[str, Any]]:
@@ -707,75 +886,50 @@ async def _fetch_all_tenant_db_documents(host: Any) -> list[dict[str, Any]]:
     db = getattr(host, "db", None)
     if db is None:
         return []
-    # Path A: Real Core ProviderDatabase with SQLAlchemy engine & _tables
-    manager = getattr(db, "manager", None)
-    tables = getattr(db, "_tables", None)
+    raw_db = await db._get() if hasattr(db, "_get") and callable(db._get) else db
+    manager = getattr(raw_db, "manager", None)
+    tables = getattr(raw_db, "_tables", None)
     if manager is not None and isinstance(tables, dict):
-        if "documents" not in tables and hasattr(db, "initialize"):
+        if "documents" not in tables and hasattr(raw_db, "initialize"):
             try:
-                await db.initialize(read_only=True)
+                await raw_db.initialize(read_only=True)
             except Exception:
                 pass
-            tables = getattr(db, "_tables", None) or {}
         doc_table = tables.get("documents")
         engine = getattr(manager, "engine", None)
         if doc_table is not None and engine is not None:
-            try:
-                from sqlalchemy import select
+            from sqlalchemy import and_, select
+            ns = raw_db.namespace_for("documents")
+            tenant_id = str(getattr(raw_db, "tenant_id", None) or getattr(getattr(host, "user", None), "tenant_id", None) or "default")
+            clauses = []
+            if "instance_namespace" in doc_table.c:
+                clauses.append(doc_table.c.instance_namespace == ns)
+            if "tenant_id" in doc_table.c:
+                clauses.append(doc_table.c.tenant_id == tenant_id)
+            stmt = select(doc_table)
+            if clauses:
+                stmt = stmt.where(and_(*clauses))
+            async with engine.connect() as conn:
+                rows = (await conn.execute(stmt)).mappings().all()
+                return [dict(r) for r in rows]
 
-                tenant_id = str(getattr(db, "tenant_id", "") or getattr(getattr(host, "user", None), "tenant_id", "") or "default")
-                ns = db.namespace_for("documents")
-                clauses = []
-                if "tenant_id" in doc_table.c:
-                    clauses.append(doc_table.c.tenant_id == tenant_id)
-                if "instance_namespace" in doc_table.c:
-                    clauses.append(doc_table.c.instance_namespace == ns)
-                async with engine.connect() as conn:
-                    rows = (await conn.execute(select(doc_table).where(*clauses))).mappings().all()
-                    return [dict(r) for r in rows]
-            except Exception:
-                logger.debug("Direct SQLAlchemy tenant documents scan fell back", exc_info=True)
-
-    # Path B: Test double / LazyCoreDB fallback
-    getter = getattr(db, "_get", None)
-    if callable(getter):
-        try:
-            real_db = await getter()
-            tables2 = getattr(real_db, "_tables", None) or {}
-            if "documents" not in tables2 and hasattr(real_db, "initialize"):
-                await real_db.initialize()
-                tables2 = getattr(real_db, "_tables", None) or {}
-            doc_table2 = tables2.get("documents")
-            eng2 = getattr(getattr(real_db, "manager", None), "engine", None)
-            if doc_table2 is not None and eng2 is not None:
-                from sqlalchemy import select
-
-                tenant_id = str(getattr(real_db, "tenant_id", "") or "default")
-                ns = real_db.namespace_for("documents")
-                async with eng2.connect() as conn:
-                    rows = (await conn.execute(
-                        select(doc_table2).where(
-                            doc_table2.c.tenant_id == tenant_id,
-                            doc_table2.c.instance_namespace == ns,
-                        )
-                    )).mappings().all()
-                    return [dict(r) for r in rows]
-        except Exception:
-            pass
     try:
         res = await db.query("documents", page=1, page_size=500)
-        return [dict(r) for r in (res.get("items") or [])]
+        return list(res.get("items") or [])
     except Exception:
         return []
 
 
 async def sync_tenant_audit_state(context: Any) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Synchronize live DB + disk documents and backfill historical events once without duplicating."""
+    """Synchronize live documents + `report_audit` DB rows + idempotent historical backfill into `report_audit`."""
     host = getattr(context, "host", context)
+    db = getattr(host, "db", None)
+    await _migrate_legacy_disk_audit_files_once(host)
+
     user_map = await _load_core_user_names(host)
+    audit_rows = await _fetch_all_report_audit_rows(host)
     db_docs = await _fetch_all_tenant_db_documents(host)
 
-    # Also collect all shared standards (including deleted tombstones) & library_changes for backfill
     std_rows: list[dict[str, Any]] = []
     lib_changes: list[dict[str, Any]] = []
     try:
@@ -785,276 +939,304 @@ async def sync_tenant_audit_state(context: Any) -> tuple[dict[str, dict[str, Any
     except Exception:
         pass
     try:
-        if standards_service.can_operation(context, "library.access.manage"):
-            chg_res = await host.db.query("library_changes", order_by=[("created_at", "asc")], page=1, page_size=500)
+        if standards_service.can_operation(context, "library.access.manage") and db is not None:
+            chg_res = await db.query("library_changes", order_by=[("created_at", "asc")], page=1, page_size=500)
             lib_changes = list(chg_res.get("items") or [])
     except Exception:
         pass
 
-    def _sync_disk() -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-        with _WRITE_LOCK:
-            ledger = _load_ledger_sync(host)
-            events = _read_all_events_sync(host)
-            eff_user_map = dict(user_map)
-            for ev_item in events:
-                aid = str(ev_item.get("actor_id") or "").strip()
-                aname = str(ev_item.get("actor_name") or "").strip()
-                if aid and aname and not aname.startswith("用户(") and (aid not in eff_user_map or eff_user_map[aid] == aid):
-                    eff_user_map[aid] = aname
-            seen_backfill_keys: set[str] = {
-                str(e.get("backfill_key") or "")
-                for e in events
-                if e.get("backfill_key")
-            }
-            existing_doc_actions: set[tuple[str, str]] = {
-                (str(e.get("document_id") or e.get("target_id") or ""), str(e.get("action") or ""))
-                for e in events
-            }
-            existing_std_actions: set[tuple[str, str]] = {
-                (str(e.get("target_id") or ""), str(e.get("action") or ""))
-                for e in events
-            }
-            new_events: list[dict[str, Any]] = []
+    eff_user_map = dict(user_map)
+    existing_ids: set[str] = set()
+    existing_doc_actions: set[tuple[str, str]] = set()
+    existing_std_actions: set[tuple[str, str]] = set()
+    events: list[dict[str, Any]] = []
+    snapshots_by_doc: dict[str, dict[str, Any]] = {}
+    deleted_by_doc: dict[str, dict[str, Any]] = {}
 
-            live_by_id: dict[str, dict[str, Any]] = {str(r["id"]): r for r in db_docs if r.get("id")}
-            # Also discover any orphaned document directories under tenant_report_root
-            t_root = tenant_report_root(host)
-            if t_root.is_dir():
-                doc_dirs: list[Path] = []
-                if (t_root / "documents").is_dir():
-                    doc_dirs.extend(p for p in (t_root / "documents").iterdir() if p.is_dir())
-                for child in t_root.iterdir():
-                    if child.is_dir() and child.name != "_admin_audit" and (child / "documents").is_dir():
-                        doc_dirs.extend(p for p in (child / "documents").iterdir() if p.is_dir())
-                for ddir in doc_dirs:
-                    if ddir.name not in live_by_id:
-                        origs = list(ddir.glob("original.*"))
-                        if origs or (ddir / "runs").is_dir():
-                            live_by_id[ddir.name] = {
-                                "id": ddir.name,
-                                "file_name": origs[0].name if origs else ddir.name,
-                                "file_path": str(origs[0]) if origs else str(ddir / "original.pdf"),
-                                "owner_id": ddir.parent.parent.name if ddir.parent.name == "documents" else "",
-                            }
+    for row in audit_rows:
+        rid = str(row.get("id") or "")
+        existing_ids.add(rid)
+        aid = str(row.get("actor_id") or "").strip()
+        aname = str(row.get("actor_name") or "").strip()
+        if aid and aname and not aname.startswith("用户(") and (aid not in eff_user_map or eff_user_map[aid] == aid):
+            eff_user_map[aid] = aname
 
-            ledger_changed = False
-            for did, drec in live_by_id.items():
-                ddir = resolve_owned_document_dir(host, drec, did)
-                inspected = _inspect_doc_artifacts_sync(ddir, drec, eff_user_map)
-                prev = ledger.get(did) or {}
-                if prev.get("deleted") and not Path(str(drec.get("file_path") or "")).is_file():
-                    continue
-                if prev.get("owner_name") and not prev["owner_name"].startswith("用户(") and (
-                    inspected["owner_name"].startswith("用户(") or inspected["owner_name"] in {"", inspected.get("owner_id")}
-                ):
-                    inspected["owner_name"] = prev["owner_name"]
-                merged = {**prev, **inspected, "deleted": False}
-                if merged != prev:
-                    ledger[did] = merged
-                    ledger_changed = True
+        rtype = str(row.get("record_type") or "event")
+        p_obj = _parse_json_obj(row.get("payload"))
+        if rtype == "deleted_doc":
+            did = str(row.get("document_id") or row.get("target_id") or "")
+            led = p_obj.get("ledger")
+            if did and isinstance(led, dict):
+                deleted_by_doc[did] = dict(led)
+            continue
 
-                # Synthesize backfill events for pre-existing historical documents
-                bf_up = f"bf:doc_upload:{did}"
-                if bf_up not in seen_backfill_keys and (did, "document.upload") not in existing_doc_actions and merged.get("submitted_at"):
-                    seen_backfill_keys.add(bf_up)
-                    new_events.append({
-                        "event_id": uuid.uuid4().hex,
-                        "backfill_key": bf_up,
-                        "timestamp": merged["submitted_at"],
-                        "actor_id": merged["owner_id"],
-                        "actor_name": merged["owner_name"],
-                        "client_ip": "",
-                        "category": "document",
-                        "category_label": CATEGORY_LABELS["document"],
-                        "action": "document.upload",
-                        "action_label": ACTION_LABELS["document.upload"],
-                        "target_type": "document",
-                        "target_id": did,
-                        "target_name": merged["file_name"],
-                        "document_id": did,
-                        "status": "success",
-                        "summary": f"上传待审文档「{merged['file_name']}」",
-                        "details": {"pages": merged.get("pages"), "size": merged.get("size"), "backfilled": True},
-                    })
-                bf_conf = f"bf:doc_confirm:{did}:{merged.get('confirmation_id') or 'legacy'}"
-                if (merged.get("desensitization_status") == "confirmed"
-                        and bf_conf not in seen_backfill_keys
-                        and (did, "desensitization.confirm") not in existing_doc_actions):
-                    ts = merged.get("confirmed_at") or merged.get("desensitized_at") or merged.get("submitted_at") or _now()
-                    seen_backfill_keys.add(bf_conf)
-                    c_actor = merged.get("confirmed_by") or merged["owner_name"]
-                    new_events.append({
-                        "event_id": uuid.uuid4().hex,
-                        "backfill_key": bf_conf,
-                        "timestamp": ts,
-                        "actor_id": merged["owner_id"],
-                        "actor_name": c_actor,
-                        "client_ip": "",
-                        "category": "desensitization",
-                        "category_label": CATEGORY_LABELS["desensitization"],
-                        "action": "desensitization.confirm",
-                        "action_label": ACTION_LABELS["desensitization.confirm"],
-                        "target_type": "document",
-                        "target_id": did,
-                        "target_name": merged["file_name"],
-                        "document_id": did,
-                        "status": "success",
-                        "summary": f"完成文档脱敏确认「{merged['file_name']}」（送审 {merged.get('included_item_count') or 1} 份，脱敏 {merged.get('redaction_count') or 0} 处）",
-                        "details": {
-                            "bundle_sha256": merged.get("bundle_sha256"),
-                            "redaction_count": merged.get("redaction_count"),
-                            "included_item_count": merged.get("included_item_count"),
-                            "backfilled": True,
-                        },
-                    })
-                if merged.get("audit_status") in {"completed", "failed"}:
-                    act = "audit.completed" if merged["audit_status"] == "completed" else "audit.failed"
-                    bf_aud = f"bf:{act}:{did}:{merged.get('attempt_id') or '0'}"
-                    if bf_aud not in seen_backfill_keys and (did, act) not in existing_doc_actions:
-                        seen_backfill_keys.add(bf_aud)
-                        ts = merged.get("audit_completed_at") or merged.get("updated_at") or _now()
-                        gs = merged.get("grade_summary") or {}
-                        sum_txt = (
-                            f"审核完成「{merged['file_name']}」：总评 {merged.get('verdict') or '已完成'}，发现问题 {merged.get('findings_total') or 0} 项（A:{gs.get('A', 0)} / B:{gs.get('B', 0)} / C:{gs.get('C', 0)}）"
-                            if act == "audit.completed"
-                            else f"审核失败「{merged['file_name']}」：{merged.get('error_message') or merged.get('error_code') or '执行异常'}"
-                        )
-                        new_events.append({
-                            "event_id": uuid.uuid4().hex,
-                            "backfill_key": bf_aud,
-                            "timestamp": ts,
-                            "actor_id": merged["owner_id"],
-                            "actor_name": merged["owner_name"],
-                            "client_ip": "",
-                            "category": "audit",
-                            "category_label": CATEGORY_LABELS["audit"],
-                            "action": act,
-                            "action_label": ACTION_LABELS[act],
-                            "target_type": "document",
-                            "target_id": did,
-                            "target_name": merged["file_name"],
-                            "document_id": did,
-                            "status": "success" if act == "audit.completed" else "failed",
-                            "summary": sum_txt,
-                            "details": {
-                                "verdict": merged.get("verdict"),
-                                "findings_total": merged.get("findings_total"),
-                                "grade_summary": gs,
-                                "materials_used": merged.get("materials_used"),
-                                "backfilled": True,
-                            },
-                        })
+        ev = _db_row_to_event(row)
+        events.append(ev)
+        did = str(row.get("document_id") or (row.get("target_id") if row.get("target_type") == "document" else "") or "")
+        act = str(row.get("action") or "")
+        if did and act:
+            existing_doc_actions.add((did, act))
+        tid = str(row.get("target_id") or "")
+        if tid and act:
+            existing_std_actions.add((tid, act))
+        snap = p_obj.get("ledger_snapshot")
+        if did and isinstance(snap, dict):
+            snapshots_by_doc[did] = dict(snap)
 
-            # Backfill historical shared standards & library_changes
-            std_name_by_id: dict[str, str] = {}
-            for srec in std_rows:
-                sid = str(srec.get("id") or "")
-                if not sid:
-                    continue
-                sname = str(srec.get("file_name") or sid)
-                std_name_by_id[sid] = sname
-                up_by_raw = str(srec.get("uploaded_by") or srec.get("uploaded_by_id") or "")
-                up_by = _clean_user_label(up_by_raw, user_map, up_by_raw)
-                mtype = MATERIAL_TYPE_LABELS.get(standards_service.material_type(srec), "参考资料")
-                bf_sup = f"bf:std_upload:{sid}"
-                if bf_sup not in seen_backfill_keys and (sid, "standard.upload") not in existing_std_actions and srec.get("created_at"):
-                    seen_backfill_keys.add(bf_sup)
-                    new_events.append({
-                        "event_id": uuid.uuid4().hex,
-                        "backfill_key": bf_sup,
-                        "timestamp": str(srec["created_at"]),
-                        "actor_id": str(srec.get("uploaded_by_id") or up_by_raw),
-                        "actor_name": up_by,
-                        "client_ip": "",
-                        "category": "library",
-                        "category_label": CATEGORY_LABELS["library"],
-                        "action": "standard.upload",
-                        "action_label": ACTION_LABELS["standard.upload"],
-                        "target_type": "standard",
-                        "target_id": sid,
-                        "target_name": sname,
-                        "document_id": "",
-                        "status": "success",
-                        "summary": f"上传共享标准资料「{sname}」（类别：{mtype}）",
-                        "details": {"material_type": mtype, "desensitization_status": srec.get("desensitization_status"), "backfilled": True},
-                    })
-                if srec.get("deleted_at"):
-                    bf_sdel = f"bf:std_delete:{sid}"
-                    if bf_sdel not in seen_backfill_keys and (sid, "standard.delete") not in existing_std_actions:
-                        seen_backfill_keys.add(bf_sdel)
-                        new_events.append({
-                            "event_id": uuid.uuid4().hex,
-                            "backfill_key": bf_sdel,
-                            "timestamp": str(srec["deleted_at"]),
-                            "actor_id": str(srec.get("uploaded_by_id") or up_by_raw),
-                            "actor_name": up_by,
-                            "client_ip": "",
-                            "category": "deletion",
-                            "category_label": CATEGORY_LABELS["deletion"],
-                            "action": "standard.delete",
-                            "action_label": ACTION_LABELS["standard.delete"],
-                            "target_type": "standard",
-                            "target_id": sid,
-                            "target_name": sname,
-                            "document_id": "",
-                            "status": "success",
-                            "summary": f"删除共享标准资料「{sname}」",
-                            "details": {"material_type": mtype, "backfilled": True},
-                        })
+    def _build_ledger_and_backfill_sync() -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        live_by_id: dict[str, dict[str, Any]] = {str(r["id"]): r for r in db_docs if r.get("id")}
+        t_root = tenant_report_root(host)
+        if t_root.is_dir():
+            doc_dirs: list[Path] = []
+            if (t_root / "documents").is_dir():
+                doc_dirs.extend(p for p in (t_root / "documents").iterdir() if p.is_dir())
+            for child in t_root.iterdir():
+                if child.is_dir() and child.name != "_admin_audit" and (child / "documents").is_dir():
+                    doc_dirs.extend(p for p in (child / "documents").iterdir() if p.is_dir())
+            for ddir in doc_dirs:
+                if ddir.name not in live_by_id:
+                    origs = list(ddir.glob("original.*"))
+                    if origs or (ddir / "runs").is_dir():
+                        live_by_id[ddir.name] = {
+                            "id": ddir.name,
+                            "file_name": origs[0].name if origs else ddir.name,
+                            "file_path": str(origs[0]) if origs else str(ddir / "original.pdf"),
+                            "owner_id": ddir.parent.parent.name if ddir.parent.name == "documents" else "",
+                        }
 
-            for chg in lib_changes:
-                cid = str(chg.get("id") or "")
-                bf_chg = f"bf:lib_change:{cid}"
-                if not cid or bf_chg in seen_backfill_keys:
-                    continue
-                seen_backfill_keys.add(bf_chg)
-                raw_act = str(chg.get("action") or "")
-                aff_raw = chg.get("affected_ids")
-                try:
-                    aff_ids = json.loads(aff_raw) if isinstance(aff_raw, str) else list(aff_raw or [])
-                except ValueError:
-                    aff_ids = []
-                aff_names = [std_name_by_id.get(str(i), str(i)[:8]) for i in aff_ids]
-                names_preview = "、".join(aff_names[:3]) + (f" 等 {len(aff_names)} 份资料" if len(aff_names) > 3 else "")
-                actor_raw = str(chg.get("actor_id") or "")
-                actor_lbl = _clean_user_label(actor_raw, user_map, actor_raw)
-                if "access" in raw_act:
-                    cat, act_code = "authorization", "standard.access_update"
-                    sum_msg = f"调整共享资料可见角色授权：{names_preview or '共享标准'}"
-                elif "tag" in raw_act:
-                    cat, act_code = "update", "standard.tags_update"
-                    sum_msg = f"更新共享资料标签：{names_preview or '共享标准'}"
-                else:
-                    cat, act_code = "update", "standard.update"
-                    sum_msg = f"更新共享资料属性：{names_preview or '共享标准'}"
-                new_events.append({
-                    "event_id": uuid.uuid4().hex,
-                    "backfill_key": bf_chg,
-                    "timestamp": str(chg.get("created_at") or _now()),
-                    "actor_id": actor_raw,
-                    "actor_name": actor_lbl,
+        ledger: dict[str, dict[str, Any]] = {}
+        backfill_rows: list[dict[str, Any]] = []
+
+        # 1. Deleted documents from `report_audit` (`record_type == "deleted_doc"`)
+        for did, del_led in deleted_by_doc.items():
+            if did in live_by_id:
+                continue
+            prev_snap = snapshots_by_doc.get(did) or {}
+            merged_del = {**prev_snap, **del_led, "deleted": True}
+            if prev_snap.get("owner_name") and not str(prev_snap["owner_name"]).startswith("用户(") and (
+                str(merged_del.get("owner_name") or "").startswith("用户(")
+                or merged_del.get("owner_name") in {"", merged_del.get("owner_id")}
+            ):
+                merged_del["owner_name"] = prev_snap["owner_name"]
+            zpath = archive_zip_path(host, did)
+            if not zpath.is_file():
+                merged_del["has_desensitized_pdf"] = False
+                merged_del["has_desensitized_bundle"] = False
+                merged_del["has_report_html"] = False
+                merged_del["has_report_docx"] = False
+            ledger[did] = merged_del
+
+        # 2. Live documents + historical document backfill rows
+        for did, drec in live_by_id.items():
+            ddir = resolve_owned_document_dir(host, drec, did)
+            inspected = _inspect_doc_artifacts_sync(ddir, drec, eff_user_map)
+            prev_snap = snapshots_by_doc.get(did) or {}
+            if prev_snap.get("owner_name") and not str(prev_snap["owner_name"]).startswith("用户(") and (
+                inspected["owner_name"].startswith("用户(") or inspected["owner_name"] in {"", inspected.get("owner_id")}
+            ):
+                inspected["owner_name"] = prev_snap["owner_name"]
+            ledger[did] = {**prev_snap, **inspected, "deleted": False}
+            merged = ledger[did]
+
+            bf_up = _deterministic_bf_id(f"bf:doc_upload:{did}")
+            if bf_up not in existing_ids and (did, "document.upload") not in existing_doc_actions and merged.get("submitted_at"):
+                existing_ids.add(bf_up)
+                backfill_rows.append({
+                    "id": bf_up,
+                    "record_type": "event",
+                    "actor_id": str(merged["owner_id"])[:128],
+                    "actor_name": str(merged["owner_name"])[:256],
                     "client_ip": "",
-                    "category": cat,
-                    "category_label": CATEGORY_LABELS[cat],
-                    "action": act_code,
-                    "action_label": ACTION_LABELS[act_code],
-                    "target_type": "standard",
-                    "target_id": ",".join(str(x) for x in aff_ids[:5]),
-                    "target_name": names_preview or "共享标准",
-                    "document_id": "",
+                    "category": "document",
+                    "action": "document.upload",
+                    "target_type": "document",
+                    "target_id": did[:128],
+                    "target_name": str(merged["file_name"])[:512],
+                    "document_id": did[:128],
                     "status": "success",
-                    "summary": sum_msg,
-                    "details": {"affected_ids": aff_ids, "raw_action": raw_act, "backfilled": True},
+                    "summary": f"上传待审文档「{merged['file_name']}」",
+                    "payload": json.dumps({"details": {"pages": merged.get("pages"), "size": merged.get("size"), "backfilled": True}}, ensure_ascii=False),
+                    "created_at": str(merged["submitted_at"]),
                 })
 
-            if ledger_changed:
-                _save_ledger_sync(host, ledger)
-            if new_events:
-                _append_events_sync(host, new_events)
-                events.extend(new_events)
-            return ledger, events
+            bf_conf = _deterministic_bf_id(f"bf:doc_confirm:{did}:{merged.get('confirmation_id') or 'legacy'}")
+            if (merged.get("desensitization_status") == "confirmed"
+                    and bf_conf not in existing_ids
+                    and (did, "desensitization.confirm") not in existing_doc_actions):
+                existing_ids.add(bf_conf)
+                ts = str(merged.get("confirmed_at") or merged.get("desensitized_at") or merged.get("submitted_at") or _now())
+                c_actor = str(merged.get("confirmed_by") or merged["owner_name"])
+                backfill_rows.append({
+                    "id": bf_conf,
+                    "record_type": "event",
+                    "actor_id": str(merged["owner_id"])[:128],
+                    "actor_name": c_actor[:256],
+                    "client_ip": "",
+                    "category": "desensitization",
+                    "action": "desensitization.confirm",
+                    "target_type": "document",
+                    "target_id": did[:128],
+                    "target_name": str(merged["file_name"])[:512],
+                    "document_id": did[:128],
+                    "status": "success",
+                    "summary": (
+                        f"完成文档脱敏确认「{merged['file_name']}」"
+                        f"（送审 {merged.get('included_item_count', 1)} 份，脱敏 {merged.get('redaction_count', 0)} 处）"
+                    ),
+                    "payload": json.dumps({"details": {
+                        "confirmation_id": merged.get("confirmation_id"),
+                        "bundle_sha256": (merged.get("bundle_sha256") or "")[:16],
+                        "redaction_count": merged.get("redaction_count", 0),
+                        "backfilled": True,
+                    }}, ensure_ascii=False),
+                    "created_at": ts,
+                })
 
-    return await asyncio.to_thread(_sync_disk)
+            if merged.get("audit_status") in {"completed", "failed"}:
+                act_code = "audit.completed" if merged["audit_status"] == "completed" else "audit.failed"
+                bf_aud = _deterministic_bf_id(f"bf:doc_audit:{did}:{merged.get('attempt_id') or merged.get('audit_completed_at') or act_code}")
+                if bf_aud not in existing_ids and (did, act_code) not in existing_doc_actions:
+                    existing_ids.add(bf_aud)
+                    ts_a = str(merged.get("audit_completed_at") or merged.get("updated_at") or _now())
+                    if act_code == "audit.completed":
+                        gs = merged.get("grade_summary") or {}
+                        sum_text = (
+                            f"审核完成「{merged['file_name']}」：总评 {merged.get('verdict') or '完成'}，"
+                            f"发现问题 {merged.get('findings_total', 0)} 项（A:{gs.get('A', 0)} / B:{gs.get('B', 0)} / C:{gs.get('C', 0)}）"
+                        )
+                    else:
+                        sum_text = f"审核失败「{merged['file_name']}」：{merged.get('error_message') or merged.get('error_code') or '执行中断'}"
+                    backfill_rows.append({
+                        "id": bf_aud,
+                        "record_type": "event",
+                        "actor_id": str(merged["owner_id"])[:128],
+                        "actor_name": str(merged["owner_name"])[:256],
+                        "client_ip": "",
+                        "category": "audit",
+                        "action": act_code,
+                        "target_type": "document",
+                        "target_id": did[:128],
+                        "target_name": str(merged["file_name"])[:512],
+                        "document_id": did[:128],
+                        "status": "success" if act_code == "audit.completed" else "failed",
+                        "summary": sum_text,
+                        "payload": json.dumps({"details": {
+                            "verdict": merged.get("verdict"),
+                            "findings_total": merged.get("findings_total", 0),
+                            "duration_seconds": merged.get("audit_duration_seconds"),
+                            "backfilled": True,
+                        }}, ensure_ascii=False),
+                        "created_at": ts_a,
+                    })
+
+        # 3. Historical shared standards & library_changes backfill
+        std_name_by_id: dict[str, str] = {}
+        for srec in std_rows:
+            sid = str(srec.get("id") or "")
+            if not sid:
+                continue
+            sname = str(srec.get("file_name") or sid)
+            std_name_by_id[sid] = sname
+            up_by_raw = str(srec.get("uploaded_by") or srec.get("uploaded_by_id") or "")
+            up_by = _clean_user_label(up_by_raw, eff_user_map, up_by_raw)
+            mtype = MATERIAL_TYPE_LABELS.get(standards_service.material_type(srec), "其他参考资料")
+            bf_sup = _deterministic_bf_id(f"bf:std_upload:{sid}")
+            if bf_sup not in existing_ids and (sid, "standard.upload") not in existing_std_actions and srec.get("created_at"):
+                existing_ids.add(bf_sup)
+                backfill_rows.append({
+                    "id": bf_sup,
+                    "record_type": "event",
+                    "actor_id": str(srec.get("uploaded_by_id") or up_by_raw)[:128],
+                    "actor_name": up_by[:256],
+                    "client_ip": "",
+                    "category": "library",
+                    "action": "standard.upload",
+                    "target_type": "standard",
+                    "target_id": sid[:128],
+                    "target_name": sname[:512],
+                    "document_id": "",
+                    "status": "success",
+                    "summary": f"上传共享标准资料「{sname}」（类别：{mtype}）",
+                    "payload": json.dumps({"details": {"material_type": mtype, "desensitization_status": srec.get("desensitization_status"), "backfilled": True}}, ensure_ascii=False),
+                    "created_at": str(srec["created_at"]),
+                })
+            if srec.get("deleted_at"):
+                bf_sdel = _deterministic_bf_id(f"bf:std_delete:{sid}")
+                if bf_sdel not in existing_ids and (sid, "standard.delete") not in existing_std_actions:
+                    existing_ids.add(bf_sdel)
+                    backfill_rows.append({
+                        "id": bf_sdel,
+                        "record_type": "event",
+                        "actor_id": str(srec.get("uploaded_by_id") or up_by_raw)[:128],
+                        "actor_name": up_by[:256],
+                        "client_ip": "",
+                        "category": "deletion",
+                        "action": "standard.delete",
+                        "target_type": "standard",
+                        "target_id": sid[:128],
+                        "target_name": sname[:512],
+                        "document_id": "",
+                        "status": "success",
+                        "summary": f"删除共享标准资料「{sname}」",
+                        "payload": json.dumps({"details": {"material_type": mtype, "backfilled": True}}, ensure_ascii=False),
+                        "created_at": str(srec["deleted_at"]),
+                    })
+
+        for chg in lib_changes:
+            cid = str(chg.get("id") or "")
+            bf_chg = _deterministic_bf_id(f"bf:lib_change:{cid}")
+            if not cid or bf_chg in existing_ids:
+                continue
+            existing_ids.add(bf_chg)
+            raw_act = str(chg.get("action") or "")
+            aff_raw = chg.get("affected_ids")
+            try:
+                aff_ids = json.loads(aff_raw) if isinstance(aff_raw, str) else list(aff_raw or [])
+            except ValueError:
+                aff_ids = []
+            aff_names = [std_name_by_id.get(str(i), str(i)[:8]) for i in aff_ids]
+            names_preview = "、".join(aff_names[:3]) + (f" 等 {len(aff_names)} 份资料" if len(aff_names) > 3 else "")
+            actor_raw = str(chg.get("actor_id") or "")
+            actor_lbl = _clean_user_label(actor_raw, eff_user_map, actor_raw)
+            if "access" in raw_act:
+                cat, act_code = "authorization", "standard.access_update"
+                sum_msg = f"调整共享资料可见角色授权：{names_preview or '共享标准'}"
+            elif "tag" in raw_act:
+                cat, act_code = "update", "standard.tags_update"
+                sum_msg = f"更新共享资料标签：{names_preview or '共享标准'}"
+            else:
+                cat, act_code = "update", "standard.update"
+                sum_msg = f"更新共享资料属性：{names_preview or '共享标准'}"
+            backfill_rows.append({
+                "id": bf_chg,
+                "record_type": "event",
+                "actor_id": actor_raw[:128],
+                "actor_name": actor_lbl[:256],
+                "client_ip": "",
+                "category": cat,
+                "action": act_code,
+                "target_type": "standard",
+                "target_id": ",".join(str(x) for x in aff_ids[:5])[:128],
+                "target_name": (names_preview or "共享标准")[:512],
+                "document_id": "",
+                "status": "success",
+                "summary": sum_msg,
+                "payload": json.dumps({"details": {"affected_ids": aff_ids, "raw_action": raw_act, "backfilled": True}}, ensure_ascii=False),
+                "created_at": str(chg.get("created_at") or _now()),
+            })
+
+        return ledger, backfill_rows
+
+    ledger, backfill_rows = await asyncio.to_thread(_build_ledger_and_backfill_sync)
+    if backfill_rows and db is not None:
+        for bf_row in backfill_rows:
+            try:
+                saved = await db.create_if_absent(AUDIT_RESOURCE, bf_row)
+                events.append(_db_row_to_event(saved))
+            except Exception:
+                logger.debug("Skipping duplicate/failed backfill row %s", bf_row.get("id"), exc_info=True)
+
+    return ledger, events
 
 
 def _public_ledger_item(entry: dict[str, Any], base_api: str) -> dict[str, Any]:
@@ -1275,29 +1457,27 @@ async def list_audit_events(
     p = max(1, int(page or 1))
     ps = max(1, min(int(page_size or 30), 200))
     start = (p - 1) * ps
-    clean_items = [{k: v for k, v in e.items() if k != "backfill_key"} for e in filtered[start:start + ps]]
-    return {"items": clean_items, "total": total, "page": p, "page_size": ps}
+    return {"items": filtered[start:start + ps], "total": total, "page": p, "page_size": ps}
 
 
-def _resolve_doc_bundle_and_files_sync(host: Any, entry: dict[str, Any]) -> dict[str, Any]:
-    """Locate desensitized PDF, bundle-manifest items, and report paths from either live dir or deleted archive."""
+def _resolve_doc_sources_sync(host: Any, entry: dict[str, Any]) -> dict[str, Any]:
+    """Locate desensitized PDF, bundle-manifest items, and report artifacts from live dir OR `<doc_id>.zip`."""
     t_root = tenant_report_root(host)
     doc_id = str(entry.get("document_id") or "")
-    arch_dir = _archive_doc_dir(host, doc_id)
+    zpath = archive_zip_path(host, doc_id)
     live_dir_str = str(entry.get("_doc_dir") or "").strip()
     live_dir = Path(live_dir_str) if live_dir_str else None
     if live_dir is not None and (not live_dir.is_dir() or not _is_contained(live_dir, t_root)):
         live_dir = None
 
-    des_pdf: Path | None = None
-    des_root: Path | None = None
-    bundle_manifest: dict[str, Any] = {}
-    receipt: dict[str, Any] = {}
-    report_html: Path | None = None
-    report_docx: Path | None = None
-    ver_dir: Path | None = None
-
     if live_dir is not None:
+        des_pdf: Path | None = None
+        bundle_manifest: dict[str, Any] = {}
+        receipt: dict[str, Any] = {}
+        report_html: Path | None = None
+        report_docx: Path | None = None
+        ver_dir: Path | None = None
+
         runs_dir = live_dir / "runs"
         attempt_id = str(entry.get("attempt_id") or "")
         run_dir: Path | None = (runs_dir / attempt_id) if (attempt_id and (runs_dir / attempt_id).is_dir()) else None
@@ -1307,9 +1487,8 @@ def _resolve_doc_bundle_and_files_sync(host: Any, entry: dict[str, Any]) -> dict
                 run_dir = cands[0]
         if run_dir is not None:
             if (run_dir / "desensitization" / "bundle-manifest.json").is_file():
-                des_root = run_dir / "desensitization"
-                bundle_manifest = _read_json(des_root / "bundle-manifest.json")
-                receipt = _read_json(des_root / "confirmation-receipt.json")
+                bundle_manifest = _read_json_file(run_dir / "desensitization" / "bundle-manifest.json")
+                receipt = _read_json_file(run_dir / "desensitization" / "confirmation-receipt.json")
             cand_pdf = run_dir / "desensitization" / "report" / "report_main" / "prepared-v10" / "desensitized.pdf"
             if cand_pdf.is_file():
                 des_pdf = cand_pdf
@@ -1324,33 +1503,97 @@ def _resolve_doc_bundle_and_files_sync(host: Any, entry: dict[str, Any]) -> dict
                 if p.is_file():
                     des_pdf = p
                     break
+        return {
+            "mode": "live",
+            "zip_path": None,
+            "zip_names": set(),
+            "des_pdf": des_pdf,
+            "bundle_manifest": bundle_manifest,
+            "receipt": receipt,
+            "report_html": report_html,
+            "report_docx": report_docx,
+            "ver_dir": ver_dir,
+        }
 
-    # Fall back to retained compliance archive (e.g. after user deleted the document)
-    if arch_dir.is_dir():
-        if des_pdf is None and (arch_dir / "desensitized.pdf").is_file():
-            des_pdf = arch_dir / "desensitized.pdf"
-        if not bundle_manifest and (arch_dir / "desensitization" / "bundle-manifest.json").is_file():
-            des_root = arch_dir / "desensitization"
-            bundle_manifest = _read_json(des_root / "bundle-manifest.json")
-            if not receipt:
-                receipt = _read_json(des_root / "confirmation-receipt.json")
-        if report_html is None and (arch_dir / "report" / "audit-report.html").is_file():
-            report_html = arch_dir / "report" / "audit-report.html"
-            ver_dir = arch_dir / "report"
-        if report_docx is None and (arch_dir / "report" / "audit-report.docx").is_file():
-            report_docx = arch_dir / "report" / "audit-report.docx"
-            ver_dir = arch_dir / "report"
+    if zpath.is_file() and _is_contained(zpath, t_root):
+        with zipfile.ZipFile(zpath, "r") as zf:
+            names = set(zf.namelist())
+            bm = _parse_json_obj(zf.read("desensitization/bundle-manifest.json").decode("utf-8")) if "desensitization/bundle-manifest.json" in names else {}
+            rec = _parse_json_obj(zf.read("desensitization/confirmation-receipt.json").decode("utf-8")) if "desensitization/confirmation-receipt.json" in names else {}
+            return {
+                "mode": "zip",
+                "zip_path": zpath,
+                "zip_names": names,
+                "des_pdf": None,
+                "bundle_manifest": bm,
+                "receipt": rec,
+                "report_html": None,
+                "report_docx": None,
+                "ver_dir": None,
+            }
 
     return {
-        "des_pdf": des_pdf,
-        "des_root": des_root,
-        "bundle_manifest": bundle_manifest,
-        "receipt": receipt,
-        "report_html": report_html,
-        "report_docx": report_docx,
-        "ver_dir": ver_dir,
-        "allowed_root": t_root,
+        "mode": "none",
+        "zip_path": None,
+        "zip_names": set(),
+        "des_pdf": None,
+        "bundle_manifest": {},
+        "receipt": {},
+        "report_html": None,
+        "report_docx": None,
+        "ver_dir": None,
     }
+
+
+def _read_item_bytes_from_resolved_sync(
+    host: Any, entry: dict[str, Any], resolved: dict[str, Any], item_id: str,
+) -> tuple[bytes, str, str, list[dict[str, Any]]]:
+    """Return `(raw_desensitized_bytes, original_file_name, suffix, diff_preview)` from live disk or `<doc_id>.zip`."""
+    mode = resolved["mode"]
+    bm_items = resolved["bundle_manifest"].get("items") or []
+
+    if mode == "live":
+        target_path: Path | None = None
+        raw_name = item_id
+        diff_preview: list[dict[str, Any]] = []
+        for it in bm_items:
+            if isinstance(it, dict) and str(it.get("item_id") or "") == item_id:
+                dp_str = str(it.get("desensitized_path") or "").strip()
+                if dp_str:
+                    target_path = Path(dp_str)
+                raw_name = str(it.get("file_name") or item_id)
+                diff_preview = list(it.get("diff_preview") or [])
+                break
+        if target_path is None and item_id == "report_main" and resolved["des_pdf"] is not None:
+            target_path = resolved["des_pdf"]
+            raw_name = str(entry.get("file_name") or "report.pdf")
+        if target_path is None or not target_path.is_file() or not _is_allowed_desensitized_path(target_path, host):
+            raise ProviderError("未找到该脱敏材料副本。", status_code=404, code="desensitized_item_not_found")
+        return target_path.read_bytes(), raw_name, target_path.suffix.lower(), diff_preview
+
+    if mode == "zip" and resolved["zip_path"] is not None:
+        names: set[str] = resolved["zip_names"]
+        arcname = ""
+        raw_name = item_id
+        ext = ""
+        diff_preview = []
+        for it in bm_items:
+            if isinstance(it, dict) and str(it.get("item_id") or "") == item_id:
+                arcname = str(it.get("archive_arcname") or "").strip()
+                raw_name = str(it.get("file_name") or item_id)
+                ext = str(it.get("extension") or Path(arcname).suffix or "").lower()
+                diff_preview = list(it.get("diff_preview") or [])
+                break
+        if (not arcname or arcname not in names) and item_id == "report_main" and "desensitized.pdf" in names:
+            arcname = "desensitized.pdf"
+            raw_name = str(entry.get("file_name") or "report.pdf")
+            ext = ".pdf"
+        if not arcname or arcname not in names:
+            raise ProviderError("未找到该脱敏材料归档副本。", status_code=404, code="desensitized_item_not_found")
+        with zipfile.ZipFile(resolved["zip_path"], "r") as zf:
+            return zf.read(arcname), raw_name, Path(arcname).suffix.lower() or ext or ".bin", diff_preview
+
+    raise ProviderError("未找到该脱敏材料副本。", status_code=404, code="desensitized_item_not_found")
 
 
 async def get_audit_document_detail(context: Any, document_id: str, base_api: str) -> dict[str, Any]:
@@ -1361,18 +1604,30 @@ async def get_audit_document_detail(context: Any, document_id: str, base_api: st
     if entry is None:
         raise ProviderError("未找到该文档的审计台账记录。", status_code=404, code="document_not_found")
 
-    resolved = await asyncio.to_thread(_resolve_doc_bundle_and_files_sync, host, entry)
+    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+    mode = resolved["mode"]
+    znames: set[str] = resolved["zip_names"]
     doc_base = f"{base_api}/admin/audit/documents/{document_id}"
     bm_items = resolved["bundle_manifest"].get("items") or []
     items_public: list[dict[str, Any]] = []
+
     for it in bm_items:
         if not isinstance(it, dict):
             continue
         iid = str(it.get("item_id") or "")
-        dp_str = str(it.get("desensitized_path") or "").strip()
-        dp = Path(dp_str) if dp_str else None
-        avail = bool(dp and dp.is_file() and _is_contained(dp, resolved["allowed_root"]))
-        ext = str(it.get("extension") or (dp.suffix.lower() if dp else "") or "").lower()
+        if mode == "live":
+            dp_str = str(it.get("desensitized_path") or "").strip()
+            dp = Path(dp_str) if dp_str else None
+            avail = bool(dp and dp.is_file() and _is_allowed_desensitized_path(dp, host))
+            ext = str(it.get("extension") or (dp.suffix.lower() if dp else "") or "").lower()
+        elif mode == "zip":
+            arc = str(it.get("archive_arcname") or "").strip()
+            avail = bool(arc and arc in znames)
+            ext = str(it.get("extension") or (Path(arc).suffix.lower() if arc else "") or "").lower()
+        else:
+            avail = False
+            ext = str(it.get("extension") or "").lower()
+
         p_kind = "pdf" if ext == ".pdf" else (
             "image" if ext in desensitization_service.IMAGE_EXTENSIONS else (
                 "spreadsheet" if ext in desensitization_service.SPREADSHEET_EXTENSIONS else "text"
@@ -1397,8 +1652,11 @@ async def get_audit_document_detail(context: Any, document_id: str, base_api: st
             "download_url": f"{doc_base}/items/{iid}/download" if avail else "",
         })
 
-    # Fallback single-item entry if historical document only has desensitized.pdf without bundle-manifest.json
-    if not items_public and resolved["des_pdf"] is not None:
+    has_pdf = (mode == "live" and resolved["des_pdf"] is not None) or (mode == "zip" and "desensitized.pdf" in znames)
+    has_html = (mode == "live" and resolved["report_html"] is not None) or (mode == "zip" and "report/audit-report.html" in znames)
+    has_docx = (mode == "live" and resolved["report_docx"] is not None) or (mode == "zip" and "report/audit-report.docx" in znames)
+
+    if not items_public and has_pdf:
         items_public.append({
             "item_id": "report_main",
             "category": "report",
@@ -1420,15 +1678,15 @@ async def get_audit_document_detail(context: Any, document_id: str, base_api: st
 
     doc_events = _filter_events(events, document_id=str(document_id))
     pub = _public_ledger_item(entry, base_api)
-    pub["urls"]["desensitized_pdf"] = f"{doc_base}/desensitized" if resolved["des_pdf"] is not None else ""
-    pub["urls"]["desensitized_zip"] = f"{doc_base}/download-zip" if (items_public or resolved["des_pdf"] is not None) else ""
-    pub["urls"]["report_html"] = f"{doc_base}/report?preview=html" if resolved["report_html"] is not None else ""
-    pub["urls"]["report_docx"] = f"{doc_base}/report/download" if resolved["report_docx"] is not None else ""
+    pub["urls"]["desensitized_pdf"] = f"{doc_base}/desensitized" if has_pdf else ""
+    pub["urls"]["desensitized_zip"] = f"{doc_base}/download-zip" if (any(i["available"] for i in items_public) or has_pdf) else ""
+    pub["urls"]["report_html"] = f"{doc_base}/report?preview=html" if has_html else ""
+    pub["urls"]["report_docx"] = f"{doc_base}/report/download" if has_docx else ""
 
     return {
         "document": pub,
         "desensitized_items": items_public,
-        "events": [{k: v for k, v in e.items() if k != "backfill_key"} for e in doc_events],
+        "events": doc_events,
     }
 
 
@@ -1439,71 +1697,69 @@ async def preview_admin_desensitized_pdf(context: Any, document_id: str) -> tupl
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_bundle_and_files_sync, host, entry)
-    pdf_p = resolved["des_pdf"]
-    if pdf_p is None or not pdf_p.is_file() or not _is_contained(pdf_p, resolved["allowed_root"]):
+    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+
+    def _read_pdf() -> bytes:
+        if resolved["mode"] == "live" and resolved["des_pdf"] is not None and resolved["des_pdf"].is_file():
+            return resolved["des_pdf"].read_bytes()
+        if resolved["mode"] == "zip" and resolved["zip_path"] is not None and "desensitized.pdf" in resolved["zip_names"]:
+            with zipfile.ZipFile(resolved["zip_path"], "r") as zf:
+                return zf.read("desensitized.pdf")
         raise ProviderError("该文档暂无可调阅的脱敏 PDF 副本。", status_code=404, code="desensitized_not_found")
+
+    data = await asyncio.to_thread(_read_pdf)
     stem = Path(str(entry.get("file_name") or "report")).stem
-    return await asyncio.to_thread(pdf_p.read_bytes), f"{stem}_脱敏.pdf"
+    return data, f"{stem}_脱敏.pdf"
 
 
 async def preview_admin_desensitized_item(
     context: Any, document_id: str, item_id: str, *, page: int = 1, dpi: int = 130,
 ) -> tuple[str, Any, dict[str, str]]:
-    """Preview strictly the DESENSITIZED version of one bundle item (never original!)."""
+    """Preview strictly the DESENSITIZED version of one bundle item (in memory, zero persistent temp files)."""
     require_admin_audit_access(context)
     host = getattr(context, "host", context)
     ledger, _ = await sync_tenant_audit_state(context)
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_bundle_and_files_sync, host, entry)
+    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
 
-    target_path: Path | None = None
-    diff_preview: list[dict[str, Any]] = []
-    for it in resolved["bundle_manifest"].get("items") or []:
-        if isinstance(it, dict) and str(it.get("item_id") or "") == item_id:
-            dp_str = str(it.get("desensitized_path") or "").strip()
-            if dp_str:
-                target_path = Path(dp_str)
-            diff_preview = list(it.get("diff_preview") or [])
-            break
-    if target_path is None and item_id == "report_main" and resolved["des_pdf"] is not None:
-        target_path = resolved["des_pdf"]
-    if target_path is None or not target_path.is_file() or not _is_contained(target_path, resolved["allowed_root"]):
-        raise ProviderError("未找到该脱敏材料副本。", status_code=404, code="desensitized_item_not_found")
+    def _render_sync() -> tuple[str, Any, dict[str, str]]:
+        raw_bytes, raw_name, ext, diff_preview = _read_item_bytes_from_resolved_sync(host, entry, resolved, item_id)
+        if ext == ".pdf":
+            with pymupdf.open(stream=raw_bytes, filetype="pdf") as pdf_doc:
+                total = max(1, len(pdf_doc))
+                clamped = max(1, min(int(page or 1), total))
+                png_bytes = pdf_doc[clamped - 1].get_pixmap(dpi=dpi).tobytes("png")
+            return "binary", png_bytes, {
+                "Content-Type": "image/png",
+                "X-Page-Count": str(total),
+                "X-Current-Page": str(clamped),
+                "X-Content-Type-Options": "nosniff",
+            }
+        if ext in desensitization_service.IMAGE_EXTENSIONS:
+            mt = mimetypes.guess_type(f"item{ext}")[0] or "image/png"
+            return "binary", raw_bytes, {
+                "Content-Type": mt,
+                "X-Content-Type-Options": "nosniff",
+            }
+        with tempfile.TemporaryDirectory(prefix="adm_prev_") as tmp_d:
+            tmp_p = Path(tmp_d) / f"{Path(raw_name).stem or 'item'}{ext}"
+            tmp_p.write_bytes(raw_bytes)
+            if ext in desensitization_service.SPREADSHEET_EXTENSIONS:
+                data = desensitization_service._build_spreadsheet_preview(
+                    tmp_p, None, mode="desensitized", diff_preview=diff_preview,
+                )
+                return "json", data, {}
+            if ext == ".docx":
+                data = desensitization_service._build_docx_preview(tmp_p, None, mode="desensitized")
+                return "json", data, {}
+            data = desensitization_service._build_text_preview(
+                tmp_p, None, mode="desensitized", diff_preview=diff_preview,
+            )
+            return "json", data, {}
 
-    ext = target_path.suffix.lower()
-    cache_dir = admin_audit_dir(host) / "preview-cache"
-    if ext == ".pdf":
-        ck = f"adm_{document_id}_{item_id}_{target_path.stat().st_mtime_ns}"
-        png_bytes, headers = await asyncio.to_thread(
-            desensitization_service._render_pdf_page_preview, target_path, cache_dir, ck, page, dpi,
-        )
-        headers["Content-Type"] = "image/png"
-        return "binary", png_bytes, headers
-    if ext in desensitization_service.IMAGE_EXTENSIONS:
-        mt = mimetypes.guess_type(target_path.name)[0] or "image/png"
-        return "binary", await asyncio.to_thread(target_path.read_bytes), {
-            "Content-Type": mt,
-            "X-Content-Type-Options": "nosniff",
-        }
-    if ext in desensitization_service.SPREADSHEET_EXTENSIONS:
-        data = await asyncio.to_thread(
-            desensitization_service._build_spreadsheet_preview,
-            target_path, None, mode="desensitized", diff_preview=diff_preview,
-        )
-        return "json", data, {}
-    if ext == ".docx":
-        data = await asyncio.to_thread(
-            desensitization_service._build_docx_preview, target_path, None, mode="desensitized",
-        )
-        return "json", data, {}
-    data = await asyncio.to_thread(
-        desensitization_service._build_text_preview,
-        target_path, None, mode="desensitized", diff_preview=diff_preview,
-    )
-    return "json", data, {}
+    return await asyncio.to_thread(_render_sync)
 
 
 async def download_admin_desensitized_item(
@@ -1515,26 +1771,13 @@ async def download_admin_desensitized_item(
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_bundle_and_files_sync, host, entry)
-
-    target_path: Path | None = None
-    raw_name = item_id
-    for it in resolved["bundle_manifest"].get("items") or []:
-        if isinstance(it, dict) and str(it.get("item_id") or "") == item_id:
-            dp_str = str(it.get("desensitized_path") or "").strip()
-            if dp_str:
-                target_path = Path(dp_str)
-            raw_name = str(it.get("file_name") or item_id)
-            break
-    if target_path is None and item_id == "report_main" and resolved["des_pdf"] is not None:
-        target_path = resolved["des_pdf"]
-        raw_name = str(entry.get("file_name") or "report.pdf")
-    if target_path is None or not target_path.is_file() or not _is_contained(target_path, resolved["allowed_root"]):
-        raise ProviderError("未找到该脱敏材料副本。", status_code=404, code="desensitized_item_not_found")
-
-    dl_name = f"{Path(raw_name).stem}_脱敏{target_path.suffix.lower()}"
+    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+    raw_bytes, raw_name, ext, _ = await asyncio.to_thread(
+        _read_item_bytes_from_resolved_sync, host, entry, resolved, item_id,
+    )
+    dl_name = f"{Path(raw_name).stem}_脱敏{ext}"
     mt = mimetypes.guess_type(dl_name)[0] or "application/octet-stream"
-    return await asyncio.to_thread(target_path.read_bytes), dl_name, mt
+    return raw_bytes, dl_name, mt
 
 
 async def download_admin_desensitized_zip(context: Any, document_id: str) -> tuple[bytes, str]:
@@ -1544,42 +1787,67 @@ async def download_admin_desensitized_zip(context: Any, document_id: str) -> tup
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_bundle_and_files_sync, host, entry)
+    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
 
     def _build() -> bytes:
         buf = io.BytesIO()
         written = 0
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            if resolved["receipt"]:
-                zf.writestr(
-                    "confirmation-receipt.json",
-                    json.dumps(desensitization_service.sanitize_receipt_for_client(resolved["receipt"]), ensure_ascii=False, indent=2),
-                )
-            used: set[str] = set()
-            for it in resolved["bundle_manifest"].get("items") or []:
-                if not isinstance(it, dict) or it.get("excluded"):
-                    continue
-                dp_str = str(it.get("desensitized_path") or "").strip()
-                dp = Path(dp_str) if dp_str else None
-                if dp is None or not dp.is_file() or not _is_contained(dp, resolved["allowed_root"]):
-                    continue
-                cat_dir = {
-                    "report": "01_主报告",
-                    "attachment": "02_补充附件",
-                    "image": "03_文档嵌图",
-                    "standard": "04_共享标准",
-                }.get(str(it.get("category") or ""), "99_其他")
-                safe = standards_service.safe_name(f"{Path(str(it.get('file_name') or 'item')).stem}_脱敏{dp.suffix.lower()}")
-                arc = f"{cat_dir}/{safe}"
-                if arc in used:
-                    arc = f"{cat_dir}/{it.get('item_id')}_{safe}"
-                used.add(arc)
-                zf.write(dp, arc)
-                written += 1
-            if written == 0 and resolved["des_pdf"] is not None and resolved["des_pdf"].is_file():
-                safe = standards_service.safe_name(f"{Path(str(entry.get('file_name') or 'report')).stem}_脱敏.pdf")
-                zf.write(resolved["des_pdf"], f"01_主报告/{safe}")
-                written += 1
+        mode = resolved["mode"]
+        znames: set[str] = resolved["zip_names"]
+        src_zf = zipfile.ZipFile(resolved["zip_path"], "r") if (mode == "zip" and resolved["zip_path"] is not None) else None
+        try:
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                if resolved["receipt"]:
+                    zf.writestr(
+                        "confirmation-receipt.json",
+                        json.dumps(desensitization_service.sanitize_receipt_for_client(resolved["receipt"]), ensure_ascii=False, indent=2),
+                    )
+                used: set[str] = set()
+                for it in resolved["bundle_manifest"].get("items") or []:
+                    if not isinstance(it, dict) or it.get("excluded"):
+                        continue
+                    item_bytes: bytes | None = None
+                    ext = ""
+                    if mode == "live":
+                        dp_str = str(it.get("desensitized_path") or "").strip()
+                        dp = Path(dp_str) if dp_str else None
+                        if dp is not None and dp.is_file() and _is_allowed_desensitized_path(dp, host):
+                            item_bytes = dp.read_bytes()
+                            ext = dp.suffix.lower()
+                    elif src_zf is not None:
+                        arc_in = str(it.get("archive_arcname") or "").strip()
+                        if arc_in and arc_in in znames:
+                            item_bytes = src_zf.read(arc_in)
+                            ext = Path(arc_in).suffix.lower()
+                    if item_bytes is None:
+                        continue
+                    cat_dir = {
+                        "report": "01_主报告",
+                        "attachment": "02_补充附件",
+                        "image": "03_文档嵌图",
+                        "standard": "04_共享标准",
+                    }.get(str(it.get("category") or ""), "99_其他")
+                    safe = standards_service.safe_name(f"{Path(str(it.get('file_name') or 'item')).stem}_脱敏{ext}")
+                    arc = f"{cat_dir}/{safe}"
+                    if arc in used:
+                        arc = f"{cat_dir}/{it.get('item_id')}_{safe}"
+                    used.add(arc)
+                    zf.writestr(arc, item_bytes)
+                    written += 1
+
+                if written == 0:
+                    if mode == "live" and resolved["des_pdf"] is not None and resolved["des_pdf"].is_file():
+                        safe = standards_service.safe_name(f"{Path(str(entry.get('file_name') or 'report')).stem}_脱敏.pdf")
+                        zf.write(resolved["des_pdf"], f"01_主报告/{safe}")
+                        written += 1
+                    elif src_zf is not None and "desensitized.pdf" in znames:
+                        safe = standards_service.safe_name(f"{Path(str(entry.get('file_name') or 'report')).stem}_脱敏.pdf")
+                        zf.writestr(f"01_主报告/{safe}", src_zf.read("desensitized.pdf"))
+                        written += 1
+        finally:
+            if src_zf is not None:
+                src_zf.close()
+
         if written == 0:
             raise ProviderError("该文档暂无可打包下载的脱敏副本。", status_code=404, code="desensitized_not_found")
         return buf.getvalue()
@@ -1598,22 +1866,32 @@ async def get_admin_audit_report_html(
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_bundle_and_files_sync, host, entry)
-    html_p = resolved["report_html"]
-    if html_p is None or not html_p.is_file() or not _is_contained(html_p, resolved["allowed_root"]):
-        raise ProviderError("该文档尚未生成审核报告。", status_code=404, code="report_not_ready")
+    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
 
     def _load_html() -> bytes:
-        data = html_p.read_bytes()
-        ver_dir = resolved["ver_dir"]
-        verification = _read_json(ver_dir / "verification.json") if ver_dir else {}
-        delivery = _read_json(ver_dir / "delivery.json") if ver_dir else {}
+        mode = resolved["mode"]
+        if mode == "live" and resolved["report_html"] is not None and resolved["report_html"].is_file():
+            data = resolved["report_html"].read_bytes()
+            ver_dir = resolved["ver_dir"]
+            verification = _read_json_file(ver_dir / "verification.json") if ver_dir else {}
+            delivery = _read_json_file(ver_dir / "delivery.json") if ver_dir else {}
+            has_pdf = resolved["des_pdf"] is not None
+        elif mode == "zip" and resolved["zip_path"] is not None and "report/audit-report.html" in resolved["zip_names"]:
+            znames = resolved["zip_names"]
+            with zipfile.ZipFile(resolved["zip_path"], "r") as zf:
+                data = zf.read("report/audit-report.html")
+                verification = _parse_json_obj(zf.read("report/verification.json").decode("utf-8")) if "report/verification.json" in znames else {}
+                delivery = _parse_json_obj(zf.read("report/delivery.json").decode("utf-8")) if "report/delivery.json" in znames else {}
+                has_pdf = "desensitized.pdf" in znames
+        else:
+            raise ProviderError("该文档尚未生成审核报告。", status_code=404, code="report_not_ready")
+
         if verification and (verification.get("findings") or verification.get("review_findings")):
             data = link_report_pages(
                 data,
                 verification,
                 embedded=embedded,
-                audit_pdf=resolved["des_pdf"] is not None,
+                audit_pdf=has_pdf,
                 captures=delivery.get("findings"),
             )
         return data
@@ -1630,12 +1908,19 @@ async def get_admin_audit_report_docx(context: Any, document_id: str) -> tuple[b
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_bundle_and_files_sync, host, entry)
-    docx_p = resolved["report_docx"]
-    if docx_p is None or not docx_p.is_file() or not _is_contained(docx_p, resolved["allowed_root"]):
+    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+
+    def _load_docx() -> bytes:
+        if resolved["mode"] == "live" and resolved["report_docx"] is not None and resolved["report_docx"].is_file():
+            return resolved["report_docx"].read_bytes()
+        if resolved["mode"] == "zip" and resolved["zip_path"] is not None and "report/audit-report.docx" in resolved["zip_names"]:
+            with zipfile.ZipFile(resolved["zip_path"], "r") as zf:
+                return zf.read("report/audit-report.docx")
         raise ProviderError("该文档暂无 Word 审核报告。", status_code=404, code="word_report_unavailable")
+
+    data = await asyncio.to_thread(_load_docx)
     stem = Path(str(entry.get("file_name") or "report")).stem
-    return await asyncio.to_thread(docx_p.read_bytes), f"文件审核_{stem}_审核报告.docx"
+    return data, f"文件审核_{stem}_审核报告.docx"
 
 
 def _fmt_cn_time(iso_str: Any) -> str:
