@@ -1036,8 +1036,11 @@ function syncResultArtifacts(document) {
   els.reportPreview.hidden = !previewUrl;
 
   if (els.reportPreview.dataset.previewUrl !== previewUrl) {
+    if (els.reportPreviewLoading) els.reportPreviewLoading.hidden = !previewUrl;
     els.reportPreview.src = previewUrl || 'about:blank';
     els.reportPreview.dataset.previewUrl = previewUrl;
+  } else if (!previewUrl && els.reportPreviewLoading) {
+    els.reportPreviewLoading.hidden = true;
   }
 }
 
@@ -2492,19 +2495,30 @@ function renderResults(payload, auditPdfUrl = '') {
   const tel = payload.telemetry;
   let telemetryBar = '';
   if (tel && typeof tel === 'object') {
+    const indexLabels = {
+      full: '全文解析',
+      toc_anchored_fast: '目录快速定位',
+      cached: '缓存复用',
+    };
+    const crossPlanLabels = {
+      deterministic_lean_plan: '规则自动编组',
+      llm_plan: '智能规划',
+      single_item_fast_path: '单项目快路径',
+      skipped: '无需跨项',
+    };
     const pieces = [];
-    if (typeof tel.elapsed_seconds === 'number') pieces.push(`耗时 ${tel.elapsed_seconds.toFixed(1)}s`);
-    else if (typeof tel.llm_cumulative_seconds === 'number') pieces.push(`模型累计 ${tel.llm_cumulative_seconds.toFixed(1)}s`);
+    if (typeof tel.elapsed_seconds === 'number') pieces.push(`审核耗时 ${formatDurationHuman(tel.elapsed_seconds)}`);
+    else if (typeof tel.llm_cumulative_seconds === 'number') pieces.push(`AI 累计耗时 ${formatDurationHuman(tel.llm_cumulative_seconds)}`);
     if (typeof tel.total_tokens === 'number' && tel.total_tokens > 0) {
-      const pct = typeof tel.cache_hit_ratio === 'number' ? `（缓存 ${(tel.cache_hit_ratio * 100).toFixed(1)}%）` : '';
-      pieces.push(`Tokens ${tel.total_tokens.toLocaleString()}${pct}`);
+      const pct = typeof tel.cache_hit_ratio === 'number' ? `（缓存命中 ${(tel.cache_hit_ratio * 100).toFixed(1)}%）` : '';
+      pieces.push(`Token 用量 ${tel.total_tokens.toLocaleString()}${pct}`);
     }
-    if (typeof tel.cost_usd === 'number' && tel.cost_usd > 0) pieces.push(`费用 $${tel.cost_usd.toFixed(4)}`);
-    if (tel.precheck?.active_operators?.length) pieces.push(`预检算子 ${tel.precheck.active_operators.length} 项`);
-    if (tel.index_mode) pieces.push(`索引:${tel.index_mode}`);
-    if (tel.cross_plan_mode) pieces.push(`跨项目:${tel.cross_plan_mode}`);
+    if (typeof tel.cost_usd === 'number' && tel.cost_usd > 0) pieces.push(`预估费用 $${tel.cost_usd.toFixed(4)}`);
+    if (tel.precheck?.active_operators?.length) pieces.push(`自动预检 ${tel.precheck.active_operators.length} 项`);
+    if (tel.index_mode) pieces.push(`解析模式：${indexLabels[tel.index_mode] || tel.index_mode}`);
+    if (tel.cross_plan_mode) pieces.push(`跨项核查：${crossPlanLabels[tel.cross_plan_mode] || tel.cross_plan_mode}`);
     if (pieces.length) {
-      telemetryBar = `<p class="muted result-telemetry" style="font-size:12px;margin:4px 0 8px;">性能观测：${escapeHtml(pieces.join(' · '))}</p>`;
+      telemetryBar = `<p class="muted result-telemetry" style="font-size:12px;margin:4px 0 8px;">执行摘要：${escapeHtml(pieces.join(' · '))}</p>`;
     }
   }
   return `
@@ -3543,6 +3557,7 @@ function start() {
     resultMaterials: document.getElementById('resultMaterials'),
     reauditResult: document.getElementById('reauditResult'),
     reportPreview: document.getElementById('reportPreview'),
+    reportPreviewLoading: document.getElementById('reportPreviewLoading'),
     reportPreviewSection: document.querySelector('.report-preview-section'),
     reportPreviewTitle: document.getElementById('reportPreviewTitle'),
     closeResult: document.getElementById('closeResult'),
@@ -3689,6 +3704,13 @@ function start() {
     switchView, openMaterialSetup, findDocument, state, els,
   });
   desensCtrl.bindDesensitizationEvents();
+  if (els.reportPreview && typeof els.reportPreview.addEventListener === 'function') {
+    const hidePreviewLoading = () => {
+      if (els.reportPreviewLoading) els.reportPreviewLoading.hidden = true;
+    };
+    els.reportPreview.addEventListener('load', hidePreviewLoading);
+    els.reportPreview.addEventListener('error', hidePreviewLoading);
+  }
   bindEvents();
   applyLocale();
   switchView('audit');

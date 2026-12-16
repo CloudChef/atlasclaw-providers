@@ -630,7 +630,7 @@ def test_document_progress_payload_running_completed_failed_and_no_path_leak(tmp
     orig_exists, orig_read = handlers._owned_file_exists, handlers._read_owned_file
     try:
         handlers.report_data_dir = lambda _h: tmp_path
-        handlers._document_dir = lambda _c, _id: doc_dir
+        handlers._document_dir = lambda _c, _id, *_a: doc_dir
         handlers._owned_file_exists = lambda _c, p: Path(p).is_file()
         handlers._read_owned_file = lambda _c, p: (Path(p).read_bytes(), Path(p))
 
@@ -1205,7 +1205,7 @@ def test_progress_stage1_parsed_rules_and_stage6_individual_precheck_chips(tmp_p
     orig_exists, orig_read = handlers._owned_file_exists, handlers._read_owned_file
     try:
         handlers.report_data_dir = lambda _h: tmp_path
-        handlers._document_dir = lambda _c, _id: doc_dir
+        handlers._document_dir = lambda _c, _id, *_a: doc_dir
         handlers._owned_file_exists = lambda _c, p: Path(p).is_file()
         handlers._read_owned_file = lambda _c, p: (Path(p).read_bytes(), Path(p))
         doc = {

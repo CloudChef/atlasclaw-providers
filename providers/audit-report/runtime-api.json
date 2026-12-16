@@ -665,6 +665,16 @@
       "response": "json"
     },
     {
+      "id": "desensitization.policy",
+      "method": "GET",
+      "path": "desensitization/policy",
+      "module": "api/handlers.py",
+      "handler": "get_desensitization_policy",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
       "id": "documents.desensitization.receipt",
       "method": "GET",
       "path": "documents/{document_id}/desensitization/receipt",

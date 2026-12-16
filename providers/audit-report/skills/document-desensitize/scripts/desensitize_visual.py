@@ -19,6 +19,7 @@ import json
 import math
 import os
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -334,12 +335,17 @@ def apply_image_redactions(
             applied += 1
 
         ext = output_path.suffix.lower()
-        if ext in (".jpg", ".jpeg"):
-            work.save(output_path, format="JPEG", quality=92, optimize=True)
-        elif ext == ".webp":
-            work.save(output_path, format="WEBP", quality=92)
-        else:
-            work.save(output_path, format="PNG", optimize=True)
+        tmp_out = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            if ext in (".jpg", ".jpeg"):
+                work.save(tmp_out, format="JPEG", quality=92, optimize=True)
+            elif ext == ".webp":
+                work.save(tmp_out, format="WEBP", quality=92)
+            else:
+                work.save(tmp_out, format="PNG", optimize=True)
+            tmp_out.replace(output_path)
+        finally:
+            tmp_out.unlink(missing_ok=True)
 
     return {
         "width": width,

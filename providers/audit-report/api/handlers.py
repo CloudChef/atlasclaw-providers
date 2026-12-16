@@ -3086,6 +3086,11 @@ async def cancel_document_desensitization(request: Any, context: Any) -> dict[st
     return await desensitization_service.cancel_document_desensitization(context, store, document)
 
 
+async def get_desensitization_policy(request: Any, context: Any) -> dict[str, Any]:
+    """Return desensitization specification metadata for the UI specification modal."""
+    return desensitization_service.get_policy_info()
+
+
 async def get_document_desensitization_receipt(request: Any, context: Any) -> dict[str, Any]:
     """Return the sanitized human desensitization confirmation receipt for this document."""
     store = _store(context)
