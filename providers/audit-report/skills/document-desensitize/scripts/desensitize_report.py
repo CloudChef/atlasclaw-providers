@@ -566,12 +566,47 @@ def _page_needs_table_detection(
         text, rect = line["text"], line["rect"]
         if _is_technical_dut_line(text, rect, has_technical_header, technical_hints):
             continue
-        if is_label(text):
-            return True
-        if any(True for _ in _sensitive_ranges(text)):
-            return True
-        for seg in line.get("span_texts", ()):
-            if seg and is_label(seg):
+        lv_match = LABEL_VALUE_RE.match(text)
+        inline_rhs = lv_match.group(2).strip() if lv_match else ""
+        has_single_cell_inline_val = bool(
+            inline_rhs
+            and "  " not in inline_rhs
+            and "\t" not in inline_rhs
+            and not _matches_labels(inline_rhs, FIELD_LABELS)
+        )
+        if not has_single_cell_inline_val:
+            if is_label(text):
+                return True
+            if any(True for _ in _sensitive_ranges(text)):
+                return True
+        span_items = line.get("span_items")
+        if span_items:
+            n_spans = len(span_items)
+            for s_idx, (seg, s_rect) in enumerate(span_items):
+                if not seg or not is_label(seg):
+                    continue
+                seg_lv = LABEL_VALUE_RE.match(seg)
+                seg_rhs = seg_lv.group(2).strip() if seg_lv else ""
+                if seg_rhs and "  " not in seg_rhs and "\t" not in seg_rhs and not _matches_labels(seg_rhs, FIELD_LABELS):
+                    continue
+                if _is_bare_dut(seg):
+                    if _is_technical_dut_line(seg, s_rect, has_technical_header, technical_hints):
+                        continue
+                    prev_tight = s_idx > 0 and (s_rect.x0 - span_items[s_idx - 1][1].x1) < 4.0 and not _matches_labels(span_items[s_idx - 1][0], FIELD_LABELS)
+                    next_tight = (s_idx + 1 < n_spans) and (span_items[s_idx + 1][1].x0 - s_rect.x1) < 4.0 and not _matches_labels(span_items[s_idx + 1][0], FIELD_LABELS)
+                    if prev_tight or next_tight:
+                        continue
+                return True
+        else:
+            for seg in line.get("span_texts", ()):
+                if not seg or not is_label(seg):
+                    continue
+                seg_lv = LABEL_VALUE_RE.match(seg)
+                seg_rhs = seg_lv.group(2).strip() if seg_lv else ""
+                if seg_rhs and "  " not in seg_rhs and "\t" not in seg_rhs and not _matches_labels(seg_rhs, FIELD_LABELS):
+                    continue
+                if _is_bare_dut(seg) and _is_technical_dut_line(seg, rect, has_technical_header, technical_hints):
+                    continue
                 return True
         if "  " in text or "\t" in text:
             for seg in re.split(r"(?: {2,}|\t+)", text):
@@ -631,6 +666,7 @@ def desensitize_pdf(
     ocr_runner: Callable[[Any], list[dict[str, Any]]] | None = None,
     policy: DesensitizationPolicy | None = None,
     scan_residual: bool = False,
+    progress_callback: Callable[[int, str], None] | None = None,
 ) -> dict:
     try:
         import pymupdf
@@ -675,10 +711,44 @@ def desensitize_pdf(
         }
         limit = doc.page_count if max_pages is None else min(doc.page_count, max_pages)
         ocr_statuses_seen: set[str] = set()
+        import time as _time
+        last_progress_ts = 0.0
+
+        # Pre-count body image xrefs across pages so benign repeated template/watermark graphics
+        # (appearing on >=3 pages) are OCR-checked at most once instead of rasterizing every text page.
+        repeated_body_xrefs: set[int] = set()
+        repeated_xref_sensitive: dict[int, bool] = {}
+        if enable_ocr and limit >= 3:
+            body_xref_pages: dict[int, int] = {}
+            for p_idx in range(limit):
+                pg = doc[p_idx]
+                ph_lim = pg.rect.height
+                if ph_lim <= 0:
+                    continue
+                seen_on_pg: set[int] = set()
+                for inf in pg.get_image_info(xrefs=True):
+                    xr = int(inf.get("xref") or 0)
+                    bb = inf.get("bbox")
+                    if xr <= 0 or not bb or xr in seen_on_pg:
+                        continue
+                    if not (bb[3] <= ph_lim * 0.16 or bb[1] >= ph_lim * 0.92):
+                        seen_on_pg.add(xr)
+                        body_xref_pages[xr] = body_xref_pages.get(xr, 0) + 1
+            min_repeat = max(3, min(5, limit))
+            repeated_body_xrefs = {xr for xr, cnt in body_xref_pages.items() if cnt >= min_repeat}
 
         for page_index in range(limit):
             page = doc[page_index]
             page_no = page_index + 1
+            if progress_callback is not None:
+                now_ts = _time.monotonic()
+                if page_index == 0 or page_no == limit or (now_ts - last_progress_ts) >= 0.5:
+                    pct = 24 + int((page_no / max(1, limit)) * 46)
+                    try:
+                        progress_callback(pct, f"正在擦除正文与表格敏感信息（第 {page_no}/{limit} 页）…")
+                    except Exception:
+                        pass
+                    last_progress_ts = now_ts
             rects = []
 
             flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
@@ -689,15 +759,19 @@ def desensitize_pdf(
                     chars = [char for span in spans for char in span.get("chars", [])]
                     text = "".join(char["c"] for char in chars)
                     if text.strip():
-                        span_texts = [
-                            "".join(char["c"] for char in span.get("chars", [])).strip()
-                            for span in spans
-                        ]
+                        span_texts = []
+                        span_items = []
+                        for span in spans:
+                            s_txt = "".join(char["c"] for char in span.get("chars", [])).strip()
+                            span_texts.append(s_txt)
+                            if s_txt and span.get("bbox"):
+                                span_items.append((s_txt, pymupdf.Rect(span["bbox"])))
                         lines.append({
                             "text": text,
                             "rect": pymupdf.Rect(line["bbox"]),
                             "chars": chars,
                             "span_texts": span_texts,
+                            "span_items": span_items,
                         })
             labeled_sig_regions = _signature_regions_with_labels(page, lines, pymupdf) if any(
                 _matches_labels(line["text"].split(":", 1)[0].split("：", 1)[0], SIGNATURE_LABELS) for line in lines
@@ -843,10 +917,11 @@ def desensitize_pdf(
 
             image_rects = []
             body_image_regions: list[tuple[float, float, float, float]] = []
+            unchecked_repeated_xrefs: list[int] = []
             seen_image_boxes = set()
             has_body_images = False
             # Header/footer logo images: redact images in the top/bottom bands.
-            for info in page.get_image_info():
+            for info in page.get_image_info(xrefs=True):
                 bbox = info.get("bbox")
                 if not bbox:
                     continue
@@ -859,6 +934,13 @@ def desensitize_pdf(
                         image_rects.append(rect)
                         stats["removed_header_images"] += 1
                 else:
+                    xr = int(info.get("xref") or 0)
+                    if xr in repeated_body_xrefs:
+                        known_sens = repeated_xref_sensitive.get(xr)
+                        if known_sens is False:
+                            continue
+                        if known_sens is None:
+                            unchecked_repeated_xrefs.append(xr)
                     has_body_images = True
                     clipped = rect & page.rect
                     if not clipped.is_empty and page.rect.width > 0 and page.rect.height > 0:
@@ -877,6 +959,12 @@ def desensitize_pdf(
 
             # L2 Offline OCR on scanned pages (no text layer) or pages containing body images
             if enable_ocr and (not lines or has_body_images):
+                if progress_callback is not None:
+                    pct_ocr = 70 + int((page_no / max(1, limit)) * 16)
+                    try:
+                        progress_callback(pct_ocr, f"正在执行嵌图视觉脱敏（第 {page_no}/{limit} 页）…")
+                    except Exception:
+                        pass
                 ocr_boxes, ocr_st = detect_pdf_page_ocr_boxes(
                     page,
                     pol,
@@ -886,6 +974,15 @@ def desensitize_pdf(
                     ocr_runner=ocr_runner,
                     image_regions=body_image_regions if lines else None,
                 )
+                if unchecked_repeated_xrefs and ocr_st in {"ok", "cached"}:
+                    # Only mark repeated template xrefs benign when the page had no other unique photos
+                    # or when zero sensitive OCR boxes were found on the page.
+                    if not ocr_boxes:
+                        for xr in unchecked_repeated_xrefs:
+                            repeated_xref_sensitive[xr] = False
+                    elif len(unchecked_repeated_xrefs) == len(body_image_regions):
+                        for xr in unchecked_repeated_xrefs:
+                            repeated_xref_sensitive[xr] = True
                 ocr_statuses_seen.add(ocr_st)
                 if ocr_boxes:
                     stats["ocr_boxes"].extend(ocr_boxes)
@@ -951,6 +1048,7 @@ def desensitize_pdf(
                 if len(warnings_all) >= 50:
                     break
             stats["residual_warnings"] = warnings_all[:50]
+            stats["residual_scanned"] = True
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         doc.save(str(output_path), garbage=4, deflate=True)

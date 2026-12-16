@@ -980,5 +980,130 @@ async def test_embedded_image_redaction_preserves_shared_standard_inode_and_conf
     assert doc2["id"] in launched
 
 
+@pytest.mark.asyncio
+async def test_reaudit_skips_desensitization_step_when_already_confirmed_and_requires_step2_on_new_attachment(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import audit_service
+
+    ctx = _context(tmp_path)
+    await _create_standard_record(ctx, "std-r1", "rules-v1.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+    await _create_standard_record(ctx, "std-r2", "rules-v2.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+    await standards_service.prepare_standard(ctx.host, "std-r1")
+    await standards_service.prepare_standard(ctx.host, "std-r2")
+
+    doc = await _create_document_record(
+        ctx, "speaker.pdf", _make_pdf_bytes(["Report No.: GDTSQ2619345", "Client: SecretOEM"]),
+    )
+    doc_id = doc["id"]
+    ctx.path_params = {"document_id": doc_id}
+
+    launched_runs: list[dict] = []
+
+    async def fake_start_confirmed(
+        context, store, document, *, attempt_dir, attempt_id, standard_ids, attachment_ids, confirmation_receipt,
+        allow_from_non_awaiting=False,
+    ):
+        await store.update(
+            str(document["id"]),
+            status="running",
+            snapshot_attempt_id=attempt_id,
+            desensitized_path=confirmation_receipt["report_desensitized_path"],
+        )
+        launched_runs.append({
+            "attempt_id": attempt_id,
+            "attempt_dir": attempt_dir,
+            "standard_ids": list(standard_ids),
+            "attachment_ids": list(attachment_ids),
+            "receipt": confirmation_receipt,
+            "allow_from_non_awaiting": allow_from_non_awaiting,
+        })
+
+    monkeypatch.setattr(audit_service, "start_confirmed_document_audit", fake_start_confirmed)
+    monkeypatch.setattr(audit_service, "_preflight_visual_model", lambda *_a, **_kw: asyncio.sleep(0))
+
+    # 1. Before initial confirmation, material draft reports can_reuse_desensitization == False
+    draft0 = await handlers.create_or_load_material_draft(_Request(), ctx)
+    assert draft0["can_reuse_desensitization"] is False
+
+    # 2. Complete first-time desensitization & human confirmation
+    await handlers.prepare_document_desensitization(
+        _Request(payload={"standard_ids": ["std-r1"], "attachment_ids": [], "sync": True}), ctx,
+    )
+    ctx.path_params = {"document_id": doc_id, "item_id": "_bulk_group"}
+    m_rev = await handlers.patch_document_desensitization_item(
+        _Request(payload={"category": "all", "reviewed": True}), ctx,
+    )
+    ctx.path_params = {"document_id": doc_id}
+    first_confirm = await handlers.confirm_document_desensitization(
+        _Request(payload={
+            "attempt_id": m_rev["attempt_id"],
+            "bundle_sha256": m_rev["bundle_sha256"],
+            "acknowledged_declaration": True,
+            "acknowledged_residual_risks": True,
+        }),
+        ctx,
+    )
+    assert len(launched_runs) == 1
+    store = HostDocumentRepository(ctx.host)
+    await store.update(doc_id, status="completed", progress=100, progress_text="审核完成")
+
+    # 3. Re-audit material setup now reports can_reuse_desensitization == True!
+    draft1 = await handlers.create_or_load_material_draft(_Request(), ctx)
+    assert draft1["can_reuse_desensitization"] is True
+
+    # Switch shared standard selection to std-r2 and click 执行文档审核 (auto_start_if_confirmed=True)
+    patched_draft = await handlers.update_material_draft(
+        _Request(payload={
+            "draft_id": draft1["draft_id"],
+            "revision": draft1["revision"],
+            "remove_ids": ["std-r1"],
+            "add_ids": ["std-r2"],
+        }),
+        ctx,
+    )
+    direct_resp = await handlers.prepare_document_desensitization(
+        _Request(payload={
+            "draft_id": draft1["draft_id"],
+            "revision": patched_draft["revision"],
+            "attachment_ids": [],
+            "auto_start_if_confirmed": True,
+        }),
+        ctx,
+    )
+    assert direct_resp["reused_confirmation"] is True
+    assert direct_resp["status"] == "running"
+    assert len(launched_runs) == 2
+    assert launched_runs[1]["allow_from_non_awaiting"] is True
+    assert launched_runs[1]["standard_ids"] == ["std-r2"]
+    assert launched_runs[1]["receipt"]["reused_from_confirmation_id"] == first_confirm["confirmation"]["confirmation_id"]
+    # Confirm desensitized report in new run still has Client redacted!
+    import pymupdf
+    with pymupdf.open(launched_runs[1]["receipt"]["report_desensitized_path"]) as rpt_doc:
+        assert "SecretOEM" not in rpt_doc[0].get_text("text")
+
+    # 4. If user uploads a brand-new unconfirmed attachment on re-audit, auto_start_if_confirmed MUST NOT bypass Step 2!
+    await store.update(doc_id, status="completed", progress=100, progress_text="审核完成")
+    new_att = await handlers.upload_attachment(
+        _Request(form={"file": _Upload("new-order.txt", b"Client: NewSecretCorp\nReport No.: GDTSQ2619345\n")}),
+        ctx,
+    )
+    draft2 = await handlers.create_or_load_material_draft(_Request(), ctx)
+    step2_resp = await handlers.prepare_document_desensitization(
+        _Request(payload={
+            "draft_id": draft2["draft_id"],
+            "revision": draft2["revision"],
+            "attachment_ids": [new_att["id"]],
+            "auto_start_if_confirmed": True,
+            "sync": True,
+        }),
+        ctx,
+    )
+    assert step2_resp.get("reused_confirmation") is not True
+    assert step2_resp["status"] == "awaiting_confirmation"
+    assert len(launched_runs) == 2
+
+
+
 
 

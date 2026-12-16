@@ -3,7 +3,7 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=9';
+import { createDesensitizationController } from './desensitization.js?v=10';
 import { createAdminAuditController } from './admin-audit.js?v=2';
 
 let desensCtrl = null;
@@ -238,6 +238,12 @@ const MESSAGES = {
     attachmentRemoveFailed: '附件移除失败：{message}',
     startConfiguredAudit: '下一步：文档脱敏',
     startingAudit: '正在执行文档脱敏…',
+    startDirectReaudit: '执行文档审核',
+    startingDirectReaudit: '正在启动文档审核…',
+    reopenDesensSetup: '重新调整脱敏',
+    desensStepReusedHint: '已确认脱敏（自动复用）',
+    desensStepDefaultHint: '核验脱敏合规后放行',
+    reauditStartedReusedDesens: '已自动复用历史脱敏确认文档，开始执行文档审核',
     setupCancelled: '取消',
     setupSavedFailed: '审核未能启动，已保留当前选择。{message}',
     nextReport: '已开始审核，继续配置下一份报告',
@@ -560,6 +566,12 @@ const MESSAGES = {
     attachmentRemoveFailed: 'Could not remove attachment: {message}',
     startConfiguredAudit: 'Next: Preview desensitization',
     startingAudit: 'Preparing preview...',
+    startDirectReaudit: 'Run document audit',
+    startingDirectReaudit: 'Starting document audit...',
+    reopenDesensSetup: 'Adjust desensitization',
+    desensStepReusedHint: 'Confirmed (auto-reused)',
+    desensStepDefaultHint: 'Verify & approve',
+    reauditStartedReusedDesens: 'Reused confirmed desensitized bundle and started audit',
     setupCancelled: 'Cancel',
     setupSavedFailed: 'The audit could not start. Your current selections are saved here. {message}',
     nextReport: 'Audit started. Configure the next report.',
@@ -1959,6 +1971,10 @@ function createMaterialDraft(payload) {
     undesensitizedSelectedCount: Number(payload.undesensitized_selected_count) || 0,
     undesensitizedSelectedIds: (payload.undesensitized_selected_ids || []).map(String),
     undesensitizedSelectedNames: (payload.undesensitized_selected_names || []).map(String),
+    canReuseDesensitization: Boolean(payload.can_reuse_desensitization),
+    confirmedAttachmentIds: (payload.confirmed_attachment_ids || []).map(String),
+    priorConfirmedBy: String(payload.prior_confirmed_by || ''),
+    priorConfirmedAt: String(payload.prior_confirmed_at || ''),
     attachments: [],
     attachmentTotal: Number(payload.attachment_count) || 0,
     attachmentSelected: new Set(),
@@ -2076,6 +2092,23 @@ function renderMaterialSetup() {
   else setMaterialError('');
   els.setupSelectionSummary.textContent = t('selectionSummary', { standards: draft.selectedCount, attachments: draft.attachmentIds.length });
   const unavailable = state.materialLoading || Boolean(state.materialLoadError);
+  const confirmedAttSet = new Set((draft.confirmedAttachmentIds || []).map(String));
+  const skipDesens = Boolean(draft.canReuseDesensitization)
+    && (draft.attachmentIds || []).every(id => confirmedAttSet.has(String(id)));
+  if (els.setupStepDesens) els.setupStepDesens.classList?.toggle('is-done', skipDesens);
+  if (els.setupStepDesensLine) els.setupStepDesensLine.classList?.toggle('is-done', skipDesens);
+  if (els.setupStepDesensNum) els.setupStepDesensNum.textContent = skipDesens ? '✓' : '2';
+  if (els.setupStepDesensHint) {
+    els.setupStepDesensHint.textContent = t(skipDesens ? 'desensStepReusedHint' : 'desensStepDefaultHint');
+  }
+  if (els.reopenDesensSetup) {
+    els.reopenDesensSetup.hidden = !skipDesens;
+    els.reopenDesensSetup.textContent = t('reopenDesensSetup');
+    els.reopenDesensSetup.disabled = unavailable || Boolean(state.attachmentUploads) || state.auditStarting || state.draftPending;
+  }
+  if (!state.auditStarting && els.startConfiguredAudit) {
+    els.startConfiguredAudit.textContent = t(skipDesens ? 'startDirectReaudit' : 'startConfiguredAudit');
+  }
   els.addAttachmentButton.disabled = unavailable || state.auditStarting;
   els.attachmentInput.disabled = unavailable || state.auditStarting;
   els.startConfiguredAudit.disabled = unavailable || Boolean(state.attachmentUploads) || state.auditStarting || state.draftPending;
@@ -2418,7 +2451,8 @@ async function clearMaterialSelection() {
   await patchMaterialDraft({ clear: true }, () => loadMaterialPage(state.materialPages[state.setupDocumentId]?.page || 1));
 }
 
-async function startConfiguredAudit() {
+async function startConfiguredAudit(options) {
+  const forceDesensitize = Boolean(options && typeof options === 'object' && options.forceDesensitize === true);
   const draft = materialDraft();
   if (!draft || state.materialLoading || state.materialLoadError || state.attachmentUploads || state.auditStarting || state.draftPending) return;
   const documentId = state.setupDocumentId;
@@ -2428,7 +2462,7 @@ async function startConfiguredAudit() {
     const actionsHtml = typeof buildInvalidSetupActions === 'function' ? buildInvalidSetupActions(invalidTotal) : '';
     setMaterialError(msg, false, actionsHtml);
     if (typeof showConfirm === 'function' && els.confirmDialog) {
-      showConfirm(`${msg}是否自动移除这些失效资料，并按当前勾选的有效资料继续执行文档脱敏？`, () => pruneInvalidSelections({ andProceed: true }));
+      showConfirm(`${msg}是否自动移除这些失效资料，并按当前勾选的有效资料继续执行？`, () => pruneInvalidSelections({ andProceed: true }));
     } else if (typeof showToast === 'function') {
       showToast(msg, 'error');
     }
@@ -2450,24 +2484,46 @@ async function startConfiguredAudit() {
     showToast(msg, 'error');
     return;
   }
+  const confirmedAttSet = new Set((draft.confirmedAttachmentIds || []).map(String));
+  const skipDesens = !forceDesensitize
+    && Boolean(draft.canReuseDesensitization)
+    && (draft.attachmentIds || []).every(id => confirmedAttSet.has(String(id)));
   state.auditStarting = true;
   els.cancelSetup.disabled = true;
   els.setupBack.disabled = true;
+  if (els.reopenDesensSetup) els.reopenDesensSetup.disabled = true;
   els.startConfiguredAudit.disabled = true;
-  els.startConfiguredAudit.textContent = t('startingAudit');
+  els.startConfiguredAudit.textContent = t(skipDesens ? 'startingDirectReaudit' : 'startingAudit');
   els.startConfiguredAudit.classList?.add('is-loading');
   try {
-    await api(`/documents/${encodeURIComponent(documentId)}/desensitization/prepare`, {
+    const bodyJson = skipDesens
+      ? JSON.stringify({ ...auditSelectionPayload(draft), auto_start_if_confirmed: true })
+      : (forceDesensitize
+        ? JSON.stringify({ ...auditSelectionPayload(draft), force_desensitize: true })
+        : JSON.stringify(auditSelectionPayload(draft)));
+    const prepResp = await api(`/documents/${encodeURIComponent(documentId)}/desensitization/prepare`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(auditSelectionPayload(draft)),
+      body: bodyJson,
     });
     delete state.materialDrafts[documentId];
     state.auditStarting = false;
     els.cancelSetup.disabled = false;
     els.setupBack.disabled = false;
+    if (els.reopenDesensSetup) els.reopenDesensSetup.disabled = false;
     const remainingQueue = [...(state.setupQueue || [])];
     state.setupQueue = [];
+    if (prepResp && prepResp.reused_confirmation && prepResp.status === 'running') {
+      showToast(t('reauditStartedReusedDesens'), 'success');
+      notifyCore(t('auditStarted'), 'success');
+      await loadDocuments();
+      if (remainingQueue.length > 0 && typeof openMaterialSetup === 'function') {
+        await openMaterialSetup(remainingQueue[0], remainingQueue.slice(1));
+      } else {
+        switchView('audit');
+      }
+      return;
+    }
     void loadDocuments();
     if (typeof desensCtrl !== 'undefined' && desensCtrl?.openConfirmWorkbench) {
       await desensCtrl.openConfirmWorkbench(documentId, remainingQueue);
@@ -2482,8 +2538,13 @@ async function startConfiguredAudit() {
     state.auditStarting = false;
     els.cancelSetup.disabled = false;
     els.setupBack.disabled = false;
+    if (els.reopenDesensSetup) els.reopenDesensSetup.disabled = false;
     els.startConfiguredAudit.classList?.remove('is-loading');
-    els.startConfiguredAudit.textContent = t('startConfiguredAudit');
+    const latestDraft = state.materialDrafts?.[documentId];
+    const latestSkip = !forceDesensitize
+      && Boolean(latestDraft?.canReuseDesensitization)
+      && (latestDraft?.attachmentIds || []).every(id => new Set((latestDraft?.confirmedAttachmentIds || []).map(String)).has(String(id)));
+    els.startConfiguredAudit.textContent = t(latestSkip ? 'startDirectReaudit' : 'startConfiguredAudit');
     if (state.setupDocumentId === documentId) {
       els.startConfiguredAudit.disabled = Boolean(state.materialLoadError);
     }
@@ -3707,6 +3768,9 @@ function bindEvents() {
   els.managementBody.addEventListener('click', managementEvents);
   els.setupBack.addEventListener('click', cancelMaterialSetup);
   els.cancelSetup.addEventListener('click', cancelMaterialSetup);
+  if (els.reopenDesensSetup) {
+    els.reopenDesensSetup.addEventListener('click', () => startConfiguredAudit({ forceDesensitize: true }));
+  }
   els.startConfiguredAudit.addEventListener('click', startConfiguredAudit);
   els.standardChoices.addEventListener('change', changeMaterialSelection);
   els.standardChoices.addEventListener('click', event => {
@@ -3866,6 +3930,7 @@ function applyLocale() {
   document.getElementById('optionalLabel').textContent = t('optional');
   els.addAttachmentButton.textContent = t('addAttachment');
   els.cancelSetup.textContent = t('setupCancelled');
+  if (els.reopenDesensSetup) els.reopenDesensSetup.textContent = t('reopenDesensSetup');
   els.startConfiguredAudit.textContent = t('startConfiguredAudit');
   els.reauditResult.textContent = t('newAudit');
   document.getElementById('uploadTitle').textContent = t('uploadTitle');
@@ -3976,6 +4041,11 @@ function start() {
     setupSelectionSummary: document.getElementById('setupSelectionSummary'),
     setupBack: document.getElementById('setupBack'),
     cancelSetup: document.getElementById('cancelSetup'),
+    reopenDesensSetup: document.getElementById('reopenDesensSetup'),
+    setupStepDesens: document.getElementById('setupStepDesens'),
+    setupStepDesensLine: document.getElementById('setupStepDesensLine'),
+    setupStepDesensNum: document.getElementById('setupStepDesensNum'),
+    setupStepDesensHint: document.getElementById('setupStepDesensHint'),
     startConfiguredAudit: document.getElementById('startConfiguredAudit'),
     addAttachmentButton: document.getElementById('addAttachmentButton'),
     attachmentInput: document.getElementById('attachmentInput'),

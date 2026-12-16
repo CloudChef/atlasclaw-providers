@@ -10,15 +10,29 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 import zipfile
 from collections import Counter
 from pathlib import Path
+from typing import Callable
 from xml.etree import ElementTree as ET
 
 import pymupdf
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
+_VISUAL_CACHE_LOCKS_GUARD = threading.Lock()
+_VISUAL_CACHE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_visual_cache_lock(cache_dir: Path) -> threading.Lock:
+    key = str(cache_dir.resolve())
+    with _VISUAL_CACHE_LOCKS_GUARD:
+        lock = _VISUAL_CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _VISUAL_CACHE_LOCKS[key] = lock
+        return lock
 
 PREPARATION_VERSION = 16
 VISUAL_SOURCE_VERSION = 2
@@ -75,6 +89,7 @@ def prepare_visual_pdf(
     output_dir: str | Path,
     *,
     desensitized_pdf: str | Path | None = None,
+    source_sha256: str | None = None,
 ) -> dict:
     """Return a PDF for visual review.
 
@@ -103,7 +118,7 @@ def prepare_visual_pdf(
     source = Path(source).resolve()
     if source.suffix.lower() not in {".pdf", ".docx"} or not source.is_file():
         raise ValueError("A readable PDF or DOCX report is required for visual review")
-    source_sha = file_digest(source)
+    source_sha = str(source_sha256 or "").strip().lower() or file_digest(source)
     if source.suffix.lower() == ".pdf":
         pdf = source
         page_count = _read_valid_pdf_pages(pdf)
@@ -112,60 +127,63 @@ def prepare_visual_pdf(
         return {"pdf": str(pdf), "page_count": page_count, "source_sha256": source_sha,
                 "desensitized": False, "conversion_renderer": "none (source PDF)"}
 
-    pdf = output_dir / "visual-source.pdf"
-    meta_path = output_dir / "visual-source.meta.json"
-    cached_sha = ""
-    cached_renderer = "LibreOffice"
-    cached_version = 0
-    if meta_path.is_file():
+    with _get_visual_cache_lock(output_dir):
+        pdf = output_dir / "visual-source.pdf"
+        meta_path = output_dir / "visual-source.meta.json"
+        cached_sha = ""
+        cached_renderer = "LibreOffice"
+        cached_version = 0
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    cached_sha = str(meta.get("source_sha256") or "")
+                    cached_renderer = str(meta.get("conversion_renderer") or "LibreOffice")
+                    raw_ver = meta.get("visual_source_version")
+                    cached_version = int(raw_ver) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
+            except (OSError, ValueError):
+                cached_sha = ""
+        if cached_sha == source_sha and cached_version == VISUAL_SOURCE_VERSION:
+            cached_pages = _read_valid_pdf_pages(pdf)
+            if cached_pages is not None:
+                return {"pdf": str(pdf), "page_count": cached_pages, "source_sha256": source_sha,
+                        "conversion_renderer": cached_renderer, "cached": True,
+                        "visual_source_version": VISUAL_SOURCE_VERSION}
+
+        import shutil
+
+        work_dir = output_dir / f".visual-tmp-{uuid.uuid4().hex}"
+        work_dir.mkdir(parents=True, exist_ok=True)
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if isinstance(meta, dict):
-                cached_sha = str(meta.get("source_sha256") or "")
-                cached_renderer = str(meta.get("conversion_renderer") or "LibreOffice")
-                raw_ver = meta.get("visual_source_version")
-                cached_version = int(raw_ver) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
-        except (OSError, ValueError):
-            cached_sha = ""
-    if cached_sha == source_sha and cached_version == VISUAL_SOURCE_VERSION:
-        cached_pages = _read_valid_pdf_pages(pdf)
-        if cached_pages is not None:
-            return {"pdf": str(pdf), "page_count": cached_pages, "source_sha256": source_sha,
-                    "conversion_renderer": cached_renderer, "cached": True}
-
-    import shutil
-
-    work_dir = output_dir / f".visual-tmp-{uuid.uuid4().hex}"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        from extract_report import convert_office
-        candidate = work_dir / "visual-source.pdf"
-        converted, _note = convert_office(source, work_dir, "pdf")
-        if converted is None:
-            _convert_docx_with_word(source, candidate)
-            conversion_renderer = "Microsoft Word"
-        else:
-            converted.replace(candidate)
-            conversion_renderer = "LibreOffice"
-        page_count = _read_valid_pdf_pages(candidate)
-        if page_count is None:
-            raise ValueError("Visual PDF is empty or encrypted")
-        candidate.replace(pdf)
-        meta_tmp = work_dir / "visual-source.meta.json"
-        meta_tmp.write_text(
-            json.dumps({
-                "source_sha256": source_sha,
-                "page_count": page_count,
-                "conversion_renderer": conversion_renderer,
-                "visual_source_version": VISUAL_SOURCE_VERSION,
-            }),
-            encoding="utf-8",
-        )
-        meta_tmp.replace(meta_path)
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
-    return {"pdf": str(pdf), "page_count": page_count, "source_sha256": source_sha,
-            "conversion_renderer": conversion_renderer, "cached": False}
+            from extract_report import convert_office
+            candidate = work_dir / "visual-source.pdf"
+            converted, _note = convert_office(source, work_dir, "pdf")
+            if converted is None:
+                _convert_docx_with_word(source, candidate)
+                conversion_renderer = "Microsoft Word"
+            else:
+                converted.replace(candidate)
+                conversion_renderer = "LibreOffice"
+            page_count = _read_valid_pdf_pages(candidate)
+            if page_count is None:
+                raise ValueError("Visual PDF is empty or encrypted")
+            candidate.replace(pdf)
+            meta_tmp = work_dir / "visual-source.meta.json"
+            meta_tmp.write_text(
+                json.dumps({
+                    "source_sha256": source_sha,
+                    "page_count": page_count,
+                    "conversion_renderer": conversion_renderer,
+                    "visual_source_version": VISUAL_SOURCE_VERSION,
+                }),
+                encoding="utf-8",
+            )
+            meta_tmp.replace(meta_path)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        return {"pdf": str(pdf), "page_count": page_count, "source_sha256": source_sha,
+                "conversion_renderer": conversion_renderer, "cached": False,
+                "visual_source_version": VISUAL_SOURCE_VERSION}
 
 
 def file_digest(path: Path) -> str:
@@ -252,6 +270,9 @@ def prepare_report(
     ocr_model_dir: str | Path | None = None,
     ocr_cache_dir: str | Path | None = None,
     ocr_disabled_boxes: set[str] | None = None,
+    source_sha256: str | None = None,
+    scan_residual: bool = True,
+    progress_callback: Callable[[int, str], None] | None = None,
 ) -> dict:
     """Desensitize a PDF/DOCX and return its checked PDF and local provenance.
 
@@ -265,8 +286,8 @@ def prepare_report(
     if source.suffix.lower() not in {".pdf", ".docx"} or not source.is_file():
         raise ValueError("A readable PDF or DOCX report is required")
     output_dir.mkdir(parents=True, exist_ok=True)
-    original_sha = file_digest(source)
-    from docx_table_supplement import has_floating_tables, read_table_supplement, write_table_supplement
+    original_sha = str(source_sha256 or "").strip().lower() or file_digest(source)
+    from docx_table_supplement import read_table_supplement, write_table_supplement
 
     has_custom_overrides = bool(custom_terms or manual_boxes or enable_ocr or ocr_disabled_boxes)
     record_path = output_dir / "preparation.json"
@@ -296,13 +317,19 @@ def prepare_report(
     conversion_renderer = "none (source PDF)"
     single_pass_pdf_redaction = False
     metadata_already_cleared = False
+    known_prepared_pages: int | None = None
     if subprocess.run is _ORIG_SUBPROCESS_RUN:
         if str(scripts) not in sys.path:
             sys.path.insert(0, str(scripts))
         import desensitize_report as _dr
         if source.suffix.lower() == ".docx":
             convert_dir = Path(visual_cache_dir).resolve() if visual_cache_dir is not None else (stage / "converted")
-            visual_info = prepare_visual_pdf(source, convert_dir)
+            if progress_callback is not None:
+                try:
+                    progress_callback(14, "正在转换 Word 文档版式…")
+                except Exception:
+                    pass
+            visual_info = prepare_visual_pdf(source, convert_dir, source_sha256=original_sha)
             conversion_renderer = str(visual_info.get("conversion_renderer") or "LibreOffice")
             redaction_input = Path(visual_info["pdf"])
             single_pass_pdf_redaction = True
@@ -310,19 +337,28 @@ def prepare_report(
             redaction_input = source
         sanitized = stage / "desensitized.pdf"
         try:
+            desens_kwargs: dict = {
+                "tables": True,
+                "clear_metadata": True,
+                "custom_terms": custom_terms,
+                "manual_boxes": manual_boxes,
+                "enable_ocr": enable_ocr,
+                "ocr_model_dir": ocr_model_dir,
+                "ocr_cache_dir": Path(ocr_cache_dir).resolve() if ocr_cache_dir else (output_dir / ".ocr-cache"),
+                "ocr_disabled_boxes": ocr_disabled_boxes,
+                "scan_residual": scan_residual,
+            }
+            import inspect as _inspect
+            if "progress_callback" in _inspect.signature(_dr.desensitize_pdf).parameters:
+                desens_kwargs["progress_callback"] = progress_callback
             summary = _dr.desensitize_pdf(
                 redaction_input,
                 sanitized,
-                tables=True,
-                clear_metadata=True,
-                custom_terms=custom_terms,
-                manual_boxes=manual_boxes,
-                enable_ocr=enable_ocr,
-                ocr_model_dir=ocr_model_dir,
-                ocr_cache_dir=Path(ocr_cache_dir).resolve() if ocr_cache_dir else (output_dir / ".ocr-cache"),
-                ocr_disabled_boxes=ocr_disabled_boxes,
+                **desens_kwargs,
             )
             metadata_already_cleared = bool(summary.get("metadata_cleared"))
+            if isinstance(summary.get("pages"), int) and int(summary["pages"]) >= 1:
+                known_prepared_pages = int(summary["pages"])
             desensitize_report_path.write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
             )
@@ -350,42 +386,47 @@ def prepare_report(
                 conversion_renderer = "LibreOffice"
         else:
             pdf = sanitized
-    with pymupdf.open(pdf) as document:
-        if document.needs_pass or document.page_count < 1:
-            raise ValueError("Prepared PDF is empty or encrypted")
-        pages = document.page_count
-        split_regions = 0  # Split label/value handling is part of the shared redactor.
-        if not metadata_already_cleared:
-            document.set_metadata({})
-            document.del_xml_metadata()
-            clean_pdf = stage / "metadata-cleared.pdf"
-            document.save(clean_pdf, garbage=4, deflate=True)
-        else:
-            clean_pdf = pdf
+    split_regions = 0  # Split label/value handling is part of the shared redactor.
+    if metadata_already_cleared and known_prepared_pages is not None:
+        pages = known_prepared_pages
+        clean_pdf = pdf
+    else:
+        with pymupdf.open(pdf) as document:
+            if document.needs_pass or document.page_count < 1:
+                raise ValueError("Prepared PDF is empty or encrypted")
+            pages = document.page_count
+            if not metadata_already_cleared:
+                document.set_metadata({})
+                document.del_xml_metadata()
+                clean_pdf = stage / "metadata-cleared.pdf"
+                document.save(clean_pdf, garbage=4, deflate=True)
+            else:
+                clean_pdf = pdf
     final = output_dir / "desensitized.pdf"
     clean_pdf.replace(final)
+    import shutil as _shutil
+    desens_meta = json.loads((stage / "desensitize.json").read_text(encoding="utf-8"))
     source_page_count = None
     pagination_features = {"has_automatic_numbering": None, "has_page_number_fields": None}
     if source.suffix.lower() == ".pdf":
-        with pymupdf.open(source) as source_document:
-            source_page_count = source_document.page_count
+        source_page_count = known_prepared_pages
+        if source_page_count is None:
+            with pymupdf.open(source) as source_document:
+                source_page_count = source_document.page_count
     else:
         pagination_features = _docx_pagination_features(source)
     pagination_matches_source = source_page_count == pages if source_page_count is not None else False
     table_supplement = {"status": "none"}
-    if conversion_renderer == "LibreOffice":
+    # On single_pass_pdf_redaction + LibreOffice (VISUAL_SOURCE_VERSION >= 2), _prepare_docx_for_libreoffice
+    # already normalized all body & nested <w:tblpPr> floating tables inline before PDF export, so zero
+    # floating body tables remain clipped and re-running desensitize_docx + write_table_supplement is redundant.
+    if conversion_renderer == "LibreOffice" and not single_pass_pdf_redaction:
         try:
-            if single_pass_pdf_redaction:
-                if has_floating_tables(source):
-                    sanitized_docx = stage / "desensitized.docx"
-                    _dr.desensitize_docx(source, sanitized_docx, custom_terms=custom_terms)
-                    table_supplement = write_table_supplement(sanitized_docx, final, output_dir)
-            else:
-                table_supplement = write_table_supplement(sanitized, final, output_dir)
+            table_supplement = write_table_supplement(sanitized, final, output_dir)
         except Exception as exc:
             # Supplemental evidence must not block delivery of the primary PDF.
             table_supplement = {"status": "unavailable", "reason": type(exc).__name__}
-    desens_meta = json.loads((stage / "desensitize.json").read_text(encoding="utf-8"))
+    _shutil.rmtree(stage, ignore_errors=True)
     sig_presence = list(desens_meta.get("signature_presence") or [])
     if sig_presence:
         (output_dir / "signature-presence.json").write_text(

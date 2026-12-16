@@ -543,6 +543,8 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
         details={"pages": probe.get("pages"), "size": total_bytes, "extension": extension, "report_no": report_no},
         document_snapshot=document,
     )
+    if getattr(context, "host", None) is not None:
+        desensitization_service.schedule_document_desensitization_prewarm(context.host, document)
     return await _document_response(context, document)
 
 
@@ -859,11 +861,24 @@ async def create_or_load_material_draft(request: Any, context: Any) -> dict[str,
     attachments = await store.list_attachments(document["id"], _user_id(context))
     invalid_ids = await _invalid_selection_ids(context, draft["standard_ids"])
     undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
+    reuse_info = (
+        await asyncio.to_thread(
+            desensitization_service.get_reusable_desensitization_info,
+            context.host,
+            document,
+            attachments,
+        )
+        if getattr(context, "host", None) is not None
+        else {"can_reuse_desensitization": False, "confirmed_attachment_ids": [], "prior_confirmed_by": "", "prior_confirmed_at": ""}
+    )
+    if getattr(context, "host", None) is not None and not reuse_info.get("can_reuse_desensitization"):
+        desensitization_service.schedule_document_desensitization_prewarm(context.host, document)
     return {"draft_id": draft["id"], "revision": draft["revision"],
             "selected_count": len(draft["standard_ids"]),
             "invalid_selection_count": len(invalid_ids),
             "invalid_selection_ids": invalid_ids,
             **undes_summary,
+            **reuse_info,
             "attachment_ids": [str(item["id"]) for item in attachments],
             "attachment_count": len(attachments),
             "invalid_attachment_count": sum(not Path(str(item["file_path"])).is_file() for item in attachments)}
@@ -3215,6 +3230,47 @@ async def prepare_document_desensitization(request: Any, context: Any) -> dict[s
     await _validate_material_selection(context, store, document, standard_ids, attachment_ids)
     custom_terms = payload.get("custom_terms")
     sync = payload.get("sync") is True
+    auto_start_if_confirmed = (
+        payload.get("auto_start_if_confirmed") is True
+        and payload.get("force_desensitize") is not True
+        and not custom_terms
+    )
+    if auto_start_if_confirmed and getattr(context, "host", None) is not None:
+        client_ip = ""
+        if getattr(request, "client", None) is not None:
+            client_ip = str(getattr(request.client, "host", "") or "")
+        reused = await desensitization_service.try_reuse_confirmed_desensitization_and_start_audit(
+            context,
+            store,
+            document,
+            standard_ids=standard_ids,
+            attachment_ids=attachment_ids,
+            draft_id=draft_id,
+            draft_revision=draft_revision,
+            client_ip=client_ip,
+        )
+        if reused is not None:
+            updated = await store.get(document["id"], _user_id(context)) or document
+            await admin_audit_service.record_event(
+                context,
+                request=request,
+                category="audit",
+                action="audit.start",
+                target_type="document",
+                target_id=str(document["id"]),
+                target_name=str(document.get("file_name") or ""),
+                document_id=str(document["id"]),
+                summary=f"复用已确认脱敏件启动文档重新审核「{document.get('file_name')}」（选用 {len(standard_ids)} 份共享标准、{len(attachment_ids)} 份附件）",
+                details={
+                    "reused_confirmation": True,
+                    "confirmation_id": reused.get("confirmation_id"),
+                    "standard_count": len(standard_ids),
+                    "attachment_count": len(attachment_ids),
+                },
+                document_snapshot=updated,
+            )
+            return {**(await _document_response(context, updated)), **reused}
+
     result = await desensitization_service.start_prepare_document_desensitization(
         context, store, document,
         standard_ids=standard_ids,

@@ -323,7 +323,7 @@ export function createDesensitizationController(deps) {
             summaryTitle: '脱敏技能（document-desensitize）正在本地脱敏以下内容',
           });
         }
-        wb.pollTimer = window.setTimeout(fetchWorkbenchState, 1500);
+        wb.pollTimer = window.setTimeout(fetchWorkbenchState, 800);
         return;
       }
       if (data.status === 'failed') {

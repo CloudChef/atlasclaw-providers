@@ -83,8 +83,8 @@
       <button type="button" class="action setup-back" id="setupBack">← 返回文档审核</button>
       <div class="wizard-steps" aria-label="审核流程步骤">
         <div class="wizard-step is-current"><span class="wizard-step-num">1</span><span class="wizard-step-text"><strong>选择审核资料</strong><small>主报告 / 共享标准 / 附件</small></span></div>
-        <div class="wizard-step-line" aria-hidden="true"></div>
-        <div class="wizard-step"><span class="wizard-step-num">2</span><span class="wizard-step-text"><strong>确认脱敏文档</strong><small>核验脱敏合规后放行</small></span></div>
+        <div class="wizard-step-line" id="setupStepDesensLine" aria-hidden="true"></div>
+        <div class="wizard-step" id="setupStepDesens"><span class="wizard-step-num" id="setupStepDesensNum">2</span><span class="wizard-step-text"><strong>确认脱敏文档</strong><small id="setupStepDesensHint">核验脱敏合规后放行</small></span></div>
         <div class="wizard-step-line" aria-hidden="true"></div>
         <div class="wizard-step"><span class="wizard-step-num">3</span><span class="wizard-step-text"><strong>执行文档审核</strong><small>启动大模型审核</small></span></div>
       </div>
@@ -162,6 +162,7 @@
         <p id="setupSelectionSummary" class="muted"></p>
         <div class="modal-actions">
           <button type="button" class="btn" id="cancelSetup">取消</button>
+          <button type="button" class="btn" id="reopenDesensSetup" hidden>重新调整脱敏</button>
           <button type="button" class="btn btn-primary" id="startConfiguredAudit">下一步：文档脱敏</button>
         </div>
       </footer>
@@ -546,6 +547,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=53"></script>
+  <script type="module" src="app.js?v=54"></script>
 </body>
 </html>
