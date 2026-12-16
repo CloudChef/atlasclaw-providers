@@ -651,6 +651,34 @@ _PROJECT_ONLY_KEYWORDS = (
 )
 
 
+def is_visual_cross_rule(rule_meta: dict[str, Any] | None) -> bool:
+    """Return True when a rule requires page/photo/signature/stamp visual evidence."""
+    if not isinstance(rule_meta, dict):
+        return False
+    if (rule_meta.get("check") or {}).get("type") == "visual" or "image" in (rule_meta.get("requires") or []):
+        return True
+    src_fields = rule_meta.get("source_fields") if isinstance(rule_meta.get("source_fields"), dict) else {}
+    text = " ".join(
+        str(x or "")
+        for x in (
+            src_fields.get("审核模块"),
+            rule_meta.get("module"),
+            rule_meta.get("source_title"),
+            rule_meta.get("title"),
+            rule_meta.get("item"),
+            rule_meta.get("fail_when"),
+            rule_meta.get("requirement"),
+        )
+    ).casefold()
+    return any(
+        kw in text
+        for kw in (
+            "照片", "图片", "图像", "签字", "签名", "印章", "公章", "水印", "曲线", "图注",
+            "photo", "image", "signature", "stamp",
+        )
+    )
+
+
 def classify_rule_cross_scope(
     rule_meta: dict[str, Any] | None,
     *,
@@ -819,15 +847,21 @@ def build_lean_cross_group_plan(
         return chunks
 
     combined_active = public_rules + cross_rules
-    is_large_multi_project = len(project_ids) >= 8 or len(facts) >= 40
-    public_cap = min(max_rules_per_group, 6) if is_large_multi_project else max_rules_per_group
-    cross_cap = min(max_rules_per_group, 5) if is_large_multi_project else max_rules_per_group
+    visual_cross_rules = [rid for rid in cross_rules if is_visual_cross_rule(rmap.get(rid))]
+    text_cross_rules = [rid for rid in cross_rules if rid not in set(visual_cross_rules)]
+    needs_sharding = len(project_ids) >= 4 or len(facts) >= 20 or len(combined_active) > max_rules_per_group
+    public_cap = min(max_rules_per_group, 6) if needs_sharding else max_rules_per_group
+    cross_cap = min(max_rules_per_group, 5) if needs_sharding else max_rules_per_group
     if not combined_active:
         rule_buckets: list[list[str]] = []
-    elif not is_large_multi_project and len(combined_active) <= max_rules_per_group:
+    elif not needs_sharding and len(combined_active) <= max_rules_per_group:
         rule_buckets = [combined_active]
     else:
-        rule_buckets = _split_chunks(public_rules, public_cap) + _split_chunks(cross_rules, cross_cap)
+        rule_buckets = (
+            _split_chunks(public_rules, public_cap)
+            + _split_chunks(text_cross_rules, cross_cap)
+            + _split_chunks(visual_cross_rules, min(cross_cap, 4))
+        )
 
     groups: list[dict[str, Any]] = []
     for gi, chunk in enumerate(rule_buckets, 1):

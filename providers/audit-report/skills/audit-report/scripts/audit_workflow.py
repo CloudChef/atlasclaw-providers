@@ -3713,11 +3713,19 @@ async def execute_audit(
                         stage_evidence.expose("REPORT", span["line_start"], span["line_end"], "eager")
                     except (KeyError, ValueError):
                         continue
+                from audit_cross_groups import is_visual_cross_rule
+
+                visual_group_rule_ids = {
+                    rid for rid in group["rule_ids"]
+                    if is_visual_cross_rule(active_rules.rules.get(rid))
+                }
+                visual_fact_pages: set[int] = set()
                 fact_excerpt_map: dict[tuple[str, int, int], dict[str, Any]] = {}
                 for fact_id in group["fact_ids"]:
                     fact = fact_index.get(fact_id)
                     if fact is None:
                         continue
+                    fact_is_visual = bool(set(fact.get("rule_ids") or []) & visual_group_rule_ids)
                     excerpts = []
                     for citation in fact.get("evidence", []):
                         if not isinstance(citation, dict):
@@ -3731,22 +3739,34 @@ async def execute_audit(
                             stage_evidence.expose(reference_id, start, end, "fact")
                         except (KeyError, ValueError):
                             continue
-                        if reference_id == "REPORT":
-                            fact_report_pages.update(
-                                int(position["page"]) for position in span.get("source_position", [])
-                                if isinstance(position, dict) and type(position.get("page")) is int
-                            )
-                        fact_pages.update(
+                        span_pages = {
                             int(position["page"]) for position in span.get("source_position", [])
                             if isinstance(position, dict) and type(position.get("page")) is int
-                        )
+                        }
+                        if reference_id == "REPORT":
+                            fact_report_pages.update(span_pages)
+                        fact_pages.update(span_pages)
+                        if fact_is_visual:
+                            visual_fact_pages.update(span_pages)
                         citation_key = (reference_id, start, end)
-                        citation_row = fact_excerpt_map.setdefault(citation_key, {
-                            "citation": {"reference_id": reference_id,
-                                          "line_start": start, "line_end": end},
-                            "source_position": [], "fact_ids": [],
-                            "text": "\n".join(evidence_store.source_text(reference_id).splitlines()[start - 1:end]),
-                        })
+                        if citation_key not in fact_excerpt_map:
+                            raw_lines = evidence_store.source_text(reference_id).splitlines()[start - 1:end]
+                            if len(raw_lines) > 80:
+                                omitted = len(raw_lines) - 70
+                                excerpt_text = "\n".join(
+                                    raw_lines[:40]
+                                    + [f"... [中间省略 {omitted} 行；完整范围 {reference_id}:{start}-{end} 已在当前阶段开放，可按需 read] ..."]
+                                    + raw_lines[-30:]
+                                )
+                            else:
+                                excerpt_text = "\n".join(raw_lines)
+                            fact_excerpt_map[citation_key] = {
+                                "citation": {"reference_id": reference_id,
+                                              "line_start": start, "line_end": end},
+                                "source_position": [], "fact_ids": [],
+                                "text": excerpt_text,
+                            }
+                        citation_row = fact_excerpt_map[citation_key]
                         citation_row["fact_ids"].append(fact_id)
                         seen_positions = {json.dumps(position, ensure_ascii=False, sort_keys=True)
                                            for position in citation_row["source_position"]}
@@ -3760,8 +3780,11 @@ async def execute_audit(
                                 seen_positions.add(position_key)
                                 citation_row["source_position"].append(compact)
                 fact_evidence = list(fact_excerpt_map.values())
-                eager_page_scope = page_scope | fact_pages
-                group_visuals = _materials_for_group(llm_materials, eager_page_scope, group_facts)
+                # Only pull Vision LLM page transcripts for unassigned cover/public pages (when visual rules
+                # exist in this group) and project fact pages tied to visual rules, avoiding 150+ KB Vision
+                # markdown dumps into pure-text date/equipment/wording cross-review groups.
+                visual_eager_page_scope = (page_scope if visual_group_rule_ids else set()) | visual_fact_pages
+                group_visuals = _materials_for_group(llm_materials, visual_eager_page_scope, group_facts)
                 for material in group_visuals:
                     try:
                         _expose_material_body(stage_evidence, evidence_store, material)

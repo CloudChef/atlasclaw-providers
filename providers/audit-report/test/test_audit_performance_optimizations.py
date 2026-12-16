@@ -271,3 +271,35 @@ def test_evidence_store_prefetch_matches_whitespace_variant_standard_code() -> N
     assert len(results) == 1
     assert results[0]["reference_id"] == "M01"
     assert "Q/JLYJ7110335D" in results[0]["content"]
+
+
+def test_lean_cross_group_plan_isolates_visual_cross_rules_from_text_cross_rules() -> None:
+    import audit_cross_groups
+
+    rules_map = {
+        **{f"P{i:02d}": {"title": f"目录与页码核查 {i}", "fail_when": "目录章节号跳号"} for i in range(1, 13)},
+        **{f"T{i:02d}": {"title": f"跨项目日期与信息一致性 {i}", "fail_when": "不同位置写法不一致或日期冲突"} for i in range(1, 10)},
+        "R32": {"title": "照片复用或误用检查", "fail_when": "不同页面存在照片复用或误用", "requires": ["image"]},
+    }
+    projects = [f"6.{i}" for i in range(1, 8)]
+    facts = [
+        {"project_id": f"6.{(i % 7) + 1}", "id": f"FT-{i}", "rule_ids": [f"T{(i % 9) + 1:02d}"]}
+        for i in range(27)
+    ] + [
+        {"project_id": "6.1", "id": "FV-1", "rule_ids": ["R32"]},
+        {"project_id": "6.2", "id": "FV-2", "rule_ids": ["R32"]},
+    ]
+    plan, errs = audit_cross_groups.build_lean_cross_group_plan(
+        projects, facts, list(rules_map.keys()), [1, 2, 3],
+        rules_map=rules_map, has_report_attachments=False, has_standard_library=True,
+    )
+    assert errs == []
+    # 12 public -> 2x6; 9 text cross -> 5+4; 1 visual cross (R32) -> isolated dedicated group!
+    assert len(plan["groups"]) == 5
+    r32_groups = [g for g in plan["groups"] if "R32" in g["rule_ids"]]
+    assert len(r32_groups) == 1
+    assert r32_groups[0]["rule_ids"] == ["R32"]
+    assert set(r32_groups[0]["fact_ids"]) == {"6.1::FV-1", "6.2::FV-2"}
+    for g in plan["groups"]:
+        if "R32" not in g["rule_ids"]:
+            assert not any(audit_cross_groups.is_visual_cross_rule(rules_map[rid]) for rid in g["rule_ids"])
