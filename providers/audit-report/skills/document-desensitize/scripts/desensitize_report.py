@@ -743,7 +743,7 @@ def desensitize_pdf(
             if progress_callback is not None:
                 now_ts = _time.monotonic()
                 if page_index == 0 or page_no == limit or (now_ts - last_progress_ts) >= 0.5:
-                    pct = 24 + int((page_no / max(1, limit)) * 46)
+                    pct = 24 + int(((page_index + 0.35) / max(1, limit)) * 54)
                     try:
                         progress_callback(pct, f"正在擦除正文与表格敏感信息（第 {page_no}/{limit} 页）…")
                     except Exception:
@@ -960,7 +960,7 @@ def desensitize_pdf(
             # L2 Offline OCR on scanned pages (no text layer) or pages containing body images
             if enable_ocr and (not lines or has_body_images):
                 if progress_callback is not None:
-                    pct_ocr = 70 + int((page_no / max(1, limit)) * 16)
+                    pct_ocr = 24 + int(((page_index + 0.9) / max(1, limit)) * 54)
                     try:
                         progress_callback(pct_ocr, f"正在执行嵌图视觉脱敏（第 {page_no}/{limit} 页）…")
                     except Exception:
