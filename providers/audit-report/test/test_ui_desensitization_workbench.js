@@ -113,7 +113,7 @@ test('desensitization workbench and modals exist in HTML and match every els.* r
 });
 
 test('document desensConfirmCell, statusActions, and resultActions separate desensitization gate from audit status', () => {
-  assert.match(html, /<th id="thDesensConfirm">脱敏状态<\/th>\s*<th id="thStatus">处理状态<\/th>/);
+  assert.match(html, /<th id="thDesensConfirm">脱敏状态<\/th>\s*<th id="thStatus">审核状态<\/th>/);
   assert.doesNotMatch(html, /id="thAuditAttachments"/);
   assert.doesNotMatch(appSource, /旧版已脱敏|历史未记录/);
   const escapeHtml = extractFunction('escapeHtml');
