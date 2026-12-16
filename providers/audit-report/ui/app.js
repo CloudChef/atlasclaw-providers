@@ -3,8 +3,8 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=8';
-import { createAdminAuditController } from './admin-audit.js?v=1';
+import { createDesensitizationController } from './desensitization.js?v=9';
+import { createAdminAuditController } from './admin-audit.js?v=2';
 
 let desensCtrl = null;
 let adminAuditCtrl = null;
@@ -131,6 +131,10 @@ const MESSAGES = {
     dropzoneHint: '或点击选择文件',
     cancel: '取消',
     confirmUpload: '开始上传',
+    uploadingButton: '正在上传…',
+    uploadingProgress: '正在上传 ({current}/{total})…',
+    uploadingFileStatus: '正在上传…',
+    uploadedFileStatus: '已上传',
     close: '关闭',
     openReport: '审核问题报告',
     auditFindingsReport: '审核问题报告',
@@ -607,6 +611,10 @@ const MESSAGES = {
     uploadSuccessCount: '{count} succeeded',
     uploadFailureCount: '{count} failed',
     progressUpload: 'Uploading',
+    uploadingButton: 'Uploading…',
+    uploadingProgress: 'Uploading ({current}/{total})…',
+    uploadingFileStatus: 'Uploading…',
+    uploadedFileStatus: 'Uploaded',
     operationFailed: 'Action failed: {message}',
     partialFailure: '{succeeded} succeeded, {failed} failed. Failed items remain selected.',
     conflictReloaded: 'Another window changed the selection. Review the latest selection.',
@@ -734,6 +742,8 @@ const state = {
   uploadQueueIds: [],
   uploadQueueDocs: [],
   reportUploading: false,
+  currentUploadingFile: null,
+  completedUploadingFiles: null,
   materialDrafts: Object.create(null),
   materialPages: Object.create(null),
   materialQuery: '',
@@ -1570,6 +1580,7 @@ function closeManagementDialog() {
   els.managementDialog.hidden = true;
   state.managementAction = null;
   els.managementSave.disabled = false;
+  els.managementSave.classList?.remove('is-loading');
 }
 
 function openManagementDialog(title, body, action, saveLabel = t('save')) {
@@ -1615,7 +1626,7 @@ async function openRoleAssignment() {
   state.libraryBusy = true;
   state.roleDialogLoading = true;
   state.accessRoles = [];
-  openManagementDialog(t('roleAssignment'), `<p>${escapeHtml(t('loadingRoles'))}</p>`, null, t('save'));
+  openManagementDialog(t('roleAssignment'), `<p><span class="loading-inline">${escapeHtml(t('loadingRoles'))}</span></p>`, null, t('save'));
   const dialogVersion = state.managementDialogVersion;
   els.managementSave.disabled = true;
   renderStandards();
@@ -1668,7 +1679,13 @@ async function openStandardUploadDialog() {
       if (!files.length || uploading) return;
       uploading = true;
       els.managementSave.disabled = true;
+      els.managementSave.classList?.add('is-loading');
+      els.managementSave.textContent = t('uploadingButton');
       els.managementCancel.disabled = true;
+      const stdListEl = els.managementBody.querySelector('#standardUploadList');
+      if (stdListEl) {
+        stdListEl.innerHTML = files.map(file => `<li class="is-uploading"><span>${escapeHtml(file.name)}</span><span class="upload-status-meta"><span class="upload-status-pill"><i class="document-progress-spinner" aria-hidden="true"></i>${escapeHtml(t('uploadingFileStatus'))}</span><small>${(file.size / 1024 / 1024).toFixed(1)} MiB</small></span></li>`).join('');
+      }
       state.standardUploadMaterialType = els.managementBody.querySelector('#uploadMaterialType').value || 'reference';
       state.standardUploadTagIds = [...(els.managementBody.querySelector('#uploadTagIds')?.selectedOptions || [])].map(option => option.value);
       state.standardUploadRoleIds = [...(els.managementBody.querySelector('#uploadRoleIds')?.selectedOptions || [])].map(option => option.value);
@@ -1678,6 +1695,8 @@ async function openStandardUploadDialog() {
         showToast(error.message, 'error');
       } finally {
         uploading = false;
+        els.managementSave.classList?.remove('is-loading');
+        els.managementSave.textContent = t('confirmUpload');
         els.managementSave.disabled = false;
         els.managementCancel.disabled = false;
       }
@@ -1716,7 +1735,10 @@ async function batchLibraryAction(action) {
 async function replaceStandardTags(ids, tagNames, dialogVersion) {
   if (!ids.length || state.libraryBusy) return;
   state.libraryBusy = true;
-  if (els.managementSave) els.managementSave.disabled = true;
+  if (els.managementSave) {
+    els.managementSave.disabled = true;
+    els.managementSave.classList?.add('is-loading');
+  }
   renderStandards();
   try {
     const result = await api('/standards/batch-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [...ids], tag_names: [...tagNames] }) });
@@ -1728,7 +1750,10 @@ async function replaceStandardTags(ids, tagNames, dialogVersion) {
   } catch (error) { showToast(t('operationFailed', { message: error.message }), 'error'); }
   finally {
     state.libraryBusy = false;
-    if (dialogVersion === state.managementDialogVersion && els.managementSave) els.managementSave.disabled = false;
+    if (dialogVersion === state.managementDialogVersion && els.managementSave) {
+      els.managementSave.classList?.remove('is-loading');
+      els.managementSave.disabled = false;
+    }
     renderStandards();
   }
 }
@@ -1763,6 +1788,7 @@ function openTagUpdateDialog() {
     if (state.libraryBusy) return;
     state.libraryBusy = true;
     els.managementSave.disabled = true;
+    els.managementSave.classList?.add('is-loading');
     renderStandards();
     try {
       const tagsChanged = tagNames.length !== prefill.tagNames.length
@@ -1791,7 +1817,10 @@ function openTagUpdateDialog() {
     } catch (error) { showToast(t('operationFailed', { message: error.message }), 'error'); }
     finally {
       state.libraryBusy = false;
-      if (dialogVersion === state.managementDialogVersion && els.managementSave) els.managementSave.disabled = false;
+      if (dialogVersion === state.managementDialogVersion && els.managementSave) {
+        els.managementSave.classList?.remove('is-loading');
+        els.managementSave.disabled = false;
+      }
       renderStandards();
     }
   }, t('updateTags'));
@@ -1803,7 +1832,7 @@ async function loadTagUpdateRuleSheets(worksheet) {
   const container = els.managementBody.querySelector('#libraryRuleSheetsContainer');
   if (!container || worksheet.dialogVersion !== state.managementDialogVersion) return;
   container.hidden = false;
-  container.innerHTML = `<label>${escapeHtml(t('ruleWorksheets'))}<select id="libraryRuleSheets" multiple disabled></select></label><p class="muted" data-rule-sheets-status>${escapeHtml(t('ruleSheetsLoading'))}</p>`;
+  container.innerHTML = `<label>${escapeHtml(t('ruleWorksheets'))}<select id="libraryRuleSheets" multiple disabled></select></label><p class="muted" data-rule-sheets-status><span class="loading-inline">${escapeHtml(t('ruleSheetsLoading'))}</span></p>`;
   try {
     const result = await api(`/standards/${encodeURIComponent(worksheet.id)}/rule-sheets`);
     if (worksheet.dialogVersion !== state.managementDialogVersion || state.tagUpdateWorksheet !== worksheet) return;
@@ -1972,10 +2001,11 @@ function setMaterialError(message, warning = false, actionsHtml = '') {
 
 function buildUndesensitizedSetupActions(count) {
   const btns = [];
+  const busy = typeof state !== 'undefined' && Boolean(state.draftPending);
   if (typeof state !== 'undefined' && state.operations?.['library.manage']) {
-    btns.push(`<button type="button" class="btn btn-sm btn-primary" data-setup-desens-selected>一键脱敏所选资料（${Number(count)} 份）</button>`);
+    btns.push(`<button type="button" class="btn btn-sm btn-primary${busy ? ' is-loading' : ''}" data-setup-desens-selected${busy ? ' disabled' : ''}>${busy ? '正在脱敏编译…' : `一键脱敏所选资料（${Number(count)} 份）`}</button>`);
   }
-  btns.push('<button type="button" class="btn btn-sm" data-setup-remove-undesens>取消勾选未脱敏资料</button>');
+  btns.push(`<button type="button" class="btn btn-sm" data-setup-remove-undesens${busy ? ' disabled' : ''}>取消勾选未脱敏资料</button>`);
   return btns.join('');
 }
 
@@ -2153,7 +2183,7 @@ async function openMaterialSetup(documentId, queue = []) {
   if (cachedDraft) renderMaterialSetup();
   else {
     els.setupReport.textContent = findDocument(documentId)?.file_name || '';
-    els.standardChoices.innerHTML = `<p class="material-empty">${escapeHtml(t('resultsLoading'))}</p>`;
+    els.standardChoices.innerHTML = `<p class="material-empty"><span class="loading-inline">${escapeHtml(t('resultsLoading'))}</span></p>`;
     els.attachmentChoices.innerHTML = '';
   }
   try {
@@ -2232,9 +2262,14 @@ async function uploadReportAttachments(fileList) {
   if (!draft || state.materialLoading || state.materialLoadError || state.auditStarting) return;
   const { accepted: files, rejected } = partitionUploadFiles(fileList);
   state.attachmentUploads += files.length;
-  els.cancelSetup.disabled = true;
-  els.setupBack.disabled = true;
-  els.startConfiguredAudit.disabled = true;
+  if (els && els.cancelSetup) els.cancelSetup.disabled = true;
+  if (els && els.setupBack) els.setupBack.disabled = true;
+  if (els && els.startConfiguredAudit) els.startConfiguredAudit.disabled = true;
+  if (files.length && els && els.addAttachmentButton) {
+    els.addAttachmentButton.disabled = true;
+    els.addAttachmentButton.classList?.add('is-loading');
+    if (typeof t === 'function') els.addAttachmentButton.textContent = t('uploadingButton');
+  }
   const failed = rejected.map(file => ({ file, error: t('unsupported'), retryable: false }));
   const previousFailures = draft.failedAttachmentUploads.filter(item => !files.includes(item.file) && !rejected.includes(item.file));
   try {
@@ -2255,11 +2290,17 @@ async function uploadReportAttachments(fileList) {
     if (failed.length) setMaterialError(t('partialFailure', { succeeded: files.length - failed.length, failed: failed.length }));
   } finally {
     state.attachmentUploads -= files.length;
-    els.cancelSetup.disabled = state.attachmentUploads > 0;
-    els.setupBack.disabled = state.attachmentUploads > 0;
+    if (els && els.cancelSetup) els.cancelSetup.disabled = state.attachmentUploads > 0;
+    if (els && els.setupBack) els.setupBack.disabled = state.attachmentUploads > 0;
+    if (state.attachmentUploads <= 0 && els && els.addAttachmentButton) {
+      els.addAttachmentButton.classList?.remove('is-loading');
+      if (typeof t === 'function') els.addAttachmentButton.textContent = t('addAttachment');
+    }
     if (state.setupDocumentId === documentId) {
       renderMaterialSetup();
-      els.startConfiguredAudit.disabled = Boolean(state.materialLoadError) || state.attachmentUploads > 0;
+      if (els && els.startConfiguredAudit) {
+        els.startConfiguredAudit.disabled = Boolean(state.materialLoadError) || state.attachmentUploads > 0;
+      }
     }
   }
 }
@@ -3059,7 +3100,7 @@ function renderProgressPayload(payload) {
     }
   }
 
-  const stagesHtml = (payload.stages || []).filter(st => st.key !== 'desensitization_confirm').map(st => {
+  const stagesHtml = (payload.stages || []).filter(st => st.key !== 'desensitization_confirm' && st.key !== 'snapshot').map(st => {
     const stKey = escapeHtml(st.status || 'pending');
     const stageLabel = (st.key === 'prepare' && st.label === '文档脱敏与内容解析') ? '脱敏文档内容解析' : (st.label || st.key);
     const stageDetail = (st.key === 'prepare' && typeof st.detail === 'string')
@@ -3125,7 +3166,11 @@ function renderProgressPayload(payload) {
 async function fetchDocumentProgress(documentId, { silent = false } = {}) {
   const version = ++state.progressRequestVersion;
   if (!silent && els.progressModalBody) {
-    els.progressModalBody.innerHTML = `<p class="result-line">${escapeHtml(t('progressLoading'))}</p>`;
+    els.progressModalBody.innerHTML = `<p class="result-line"><span class="loading-inline">${escapeHtml(t('progressLoading'))}</span></p>`;
+  }
+  if (!silent && els.refreshProgress) {
+    els.refreshProgress.disabled = true;
+    els.refreshProgress.classList?.add('is-loading');
   }
   try {
     const prevStatus = state.progressLastPayload?.status;
@@ -3205,6 +3250,11 @@ async function fetchDocumentProgress(documentId, { silent = false } = {}) {
   } catch (error) {
     if (version !== state.progressRequestVersion || state.currentProgressId !== documentId || els.progressModal.hidden) return;
     els.progressModalBody.innerHTML = `<div class="progress-alert progress-alert-error">${escapeHtml(t('progressLoadFailed', { message: error?.message || String(error) }))}</div>`;
+  } finally {
+    if (version === state.progressRequestVersion && els.refreshProgress) {
+      els.refreshProgress.classList?.remove('is-loading');
+      els.refreshProgress.disabled = false;
+    }
   }
 }
 
@@ -3249,7 +3299,7 @@ async function loadCurrentResults(documentId) {
   if (state.resultsRequestedFor === documentId) return;
   state.resultsRequestedFor = documentId;
   const requestVersion = ++state.resultRequestVersion;
-  els.resultBody.innerHTML = `<p class="result-line">${escapeHtml(t('resultsLoading'))}</p>`;
+  els.resultBody.innerHTML = `<p class="result-line"><span class="loading-inline">${escapeHtml(t('resultsLoading'))}</span></p>`;
   try {
     const payload = await api(`/documents/${encodeURIComponent(documentId)}/results`);
     if (state.resultRequestVersion !== requestVersion
@@ -3277,12 +3327,21 @@ function openUploadModal() {
 
 function renderUploadList() {
   const accepted = state.pendingFiles.map(file => {
-    const priorError = state.reportUploadResults.find(item => !item.success && item.file === file)?.error;
-    return `<li class="${priorError ? 'upload-result failed' : ''}"><span>${escapeHtml(file.name)}</span><small>${escapeHtml(priorError || `${(file.size / 1024 / 1024).toFixed(1)} MiB`)}</small></li>`;
+    const isActive = state.reportUploading && state.currentUploadingFile === file;
+    const isDone = state.reportUploading && state.completedUploadingFiles instanceof Set && state.completedUploadingFiles.has(file);
+    const priorError = !state.reportUploading
+      ? state.reportUploadResults.find(item => !item.success && item.file === file)?.error
+      : '';
+    const rowClass = isActive ? 'is-uploading' : (isDone ? 'is-uploaded' : (priorError ? 'upload-result failed' : ''));
+    const sizeTxt = `${(file.size / 1024 / 1024).toFixed(1)} MiB`;
+    const statusBadge = isActive
+      ? `<span class="upload-status-pill"><i class="document-progress-spinner" aria-hidden="true"></i>${escapeHtml(t('uploadingFileStatus'))}</span>`
+      : (isDone ? `<span class="upload-status-pill is-done">✓ ${escapeHtml(t('uploadedFileStatus'))}</span>` : '');
+    return `<li class="${rowClass}"><span>${escapeHtml(file.name)}</span><span class="upload-status-meta">${statusBadge}<small>${escapeHtml(priorError || sizeTxt)}</small></span></li>`;
   }).join('');
   const rejected = state.uploadValidationFailures.map(item => `<li class="upload-result failed"><span>${escapeHtml(item.file.name)}</span><small>${escapeHtml(item.error)}</small></li>`).join('');
   els.uploadList.innerHTML = accepted + rejected;
-  els.confirmUpload.disabled = state.pendingFiles.length === 0;
+  els.confirmUpload.disabled = state.reportUploading || state.pendingFiles.length === 0;
 }
 
 function addFiles(fileList) {
@@ -3296,26 +3355,50 @@ async function uploadPending() {
   const files = [...state.pendingFiles];
   if (!files.length || state.reportUploading) return;
   state.reportUploading = true;
+  state.currentUploadingFile = files[0] || null;
+  state.completedUploadingFiles = new Set();
   els.cancelUpload.disabled = true;
   els.confirmUpload.disabled = true;
+  els.confirmUpload.classList?.add('is-loading');
+  if (els.closeUploadIcon) els.closeUploadIcon.disabled = true;
+  if (els.fileInput) els.fileInput.disabled = true;
+  els.dropzone?.classList?.add('is-uploading');
   const results = [];
   const failedFiles = [];
-  for (let index = 0; index < files.length; index += 1) {
-    const file = files[index];
-    showToast(t('uploading', { name: file.name }), 'info');
-    const form = new FormData();
-    form.append('file', file);
-    try {
-      const created = await api('/documents', { method: 'POST', body: form });
-      if (created?.id) {
-        state.uploadQueueIds.push(created.id);
-        state.uploadQueueDocs.push(created);
+  try {
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index];
+      state.currentUploadingFile = file;
+      els.confirmUpload.textContent = files.length > 1
+        ? t('uploadingProgress', { current: index + 1, total: files.length })
+        : t('uploadingButton');
+      if (typeof renderUploadList === 'function') renderUploadList();
+      showToast(t('uploading', { name: file.name }), 'info');
+      const form = new FormData();
+      form.append('file', file);
+      try {
+        const created = await api('/documents', { method: 'POST', body: form });
+        if (created?.id) {
+          state.uploadQueueIds.push(created.id);
+          state.uploadQueueDocs.push(created);
+        }
+        state.completedUploadingFiles.add(file);
+        results.push({ file, success: true });
+      } catch (error) {
+        failedFiles.push(file);
+        results.push({ file, success: false, error: error.message });
       }
-      results.push({ file, success: true });
-    } catch (error) {
-      failedFiles.push(file);
-      results.push({ file, success: false, error: error.message });
     }
+  } finally {
+    state.currentUploadingFile = null;
+    state.completedUploadingFiles = null;
+    state.reportUploading = false;
+    els.confirmUpload.classList?.remove('is-loading');
+    els.confirmUpload.textContent = t('confirmUpload');
+    els.cancelUpload.disabled = false;
+    if (els.closeUploadIcon) els.closeUploadIcon.disabled = false;
+    if (els.fileInput) els.fileInput.disabled = false;
+    els.dropzone?.classList?.remove('is-uploading');
   }
   state.pendingFiles = failedFiles;
   const attemptedFiles = new Set(files);
@@ -3324,8 +3407,6 @@ async function uploadPending() {
   const validationResults = retrying ? [] : state.uploadValidationFailures.map(item => ({ file: item.file, success: false, error: item.error, retryable: false }));
   state.reportUploadResults = [...previousResults, ...results, ...validationResults];
   state.retryingReportUpload = false;
-  state.reportUploading = false;
-  els.cancelUpload.disabled = false;
   if (!state.uploadQueueIds.length) {
     els.confirmUpload.disabled = false;
     renderUploadList();
@@ -3600,7 +3681,27 @@ function bindEvents() {
   els.documentNext.addEventListener('click', () => { if (state.documentPage * state.documentPageSize < state.documentTotal) { state.documentPage += 1; loadDocuments(); } });
   els.documentPageSize.addEventListener('change', () => { state.documentPageSize = Number(els.documentPageSize.value); state.documentPage = 1; loadDocuments(); });
   els.confirmCancel.addEventListener('click', () => { els.confirmDialog.hidden = true; state.confirmAction = null; });
-  els.confirmAccept.addEventListener('click', async () => { const action = state.confirmAction; els.confirmDialog.hidden = true; state.confirmAction = null; try { await action?.(); } catch (error) { showToast(error.message, 'error'); } });
+  els.confirmAccept.addEventListener('click', async () => {
+    const action = state.confirmAction;
+    state.confirmAction = null;
+    if (!action) {
+      els.confirmDialog.hidden = true;
+      return;
+    }
+    els.confirmAccept.disabled = true;
+    els.confirmCancel.disabled = true;
+    els.confirmAccept.classList?.add('is-loading');
+    try {
+      await action();
+    } catch (error) {
+      showToast(error.message, 'error');
+    } finally {
+      els.confirmAccept.classList?.remove('is-loading');
+      els.confirmAccept.disabled = false;
+      els.confirmCancel.disabled = false;
+      els.confirmDialog.hidden = true;
+    }
+  });
   els.managementCancel.addEventListener('click', closeManagementDialog);
   els.managementSave.addEventListener('click', () => state.managementAction ? state.managementAction() : closeManagementDialog());
   els.managementBody.addEventListener('click', managementEvents);

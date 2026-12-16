@@ -430,7 +430,7 @@ export function createAdminAuditController(deps) {
 
     if (els.adminAuditDetailTitle) els.adminAuditDetailTitle.textContent = '文档合规审计详情';
     if (els.adminAuditDetailSubtitle) els.adminAuditDetailSubtitle.textContent = '正在加载审计台账与脱敏材料…';
-    els.adminAuditDetailBody.innerHTML = '<p class="muted" style="padding:20px;">正在读取文档脱敏记录与操作流水…</p>';
+    els.adminAuditDetailBody.innerHTML = '<p class="muted" style="padding:20px;"><span class="loading-inline">正在读取文档脱敏记录与操作流水…</span></p>';
     els.adminAuditDetailModal.hidden = false;
 
     try {
@@ -612,7 +612,7 @@ export function createAdminAuditController(deps) {
     }
     box.hidden = false;
     const previewUrl = `${item.preview_url}?page=${adm.previewPage}&sha=${encodeURIComponent((item.desensitized_sha256 || '').slice(0, 10))}`;
-    box.innerHTML = `<div class="receipt-preview-head"><strong>📄 ${escapeHtml(item.file_name)}</strong><span class="muted">正在加载脱敏后内容预览…</span></div>`;
+    box.innerHTML = `<div class="receipt-preview-head"><strong>📄 ${escapeHtml(item.file_name)}</strong><span class="muted loading-inline">正在加载脱敏后内容预览…</span></div>`;
 
     try {
       const cacheKey = `${docId}:${iid}:p${adm.previewPage}`;

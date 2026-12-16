@@ -919,6 +919,7 @@ export function createDesensitizationController(deps) {
 
     wb.busy = true;
     els.desensConfirmButton.disabled = true;
+    els.desensConfirmButton.classList?.add('is-loading');
     els.desensConfirmButton.textContent = '正在校验并启动 AI 审核…';
     try {
       const confirmedItems = (m.items || []).filter(i => !i.excluded).map(i => ({
@@ -955,6 +956,7 @@ export function createDesensitizationController(deps) {
       await fetchWorkbenchState();
     } finally {
       wb.busy = false;
+      els.desensConfirmButton.classList?.remove('is-loading');
       els.desensConfirmButton.textContent = '确认符合脱敏规范并开始 AI 审核';
       renderSignoffBar();
     }
@@ -996,7 +998,7 @@ export function createDesensitizationController(deps) {
     wb.stdBusy = false;
     els.standardDesensTitle.textContent = '标准库脱敏核验';
     els.standardDesensSubtitle.textContent = '正在加载脱敏状态…';
-    els.standardDesensBody.innerHTML = '<p class="muted" style="padding:20px;">正在读取脱敏结果…</p>';
+    els.standardDesensBody.innerHTML = '<p class="muted" style="padding:20px;"><span class="loading-inline">正在读取脱敏结果…</span></p>';
     els.confirmStandardDesensBtn.hidden = true;
     els.standardDesensModal.hidden = false;
     await ensurePolicyInfo();
@@ -1198,7 +1200,7 @@ export function createDesensitizationController(deps) {
     wb.receiptStructuredCache = Object.create(null);
     const titleEl = els.receiptModal?.querySelector('#receiptModalTitle');
     if (titleEl) titleEl.textContent = '已脱敏送审材料';
-    els.receiptModalBody.innerHTML = '<p class="muted">正在加载已脱敏送审材料…</p>';
+    els.receiptModalBody.innerHTML = '<p class="muted"><span class="loading-inline">正在加载已脱敏送审材料…</span></p>';
     els.receiptDownloadZip.hidden = true;
     els.receiptModal.hidden = false;
     try {
@@ -1279,7 +1281,7 @@ export function createDesensitizationController(deps) {
     const docBase = `${apiBase()}/documents/${encodeURIComponent(documentId)}`;
     const dlUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download`;
     const previewApiUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized&page=${wb.receiptPage}&sha=${encodeURIComponent((item.desensitized_sha256 || '').slice(0, 10))}`;
-    box.innerHTML = `<div class="receipt-preview-head"><strong>${escapeHtml(item.file_name)}</strong><span class="muted">正在加载脱敏内容预览…</span></div>`;
+    box.innerHTML = `<div class="receipt-preview-head"><strong>${escapeHtml(item.file_name)}</strong><span class="muted loading-inline">正在加载脱敏内容预览…</span></div>`;
     try {
       const cacheKey = `${documentId}:${iid}:p${wb.receiptPage}`;
       let cached = wb.receiptStructuredCache[cacheKey];
@@ -1446,6 +1448,11 @@ export function createDesensitizationController(deps) {
       const file = els.desensReplaceFileInput.files?.[0];
       const item = currentItem();
       if (!file || !item) return;
+      const replaceBtn = els.desensPreviewToolbar?.querySelector('[data-desens-action="replace-item"]');
+      if (replaceBtn) {
+        replaceBtn.disabled = true;
+        replaceBtn.classList?.add('is-loading');
+      }
       const form = new FormData();
       form.append('file', file);
       showToast('正在上传替换脱敏件并扫描残留风险…', 'info');
@@ -1460,6 +1467,11 @@ export function createDesensitizationController(deps) {
         showToast('已替换为人工精修脱敏件并刷新校验码', 'success');
       } catch (error) {
         showToast(error.message, 'error');
+      } finally {
+        if (replaceBtn) {
+          replaceBtn.classList?.remove('is-loading');
+          replaceBtn.disabled = false;
+        }
       }
     });
 
@@ -1606,6 +1618,11 @@ export function createDesensitizationController(deps) {
     els.standardDesensReplaceInput?.addEventListener('change', async () => {
       const file = els.standardDesensReplaceInput.files?.[0];
       if (!file || !wb.stdId) return;
+      const replaceBtn = els.standardDesensBody?.querySelector('[data-std-action="replace"]');
+      if (replaceBtn) {
+        replaceBtn.disabled = true;
+        replaceBtn.classList?.add('is-loading');
+      }
       const form = new FormData();
       form.append('file', file);
       showToast('正在上传替换标准预脱敏件…', 'info');
@@ -1616,11 +1633,18 @@ export function createDesensitizationController(deps) {
         showToast('已更新标准预脱敏件', 'success');
       } catch (error) {
         showToast(error.message, 'error');
+      } finally {
+        if (replaceBtn) {
+          replaceBtn.classList?.remove('is-loading');
+          replaceBtn.disabled = false;
+        }
       }
     });
 
     els.confirmStandardDesensBtn?.addEventListener('click', async () => {
       if (!wb.stdId || !wb.stdData) return;
+      els.confirmStandardDesensBtn.disabled = true;
+      els.confirmStandardDesensBtn.classList?.add('is-loading');
       try {
         wb.stdData = await api(`/standards/${encodeURIComponent(wb.stdId)}/desensitization/confirm`, {
           method: 'POST',
@@ -1635,6 +1659,9 @@ export function createDesensitizationController(deps) {
         await reloadStandardDesens(false);
       } catch (error) {
         showToast(error.message, 'error');
+      } finally {
+        els.confirmStandardDesensBtn.classList?.remove('is-loading');
+        els.confirmStandardDesensBtn.disabled = false;
       }
     });
 

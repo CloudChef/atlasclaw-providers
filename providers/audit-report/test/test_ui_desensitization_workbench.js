@@ -521,7 +521,7 @@ test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress mod
   assert.match(htmlOut, /\/documents\/doc-99\/desensitized/);
   assert.match(htmlOut, /\/documents\/doc-99\/desensitization\/items\/std_1\/download/);
   assert.match(htmlOut, /脱敏文档内容解析/);
-  assert.doesNotMatch(htmlOut, /人工脱敏确认|文档脱敏与内容解析/);
+  assert.doesNotMatch(htmlOut, /人工脱敏确认|文档脱敏与内容解析|审核资料与规则准备/);
   // Pre-audit desensitization bar must appear BEFORE <ol class="progress-timeline">
   assert.ok(htmlOut.indexOf('progress-prereq-details') < htmlOut.indexOf('progress-timeline'));
 });
@@ -660,6 +660,102 @@ test('progress modal maps every internal warning and error code to user-friendly
   assert.equal(formatProgressErrorTitle('run_failed'), '审核执行异常');
   assert.equal(formatProgressErrorTitle(''), '审核执行异常');
   assert.equal(formatIncompleteProjectReason('unknown_reason'), '未取得有效审核结果');
+});
+
+test('upload modal and busy buttons render spinning loader animation during active waiting states', async () => {
+  assert.match(css, /\.btn\.is-loading::before[\s\S]*animation:\s*document-progress-spin/);
+  assert.match(css, /\.upload-list li\.is-uploading/);
+  assert.match(css, /\.loading-inline::before[\s\S]*animation:\s*document-progress-spin/);
+
+  const escapeHtml = extractFunction('escapeHtml');
+  const fileA = { name: 'GDTSQ2502519C01C 正式报告.docx', size: 92.1 * 1024 * 1024 };
+  const uploadListEl = { innerHTML: '' };
+  const confirmBtnClasses = new Set();
+  const confirmUploadEl = {
+    disabled: false,
+    textContent: '开始上传',
+    classList: {
+      add: cls => confirmBtnClasses.add(cls),
+      remove: cls => confirmBtnClasses.delete(cls),
+    },
+  };
+  const cancelUploadEl = { disabled: false };
+  const closeUploadIconEl = { disabled: false };
+  const dropzoneClasses = new Set();
+  const dropzoneEl = {
+    classList: {
+      add: cls => dropzoneClasses.add(cls),
+      remove: cls => dropzoneClasses.delete(cls),
+    },
+  };
+  const state = {
+    pendingFiles: [fileA],
+    uploadValidationFailures: [],
+    reportUploadResults: [],
+    reportUploading: false,
+    currentUploadingFile: null,
+    completedUploadingFiles: null,
+    uploadQueueIds: [],
+    uploadQueueDocs: [],
+    uploadedDocuments: Object.create(null),
+    items: [],
+    setupQueue: [],
+  };
+  const dict = {
+    confirmUpload: '开始上传',
+    uploadingButton: '正在上传…',
+    uploadingFileStatus: '正在上传…',
+    uploadedFileStatus: '已上传',
+    uploading: '正在上传 {name}',
+  };
+  const t = (k, v = {}) => String(dict[k] || k).replace(/\{(\w+)\}/g, (_, n) => v[n] ?? '');
+  const els = {
+    uploadList: uploadListEl,
+    confirmUpload: confirmUploadEl,
+    cancelUpload: cancelUploadEl,
+    closeUploadIcon: closeUploadIconEl,
+    dropzone: dropzoneEl,
+    uploadModal: { hidden: false },
+  };
+  const renderUploadList = extractFunction('renderUploadList', { state, els, escapeHtml, t });
+
+  let midUploadSnapshot = null;
+  class FakeFormData { append() {} }
+  const uploadPending = extractFunction('uploadPending', {
+    state,
+    els,
+    t,
+    renderUploadList,
+    showToast() {},
+    FormData: FakeFormData,
+    api: async () => {
+      midUploadSnapshot = {
+        btnLoading: confirmBtnClasses.has('is-loading'),
+        btnText: confirmUploadEl.textContent,
+        dropzoneUploading: dropzoneClasses.has('is-uploading'),
+        closeDisabled: closeUploadIconEl.disabled,
+        listHtml: uploadListEl.innerHTML,
+      };
+      return { id: 'doc-new-1', file_name: fileA.name };
+    },
+    loadDocuments: async () => {},
+    openMaterialSetup: async () => {},
+    renderReportUploadResults() {},
+  }, true);
+
+  await uploadPending();
+  assert.ok(midUploadSnapshot, 'api upload must have executed');
+  assert.equal(midUploadSnapshot.btnLoading, true);
+  assert.equal(midUploadSnapshot.btnText, '正在上传…');
+  assert.equal(midUploadSnapshot.dropzoneUploading, true);
+  assert.equal(midUploadSnapshot.closeDisabled, true);
+  assert.match(midUploadSnapshot.listHtml, /class="is-uploading"/);
+  assert.match(midUploadSnapshot.listHtml, /document-progress-spinner[\s\S]*正在上传…/);
+  // Restored cleanly after upload finishes
+  assert.equal(confirmBtnClasses.has('is-loading'), false);
+  assert.equal(confirmUploadEl.textContent, '开始上传');
+  assert.equal(dropzoneClasses.has('is-uploading'), false);
+  assert.equal(closeUploadIconEl.disabled, false);
 });
 
 
