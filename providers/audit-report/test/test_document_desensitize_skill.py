@@ -379,3 +379,55 @@ def test_floating_table_docx_injects_do_not_break_wrapped_tables_for_libreoffice
         assert zf.read("word/media/img1.bin") == b"0123456789" * 100
 
 
+def test_enterprise_standard_cover_company_names_auto_redacted_and_residual_deduped(tmp_path: Path) -> None:
+    import desensitize_report as dr
+    from desensitize_skill_loader import load_desensitize_module
+
+    dc = load_desensitize_module("desensitize_core")
+    pol = dc.load_policy("lab-audit-report")
+
+    # 1. Corporate standard PDF cover without explicit "委托单位:" labels (like Q-JLY J7111172B-2025)
+    src_pdf = tmp_path / "enterprise_standard.pdf"
+    out_pdf = tmp_path / "enterprise_standard_desens.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((50, 80), "浙江吉利控股集团企业标准", fontname="china-s", fontsize=14)
+    page.insert_text((50, 120), "Q/JLY J7111172B-2025 汽车内饰覆膜工艺产品技术要求", fontname="china-s", fontsize=12)
+    page.insert_text((50, 160), "2025-10-30 发布    2026-01-30 实施", fontname="china-s", fontsize=11)
+    page.insert_text((50, 220), "浙江吉利汽车研究院有限公司 发布", fontname="china-s", fontsize=16)
+    page.insert_text((50, 260), "Issued by Zhejiang Geely Automobile Research Institute Co.，Ltd.", fontname="helv", fontsize=11)
+    page.insert_text((50, 310), "本标准由浙江吉利汽车研究院有限公司提出并归口。", fontname="china-s", fontsize=11)
+    page.insert_text((50, 350), "第三方比对机构：帅测（上海）检测技术有限公司 / SGS Testing Laboratory Co., Ltd.", fontname="china-s", fontsize=9)
+    doc.save(src_pdf)
+    doc.close()
+
+    stats = dr.desensitize_pdf(src_pdf, out_pdf, tables=True, scan_residual=True)
+    assert stats["redacted_regions"] >= 4
+    assert stats["residual_warnings"] == []
+
+    with pymupdf.open(out_pdf) as cleaned:
+        txt = cleaned[0].get_text("text")
+        assert "浙江吉利" not in txt
+        assert "研究院有限公司" not in txt
+        assert "Zhejiang Geely" not in txt
+        assert "Research Institute Co." not in txt
+        # Standard code, dates, title technical terms, and whitelisted testing labs remain intact
+        assert "Q/JLY J7111172B-2025" in txt
+        assert "汽车内饰覆膜工艺产品技术要求" in txt
+        assert "2025-10-30" in txt and "2026-01-30" in txt
+        assert "帅测（上海）检测技术有限公司" in txt
+        assert "SGS Testing Laboratory Co., Ltd." in txt
+
+    # 2. Same-page residual warnings deduplicate identical matches on different lines of the same page
+    dup_warns = dc.scan_residual_risks(
+        "抬头：某某未脱敏汽车部件有限公司\n正文中间说明\n落款：某某未脱敏汽车部件有限公司 发布\n",
+        pol,
+        location="第 1 页",
+    )
+    assert len(dup_warns) == 1
+    assert dup_warns[0]["location"] == "第 1 页"
+    assert dup_warns[0]["occurrences"] == 2
+    assert "共 2 处" in dup_warns[0]["reason"]
+
+
+

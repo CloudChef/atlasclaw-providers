@@ -1,5 +1,5 @@
 {
-  "policy_version": "1.0.0",
+  "policy_version": "1.1.0",
   "description": "Authoritative 8-category forced desensitization rules and 6-category retained whitelist for document-desensitize.",
   "profiles": {
     "lab-audit-report": {
@@ -225,14 +225,46 @@
         "小米",
         "Xiaomi",
         "XIAOMI",
-        "主机厂"
+        "主机厂",
+        "吉利汽车",
+        "浙江吉利",
+        "吉利控股",
+        "Geely",
+        "比亚迪",
+        "蔚来汽车",
+        "理想汽车",
+        "小鹏汽车",
+        "奇瑞汽车",
+        "长安汽车",
+        "长城汽车",
+        "赛力斯",
+        "极氪",
+        "Zeekr",
+        "领克",
+        "零跑汽车",
+        "特斯拉",
+        "Tesla"
       ],
       "whitelisted_lab_patterns": [
-        "检测技术有限公司",
-        "检验检测有限公司",
-        "检验认证有限公司",
+        "检测技术",
+        "检验检测",
+        "检验认证",
+        "检测有限公司",
+        "测试技术",
+        "质量检验",
+        "监督检验",
+        "计量",
+        "认证中心",
         "检测中心",
-        "实验室"
+        "试验中心",
+        "实验室",
+        "Testing",
+        "Test Center",
+        "Laboratory",
+        "Laboratories",
+        "Inspection",
+        "Certification",
+        "Metrolog"
       ],
       "spreadsheet_sensitive_headers": [
         "委托单位",
