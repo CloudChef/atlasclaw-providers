@@ -398,16 +398,22 @@ async def start_confirmed_document_audit(
     standard_ids: list[str],
     attachment_ids: list[str],
     confirmation_receipt: dict[str, Any],
+    allow_from_non_awaiting: bool = False,
 ) -> None:
-    """Atomically transition awaiting_confirmation -> running and launch LLM audit using confirmed files."""
+    """Atomically transition awaiting_confirmation (or completed/pending on confirmed reuse) -> running."""
     doc_id = str(document["id"])
     user_id = str(document.get("user_id") or "")
+    previous_status = str(document.get("status") or "awaiting_confirmation")
     key = (store.task_scope, doc_id)
     active = _TASKS.get(key)
     if active is not None and not active[1].done():
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
 
-    reserved = await store.reserve_confirmed_audit(doc_id, user_id)
+    reserved = (
+        await store.reserve_audit(doc_id, user_id)
+        if allow_from_non_awaiting
+        else await store.reserve_confirmed_audit(doc_id, user_id)
+    )
     if not reserved:
         raise ProviderError("当前文档状态已变更，请刷新后重试。", status_code=409, code="audit_already_running")
 
@@ -418,7 +424,7 @@ async def start_confirmed_document_audit(
             doc_id,
             status="running",
             progress=5,
-            progress_text="脱敏已人工确认，正在启动 AI 审核",
+            progress_text="脱敏已确认，正在启动 AI 审核",
             snapshot_attempt_id=attempt_id,
             run_id="",
             error_code="",
@@ -434,7 +440,11 @@ async def start_confirmed_document_audit(
             grade_summary={},
         )
     except BaseException:
-        await store.update(doc_id, status="awaiting_confirmation", progress=100, progress_text="文档脱敏已完成，请确认脱敏文档")
+        if allow_from_non_awaiting:
+            fallback_status = previous_status if previous_status in {"pending", "completed", "failed", "awaiting_confirmation"} else "completed"
+            await store.update(doc_id, status=fallback_status)
+        else:
+            await store.update(doc_id, status="awaiting_confirmation", progress=100, progress_text="文档脱敏已完成，请确认脱敏文档")
         raise
 
     async def run() -> None:

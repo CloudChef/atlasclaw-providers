@@ -369,3 +369,86 @@ test('attachment upload cannot save a file while setup is loading or failed', as
   }
 });
 
+test('reaudit skips desensitization workbench when prior confirmation is reusable and falls back on new attachment', async () => {
+  const draftReusable = {
+    draftId: 'draft-r',
+    revision: 2,
+    selectedCount: 1,
+    invalidSelectionCount: 0,
+    invalidAttachmentCount: 0,
+    canReuseDesensitization: true,
+    confirmedAttachmentIds: ['att-confirmed'],
+    attachmentIds: ['att-confirmed'],
+    attachments: [{ id: 'att-confirmed', file_name: 'plan.pdf' }],
+  };
+  const calls = [];
+  let switchedTo = '';
+  let workbenchOpened = false;
+  const state = {
+    setupDocumentId: 'doc-confirmed',
+    setupQueue: [],
+    attachmentUploads: 0,
+    auditStarting: false,
+    draftPending: false,
+    materialLoadError: '',
+    materialDrafts: { 'doc-confirmed': draftReusable },
+  };
+  const elements = { cancelSetup: {}, setupBack: {}, reopenDesensSetup: {}, startConfiguredAudit: {} };
+  const run = loadAsyncHelper('startConfiguredAudit', {
+    state,
+    els: elements,
+    materialDraft: () => state.materialDrafts['doc-confirmed'],
+    setMaterialError() {},
+    auditSelectionPayload: loadHelper('auditSelectionPayload'),
+    t: key => key,
+    api: async (url, options) => {
+      calls.push({ url, body: JSON.parse(options.body) });
+      return { status: 'running', reused_confirmation: true, attempt_id: 'att-run-2' };
+    },
+    showToast() {},
+    notifyCore() {},
+    loadDocuments: async () => {},
+    switchView: view => { switchedTo = view; },
+    openMaterialSetup: async () => {},
+    renderMaterialSetup() {},
+    desensCtrl: { openConfirmWorkbench: async () => { workbenchOpened = true; } },
+  });
+
+  await run();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.auto_start_if_confirmed, true);
+  assert.equal(switchedTo, 'audit');
+  assert.equal(workbenchOpened, false);
+
+  // Adding a brand-new unconfirmed attachment disables auto_start_if_confirmed and enters Step 2 workbench
+  state.materialDrafts['doc-confirmed'] = {
+    ...draftReusable,
+    attachmentIds: ['att-confirmed', 'att-brand-new'],
+  };
+  const callsNewAtt = [];
+  const runNewAtt = loadAsyncHelper('startConfiguredAudit', {
+    state,
+    els: elements,
+    materialDraft: () => state.materialDrafts['doc-confirmed'],
+    setMaterialError() {},
+    auditSelectionPayload: loadHelper('auditSelectionPayload'),
+    t: key => key,
+    api: async (url, options) => {
+      callsNewAtt.push({ url, body: JSON.parse(options.body) });
+      return { status: 'preparing', attempt_id: 'att-prep-3' };
+    },
+    showToast() {},
+    notifyCore() {},
+    loadDocuments: async () => {},
+    switchView() {},
+    openMaterialSetup: async () => {},
+    renderMaterialSetup() {},
+    desensCtrl: { openConfirmWorkbench: async () => { workbenchOpened = true; } },
+  });
+  await runNewAtt();
+  assert.equal(callsNewAtt.length, 1);
+  assert.equal(callsNewAtt[0].body.auto_start_if_confirmed, undefined);
+  assert.equal(workbenchOpened, true);
+});
+
+

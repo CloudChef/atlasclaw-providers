@@ -509,4 +509,87 @@ def test_enterprise_standard_cover_company_names_auto_redacted_and_residual_dedu
     assert "共 2 处" in dup_warns[0]["reason"]
 
 
+def test_dut_inline_prose_skips_expensive_table_detection_and_repeated_watermarks_ocr_once(tmp_path: Path) -> None:
+    import io
+    import desensitize_report as dr
+
+    # 1. Technical 'DUT 操作模式' and mid-sentence '1）将DUT 固定在工装上' must NOT trigger find_tables(),
+    #    while actual sensitive table cell labels ('零件名称', standalone 'DUT' column) MUST trigger find_tables().
+    tech_lines = [
+        {
+            "text": "DUT 操作模式",
+            "rect": pymupdf.Rect(60, 120, 160, 136),
+            "span_texts": ["DUT", "操作模式"],
+            "span_items": [("DUT", pymupdf.Rect(60, 120, 84, 136)), ("操作模式", pymupdf.Rect(86, 120, 160, 136))],
+        },
+        {
+            "text": "1）将DUT 固定在工装（安装板）上再一起固定于试验台；",
+            "rect": pymupdf.Rect(60, 160, 380, 176),
+            "span_texts": ["1）将", "DUT", "固定在工装（安装板）上再一起固定于试验台；"],
+            "span_items": [
+                ("1）将", pymupdf.Rect(60, 160, 88, 176)),
+                ("DUT", pymupdf.Rect(88, 160, 112, 176)),
+                ("固定在工装（安装板）上再一起固定于试验台；", pymupdf.Rect(114, 160, 380, 176)),
+            ],
+        },
+        {
+            "text": "电话：(+86)-21-57531080，传真：(+86)-21-37520069",
+            "rect": pymupdf.Rect(60, 780, 420, 795),
+            "span_texts": ["电话：(+86)-21-57531080，传真：(+86)-21-37520069"],
+            "span_items": [("电话：(+86)-21-57531080，传真：(+86)-21-37520069", pymupdf.Rect(60, 780, 420, 795))],
+        },
+    ]
+    hints = [(l["text"], l["rect"]) for l in tech_lines]
+    assert dr._page_needs_table_detection(tech_lines, True, hints) is False
+
+    # Standalone merged two-column cell '[DUT]   [保密总成]' with >=6pt column gap MUST still trigger table detection
+    real_dut_cell_lines = [
+        {
+            "text": "DUT 保密总成",
+            "rect": pymupdf.Rect(60, 200, 240, 216),
+            "span_texts": ["DUT", "保密总成"],
+            "span_items": [("DUT", pymupdf.Rect(60, 200, 84, 216)), ("保密总成", pymupdf.Rect(140, 200, 240, 216))],
+        }
+    ]
+    assert dr._page_needs_table_detection(real_dut_cell_lines, False, [(l["text"], l["rect"]) for l in real_dut_cell_lines]) is True
+
+    # 2. Benign repeated body watermark image xref across 4 pages is OCR-scanned only ONCE (saving 3x rasterizations)
+    wm_buf = io.BytesIO()
+    Image.new("RGB", (120, 60), (245, 245, 245)).save(wm_buf, format="PNG")
+    wm_bytes = wm_buf.getvalue()
+
+    pdf_in = tmp_path / "watermarked.pdf"
+    pdf_out = tmp_path / "watermarked_desens.pdf"
+    doc = pymupdf.open()
+    first_xref = None
+    for idx in range(4):
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((60, 140), f"Test Item {idx + 1}: 75.0C  OK", fontsize=11)
+        if first_xref is None:
+            first_xref = p.insert_image(pymupdf.Rect(180, 320, 410, 480), stream=wm_bytes)
+        else:
+            p.insert_image(pymupdf.Rect(180, 320, 410, 480), xref=first_xref)
+    doc.save(pdf_in)
+    doc.close()
+
+    ocr_call_count = 0
+
+    def counting_benign_ocr(_img):
+        nonlocal ocr_call_count
+        ocr_call_count += 1
+        return [{"text": "GDTS", "confidence": 0.99, "bbox": [0.3, 0.4, 0.6, 0.5]}]
+
+    stats = dr.desensitize_pdf(
+        pdf_in,
+        pdf_out,
+        tables=True,
+        enable_ocr=True,
+        ocr_runner=counting_benign_ocr,
+        scan_residual=True,
+    )
+    assert ocr_call_count == 1
+    assert stats["residual_scanned"] is True
+
+
+
 
