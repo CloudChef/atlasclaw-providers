@@ -714,28 +714,61 @@ def desensitize_pdf(
         import time as _time
         last_progress_ts = 0.0
 
-        # Pre-count body image xrefs across pages so benign repeated template/watermark graphics
-        # (appearing on >=3 pages) are OCR-checked at most once instead of rasterizing every text page.
-        repeated_body_xrefs: set[int] = set()
-        repeated_xref_sensitive: dict[int, bool] = {}
+        # Pre-count repeated body images across pages WITHOUT `xrefs=True` (in LibreOffice PDFs with
+        # shared /XObject dictionaries, `get_image_info(xrefs=True)` hashes all 500+ document images on
+        # EVERY page -> O(P * I) minutes!). Instead, group by fast metadata signature `(w, h, cs, bpc, size)`
+        # in O(P) (~0.4s for 230 pages) and compute `hashes=True` digest ONLY for repeated candidates.
+        repeated_body_digests: set[Any] = set()
+        repeated_digest_sensitive: dict[Any, bool] = {}
+        cached_page_img_infos: dict[int, list[dict[str, Any]]] = {}
         if enable_ocr and limit >= 3:
-            body_xref_pages: dict[int, int] = {}
+            shape_page_indices: dict[tuple[Any, ...], list[int]] = {}
             for p_idx in range(limit):
                 pg = doc[p_idx]
                 ph_lim = pg.rect.height
+                infos = pg.get_image_info()
+                cached_page_img_infos[p_idx] = infos
                 if ph_lim <= 0:
                     continue
-                seen_on_pg: set[int] = set()
-                for inf in pg.get_image_info(xrefs=True):
-                    xr = int(inf.get("xref") or 0)
+                seen_shapes: set[tuple[Any, ...]] = set()
+                for inf in infos:
                     bb = inf.get("bbox")
-                    if xr <= 0 or not bb or xr in seen_on_pg:
+                    if not bb or bb[3] <= ph_lim * 0.16 or bb[1] >= ph_lim * 0.92:
                         continue
-                    if not (bb[3] <= ph_lim * 0.16 or bb[1] >= ph_lim * 0.92):
-                        seen_on_pg.add(xr)
-                        body_xref_pages[xr] = body_xref_pages.get(xr, 0) + 1
+                    shp = (
+                        inf.get("width"),
+                        inf.get("height"),
+                        inf.get("colorspace"),
+                        inf.get("bpc"),
+                        inf.get("size"),
+                    )
+                    if shp not in seen_shapes:
+                        seen_shapes.add(shp)
+                        shape_page_indices.setdefault(shp, []).append(p_idx)
             min_repeat = max(3, min(5, limit))
-            repeated_body_xrefs = {xr for xr, cnt in body_xref_pages.items() if cnt >= min_repeat}
+            candidate_pages = {
+                p_idx
+                for shp, p_list in shape_page_indices.items()
+                if len(p_list) >= min_repeat
+                for p_idx in p_list
+            }
+            if candidate_pages:
+                digest_pages: dict[Any, int] = {}
+                for p_idx in sorted(candidate_pages):
+                    pg = doc[p_idx]
+                    ph_lim = pg.rect.height
+                    h_infos = pg.get_image_info(hashes=True, xrefs=False)
+                    cached_page_img_infos[p_idx] = h_infos
+                    seen_dig: set[Any] = set()
+                    for inf in h_infos:
+                        bb = inf.get("bbox")
+                        dig = inf.get("digest")
+                        if not dig or not bb or dig in seen_dig:
+                            continue
+                        if not (bb[3] <= ph_lim * 0.16 or bb[1] >= ph_lim * 0.92):
+                            seen_dig.add(dig)
+                            digest_pages[dig] = digest_pages.get(dig, 0) + 1
+                repeated_body_digests = {dig for dig, cnt in digest_pages.items() if cnt >= min_repeat}
 
         for page_index in range(limit):
             page = doc[page_index]
@@ -917,11 +950,17 @@ def desensitize_pdf(
 
             image_rects = []
             body_image_regions: list[tuple[float, float, float, float]] = []
-            unchecked_repeated_xrefs: list[int] = []
+            unchecked_repeated_digests: list[Any] = []
             seen_image_boxes = set()
             has_body_images = False
             # Header/footer logo images: redact images in the top/bottom bands.
-            for info in page.get_image_info(xrefs=True):
+            # Note: fetch fresh `get_image_info` if text/signature redactions modified page streams,
+            # otherwise reuse pre-pass infos (and only pass hashes=True when repeated candidates exist).
+            if rects or signature_regions or page_index not in cached_page_img_infos:
+                page_infos = page.get_image_info(hashes=bool(repeated_body_digests), xrefs=False)
+            else:
+                page_infos = cached_page_img_infos[page_index]
+            for info in page_infos:
                 bbox = info.get("bbox")
                 if not bbox:
                     continue
@@ -934,13 +973,13 @@ def desensitize_pdf(
                         image_rects.append(rect)
                         stats["removed_header_images"] += 1
                 else:
-                    xr = int(info.get("xref") or 0)
-                    if xr in repeated_body_xrefs:
-                        known_sens = repeated_xref_sensitive.get(xr)
+                    dig = info.get("digest")
+                    if dig and dig in repeated_body_digests:
+                        known_sens = repeated_digest_sensitive.get(dig)
                         if known_sens is False:
                             continue
                         if known_sens is None:
-                            unchecked_repeated_xrefs.append(xr)
+                            unchecked_repeated_digests.append(dig)
                     has_body_images = True
                     clipped = rect & page.rect
                     if not clipped.is_empty and page.rect.width > 0 and page.rect.height > 0:
@@ -974,15 +1013,13 @@ def desensitize_pdf(
                     ocr_runner=ocr_runner,
                     image_regions=body_image_regions if lines else None,
                 )
-                if unchecked_repeated_xrefs and ocr_st in {"ok", "cached"}:
-                    # Only mark repeated template xrefs benign when the page had no other unique photos
-                    # or when zero sensitive OCR boxes were found on the page.
+                if unchecked_repeated_digests and ocr_st in {"ok", "cached"}:
                     if not ocr_boxes:
-                        for xr in unchecked_repeated_xrefs:
-                            repeated_xref_sensitive[xr] = False
-                    elif len(unchecked_repeated_xrefs) == len(body_image_regions):
-                        for xr in unchecked_repeated_xrefs:
-                            repeated_xref_sensitive[xr] = True
+                        for dig in unchecked_repeated_digests:
+                            repeated_digest_sensitive[dig] = False
+                    elif len(unchecked_repeated_digests) == len(body_image_regions):
+                        for dig in unchecked_repeated_digests:
+                            repeated_digest_sensitive[dig] = True
                 ocr_statuses_seen.add(ocr_st)
                 if ocr_boxes:
                     stats["ocr_boxes"].extend(ocr_boxes)
