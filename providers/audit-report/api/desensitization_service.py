@@ -32,7 +32,7 @@ if str(_API_DIR) not in sys.path:
 
 from errors import ProviderError
 import standards_service
-from storage import report_data_dir
+from storage import report_data_dir, resolve_owned_document_dir
 from store import HostDocumentRepository
 from upload_types import SUPPORTED_SUFFIXES, validate_upload
 
@@ -146,8 +146,8 @@ def _ocr_cache_root(host: Any) -> Path:
     return standards_service.shared_root(host) / ".ocr-cache"
 
 
-def _doc_dir(host: Any, document_id: str) -> Path:
-    return report_data_dir(host) / "documents" / str(document_id)
+def _doc_dir(host: Any, document_id: str, document: dict[str, Any] | None = None) -> Path:
+    return resolve_owned_document_dir(host, document, str(document_id))
 
 
 def _user_id(context: Any) -> str:
@@ -1089,16 +1089,22 @@ def _scan_file_residual_warnings_sync(path: Path, custom_terms: list[str] | None
 # ---------------------------------------------------------------------------
 
 
-def _attempt_desens_dir(host: Any, document_id: str, attempt_id: str) -> Path:
-    return _doc_dir(host, document_id) / "runs" / attempt_id / "desensitization"
+def _attempt_desens_dir(
+    host: Any, document_id: str, attempt_id: str, document: dict[str, Any] | None = None,
+) -> Path:
+    return _doc_dir(host, document_id, document) / "runs" / attempt_id / "desensitization"
 
 
-def _confirmations_log_path(host: Any, document_id: str) -> Path:
-    return _doc_dir(host, document_id) / "desensitization-confirmations.jsonl"
+def _confirmations_log_path(
+    host: Any, document_id: str, document: dict[str, Any] | None = None,
+) -> Path:
+    return _doc_dir(host, document_id, document) / "desensitization-confirmations.jsonl"
 
 
-def _read_confirmation_history(host: Any, document_id: str) -> list[dict[str, Any]]:
-    log_path = _confirmations_log_path(host, document_id)
+def _read_confirmation_history(
+    host: Any, document_id: str, document: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    log_path = _confirmations_log_path(host, document_id, document)
     if not log_path.is_file():
         return []
     entries: list[dict[str, Any]] = []
@@ -1115,17 +1121,21 @@ def _read_confirmation_history(host: Any, document_id: str) -> list[dict[str, An
     return entries
 
 
-def _append_confirmation_history(host: Any, document_id: str, receipt: dict[str, Any]) -> None:
-    log_path = _confirmations_log_path(host, document_id)
+def _append_confirmation_history(
+    host: Any, document_id: str, receipt: dict[str, Any], document: dict[str, Any] | None = None,
+) -> None:
+    log_path = _confirmations_log_path(host, document_id, document)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(receipt, ensure_ascii=False) + "\n")
 
 
-def _find_prior_confirmation(host: Any, document_id: str, bundle_sha256: str) -> dict[str, Any] | None:
+def _find_prior_confirmation(
+    host: Any, document_id: str, bundle_sha256: str, document: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     if not bundle_sha256:
         return None
-    for entry in reversed(_read_confirmation_history(host, document_id)):
+    for entry in reversed(_read_confirmation_history(host, document_id, document)):
         if str(entry.get("bundle_sha256") or "").lower() == bundle_sha256.lower():
             return {
                 "confirmation_id": entry.get("confirmation_id"),
@@ -1467,7 +1477,7 @@ async def start_prepare_document_desensitization(
     await asyncio.to_thread(assert_standards_desensitized, host, standard_records)
 
     attachment_records: list[dict[str, Any]] = []
-    doc_root = _doc_dir(host, doc_id).resolve()
+    doc_root = _doc_dir(host, doc_id, document).resolve()
     for aid in attachment_ids:
         att = await store.get_attachment(doc_id, aid, user_id)
         if att is None or not Path(str(att.get("file_path") or "")).is_file():
@@ -1486,7 +1496,7 @@ async def start_prepare_document_desensitization(
     # Persist selected materials on the document record
     await store.set_material_selection(doc_id, user_id, standard_ids, attachment_ids, reserved=True)
     attempt_id = uuid.uuid4().hex
-    des_root = _attempt_desens_dir(host, doc_id, attempt_id)
+    des_root = _attempt_desens_dir(host, doc_id, attempt_id, document)
     await asyncio.to_thread(des_root.mkdir, parents=True, exist_ok=True)
     await store.update(doc_id, snapshot_attempt_id=attempt_id)
 
@@ -1763,7 +1773,7 @@ def _load_active_manifest(host: Any, document: dict[str, Any]) -> tuple[Path, di
     attempt_id = str(document.get("snapshot_attempt_id") or "").strip()
     if not attempt_id or Path(attempt_id).name != attempt_id:
         raise ProviderError("当前文档尚未生成脱敏确认包，请先点击「下一步：文档脱敏」。", status_code=404, code="desensitization_not_prepared")
-    des_root = _attempt_desens_dir(host, doc_id, attempt_id)
+    des_root = _attempt_desens_dir(host, doc_id, attempt_id, document)
     manifest_path = des_root / "bundle-manifest.json"
     if not manifest_path.is_file():
         raise ProviderError("脱敏确认清单不存在，请重新执行文档脱敏。", status_code=404, code="desensitization_not_prepared")
@@ -1781,7 +1791,7 @@ async def get_document_desensitization(
     status = str(document.get("status") or "pending")
     attempt_id = str(document.get("snapshot_attempt_id") or "").strip()
     if status == "preparing":
-        state = _read_json(_attempt_desens_dir(host, doc_id, attempt_id) / "state.json") if attempt_id else {}
+        state = _read_json(_attempt_desens_dir(host, doc_id, attempt_id, document) / "state.json") if attempt_id else {}
         return {
             "document_id": doc_id,
             "file_name": document.get("file_name") or "",
@@ -1792,8 +1802,8 @@ async def get_document_desensitization(
             "policy_info": get_policy_info(),
         }
     if attempt_id and Path(attempt_id).name == attempt_id:
-        state_file = _attempt_desens_dir(host, doc_id, attempt_id) / "state.json"
-        manifest_file = _attempt_desens_dir(host, doc_id, attempt_id) / "bundle-manifest.json"
+        state_file = _attempt_desens_dir(host, doc_id, attempt_id, document) / "state.json"
+        manifest_file = _attempt_desens_dir(host, doc_id, attempt_id, document) / "bundle-manifest.json"
         if not manifest_file.is_file() and state_file.is_file():
             state = _read_json(state_file)
             if str(state.get("status") or "") == "failed":
@@ -2017,7 +2027,7 @@ async def apply_document_redactions(
     if document.get("status") != "awaiting_confirmation":
         raise ProviderError("仅在「待脱敏确认」状态下可修改脱敏规则与涂黑框。", status_code=409, code="invalid_state")
     host = context.host
-    doc_root = _doc_dir(host, str(document["id"])).resolve()
+    doc_root = _doc_dir(host, str(document["id"]), document).resolve()
     des_root, manifest = _load_active_manifest(host, document)
     ocr_cache = _ocr_cache_root(host)
 
@@ -2226,7 +2236,7 @@ async def patch_document_desensitization_item(
                         )
                     else:
                         # Re-derive parent to restore embedded image cleanly
-                        doc_root = _doc_dir(host, str(document["id"])).resolve()
+                        doc_root = _doc_dir(host, str(document["id"]), document).resolve()
                         await asyncio.to_thread(
                             _rederive_item_sync, host, doc_root, des_root, manifest, parent,
                             global_terms=list(manifest.get("custom_terms") or []),
@@ -2634,13 +2644,13 @@ def load_document_receipt(host: Any, document: dict[str, Any], attempt_id: str =
     doc_id = str(document["id"])
     aid = attempt_id.strip() or str(document.get("snapshot_attempt_id") or "").strip()
     if aid and Path(aid).name == aid:
-        receipt_path = _attempt_desens_dir(host, doc_id, aid) / "confirmation-receipt.json"
+        receipt_path = _attempt_desens_dir(host, doc_id, aid, document) / "confirmation-receipt.json"
         if receipt_path.is_file():
             data = _read_json(receipt_path)
             if data.get("confirmation_id"):
                 return data
     # Fallback to latest entry in append-only confirmation log
-    history = _read_confirmation_history(host, doc_id)
+    history = _read_confirmation_history(host, doc_id, document)
     return history[-1] if history else None
 
 
@@ -2661,13 +2671,13 @@ def verify_confirmation_id_for_audit(
             code="desensitization_confirmation_required",
         )
     doc_id = str(document["id"])
-    history = _read_confirmation_history(host, doc_id)
+    history = _read_confirmation_history(host, doc_id, document)
     matched = next((e for e in reversed(history) if str(e.get("confirmation_id") or "") == cid), None)
     if matched is None:
         # Also check current attempt's confirmation-receipt.json directly
         aid = retry_snapshot_id or str(document.get("snapshot_attempt_id") or "")
         if aid and Path(aid).name == aid:
-            cand = _read_json(_attempt_desens_dir(host, doc_id, aid) / "confirmation-receipt.json")
+            cand = _read_json(_attempt_desens_dir(host, doc_id, aid, document) / "confirmation-receipt.json")
             if str(cand.get("confirmation_id") or "") == cid:
                 matched = cand
     if matched is None:
@@ -2678,7 +2688,16 @@ def verify_confirmation_id_for_audit(
         )
     if str(matched.get("document_id") or "") != doc_id:
         raise ProviderError("脱敏确认凭证与当前文档不匹配。", status_code=409, code="desensitization_confirmation_required")
-    if user_id and str(matched.get("owner_id") or "") and str(matched.get("owner_id")) != user_id:
+    allowed_owners = {
+        str(x).strip()
+        for x in (
+            user_id,
+            document.get("owner_id"),
+            getattr(getattr(host, "user", None), "storage_user_id", ""),
+        )
+        if str(x or "").strip()
+    }
+    if allowed_owners and str(matched.get("owner_id") or "").strip() and str(matched.get("owner_id")).strip() not in allowed_owners:
         raise ProviderError("脱敏确认凭证不属于当前用户。", status_code=403, code="confirmation_forbidden")
 
     # Verify live desensitized report & confirmed hashes when recorded on the receipt
@@ -2710,7 +2729,7 @@ def verify_confirmation_id_for_audit(
             )
 
     if retry_snapshot_id:
-        snap_path = _doc_dir(host, doc_id) / "runs" / retry_snapshot_id / "library" / "audit-library-snapshot.json"
+        snap_path = _doc_dir(host, doc_id, document) / "runs" / retry_snapshot_id / "library" / "audit-library-snapshot.json"
         if snap_path.is_file():
             snap_data = _read_json(snap_path)
             snap_cid = str(snap_data.get("desensitization_confirmation_id") or "").strip()

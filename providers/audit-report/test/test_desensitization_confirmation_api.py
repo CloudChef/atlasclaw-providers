@@ -831,3 +831,27 @@ async def test_material_draft_defaults_to_desensitized_standards_and_surfaces_cr
     assert prep_after_del["status"] == "awaiting_confirmation"
 
 
+def test_resolve_owned_document_dir_supports_same_tenant_uuid_vs_username(tmp_path: Path) -> None:
+    from storage import resolve_owned_document_dir
+
+    local_doc_dir = tmp_path / "reports" / "default" / "admin" / "documents" / "doc-123"
+    local_doc_dir.mkdir(parents=True)
+    doc_file = local_doc_dir / "original.docx"
+    doc_file.write_bytes(b"PK")
+
+    class _FakeHost:
+        data_dir = tmp_path / "reports" / "default" / "8bc8ccdb-uuid"
+        config = {}
+
+    resolved = resolve_owned_document_dir(_FakeHost(), {"id": "doc-123", "file_path": str(doc_file)})
+    assert resolved == local_doc_dir.resolve()
+
+    # Cross-tenant path MUST be rejected back to default_dir
+    other_tenant_file = tmp_path / "reports" / "other-tenant" / "admin" / "documents" / "doc-123" / "original.docx"
+    other_tenant_file.parent.mkdir(parents=True)
+    other_tenant_file.write_bytes(b"PK")
+    rejected = resolve_owned_document_dir(_FakeHost(), {"id": "doc-123", "file_path": str(other_tenant_file)})
+    assert rejected == (_FakeHost.data_dir / "documents" / "doc-123")
+
+
+

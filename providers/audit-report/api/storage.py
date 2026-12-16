@@ -49,6 +49,28 @@ def report_data_dir(host: Any) -> Path:
     return root / tenant_id / user_id
 
 
+def resolve_owned_document_dir(
+    host: Any, document: dict[str, Any] | None = None, document_id: str = "",
+) -> Path:
+    """Resolve the physical directory of a DB-owned document across local/UUID user_id modes."""
+    doc_id = str((document or {}).get("id") or document_id or "")
+    default_dir = report_data_dir(host) / "documents" / doc_id
+    if not isinstance(document, dict) or not doc_id:
+        return default_dir
+    raw_file = str(document.get("file_path") or "").strip()
+    if not raw_file:
+        return default_dir
+    try:
+        candidate = Path(raw_file).resolve().parent
+        tenant_root = report_data_dir(host).resolve().parent
+        if candidate.name == doc_id and candidate.parent.name == "documents":
+            candidate.relative_to(tenant_root)
+            return candidate
+    except (OSError, ValueError):
+        pass
+    return default_dir
+
+
 def shared_data_dir(host: Any) -> Path:
     """Return the configured provider-shared root or the Host Services default."""
     return _configured_root(host, "standards_dir") or Path(host.shared_data_dir)
