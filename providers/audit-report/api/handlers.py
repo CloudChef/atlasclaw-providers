@@ -766,6 +766,44 @@ async def _undesensitized_selection_summary(context: Any, selected_ids: list[str
     }
 
 
+async def _invalid_selection_ids(context: Any, selected_ids: list[str]) -> list[str]:
+    """Return saved draft IDs that the current request can no longer read (deleted or revoked)."""
+    if not selected_ids:
+        return []
+    accessible = set(await standards_service.list_standard_ids(context.host, context=context))
+    return [str(ident) for ident in selected_ids if ident not in accessible]
+
+
+async def _invalid_selection_count(context: Any, selected_ids: list[str]) -> int:
+    """Count saved draft IDs that the current request can no longer read."""
+    return len(await _invalid_selection_ids(context, selected_ids))
+
+
+async def _auto_prune_deleted_draft_standards(
+    context: Any,
+    store: HostDocumentRepository,
+    document: dict[str, Any],
+    draft: dict[str, Any],
+) -> dict[str, Any]:
+    """Auto-remove permanently deleted standard IDs when the caller has full library visibility."""
+    if not draft.get("standard_ids"):
+        return draft
+    if document.get("status") in {"running", "preparing"} or is_document_audit_active(store, document["id"]):
+        return draft
+    if not standards_service.can_operation(context, "library.manage"):
+        return draft
+    deleted_ids = await _invalid_selection_ids(context, draft["standard_ids"])
+    if not deleted_ids:
+        return draft
+    try:
+        return await store.update_material_draft(
+            draft["id"], document["id"], _user_id(context), int(draft["revision"]),
+            remove_ids=deleted_ids,
+        )
+    except ProviderError:
+        return draft
+
+
 async def create_or_load_material_draft(request: Any, context: Any) -> dict[str, Any]:
     """Create or retrieve the current report's persistent shared-material selection."""
     store = _store(context)
@@ -775,24 +813,18 @@ async def create_or_load_material_draft(request: Any, context: Any) -> dict[str,
     else:
         defaults = await _default_selectable_standard_ids(context)
     draft = await store.get_or_create_material_draft(document["id"], _user_id(context), defaults)
+    draft = await _auto_prune_deleted_draft_standards(context, store, document, draft)
     attachments = await store.list_attachments(document["id"], _user_id(context))
-    invalid_count = await _invalid_selection_count(context, draft["standard_ids"])
+    invalid_ids = await _invalid_selection_ids(context, draft["standard_ids"])
     undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
     return {"draft_id": draft["id"], "revision": draft["revision"],
             "selected_count": len(draft["standard_ids"]),
-            "invalid_selection_count": invalid_count,
+            "invalid_selection_count": len(invalid_ids),
+            "invalid_selection_ids": invalid_ids,
             **undes_summary,
             "attachment_ids": [str(item["id"]) for item in attachments],
             "attachment_count": len(attachments),
             "invalid_attachment_count": sum(not Path(str(item["file_path"])).is_file() for item in attachments)}
-
-
-async def _invalid_selection_count(context: Any, selected_ids: list[str]) -> int:
-    """Count saved draft IDs that the current request can no longer read."""
-    if not selected_ids:
-        return 0
-    accessible = set(await standards_service.list_standard_ids(context.host, context=context))
-    return sum(ident not in accessible for ident in selected_ids)
 
 
 async def list_draft_standards(request: Any, context: Any) -> dict[str, Any]:
@@ -804,6 +836,7 @@ async def list_draft_standards(request: Any, context: Any) -> dict[str, Any]:
              if draft_id else await store.current_material_draft(document["id"], _user_id(context)))
     if draft is None:
         raise ProviderError("Material draft not found.", status_code=404, code="draft_not_found")
+    draft = await _auto_prune_deleted_draft_standards(context, store, document, draft)
     params = request.query_params
     raw = params.getlist("tag_ids") if hasattr(params, "getlist") else str(params.get("tag_ids") or "").split(",")
     result = await standards_service.list_standards(context.host, context=context,
@@ -818,10 +851,13 @@ async def list_draft_standards(request: Any, context: Any) -> dict[str, Any]:
         untagged=str(params.get("untagged") or "").lower() in {"1", "true"})
     desens_filtered = await _desensitized_standard_ids(context, filtered_ids)
     selectable_filtered = desens_filtered if desens_filtered else filtered_ids
+    invalid_ids = await _invalid_selection_ids(context, draft["standard_ids"])
     undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
     return {**result, "items": [_standard_response(context, item) for item in result["items"]],
+            "revision": draft["revision"],
             "selected_count": len(selected),
-            "invalid_selection_count": await _invalid_selection_count(context, draft["standard_ids"]),
+            "invalid_selection_count": len(invalid_ids),
+            "invalid_selection_ids": invalid_ids,
             "filtered_selected_count": len(selected.intersection(filtered_ids)),
             "filtered_selectable_count": len(selectable_filtered),
             "filtered_selectable_selected_count": len(selected.intersection(selectable_filtered)),
@@ -887,10 +923,12 @@ async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
                                 status_code=409, code="selection_revoked")
     draft = await store.update_material_draft(draft_id, document["id"], _user_id(context), revision,
         add_ids=add, remove_ids=remove, replace_ids=replace)
+    invalid_ids = await _invalid_selection_ids(context, draft["standard_ids"])
     undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
     return {"draft_id": draft["id"], "revision": draft["revision"],
             "selected_count": len(draft["standard_ids"]),
-            "invalid_selection_count": await _invalid_selection_count(context, draft["standard_ids"]),
+            "invalid_selection_count": len(invalid_ids),
+            "invalid_selection_ids": invalid_ids,
             **undes_summary}
 
 
@@ -931,7 +969,7 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
             "size": total_bytes, "sha256": sha256,
         })
         if document.get("status") == "awaiting_confirmation":
-            await store.update(document["id"], status="pending", progress=0, progress_text="附件已变更，请重新生成脱敏预览")
+            await store.update(document["id"], status="pending", progress=0, progress_text="附件已变更，请重新执行文档脱敏")
     except BaseException:
         await asyncio.to_thread(shutil.rmtree, attachment_dir, True)
         raise

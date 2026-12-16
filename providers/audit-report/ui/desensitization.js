@@ -625,7 +625,7 @@ export function createDesensitizationController(deps) {
       renderVisualPreviewStage(item);
       return;
     }
-    els.desensPreviewBody.innerHTML = '<p class="muted" style="padding:24px;">正在加载脱敏预览…</p>';
+    els.desensPreviewBody.innerHTML = '<p class="muted" style="padding:24px;">正在加载脱敏文档…</p>';
     try {
       const fetchJson = async mode => {
         const res = await fetch(itemPreviewUrl(wb.documentId, item.item_id, { mode, sha: item.desensitized_sha256 }), { credentials: 'same-origin' });
@@ -1188,10 +1188,10 @@ export function createDesensitizationController(deps) {
   // Confirmation Receipt Modal
   // -------------------------------------------------------------------------
 
-  async function openReceiptModal(documentId) {
+  async function openReceiptModal(documentId, initialItemId = '') {
     wb.receiptDocId = String(documentId);
     wb.receiptData = null;
-    wb.receiptSelectedId = '';
+    wb.receiptSelectedId = String(initialItemId || '');
     wb.receiptPage = 1;
     wb.receiptPageCount = 1;
     wb.receiptSheetIndex = 0;
@@ -1360,7 +1360,7 @@ export function createDesensitizationController(deps) {
 
     els.desensDownloadZip?.addEventListener('click', () => {
       if (!wb.documentId || !wb.manifest) {
-        showToast('脱敏包尚未生成完成，请等待脱敏预览就绪后再下载。', 'info');
+        showToast('脱敏包尚未生成完成，请等待文档脱敏完成后再下载。', 'info');
         return;
       }
       window.open(`${apiBase()}/documents/${encodeURIComponent(wb.documentId)}/desensitization/download-zip`, '_blank', 'noopener');

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=35" />
+  <link rel="stylesheet" href="style.css?v=36" />
 </head>
 <body>
   <main class="audit-page">
@@ -83,9 +83,9 @@
       <div class="wizard-steps" aria-label="审核流程步骤">
         <div class="wizard-step is-current"><span class="wizard-step-num">1</span><span class="wizard-step-text"><strong>选择审核资料</strong><small>主报告 / 共享标准 / 附件</small></span></div>
         <div class="wizard-step-line" aria-hidden="true"></div>
-        <div class="wizard-step"><span class="wizard-step-num">2</span><span class="wizard-step-text"><strong>脱敏预览与人工确认</strong><small>核验脱敏合规后放行</small></span></div>
+        <div class="wizard-step"><span class="wizard-step-num">2</span><span class="wizard-step-text"><strong>确认脱敏文档</strong><small>核验脱敏合规后放行</small></span></div>
         <div class="wizard-step-line" aria-hidden="true"></div>
-        <div class="wizard-step"><span class="wizard-step-num">3</span><span class="wizard-step-text"><strong>AI 审核执行</strong><small>启动大模型审核</small></span></div>
+        <div class="wizard-step"><span class="wizard-step-num">3</span><span class="wizard-step-text"><strong>执行文档审核</strong><small>启动大模型审核</small></span></div>
       </div>
       <header class="setup-heading">
         <div>
@@ -161,7 +161,7 @@
         <p id="setupSelectionSummary" class="muted"></p>
         <div class="modal-actions">
           <button type="button" class="btn" id="cancelSetup">取消</button>
-          <button type="button" class="btn btn-primary" id="startConfiguredAudit">下一步：生成脱敏预览</button>
+          <button type="button" class="btn btn-primary" id="startConfiguredAudit">下一步：文档脱敏</button>
         </div>
       </footer>
     </section>
@@ -170,7 +170,7 @@
       <div class="desens-topbar">
         <div class="desens-topbar-left">
           <button type="button" class="action" id="desensBackToSetup">← 返回修改资料</button>
-          <h1 id="desensConfirmTitle">脱敏预览与人工确认</h1>
+          <h1 id="desensConfirmTitle">确认脱敏文档</h1>
           <span class="desens-doc-badge" id="desensDocName"></span>
           <span class="desens-queue-badge" id="desensQueueBadge" hidden></span>
         </div>
@@ -182,9 +182,9 @@
       <div class="wizard-steps" aria-label="审核流程步骤">
         <div class="wizard-step is-done"><span class="wizard-step-num">✓</span><span class="wizard-step-text"><strong>选择审核资料</strong><small>已冻结本次资料范围</small></span></div>
         <div class="wizard-step-line is-done" aria-hidden="true"></div>
-        <div class="wizard-step is-current"><span class="wizard-step-num">2</span><span class="wizard-step-text"><strong>脱敏预览与人工确认</strong><small>核验脱敏合规后放行</small></span></div>
+        <div class="wizard-step is-current"><span class="wizard-step-num">2</span><span class="wizard-step-text"><strong>确认脱敏文档</strong><small>核验脱敏合规后放行</small></span></div>
         <div class="wizard-step-line" aria-hidden="true"></div>
-        <div class="wizard-step"><span class="wizard-step-num">3</span><span class="wizard-step-text"><strong>AI 审核执行</strong><small>仅发送锁定脱敏包</small></span></div>
+        <div class="wizard-step"><span class="wizard-step-num">3</span><span class="wizard-step-text"><strong>执行文档审核</strong><small>仅发送锁定脱敏包</small></span></div>
       </div>
 
       <div id="desensPreparingPanel" class="desens-preparing-card" hidden>
@@ -398,6 +398,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=45"></script>
+  <script type="module" src="app.js?v=46"></script>
 </body>
 </html>

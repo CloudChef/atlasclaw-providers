@@ -3,7 +3,7 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=7';
+import { createDesensitizationController } from './desensitization.js?v=8';
 
 let desensCtrl = null;
 
@@ -195,8 +195,8 @@ const MESSAGES = {
     attachmentDeleted: '附件已移除',
     attachmentDeleteConfirm: '确定移除这份本次报告附件？',
     attachmentRemoveFailed: '附件移除失败：{message}',
-    startConfiguredAudit: '下一步：生成脱敏预览',
-    startingAudit: '正在生成脱敏预览…',
+    startConfiguredAudit: '下一步：文档脱敏',
+    startingAudit: '正在执行文档脱敏…',
     setupCancelled: '取消',
     setupSavedFailed: '审核未能启动，已保留当前选择。{message}',
     nextReport: '已开始审核，继续配置下一份报告',
@@ -254,7 +254,7 @@ const MESSAGES = {
     tagAll: '全部 Tag',
     noTags: '暂无 Tag',
     currentRoleNoDocs: '当前角色暂无可用共享资料',
-    invalidMaterials: '有 {count} 份资料的访问权限已变化。请重新确认资料选择后再开始。',
+    invalidMaterials: '原选中的 {count} 份历史资料已删除或访问权限已变更，请移除失效资料或重新确认选择。',
     previewUnavailable: '预览暂不可用',
     reportGeneratedAt: '生成时间：{time}',
     librarySelection: '已选 {count} 份共享资料',
@@ -1102,8 +1102,10 @@ function draftSelectedCount(payload, fallback) {
 }
 
 function updateDraftCounts(draft, payload) {
+  if (payload.revision != null) draft.revision = Number(payload.revision);
   draft.selectedCount = draftSelectedCount(payload, draft.selectedCount);
   if (payload.invalid_selection_count != null) draft.invalidSelectionCount = Number(payload.invalid_selection_count);
+  if (Array.isArray(payload.invalid_selection_ids)) draft.invalidSelectionIds = payload.invalid_selection_ids.map(String);
   if (payload.undesensitized_selected_count != null) draft.undesensitizedSelectedCount = Number(payload.undesensitized_selected_count);
   if (Array.isArray(payload.undesensitized_selected_ids)) draft.undesensitizedSelectedIds = payload.undesensitized_selected_ids.map(String);
   if (Array.isArray(payload.undesensitized_selected_names)) draft.undesensitizedSelectedNames = payload.undesensitized_selected_names.map(String);
@@ -1820,6 +1822,7 @@ function createMaterialDraft(payload) {
     attachmentIds: (payload.attachment_ids || []).map(String),
     attachmentCount: Number(payload.attachment_count) || 0,
     invalidSelectionCount: Number(payload.invalid_selection_count) || 0,
+    invalidSelectionIds: (payload.invalid_selection_ids || []).map(String),
     invalidAttachmentCount: Number(payload.invalid_attachment_count) || 0,
     undesensitizedSelectedCount: Number(payload.undesensitized_selected_count) || 0,
     undesensitizedSelectedIds: (payload.undesensitized_selected_ids || []).map(String),
@@ -1871,6 +1874,10 @@ function buildUndesensitizedSetupActions(count) {
   }
   btns.push('<button type="button" class="btn btn-sm" data-setup-remove-undesens>取消勾选未脱敏资料</button>');
   return btns.join('');
+}
+
+function buildInvalidSetupActions(count) {
+  return `<button type="button" class="btn btn-sm btn-primary" data-setup-prune-invalid>移除失效资料（${Number(count)} 份）</button>`;
 }
 
 function renderMaterialSetup() {
@@ -1925,8 +1932,12 @@ function renderMaterialSetup() {
   const undesActionsHtml = undesCount > 0 && typeof buildUndesensitizedSetupActions === 'function'
     ? buildUndesensitizedSetupActions(undesCount)
     : '';
+  const invalidTotal = (Number(draft.invalidSelectionCount) || 0) + (Number(draft.invalidAttachmentCount) || 0);
+  const invalidActionsHtml = invalidTotal > 0 && typeof buildInvalidSetupActions === 'function'
+    ? buildInvalidSetupActions(invalidTotal)
+    : '';
   if (state.materialLoadError) setMaterialError(state.materialLoadError);
-  else if (draft.invalidSelectionCount || draft.invalidAttachmentCount) setMaterialError(t('invalidMaterials', { count: draft.invalidSelectionCount + draft.invalidAttachmentCount }), true);
+  else if (invalidTotal > 0) setMaterialError(t('invalidMaterials', { count: invalidTotal }), true, invalidActionsHtml);
   else if (undesCount > 0) setMaterialError(t('undesensitizedMaterialsBlocked', { names: undesNames.slice(0, 4).join('、') || `${undesCount} 份资料` }), true, undesActionsHtml);
   else if (selectedUnavailable) setMaterialError(t('unavailableMaterials'), true);
   else setMaterialError('');
@@ -2231,6 +2242,34 @@ async function desensitizeSetupStandards(standardIds) {
   }
 }
 
+async function pruneInvalidSelections({ andProceed = false } = {}) {
+  const draft = materialDraft();
+  if (!draft || state.draftPending || state.auditStarting) return;
+  if (draft.invalidAttachmentCount > 0 && Array.isArray(draft.attachments)) {
+    const validAttIds = new Set(draft.attachments.filter(materialIsAvailable).map(a => String(a.id)));
+    draft.attachmentIds = (draft.attachmentIds || []).filter(id => validAttIds.has(String(id)));
+    draft.invalidAttachmentCount = 0;
+  }
+  const invalidStdIds = [...new Set((draft.invalidSelectionIds || []).map(String).filter(Boolean))];
+  if (invalidStdIds.length > 0) {
+    await patchMaterialDraft(
+      { remove_ids: invalidStdIds },
+      () => loadMaterialPage(state.materialPages[state.setupDocumentId]?.page || 1),
+    );
+  } else if (draft.invalidSelectionCount > 0) {
+    await refreshMaterialDraft();
+  } else {
+    renderMaterialSetup();
+  }
+  const refreshed = materialDraft();
+  if (refreshed && !refreshed.invalidSelectionCount && !refreshed.invalidAttachmentCount) {
+    showToast('已移除失效的历史资料，保留当前有效选择', 'success');
+    if (andProceed) {
+      await startConfiguredAudit();
+    }
+  }
+}
+
 async function clearMaterialSelection() {
   await patchMaterialDraft({ clear: true }, () => loadMaterialPage(state.materialPages[state.setupDocumentId]?.page || 1));
 }
@@ -2240,7 +2279,15 @@ async function startConfiguredAudit() {
   if (!draft || state.materialLoading || state.materialLoadError || state.attachmentUploads || state.auditStarting || state.draftPending) return;
   const documentId = state.setupDocumentId;
   if (draft.invalidSelectionCount || draft.invalidAttachmentCount) {
-    setMaterialError(t('invalidMaterials', { count: draft.invalidSelectionCount + draft.invalidAttachmentCount }), true);
+    const invalidTotal = (Number(draft.invalidSelectionCount) || 0) + (Number(draft.invalidAttachmentCount) || 0);
+    const msg = t('invalidMaterials', { count: invalidTotal });
+    const actionsHtml = typeof buildInvalidSetupActions === 'function' ? buildInvalidSetupActions(invalidTotal) : '';
+    setMaterialError(msg, false, actionsHtml);
+    if (typeof showConfirm === 'function' && els.confirmDialog) {
+      showConfirm(`${msg}是否自动移除这些失效资料，并按当前勾选的有效资料继续执行文档脱敏？`, () => pruneInvalidSelections({ andProceed: true }));
+    } else if (typeof showToast === 'function') {
+      showToast(msg, 'error');
+    }
     return;
   }
   const pageItems = (state.materialPages && state.materialPages[documentId]?.items) || [];
@@ -2693,8 +2740,11 @@ function renderProgressPayload(payload) {
                   const previewUrl = it.category === 'report'
                     ? `${docBase}/desensitized`
                     : (it.category === 'image' ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized` : '');
+                  const previewLink = previewUrl
+                    ? `<a class="progress-doc-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener">${it.category === 'report' ? '在线预览' : '预览'}</a>`
+                    : (iid ? `<button type="button" class="action progress-doc-link" data-progress-open-receipt="${escapeHtml(docId)}" data-receipt-item="${escapeHtml(iid)}">在线查看</button>` : '');
                   const links = [
-                    previewUrl ? `<a class="progress-doc-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener">${it.category === 'report' ? '在线预览' : '预览'}</a>` : '',
+                    previewLink,
                     iid ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
                   ].filter(Boolean).join(' · ');
                   return `<tr><td class="pr-nowrap"><span class="progress-track-badge track-semantic">${escapeHtml(catTxt)}</span></td><td>${escapeHtml(it.file_name || iid)}</td><td class="pr-nowrap">${escapeHtml(redTxt)}</td><td class="pr-actions">${links || '—'}</td></tr>`;
@@ -3272,7 +3322,20 @@ function bindEvents() {
     event.preventDefault();
     downloadStandard(link.dataset.materialDownload);
   });
+  els.progressModalBody?.addEventListener('click', event => {
+    const btn = event.target.closest('[data-progress-open-receipt]');
+    if (!btn) return;
+    event.preventDefault();
+    const docId = btn.dataset.progressOpenReceipt || state.currentProgressId;
+    if (docId && desensCtrl?.openReceiptModal) {
+      void desensCtrl.openReceiptModal(docId, btn.dataset.receiptItem || '');
+    }
+  });
   els.materialError?.addEventListener('click', event => {
+    if (event.target.closest('[data-setup-prune-invalid]')) {
+      void pruneInvalidSelections({ andProceed: false });
+      return;
+    }
     if (event.target.closest('[data-setup-desens-selected]')) {
       const draft = materialDraft();
       const pageItems = (state.materialPages && state.materialPages[state.setupDocumentId]?.items) || [];

@@ -434,7 +434,7 @@ async def start_confirmed_document_audit(
             grade_summary={},
         )
     except BaseException:
-        await store.update(doc_id, status="awaiting_confirmation", progress=100, progress_text="脱敏预览已就绪，请人工核对确认")
+        await store.update(doc_id, status="awaiting_confirmation", progress=100, progress_text="文档脱敏已完成，请确认脱敏文档")
         raise
 
     async def run() -> None:
