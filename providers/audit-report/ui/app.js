@@ -872,7 +872,8 @@ function desensConfirmCell(document) {
     return `<span class="status status-failed">${escapeHtml(t('desensStatusFailed'))}</span><div class="status-actions"><button type="button" class="action" data-action="reaudit" data-id="${id}">${escapeHtml(t('desensRetry'))}</button></div>`;
   }
   if (document.has_confirmation_receipt || dStatus === 'confirmed' || actions.includes('view_receipt')) {
-    const by = String(document.confirmed_by || '').trim();
+    const rawBy = String(document.confirmed_by || '').trim();
+    const by = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawBy) ? '' : rawBy;
     const cnt = Number(document.confirmed_included_count) || 0;
     const line1 = [by, cnt > 0 ? t('desensMetaFiles', { count: cnt }) : ''].filter(Boolean).join(' · ');
     const line2 = document.confirmed_at ? formatTime(document.confirmed_at) : '';
@@ -2498,12 +2499,16 @@ function renderResults(payload, auditPdfUrl = '') {
     const indexLabels = {
       full: '全文解析',
       toc_anchored_fast: '目录快速定位',
+      local_toc_fast_path: '目录快速定位',
+      skeleton: '分段骨架解析',
       cached: '缓存复用',
     };
     const crossPlanLabels = {
       deterministic_lean_plan: '规则自动编组',
       llm_plan: '智能规划',
       single_item_fast_path: '单项目快路径',
+      local_single_project_fast_path: '单项目快路径',
+      local_multi_project_fast_path: '本地自动汇总',
       skipped: '无需跨项',
     };
     const pieces = [];
@@ -2721,8 +2726,10 @@ function renderProgressPayload(payload) {
     const confTime = basis.confirmed_at
       ? (typeof formatTime === 'function' ? formatTime(basis.confirmed_at) : String(basis.confirmed_at))
       : '';
+    const rawBasisBy = String(basis.confirmed_by || '').trim();
+    const cleanBy = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawBasisBy) ? '' : rawBasisBy;
     const summaryBits = [
-      basis.confirmed_by ? `确认人 ${basis.confirmed_by}` : '人工核对放行',
+      cleanBy ? `确认人 ${cleanBy}` : '人工核对放行',
       confTime,
       incCount ? `覆盖 ${incCount} 份送审文件` : '',
       shortHash ? `校验码 ${shortHash}` : '',
