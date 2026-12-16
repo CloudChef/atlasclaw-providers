@@ -20,7 +20,7 @@ import pymupdf
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
-PREPARATION_VERSION = 14
+PREPARATION_VERSION = 15
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _CACHED_UNAVAILABLE_SUPPLEMENT_REASONS = frozenset({
     "TimeoutExpired",

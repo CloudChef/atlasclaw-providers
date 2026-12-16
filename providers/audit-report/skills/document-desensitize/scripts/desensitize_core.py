@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-POLICY_VERSION = "1.0.0"
+POLICY_VERSION = "1.1.0"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_POLICY_PATH = SKILL_ROOT / "references" / "desensitization-policy.json"
 
@@ -19,10 +19,32 @@ CN_MOBILE_RE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
 CN_LANDLINE_RE = re.compile(r"(?<!\d)0\d{2,3}[-\s]\d{7,8}(?:-\d{1,4})?(?!\d)")
 EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._%+-])")
 CN_ID_CARD_RE = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")
-COMPANY_SUFFIX_RE = re.compile(
-    r"[\u4e00-\u9fffA-Za-z0-9（）()·\-]{2,32}(?:股份有限公司|有限责任公司|集团有限公司|科技有限公司|汽车有限公司|实业有限公司|制造有限公司|材料有限公司|有限公司|Co\.,?\s*Ltd\.?)",
+
+CN_COMPANY_RE = re.compile(
+    r"[\u4e00-\u9fffA-Za-z0-9（）()·\-]{2,36}"
+    r"(?:股份有限公司|有限责任公司|控股集团有限公司|集团有限公司|研究院有限公司|汽车工业有限公司|"
+    r"科技有限公司|汽车有限公司|实业有限公司|制造有限公司|材料有限公司|电子有限公司|电气有限公司|"
+    r"部件有限公司|系统有限公司|有限公司|控股集团|集团公司|汽车研究院|研究总院)"
+)
+_CN_COMPANY_LEADING_CLAUSE_RE = re.compile(
+    r"^(?:本(?:标准|文件|规范|报告|项目|试验|检测)(?:由|系|归|属)|"
+    r"(?:起草|归口|提出|发布|委托|生产|制造|受检|供应)单位(?:为|是|系)?|"
+    r"由|与|和|及|为|系|归|向|对)"
+)
+
+EN_COMPANY_RE = re.compile(
+    r"\b(?:[A-Z][A-Za-z0-9&'().,\-]*)"
+    r"(?:[ \t]+(?:[A-Z][A-Za-z0-9&'().,\-]*|of|and|for|the)){0,12}"
+    r"[ \t]+(?:Co[ \t]*\.?[ \t]*[,，·]?[ \t]*Ltd\.?|Corporation|Incorporated|Corp\.?|Inc\.?|GmbH|Limited|Ltd\.)"
+)
+_EN_COMPANY_LEADING_VERB_RE = re.compile(
+    r"^(?:(?:issued|published|prepared|drafted|approved|manufactured|supplied|produced|owned)[ \t]+by|"
+    r"copyright(?:[ \t]+by)?|client|applicant|customer|supplier|manufacturer|by)[ \t:：]+",
     re.IGNORECASE,
 )
+
+# Backward-compatible combined alias
+COMPANY_SUFFIX_RE = CN_COMPANY_RE
 
 # Whitelist patterns that must NEVER be masked in lab reports (sample IDs, device IDs, dates, standards, metrics)
 LAB_CODE_RE = re.compile(
@@ -158,10 +180,65 @@ def compute_bundle_sha256(items: list[dict[str, Any]]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+_LAB_IDENTITY_LINE_KEYWORDS = ("试验单位名称", "实验室名称", "试验单位地址", "实验室地址", "中心地址")
+
+
 def is_whitelisted_lab_org(text: str, policy: DesensitizationPolicy) -> bool:
     if not policy.whitelisted_lab_patterns:
         return False
-    return any(pat in text for pat in policy.whitelisted_lab_patterns)
+    folded = text.casefold()
+    return any(pat.casefold() in folded for pat in policy.whitelisted_lab_patterns)
+
+
+def find_sensitive_company_spans(
+    text: str,
+    policy: DesensitizationPolicy,
+) -> list[tuple[int, int, str]]:
+    """Locate non-whitelisted Chinese and English enterprise/client names in `text`.
+
+    Shared as the single source of truth across L1 digital text redaction (PDF, DOCX,
+    XLSX, TXT/MD/CSV/JSON), L2 image OCR classification, and post-redaction residual
+    verification so redaction criteria and residual checks never diverge.
+    """
+    if not text:
+        return []
+    # Never strip the testing laboratory's own identity line
+    left_label = text.split(":", 1)[0].split("：", 1)[0]
+    if any(kw in left_label for kw in _LAB_IDENTITY_LINE_KEYWORDS):
+        return []
+
+    spans: list[tuple[int, int, str]] = []
+    for m in CN_COMPANY_RE.finditer(text):
+        s, e = m.span()
+        cand = text[s:e]
+        pm = _CN_COMPANY_LEADING_CLAUSE_RE.match(cand)
+        if pm and len(cand) - pm.end() >= 4:
+            s += pm.end()
+            cand = text[s:e]
+        if not is_whitelisted_lab_org(cand, policy):
+            spans.append((s, e, cand))
+
+    for m in EN_COMPANY_RE.finditer(text):
+        s, e = m.span()
+        cand = text[s:e]
+        pm = _EN_COMPANY_LEADING_VERB_RE.match(cand)
+        if pm and len(cand) - pm.end() >= 4:
+            s += pm.end()
+            cand = text[s:e]
+        if not is_whitelisted_lab_org(cand, policy):
+            spans.append((s, e, cand))
+
+    if not spans:
+        return []
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    merged: list[tuple[int, int, str]] = []
+    for s, e, cand in spans:
+        if merged and s < merged[-1][1]:
+            if e > merged[-1][1]:
+                merged[-1] = (merged[-1][0], e, text[merged[-1][0]:e])
+        else:
+            merged.append((s, e, cand))
+    return merged
 
 
 def is_whitelisted_technical_token(text: str, policy: DesensitizationPolicy) -> bool:
@@ -219,6 +296,18 @@ def redact_direct_pii_in_text(
         out, n = regex.subn(rep, out)
         hits += n
 
+    company_spans = find_sensitive_company_spans(out, policy)
+    if company_spans:
+        parts_co: list[str] = []
+        cursor = 0
+        for s, e, _org in company_spans:
+            parts_co.append(out[cursor:s])
+            parts_co.append(rep)
+            cursor = e
+            hits += 1
+        parts_co.append(out[cursor:])
+        out = "".join(parts_co)
+
     words = policy.all_custom_and_partial_words
     if words:
         spans = find_custom_term_spans(out, words)
@@ -268,8 +357,7 @@ def classify_ocr_text_sensitivity(
         return False, "", ""
 
     # Sensitive company name (non-whitelisted testing lab)
-    cm = COMPANY_SUFFIX_RE.search(cleaned)
-    if cm and not is_whitelisted_lab_org(cm.group(0), policy):
+    if find_sensitive_company_spans(cleaned, policy):
         return True, "client_identity", "命中疑似委托方/企业名称"
 
     # Label + non-empty value inside image (e.g., "委托单位：XXX" or "联系人：张三")
@@ -307,31 +395,36 @@ def scan_residual_risks(
     if not text:
         return []
     warnings: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str, str]] = set()
+    index_by_key: dict[tuple[str, str, str], int] = {}
 
     def _add(category: str, reason: str, raw_match: str, line_no: int | None = None) -> None:
+        loc_scope = location or (f"第 {line_no} 行" if line_no else "")
+        key = (category, raw_match.casefold(), loc_scope)
+        if key in index_by_key:
+            entry = warnings[index_by_key[key]]
+            occ = int(entry.get("occurrences") or 1) + 1
+            entry["occurrences"] = occ
+            base_reason = str(entry.get("_base_reason") or reason)
+            entry["reason"] = f"{base_reason}（共 {occ} 处）"
+            return
         if len(warnings) >= max_warnings:
             return
-        key = (category, raw_match.casefold(), str(line_no or ""))
-        if key in seen_keys:
-            return
-        seen_keys.add(key)
+        index_by_key[key] = len(warnings)
         warnings.append({
             "category": category,
             "reason": reason,
-            "location": location or (f"第 {line_no} 行" if line_no else ""),
+            "_base_reason": reason,
+            "occurrences": 1,
+            "location": loc_scope,
             "line": line_no,
             "snippet": _mask_snippet(raw_match),
-            "suggested_term": raw_match if len(raw_match) <= 40 else raw_match[:40],
+            "suggested_term": raw_match if len(raw_match) <= 60 else raw_match[:60],
         })
 
     for line_no, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if not stripped:
             continue
-        if any(kw in stripped for kw in policy.exclude_keywords):
-            # Still check direct personal phones/emails/custom terms even on excluded lines
-            pass
         for m in EMAIL_RE.finditer(stripped):
             _add("contact_and_address", "疑似残留电子邮箱", m.group(0), line_no)
         for m in CN_ID_CARD_RE.finditer(stripped):
@@ -342,9 +435,9 @@ def scan_residual_risks(
             _add("contact_and_address", "疑似残留固定电话", m.group(0), line_no)
         for _s, _e, term in find_custom_term_spans(stripped, policy.all_custom_and_partial_words):
             _add("custom_term", f"疑似残留敏感词「{term}」", term, line_no)
-        for m in COMPANY_SUFFIX_RE.finditer(stripped):
-            org = m.group(0)
-            if not is_whitelisted_lab_org(org, policy):
-                _add("client_identity", "疑似残留企业/客户名称", org, line_no)
+        for _s, _e, org in find_sensitive_company_spans(stripped, policy):
+            _add("client_identity", "疑似残留企业/客户名称", org, line_no)
 
+    for entry in warnings:
+        entry.pop("_base_reason", None)
     return warnings

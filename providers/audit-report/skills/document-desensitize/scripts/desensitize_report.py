@@ -27,6 +27,7 @@ from desensitize_core import (
     CN_MOBILE_RE,
     EMAIL_RE,
     DesensitizationPolicy,
+    find_sensitive_company_spans,
     load_policy,
     normalize_custom_terms,
     scan_residual_risks,
@@ -74,7 +75,8 @@ TECHNICAL_HEADER_HINTS = (
     "Termina", "Voltage", "Operat", "Current", "工作模式",
 )
 
-PARTIAL_REPLACE_WORDS = ["小米", "Xiaomi", "XIAOMI", "主机厂"]
+_DEFAULT_LAB_POLICY = load_policy("lab-audit-report")
+PARTIAL_REPLACE_WORDS = list(_DEFAULT_LAB_POLICY.partial_replace_words)
 PARTIAL_REPLACE_WORDS_LOWER = tuple(word.casefold() for word in PARTIAL_REPLACE_WORDS)
 SENSITIVE_LABELS = [label for group in ALL_LABELS for label in group]
 SENSITIVE_LABEL_TOKENS = tuple(
@@ -133,10 +135,19 @@ def _sensitive_ranges(text: str):
             yield start, end
 
 
-def _direct_pii_ranges(text: str):
+def _direct_pii_ranges(
+    text: str,
+    policy: DesensitizationPolicy | None = None,
+    *,
+    include_companies: bool = True,
+):
+    pol = policy or _DEFAULT_LAB_POLICY
     for regex in (EMAIL_RE, CN_ID_CARD_RE, CN_MOBILE_RE, CN_LANDLINE_RE):
         for match in regex.finditer(text):
             yield match.span()
+    if include_companies:
+        for start, end, _org in find_sensitive_company_spans(text, pol):
+            yield start, end
 
 
 def _normalize_header_context(text: str) -> str:
@@ -213,7 +224,13 @@ def _record_signature_presence(stats: dict, *, field: str, present: bool, kind: 
     stats.setdefault("signature_presence", []).append(entry)
 
 
-def _process_paragraph(paragraph, stats: dict | None = None) -> int:
+def _process_paragraph(
+    paragraph,
+    stats: dict | None = None,
+    policy: DesensitizationPolicy | None = None,
+    *,
+    include_companies: bool = True,
+) -> int:
     text = "".join(run.text for run in paragraph.runs)
     left_label = text.split(":", 1)[0].split("：", 1)[0]
     if _matches_labels(left_label, SIGNATURE_LABELS):
@@ -228,7 +245,10 @@ def _process_paragraph(paragraph, stats: dict | None = None) -> int:
                 kind="image" if removed else "text",
             )
     new_text = text
-    ranges = sorted(set(list(_sensitive_ranges(text)) + list(_direct_pii_ranges(text))), reverse=True)
+    ranges = sorted(
+        set(list(_sensitive_ranges(text)) + list(_direct_pii_ranges(text, policy, include_companies=include_companies))),
+        reverse=True,
+    )
     # Merge overlapping spans before slicing from right to left
     merged_desc: list[tuple[int, int]] = []
     for s, e in ranges:
@@ -362,6 +382,7 @@ def desensitize_docx(
         ) from exc
 
     extra_words = normalize_custom_terms(custom_terms)
+    pol = load_policy("lab-audit-report", custom_terms=extra_words)
     doc = Document(str(input_path))
     stats: dict[str, Any] = {
         "file": str(input_path),
@@ -384,7 +405,7 @@ def desensitize_docx(
             stats["removed_images"] += _remove_images(part._element)
             for paragraph in part.paragraphs:
                 stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words)
-                stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats)
+                stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats, pol)
             for table in part.tables:
                 _process_table(table, stats)
 
@@ -405,12 +426,15 @@ def desensitize_docx(
 
     # Label-value paragraphs (body + table cells).
     for paragraph in doc.paragraphs:
-        stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats)
+        stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats, pol)
     for table in _iter_tables(doc):
         for row in table.rows:
-            for cell in row.cells:
+            for index, cell in enumerate(row.cells):
+                prev_retained = bool(index and _matches_labels(row.cells[index - 1].text, RETAINED_LABELS))
                 for paragraph in cell.paragraphs:
-                    stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats)
+                    stats["redacted_paragraphs"] += _process_paragraph(
+                        paragraph, stats, pol, include_companies=not prev_retained,
+                    )
 
     # Office exports picture descriptions as PDF Alt text, including source paths.
     for picture in doc.element.xpath(".//wp:docPr | .//pic:cNvPr"):
@@ -751,7 +775,7 @@ def desensitize_pdf(
                 text, area = line["text"], line["rect"]
                 for start, end in _sensitive_ranges(text):
                     rects.append(text_rect(line, start, end))
-                for start, end in _direct_pii_ranges(text):
+                for start, end in _direct_pii_ranges(text, pol, include_companies=False):
                     rects.append(text_rect(line, start, end))
                 sensitive = is_label(text)
                 if not (sensitive or _matches_labels(text, RETAINED_LABELS)) or (LABEL_VALUE_RE.match(text) and LABEL_VALUE_RE.match(text).group(2).strip()):
@@ -797,6 +821,8 @@ def desensitize_pdf(
 
             for line in lines:
                 if id(line) not in retained_lines:
+                    for start, end, _org in find_sensitive_company_spans(line["text"], pol):
+                        rects.append(text_rect(line, start, end))
                     for start, end in _partial_word_ranges(line["text"], extra_words):
                         rects.append(text_rect(line, start, end))
             _redact_pdf_text(page, rects, stats)
