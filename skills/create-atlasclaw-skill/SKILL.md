@@ -1,6 +1,12 @@
 ---
 name: create-atlasclaw-skill
-description: Create new AtlasClaw skills with proper structure, metadata, and documentation. Use when building executable skills, markdown skills, or provider skills for the AtlasClaw AI Agent.
+description: Author and scaffold new AtlasClaw skill source packages (SKILL.md, metadata, and Python handlers). Do not use to execute operations in external systems or work around unavailable providers.
+routing_visibility: "explicit"
+use_when:
+  - Developer explicitly asks to author or scaffold a new AtlasClaw skill definition in source code
+avoid_when:
+  - User asks to run an operation, query live state, or verify records in an external provider or private system
+  - Requested provider, skill, permission, or credential is missing or unavailable
 ---
 
 # Create AtlasClaw Skill

@@ -1,8 +1,13 @@
 ---
 name: find-skills
-description: "Search and discover OpenClaw skills from various sources. Use when: user wants to find available skills, search for specific functionality, or discover new skills to install."
+description: "Search and discover OpenClaw skills from external skill catalogs. Use only when the user explicitly asks to browse, search, or discover new skills to install."
 homepage: https://clawhub.com
 metadata: { "openclaw": { "emoji": "🔍", "requires": { "bins": [] } } }
+use_when:
+  - User explicitly asks to search external skill directories or discover new skills to install
+avoid_when:
+  - User asks to execute, query, or verify an operation in an external system or provider (such as GitHub, Jira, SmartCMP, or VMs)
+  - Current account lacks permission, credentials, or configuration for a requested provider
 ---
 
 # Find Skills Skill
