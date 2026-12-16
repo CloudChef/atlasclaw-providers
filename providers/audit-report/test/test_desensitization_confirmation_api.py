@@ -642,8 +642,14 @@ async def test_reused_standard_embedded_images_staged_inside_bundle_and_download
     )
     assert prep["status"] == "awaiting_confirmation"
     manifest = await handlers.get_document_desensitization(_Request(), ctx)
+    std_items = [it for it in manifest["items"] if it["category"] == "standard"]
     img_items = [it for it in manifest["items"] if it["category"] == "image"]
+    rpt_items = [it for it in manifest["items"] if it["category"] == "report"]
     assert len(img_items) >= 1
+    # Shared standards and embedded images default to pre-confirmed (reviewed=True), while main report stays reviewed=False
+    assert all(it["reviewed"] is True for it in std_items)
+    assert all(it["reviewed"] is True for it in img_items)
+    assert all(it["reviewed"] is False for it in rpt_items)
 
     # Download ZIP must succeed and contain report PDF + standard XLSX + embedded image
     zip_resp = await handlers.download_document_desensitization_zip(_Request(), ctx)

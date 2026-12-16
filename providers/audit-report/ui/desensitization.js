@@ -446,17 +446,19 @@ export function createDesensitizationController(deps) {
       `;
     };
 
+    const cnNums = ['一', '二', '三', '四'];
     const groups = [
-      { cat: 'report', title: '一、待审核主文档' },
-      { cat: 'attachment', title: '二、补充附件' },
-      { cat: 'standard', title: '三、共享检测标准' },
-      { cat: 'image', title: '四、文档嵌图' },
+      { cat: 'report', title: '一、待审核主文档', label: '待审核主文档' },
+      { cat: 'attachment', title: '二、补充附件', label: '补充附件' },
+      { cat: 'standard', title: '三、共享检测标准', label: '共享检测标准' },
+      { cat: 'image', title: '四、文档嵌图', label: '文档嵌图' },
     ];
 
-    els.desensItemGroups.innerHTML = groups.map(g => {
+    const visibleGroups = groups.filter(g => g.cat === 'report' || allItems.some(i => i.category === g.cat));
+    els.desensItemGroups.innerHTML = visibleGroups.map((g, idx) => {
       const groupItems = allItems.filter(i => i.category === g.cat);
       const visibleItems = groupItems.filter(matchesFilter);
-      if (!groupItems.length && g.cat !== 'report') return '';
+      const displayTitle = `${cnNums[idx] || (idx + 1)}、${g.label}`;
       const hasUnreviewed = groupItems.some(i => !i.excluded && !i.reviewed);
       const actionBtns = [];
       if (g.cat === 'image' && groupItems.length > 0) {
@@ -468,7 +470,7 @@ export function createDesensitizationController(deps) {
       return `
         <div class="desens-group">
           <div class="desens-group-head">
-            <span>${escapeHtml(g.title)} (${groupItems.length})</span>
+            <span>${escapeHtml(displayTitle)} (${groupItems.length})</span>
             ${actionBtns.length ? `<span class="desens-group-actions">${actionBtns.join('')}</span>` : ''}
           </div>
           <div class="desens-group-list">

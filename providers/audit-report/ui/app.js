@@ -3,7 +3,7 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=10';
+import { createDesensitizationController } from './desensitization.js?v=11';
 import { createAdminAuditController } from './admin-audit.js?v=2';
 
 let desensCtrl = null;
