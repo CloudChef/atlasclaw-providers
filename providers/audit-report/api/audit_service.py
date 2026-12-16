@@ -586,6 +586,23 @@ async def _run_saved_report_regeneration(
         report_name=report_path.name, report_format="docx",
         report_generated_at=_delivery_generated_at(delivery), error_code="", error_message="",
     )
+    try:
+        import admin_audit_service
+        refreshed = await store.get(document["id"], str(document.get("user_id") or "")) or document
+        await admin_audit_service.record_event(
+            context,
+            category="audit",
+            action="audit.report_regenerate",
+            target_type="document",
+            target_id=str(document["id"]),
+            target_name=str(document.get("file_name") or ""),
+            document_id=str(document["id"]),
+            summary=f"重新生成 Word 审核报告「{document.get('file_name')}」",
+            details={"findings_total": summary["findings_total"], "grade_summary": summary["grade_summary"]},
+            document_snapshot=refreshed,
+        )
+    except Exception:
+        logger.debug("Admin audit event log skipped on report regeneration", exc_info=True)
 
 
 async def reconcile_document(store: HostDocumentRepository, document: dict[str, Any]) -> dict[str, Any]:
@@ -959,6 +976,32 @@ async def _run_document_audit(
             error_code="",
             error_message="",
         )
+        try:
+            import admin_audit_service
+            refreshed = await store.get(document_id, str(document.get("user_id") or "")) or document
+            gs = summary.get("grade_summary") or {}
+            verdict_txt = str(verification.get("verdict") or ("不通过" if summary.get("findings_total") else "通过"))
+            await admin_audit_service.record_event(
+                context,
+                category="audit",
+                action="audit.completed",
+                target_type="document",
+                target_id=document_id,
+                target_name=str(document.get("file_name") or ""),
+                document_id=document_id,
+                summary=(
+                    f"审核完成「{document.get('file_name')}」：总评 {verdict_txt}，"
+                    f"发现问题 {summary.get('findings_total', 0)} 项（A:{gs.get('A', 0)} / B:{gs.get('B', 0)} / C:{gs.get('C', 0)}）"
+                ),
+                details={
+                    "verdict": verdict_txt,
+                    "findings_total": summary.get("findings_total", 0),
+                    "grade_summary": gs,
+                },
+                document_snapshot=refreshed,
+            )
+        except Exception:
+            logger.debug("Admin audit event log skipped on audit completion", exc_info=True)
     except ProviderError as exc:
         logger.warning("Audit failed for %s: %s", document_id, exc.detail)
         await store.update(document_id,
@@ -968,6 +1011,24 @@ async def _run_document_audit(
             error_code=exc.code,
             error_message=exc.detail[:500],
         )
+        try:
+            import admin_audit_service
+            refreshed = await store.get(document_id, str(document.get("user_id") or "")) or document
+            await admin_audit_service.record_event(
+                context,
+                category="audit",
+                action="audit.failed",
+                target_type="document",
+                target_id=document_id,
+                target_name=str(document.get("file_name") or ""),
+                document_id=document_id,
+                status="failed",
+                summary=f"审核失败「{document.get('file_name')}」：{exc.detail[:120]}",
+                details={"error_code": exc.code, "error_message": exc.detail[:300]},
+                document_snapshot=refreshed,
+            )
+        except Exception:
+            logger.debug("Admin audit event log skipped on ProviderError", exc_info=True)
     except Exception as exc:  # noqa: BLE001 - pipeline failures become document state
         logger.exception("Audit pipeline failed for %s", document_id)
         await store.update(document_id,
@@ -977,6 +1038,24 @@ async def _run_document_audit(
             error_code="run_failed",
             error_message=str(exc)[:500],
         )
+        try:
+            import admin_audit_service
+            refreshed = await store.get(document_id, str(document.get("user_id") or "")) or document
+            await admin_audit_service.record_event(
+                context,
+                category="audit",
+                action="audit.failed",
+                target_type="document",
+                target_id=document_id,
+                target_name=str(document.get("file_name") or ""),
+                document_id=document_id,
+                status="failed",
+                summary=f"审核失败「{document.get('file_name')}」：{str(exc)[:120]}",
+                details={"error_code": "run_failed", "error_message": str(exc)[:300]},
+                document_snapshot=refreshed,
+            )
+        except Exception:
+            logger.debug("Admin audit event log skipped on unexpected failure", exc_info=True)
 
 
 def _main_coverage_cells(markdown: str, rule_ids: list[str]) -> list[list[str]] | None:

@@ -4,8 +4,10 @@
  */
 
 import { createDesensitizationController } from './desensitization.js?v=8';
+import { createAdminAuditController } from './admin-audit.js?v=1';
 
 let desensCtrl = null;
+let adminAuditCtrl = null;
 
 const MESSAGES = {
   'zh-CN': {
@@ -121,6 +123,7 @@ const MESSAGES = {
     resultsOverview: '总评：{verdict} · 通过 {pass} · 不通过 {fail} · 待复核 {review} · 不适用 {na}',
     viewAudit: '文档审核',
     viewStandards: '共享检测标准库',
+    viewAdminAudit: '系统审计',
     uploadStandard: '上传检测标准',
     standardHint: '支持 PDF、Word、Markdown、文本、Excel、JSON、XML 和图片格式。共享资料根据角色授权显示。',
     colStandardName: '资料文件',
@@ -408,6 +411,7 @@ const MESSAGES = {
     resultsOverview: 'Overall: {verdict} · Pass {pass} · Fail {fail} · Review {review} · N/A {na}',
     viewAudit: 'Audit',
     viewStandards: 'Shared test standards library',
+    viewAdminAudit: 'System Audit',
     uploadStandard: 'Upload standards',
     standardHint: 'Supported files include PDF, Word, Markdown, text, Excel, JSON, XML, and images. Materials are shown according to role access.',
     colStandardName: 'Material',
@@ -634,7 +638,8 @@ const state = {
   standardUploadTagIds: [],
   standardUploadRoleIds: [],
   standardUploadMaterialType: 'reference',
-  operations: { 'library.manage': false, 'library.tags.manage': false, 'library.access.manage': false },
+  isAdmin: false,
+  operations: { 'library.manage': false, 'library.tags.manage': false, 'library.access.manage': false, 'audit.trail.view': false },
   accessRoles: [],
   libraryBusy: false,
   standardRoleAssignments: Object.create(null),
@@ -1323,6 +1328,29 @@ function renderStandards() {
   renderLibraryPage();
 }
 
+function syncAdminAuditTabVisibility(access) {
+  const canView = Boolean(access?.is_admin || access?.operations?.['audit.trail.view']);
+  state.isAdmin = Boolean(access?.is_admin);
+  if (access?.operations && typeof access.operations === 'object') {
+    state.operations = { ...state.operations, ...access.operations };
+  }
+  if (els.adminAuditTab) {
+    els.adminAuditTab.hidden = !canView;
+  }
+  if (!canView && state.view === 'admin-audit') {
+    switchView('audit');
+  }
+}
+
+async function refreshLibraryAccess() {
+  try {
+    const access = await api('/library/access');
+    syncAdminAuditTabVisibility(access);
+  } catch (_) {
+    // Non-fatal on initial probe; tab stays hidden if unauthorized
+  }
+}
+
 async function loadStandards() {
   window.clearTimeout(state.standardsTimer);
   const requestVersion = ++state.libraryRequestVersion;
@@ -1330,6 +1358,7 @@ async function loadStandards() {
     const access = await api('/library/access');
     if (requestVersion !== state.libraryRequestVersion) return;
     state.operations = access.operations || {};
+    syncAdminAuditTabVisibility(access);
     if (requestVersion !== state.libraryRequestVersion) return;
     if (state.operations['library.access.manage']) {
       const roleRequestVersion = ++state.accessRolesRequestVersion;
@@ -1441,8 +1470,10 @@ function switchView(view) {
   if (typeof desensCtrl !== 'undefined' && desensCtrl?.clearPoll) desensCtrl.clearPoll();
   els.page.classList.remove('is-setup', 'is-workbench');
   els.page.classList.toggle('is-library', view === 'standards');
+  els.page.classList.toggle('is-admin-audit', view === 'admin-audit');
   els.auditView.hidden = view !== 'audit';
   els.standardsView.hidden = view !== 'standards';
+  if (els.adminAuditView) els.adminAuditView.hidden = view !== 'admin-audit';
   els.uploadButton.hidden = view !== 'audit';
   els.viewTabs.forEach(tab => {
     const active = tab.dataset.view === view;
@@ -1450,6 +1481,9 @@ function switchView(view) {
     tab.setAttribute('aria-selected', active ? 'true' : 'false');
   });
   if (view === 'standards') loadStandards();
+  if (view === 'admin-audit' && typeof adminAuditCtrl !== 'undefined' && adminAuditCtrl?.loadAdminAudit) {
+    adminAuditCtrl.loadAdminAudit();
+  }
 }
 
 function showConfirm(message, action) {
@@ -3214,7 +3248,8 @@ function bindEvents() {
   }
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
-    if (els.desensSpecModal && !els.desensSpecModal.hidden) els.desensSpecModal.hidden = true;
+    if (els.adminAuditDetailModal && !els.adminAuditDetailModal.hidden) adminAuditCtrl?.closeDocumentDetail?.();
+    else if (els.desensSpecModal && !els.desensSpecModal.hidden) els.desensSpecModal.hidden = true;
     else if (els.receiptModal && !els.receiptModal.hidden) els.receiptModal.hidden = true;
     else if (els.standardDesensModal && !els.standardDesensModal.hidden) els.standardDesensModal.hidden = true;
     else if (els.progressModal && !els.progressModal.hidden) closeProgressModal();
@@ -3531,7 +3566,12 @@ function applyLocale() {
   els.confirmCancel.textContent = t('cancelAction');
   els.confirmAccept.textContent = t('confirmButton');
   els.managementCancel.textContent = t('cancelAction');
-  els.viewTabs.forEach(tab => { tab.textContent = t(tab.dataset.view === 'standards' ? 'viewStandards' : 'viewAudit'); });
+  els.viewTabs.forEach(tab => {
+    const key = tab.dataset.view === 'standards'
+      ? 'viewStandards'
+      : (tab.dataset.view === 'admin-audit' ? 'viewAdminAudit' : 'viewAudit');
+    tab.textContent = t(key);
+  });
   if (state.setupDocumentId && materialDraft()) renderMaterialSetup();
   if (state.currentMaterials && !els.resultModal.hidden) renderActualMaterials(state.currentMaterials);
   renderTable();
@@ -3703,6 +3743,37 @@ function start() {
     desensSpecBody: document.getElementById('desensSpecBody'),
     closeDesensSpec: document.getElementById('closeDesensSpec'),
     closeDesensSpecIcon: document.getElementById('closeDesensSpecIcon'),
+    adminAuditTab: document.getElementById('adminAuditTab'),
+    adminAuditView: document.getElementById('adminAuditView'),
+    adminAuditKpis: document.getElementById('adminAuditKpis'),
+    adminAuditSearch: document.getElementById('adminAuditSearch'),
+    adminAuditActorFilter: document.getElementById('adminAuditActorFilter'),
+    adminDesensFilter: document.getElementById('adminDesensFilter'),
+    adminAuditStatusFilter: document.getElementById('adminAuditStatusFilter'),
+    adminLifecycleFilter: document.getElementById('adminLifecycleFilter'),
+    adminCategoryFilter: document.getElementById('adminCategoryFilter'),
+    adminDateFrom: document.getElementById('adminDateFrom'),
+    adminDateTo: document.getElementById('adminDateTo'),
+    adminFilterReset: document.getElementById('adminFilterReset'),
+    adminAuditRefresh: document.getElementById('adminAuditRefresh'),
+    adminAuditExportCsv: document.getElementById('adminAuditExportCsv'),
+    adminDocTableWrap: document.getElementById('adminDocTableWrap'),
+    adminDocRows: document.getElementById('adminDocRows'),
+    adminDocEmpty: document.getElementById('adminDocEmpty'),
+    adminEventTableWrap: document.getElementById('adminEventTableWrap'),
+    adminEventRows: document.getElementById('adminEventRows'),
+    adminEventEmpty: document.getElementById('adminEventEmpty'),
+    adminAuditCount: document.getElementById('adminAuditCount'),
+    adminAuditPrev: document.getElementById('adminAuditPrev'),
+    adminAuditPageLabel: document.getElementById('adminAuditPageLabel'),
+    adminAuditNext: document.getElementById('adminAuditNext'),
+    adminAuditPageSize: document.getElementById('adminAuditPageSize'),
+    adminAuditDetailModal: document.getElementById('adminAuditDetailModal'),
+    adminAuditDetailTitle: document.getElementById('adminAuditDetailTitle'),
+    adminAuditDetailSubtitle: document.getElementById('adminAuditDetailSubtitle'),
+    adminAuditDetailBody: document.getElementById('adminAuditDetailBody'),
+    closeAdminAuditDetail: document.getElementById('closeAdminAuditDetail'),
+    closeAdminAuditDetailIcon: document.getElementById('closeAdminAuditDetailIcon'),
     toast: document.getElementById('toast'),
   });
   desensCtrl = createDesensitizationController({
@@ -3711,6 +3782,10 @@ function start() {
     switchView, openMaterialSetup, findDocument, state, els,
   });
   desensCtrl.bindDesensitizationEvents();
+  adminAuditCtrl = createAdminAuditController({
+    api, apiBase, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
+  });
+  adminAuditCtrl.bindAdminAuditEvents();
   if (els.reportPreview && typeof els.reportPreview.addEventListener === 'function') {
     const hidePreviewLoading = () => {
       if (els.reportPreviewLoading) els.reportPreviewLoading.hidden = true;
@@ -3722,6 +3797,7 @@ function start() {
   applyLocale();
   switchView('audit');
   loadDocuments();
+  void refreshLibraryAccess();
 }
 
 window.addEventListener('message', event => {
@@ -3736,6 +3812,7 @@ window.addEventListener('message', event => {
   document.documentElement.dataset.theme = data.theme || 'light';
   applyLocale();
   loadDocuments();
+  void refreshLibraryAccess();
 });
 
 try {

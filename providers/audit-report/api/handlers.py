@@ -29,6 +29,7 @@ from audit_service import (
     _llm_report_metadata, _skill_dir, is_document_audit_active, reconcile_document, start_document_audit,
     start_report_regeneration,
 )
+import admin_audit_service
 import desensitization_service
 from errors import ProviderError
 from report_no import extract_report_no
@@ -529,6 +530,19 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
         "report_no": report_no,
         "status": "pending",
     })
+    await admin_audit_service.record_event(
+        context,
+        request=request,
+        category="document",
+        action="document.upload",
+        target_type="document",
+        target_id=document_id,
+        target_name=str(document["file_name"]),
+        document_id=document_id,
+        summary=f"上传待审文档「{document['file_name']}」（{probe.get('pages') or '—'} 页，{round(total_bytes / 1024, 1)} KB）",
+        details={"pages": probe.get("pages"), "size": total_bytes, "extension": extension, "report_no": report_no},
+        document_snapshot=document,
+    )
     return await _document_response(context, document)
 
 
@@ -651,6 +665,19 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
         **({"retry_incomplete_projects": True} if retry_incomplete else {}),
     )
     updated = await store.get(document["id"], _user_id(context)) or document
+    await admin_audit_service.record_event(
+        context,
+        request=request,
+        category="audit",
+        action="audit.retry" if retry else "audit.start",
+        target_type="document",
+        target_id=str(document["id"]),
+        target_name=str(document.get("file_name") or ""),
+        document_id=str(document["id"]),
+        summary=f"{'重试' if retry else '启动'}文档 AI 审核「{document.get('file_name')}」（选用 {len(standard_ids)} 份共享标准、{len(attachment_ids)} 份附件）",
+        details={"retry": retry, "standard_count": len(standard_ids), "attachment_count": len(attachment_ids)},
+        document_snapshot=updated,
+    )
     return await _document_response(context, updated)
 
 
@@ -940,6 +967,18 @@ async def update_material_draft(request: Any, context: Any) -> dict[str, Any]:
         add_ids=add, remove_ids=remove, replace_ids=replace)
     invalid_ids = await _invalid_selection_ids(context, draft["standard_ids"])
     undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
+    await admin_audit_service.record_event(
+        context,
+        request=request,
+        category="update",
+        action="document.materials_update",
+        target_type="document",
+        target_id=str(document["id"]),
+        target_name=str(document.get("file_name") or ""),
+        document_id=str(document["id"]),
+        summary=f"更新文档「{document.get('file_name')}」审核资料选择（当前已选 {len(draft['standard_ids'])} 份共享资料）",
+        details={"selected_count": len(draft["standard_ids"]), "revision": draft["revision"]},
+    )
     return {"draft_id": draft["id"], "revision": draft["revision"],
             "selected_count": len(draft["standard_ids"]),
             "invalid_selection_count": len(invalid_ids),
@@ -988,6 +1027,18 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
     except BaseException:
         await asyncio.to_thread(shutil.rmtree, attachment_dir, True)
         raise
+    await admin_audit_service.record_event(
+        context,
+        request=request,
+        category="document",
+        action="attachment.upload",
+        target_type="attachment",
+        target_id=attachment_id,
+        target_name=file_name,
+        document_id=str(document["id"]),
+        summary=f"为文档「{document.get('file_name')}」上传补充附件「{file_name}」",
+        details={"attachment_id": attachment_id, "size": total_bytes, "extension": extension},
+    )
     return _attachment_response(record)
 
 
@@ -1081,6 +1132,18 @@ async def delete_attachment(request: Any, context: Any) -> dict[str, Any]:
     except ValueError as exc:
         raise ProviderError("Attachment is outside its document storage", status_code=403, code="file_forbidden") from exc
     await asyncio.to_thread(shutil.rmtree, current_dir, True)
+    await admin_audit_service.record_event(
+        context,
+        request=request,
+        category="deletion",
+        action="attachment.delete",
+        target_type="attachment",
+        target_id=attachment_id,
+        target_name=str(record.get("file_name") or attachment_id),
+        document_id=str(document["id"]),
+        summary=f"删除文档「{document.get('file_name')}」的补充附件「{record.get('file_name') or attachment_id}」",
+        details={"attachment_id": attachment_id},
+    )
     return {"deleted": True, "id": attachment_id}
 
 
@@ -1123,6 +1186,19 @@ async def batch_delete_attachments(request: Any, context: Any) -> dict[str, Any]
         await asyncio.to_thread(shutil.rmtree, directory, True)
         results.append({"id": ident, "success": True, "error_code": "", "message": ""})
     succeeded = sum(bool(item["success"]) for item in results)
+    if succeeded:
+        await admin_audit_service.record_event(
+            context,
+            request=request,
+            category="deletion",
+            action="attachment.batch_delete",
+            target_type="attachment",
+            target_id=",".join(r["id"] for r in results if r["success"])[:120],
+            target_name=str(document.get("file_name") or ""),
+            document_id=str(document["id"]),
+            summary=f"批量删除文档「{document.get('file_name')}」的补充附件（成功 {succeeded} 份）",
+            details={"succeeded": succeeded, "failed": len(results) - succeeded},
+        )
     return {"items": results, "succeeded": succeeded, "failed": len(results) - succeeded}
 
 
@@ -2272,16 +2348,30 @@ async def document_evidence(request: Any, context: Any) -> Response:
 
 
 async def delete_document(request: Any, context: Any) -> dict[str, Any]:
-    """Delete one document and its provider-owned files."""
+    """Delete one document and its provider-owned files (archiving desensitized artifacts for admin audit)."""
     store = _store(context)
     document = await _require_document(context, store)
     if document.get("status") in {"running", "preparing"} or is_document_audit_active(store, document["id"]):
         raise ProviderError("Cannot delete a document while its audit is running.", status_code=409, code="audit_running")
+    doc_dir = _document_dir(context, document["id"], document)
+    await admin_audit_service.archive_document_before_delete(context, document, request=request)
     deleted = await store.delete(document["id"], _user_id(context))
     if not deleted and (await store.get(document["id"], _user_id(context)) or {}).get("status") in {"running", "preparing"}:
         raise ProviderError("Cannot delete a document while its audit is running.", status_code=409, code="audit_running")
     if deleted:
-        await asyncio.to_thread(shutil.rmtree, _document_dir(context, document["id"]), True)
+        await asyncio.to_thread(shutil.rmtree, doc_dir, True)
+        await admin_audit_service.record_event(
+            context,
+            request=request,
+            category="deletion",
+            action="document.delete",
+            target_type="document",
+            target_id=str(document["id"]),
+            target_name=str(document.get("file_name") or ""),
+            document_id=str(document["id"]),
+            summary=f"删除待审文档「{document.get('file_name')}」（原文件已销毁，脱敏副本与审核记录已归档留痕）",
+            details={"previous_status": document.get("status"), "file_name": document.get("file_name")},
+        )
     return {"deleted": bool(deleted), "id": document["id"]}
 
 
@@ -2297,11 +2387,26 @@ async def batch_delete_documents(request: Any, context: Any) -> dict[str, Any]:
             results.append({"id": ident, "success": False, "error_code": "not_found", "message": "Document not found."})
         elif document.get("status") in {"running", "preparing"} or is_document_audit_active(store, ident):
             results.append({"id": ident, "success": False, "error_code": "document_running", "message": "Audit is running."})
-        elif await store.delete(ident, _user_id(context)):
-            await asyncio.to_thread(shutil.rmtree, _document_dir(context, ident), True)
-            results.append({"id": ident, "success": True, "error_code": "", "message": ""})
         else:
-            results.append({"id": ident, "success": False, "error_code": "document_running", "message": "Audit is running."})
+            doc_dir = _document_dir(context, ident, document)
+            await admin_audit_service.archive_document_before_delete(context, document, request=request)
+            if await store.delete(ident, _user_id(context)):
+                await asyncio.to_thread(shutil.rmtree, doc_dir, True)
+                await admin_audit_service.record_event(
+                    context,
+                    request=request,
+                    category="deletion",
+                    action="document.delete",
+                    target_type="document",
+                    target_id=str(ident),
+                    target_name=str(document.get("file_name") or ident),
+                    document_id=str(ident),
+                    summary=f"删除待审文档「{document.get('file_name') or ident}」（原文件已销毁，脱敏副本与审核记录已归档留痕）",
+                    details={"batch": True, "previous_status": document.get("status")},
+                )
+                results.append({"id": ident, "success": True, "error_code": "", "message": ""})
+            else:
+                results.append({"id": ident, "success": False, "error_code": "document_running", "message": "Audit is running."})
     succeeded = sum(bool(item["success"]) for item in results)
     return {"items": results, "succeeded": succeeded, "failed": len(results) - succeeded}
 
@@ -2423,7 +2528,7 @@ async def library_access(request: Any, context: Any) -> dict[str, Any]:
     admin, _, _ = standards_service.access_values(context)
     return {"is_admin": admin, "operations": {
         operation: admin or standards_service.can_operation(context, operation)
-        for operation in ("library.manage", "library.tags.manage", "library.access.manage")
+        for operation in ("library.manage", "library.tags.manage", "library.access.manage", "audit.trail.view")
     }}
 
 
@@ -2435,20 +2540,40 @@ async def list_tags(request: Any, context: Any) -> dict[str, Any]:
 async def create_tag(request: Any, context: Any) -> dict[str, Any]:
     """Create one shared-library tag."""
     payload = await request.json()
-    return await standards_service.mutate_tags( context, "create", name=str(payload.get("name") or ""))
+    tag = await standards_service.mutate_tags(context, "create", name=str(payload.get("name") or ""))
+    if isinstance(tag, dict):
+        await admin_audit_service.record_event(
+            context, request=request, category="library", action="tag.create",
+            target_type="tag", target_id=str(tag.get("id") or ""), target_name=str(tag.get("name") or ""),
+            summary=f"新建共享库标签「{tag.get('name')}」", details={"tag": tag},
+        )
+    return tag
 
 
 async def update_tag(request: Any, context: Any) -> dict[str, Any]:
     """Rename one shared-library tag."""
     payload = await request.json()
-    return await standards_service.mutate_tags( context, "rename",
-        tag_id=str(context.path_params.get("tag_id") or ""), name=str(payload.get("name") or ""))
+    tid = str(context.path_params.get("tag_id") or "")
+    tag = await standards_service.mutate_tags(context, "rename", tag_id=tid, name=str(payload.get("name") or ""))
+    if isinstance(tag, dict):
+        await admin_audit_service.record_event(
+            context, request=request, category="update", action="tag.update",
+            target_type="tag", target_id=tid, target_name=str(tag.get("name") or ""),
+            summary=f"重命名共享库标签为「{tag.get('name')}」", details={"tag_id": tid, "new_name": tag.get("name")},
+        )
+    return tag
 
 
 async def delete_tag(request: Any, context: Any) -> dict[str, Any]:
     """Delete a tag and its document associations without changing ACLs."""
-    deleted = await standards_service.mutate_tags( context, "delete",
-        tag_id=str(context.path_params.get("tag_id") or ""))
+    tid = str(context.path_params.get("tag_id") or "")
+    deleted = await standards_service.mutate_tags(context, "delete", tag_id=tid)
+    if deleted:
+        await admin_audit_service.record_event(
+            context, request=request, category="deletion", action="tag.delete",
+            target_type="tag", target_id=tid, target_name=tid,
+            summary=f"删除共享库标签（ID: {tid[:12]}）", details={"tag_id": tid},
+        )
     return {"deleted": bool(deleted)}
 
 
@@ -2463,13 +2588,26 @@ async def batch_standard_tags(request: Any, context: Any) -> dict[str, Any]:
         raise ProviderError("Replace and incremental tag updates cannot be combined.", status_code=422, code="invalid_tags")
     if replace_mode:
         names = _replacement_tag_names(payload.get("tag_names"))
-        return await standards_service.batch_update( context, ids, action="tags",
-            replace_tag_names=names)
+        res = await standards_service.batch_update(context, ids, action="tags", replace_tag_names=names)
+        await admin_audit_service.record_event(
+            context, request=request, category="update", action="standard.tags_update",
+            target_type="standard", target_id=",".join(ids[:5]), target_name=f"{len(ids)} 份共享标准",
+            summary=f"更新 {res.get('succeeded', 0)} 份共享资料标签为：{'、'.join(names) if names else '（清空标签）'}",
+            details={"ids": ids, "tag_names": names, "succeeded": res.get("succeeded")},
+        )
+        return res
     add = _selection_ids(payload.get("add_tag_ids", []), "add_tag_ids")
     remove = _selection_ids(payload.get("remove_tag_ids", []), "remove_tag_ids")
     if set(add) & set(remove):
         raise ProviderError("A tag cannot be both added and removed.", status_code=422, code="invalid_tags")
-    return await standards_service.batch_update( context, ids, action="tags", tag_ids=(add, remove))
+    res = await standards_service.batch_update(context, ids, action="tags", tag_ids=(add, remove))
+    await admin_audit_service.record_event(
+        context, request=request, category="update", action="standard.tags_update",
+        target_type="standard", target_id=",".join(ids[:5]), target_name=f"{len(ids)} 份共享标准",
+        summary=f"批量增删 {res.get('succeeded', 0)} 份共享资料标签",
+        details={"ids": ids, "add_tag_ids": add, "remove_tag_ids": remove, "succeeded": res.get("succeeded")},
+    )
+    return res
 
 
 async def batch_standard_metadata(request: Any, context: Any) -> dict[str, Any]:
@@ -2490,6 +2628,13 @@ async def batch_standard_metadata(request: Any, context: Any) -> dict[str, Any]:
         for item in result["items"]:
             if item["success"]:
                 _schedule_prepare(context, item["id"])
+    cat_lbl = admin_audit_service.MATERIAL_TYPE_LABELS.get(category or "", category or "")
+    await admin_audit_service.record_event(
+        context, request=request, category="update", action="standard.update",
+        target_type="standard", target_id=",".join(ids[:5]), target_name=f"{len(ids)} 份共享标准",
+        summary=f"更新 {result.get('succeeded', 0)} 份共享资料属性" + (f"（类别：{cat_lbl}）" if cat_lbl else ""),
+        details={"ids": ids, "category": category, "tag_names": names, "rule_sheets": rule_sheets},
+    )
     return result
 
 
@@ -2497,7 +2642,7 @@ async def update_standard(request: Any, context: Any) -> dict[str, Any]:
     """Update metadata for one shared document using explicit tag add/remove sets."""
     standards_service._require_operation(context, "library.manage")
     ident = str(context.path_params.get("standard_id") or "")
-    await standards_service.require_standard_access(context, ident)
+    std_before = await standards_service.require_standard_access(context, ident)
     payload = await request.json()
     if "rule_sheets" in payload:
         result = await standards_service.batch_update(context, [ident], action="metadata",
@@ -2507,6 +2652,12 @@ async def update_standard(request: Any, context: Any) -> dict[str, Any]:
             raise ProviderError("The document worksheet selection could not be updated.", status_code=409,
                                 code="update_failed")
         _schedule_prepare(context, ident)
+        await admin_audit_service.record_event(
+            context, request=request, category="update", action="standard.update",
+            target_type="standard", target_id=ident, target_name=str(std_before.get("file_name") or ident),
+            summary=f"更新共享规范「{std_before.get('file_name')}」规则工作表选择",
+            details={"rule_sheets": payload.get("rule_sheets")},
+        )
         return _standard_response(context, await standards_service.require_standard_access(context, ident))
     add = _selection_ids(payload.get("add_tag_ids", []), "add_tag_ids")
     remove = _selection_ids(payload.get("remove_tag_ids", []), "remove_tag_ids")
@@ -2515,6 +2666,12 @@ async def update_standard(request: Any, context: Any) -> dict[str, Any]:
     result = await standards_service.batch_update( context, [ident], action="tags", tag_ids=(add, remove))
     if result["failed"]:
         raise ProviderError("The document metadata could not be updated.", status_code=409, code="update_failed")
+    await admin_audit_service.record_event(
+        context, request=request, category="update", action="standard.tags_update",
+        target_type="standard", target_id=ident, target_name=str(std_before.get("file_name") or ident),
+        summary=f"更新共享资料「{std_before.get('file_name')}」标签关联",
+        details={"add_tag_ids": add, "remove_tag_ids": remove},
+    )
     return _standard_response(context, await standards_service.require_standard_access(context, ident))
 
 
@@ -2536,18 +2693,48 @@ async def batch_standard_access(request: Any, context: Any) -> dict[str, Any]:
     if not callable(listing):
         raise ProviderError("Role directory is unavailable.", status_code=503, code="role_directory_unavailable")
     directory = await listing()
-    role_by_id = {str(item.get("id")): {"id": str(item.get("id")), "scope": str(item.get("scope") or "")}
+    role_by_id = {str(item.get("id")): {"id": str(item.get("id")), "scope": str(item.get("scope") or ""), "name": str(item.get("name") or item.get("id") or "")}
                   for item in directory if isinstance(item, dict)}
     requested_ids = replace_ids if replace_mode else add_ids + remove_ids
     if set(requested_ids or []) - set(role_by_id):
         raise ProviderError("One or more roles are unavailable.", status_code=422, code="invalid_roles")
+    std_names: list[str] = []
+    for sid in ids[:6]:
+        rec = await standards_service.get_standard(context.host, sid)
+        if rec and rec.get("file_name"):
+            std_names.append(str(rec["file_name"]))
+    target_disp = "、".join(std_names[:3]) + (f" 等 {len(ids)} 份资料" if len(ids) > 3 else "")
     if replace_mode:
-        entries = [role_by_id[item] for item in replace_ids or []]
-        return await standards_service.batch_update( context, ids, action="access",
-            replace_role_ids=entries)
-    entries = [{**role_by_id[item], "add": True} for item in add_ids] + [
-        {**role_by_id[item], "add": False} for item in remove_ids]
-    return await standards_service.batch_update( context, ids, action="access", role_ids=entries)
+        entries = [{"id": role_by_id[item]["id"], "scope": role_by_id[item]["scope"]} for item in replace_ids or []]
+        res = await standards_service.batch_update(context, ids, action="access", replace_role_ids=entries)
+        r_names = [role_by_id[r]["name"] for r in (replace_ids or [])]
+        await admin_audit_service.record_event(
+            context, request=request, category="authorization", action="standard.access_update",
+            target_type="standard", target_id=",".join(ids[:5]), target_name=target_disp or f"{len(ids)} 份资料",
+            summary=(
+                f"更新「{target_disp or f'{len(ids)} 份资料'}」授权角色为：{'、'.join(r_names)}"
+                if r_names else f"撤销「{target_disp or f'{len(ids)} 份资料'}」的全部角色可见授权"
+            ),
+            details={"ids": ids, "mode": "replace", "roles": r_names, "succeeded": res.get("succeeded")},
+        )
+        return res
+    entries = [{"id": role_by_id[item]["id"], "scope": role_by_id[item]["scope"], "add": True} for item in add_ids] + [
+        {"id": role_by_id[item]["id"], "scope": role_by_id[item]["scope"], "add": False} for item in remove_ids]
+    res = await standards_service.batch_update(context, ids, action="access", role_ids=entries)
+    add_names = [role_by_id[r]["name"] for r in add_ids]
+    rem_names = [role_by_id[r]["name"] for r in remove_ids]
+    parts = []
+    if add_names:
+        parts.append(f"新增授权角色：{'、'.join(add_names)}")
+    if rem_names:
+        parts.append(f"移除授权角色：{'、'.join(rem_names)}")
+    await admin_audit_service.record_event(
+        context, request=request, category="authorization", action="standard.access_update",
+        target_type="standard", target_id=",".join(ids[:5]), target_name=target_disp or f"{len(ids)} 份资料",
+        summary=f"变更「{target_disp or f'{len(ids)} 份资料'}」权限（{'；'.join(parts)}）",
+        details={"ids": ids, "mode": "incremental", "added_roles": add_names, "removed_roles": rem_names, "succeeded": res.get("succeeded")},
+    )
+    return res
 
 
 async def access_roles(request: Any, context: Any) -> dict[str, Any]:
@@ -2695,6 +2882,13 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
     if role_entries:
         await standards_service.batch_update( context, [standard_id], action="access", role_ids=role_entries)
     _schedule_prepare(context, standard_id)
+    cat_lbl = admin_audit_service.MATERIAL_TYPE_LABELS.get(category, category)
+    await admin_audit_service.record_event(
+        context, request=request, category="library", action="standard.upload",
+        target_type="standard", target_id=standard_id, target_name=file_name,
+        summary=f"上传共享标准资料「{file_name}」（类别：{cat_lbl}，大小：{round(total_bytes / 1024, 1)} KB）",
+        details={"material_type": category, "size": total_bytes, "tag_ids": tag_ids, "role_ids": role_ids},
+    )
     return _standard_response(context, standard)
 
 
@@ -2745,6 +2939,12 @@ async def update_standard_execution_plan(request: Any, context: Any) -> dict[str
     )
     if plan is None:
         raise ProviderError("Execution plan could not be updated.", status_code=404, code="plan_not_found")
+    await admin_audit_service.record_event(
+        context, request=request, category="update", action="standard.execution_plan_update",
+        target_type="standard", target_id=standard_id, target_name=str(standard.get("file_name") or standard_id),
+        summary=f"更新审核规范「{standard.get('file_name')}」规则执行计划（启用 {len(direct_ids)} 条算子直审规则）",
+        details={"direct_rule_ids": direct_ids},
+    )
     return {"standard_id": standard_id, "can_manage": True, "plan": plan}
 
 
@@ -2756,6 +2956,11 @@ async def refresh_standard(request: Any, context: Any) -> dict[str, Any]:
     _schedule_prepare(context, standard_id)
     standard["read_status"] = standards_service.READ_READING
     standard["read_error"] = ""
+    await admin_audit_service.record_event(
+        context, request=request, category="library", action="standard.refresh",
+        target_type="standard", target_id=standard_id, target_name=str(standard.get("file_name") or standard_id),
+        summary=f"刷新共享资料「{standard.get('file_name')}」解析与脱敏索引",
+    )
     return _standard_response(context, standard)
 
 
@@ -2772,6 +2977,11 @@ async def recompile_standard(request: Any, context: Any) -> dict[str, Any]:
     task = asyncio.create_task(standards_service.compile_standard(context.host, standard_id))
     _STANDARD_TASKS.add(task)
     task.add_done_callback(_STANDARD_TASKS.discard)
+    await admin_audit_service.record_event(
+        context, request=request, category="library", action="standard.recompile",
+        target_type="standard", target_id=standard_id, target_name=str(standard.get("file_name") or standard_id),
+        summary=f"重新编译共享规则包「{standard.get('file_name')}」",
+    )
     return _standard_response(context, standard)
 
 
@@ -2795,8 +3005,15 @@ async def delete_standard(request: Any, context: Any) -> dict[str, Any]:
     """Delete one standard, its compiled rule pack and its config entry."""
     standards_service._require_operation(context, "library.manage")
     standard_id = str(context.path_params.get("standard_id") or "").strip()
-    await _require_standard(context, standard_id)
+    std_rec = await _require_standard(context, standard_id)
     deleted = await standards_service.delete_standard(context.host, standard_id)
+    if deleted:
+        await admin_audit_service.record_event(
+            context, request=request, category="deletion", action="standard.delete",
+            target_type="standard", target_id=standard_id, target_name=str(std_rec.get("file_name") or standard_id),
+            summary=f"删除共享标准资料「{std_rec.get('file_name')}」",
+            details={"material_type": standards_service.material_type(std_rec)},
+        )
     return {"deleted": bool(deleted), "id": standard_id}
 
 
@@ -2808,8 +3025,15 @@ async def batch_delete_standards(request: Any, context: Any) -> dict[str, Any]:
     results = []
     for ident in ids:
         try:
-            await standards_service.require_standard_access(context, ident)
+            std_rec = await standards_service.require_standard_access(context, ident)
             deleted = await standards_service.delete_standard(context.host, ident)
+            if deleted:
+                await admin_audit_service.record_event(
+                    context, request=request, category="deletion", action="standard.delete",
+                    target_type="standard", target_id=ident, target_name=str(std_rec.get("file_name") or ident),
+                    summary=f"删除共享标准资料「{std_rec.get('file_name')}」",
+                    details={"batch": True, "material_type": standards_service.material_type(std_rec)},
+                )
             results.append({"id": ident, "success": bool(deleted), "error_code": "" if deleted else "not_found",
                             "message": "" if deleted else "Document not found."})
         except ProviderError as exc:
@@ -2897,23 +3121,44 @@ async def apply_standard_redactions(request: Any, context: Any) -> dict[str, Any
     """Update custom sensitive terms, OCR box overrides, or manual redaction boxes for one shared standard."""
     standard_id = str(context.path_params.get("standard_id") or "").strip()
     payload = await _read_json_body(request)
-    return await desensitization_service.apply_standard_redactions(context, standard_id, payload)
+    res = await desensitization_service.apply_standard_redactions(context, standard_id, payload)
+    await admin_audit_service.record_event(
+        context, request=request, category="desensitization", action="standard.redact_update",
+        target_type="standard", target_id=standard_id, target_name=str(res.get("file_name") or standard_id),
+        summary=f"更新共享资料「{res.get('file_name')}」脱敏规则（脱敏 {res.get('redaction_count', 0)} 处）",
+        details={"redaction_count": res.get("redaction_count")},
+    )
+    return res
 
 
 async def replace_standard_desensitized(request: Any, context: Any) -> dict[str, Any]:
     """Replace one shared standard's pre-desensitized artifact with an admin-refined file."""
     standard_id = str(context.path_params.get("standard_id") or "").strip()
     data, file_name = await _read_single_upload_bytes(request)
-    return await desensitization_service.replace_standard_desensitized_file(
+    res = await desensitization_service.replace_standard_desensitized_file(
         context, standard_id, data, file_name,
     )
+    await admin_audit_service.record_event(
+        context, request=request, category="desensitization", action="standard.replace",
+        target_type="standard", target_id=standard_id, target_name=str(res.get("file_name") or file_name),
+        summary=f"上传替换共享资料「{res.get('file_name') or file_name}」的脱敏副本",
+        details={"uploaded_name": file_name, "desensitized_sha256": res.get("desensitized_sha256")},
+    )
+    return res
 
 
 async def confirm_standard_desensitization(request: Any, context: Any) -> dict[str, Any]:
     """Mark a shared standard's pre-desensitized version as library-confirmed by an admin."""
     standard_id = str(context.path_params.get("standard_id") or "").strip()
     payload = await _read_json_body(request)
-    return await desensitization_service.confirm_standard_desensitization(context, standard_id, payload)
+    res = await desensitization_service.confirm_standard_desensitization(context, standard_id, payload)
+    await admin_audit_service.record_event(
+        context, request=request, category="desensitization", action="standard.confirm",
+        target_type="standard", target_id=standard_id, target_name=str(res.get("file_name") or standard_id),
+        summary=f"确认共享资料「{res.get('file_name')}」库级脱敏合规",
+        details={"desensitized_sha256": res.get("desensitized_sha256")},
+    )
+    return res
 
 
 async def backfill_standards_desensitization(request: Any, context: Any) -> dict[str, Any]:
@@ -2923,9 +3168,17 @@ async def backfill_standards_desensitization(request: Any, context: Any) -> dict
     sync = payload.get("sync") is True
     raw_ids = payload.get("standard_ids")
     standard_ids = _selection_ids(raw_ids, "standard_ids") if raw_ids is not None else None
-    return await desensitization_service.backfill_standards_desensitization(
+    res = await desensitization_service.backfill_standards_desensitization(
         context, standard_ids=standard_ids, force=force, sync=sync,
     )
+    await admin_audit_service.record_event(
+        context, request=request, category="desensitization", action="standard.backfill",
+        target_type="standard", target_id=",".join((standard_ids or [])[:5]),
+        target_name=f"{res.get('queued', 0)} 份未脱敏共享资料",
+        summary=f"触发共享标准库脱敏任务（入队 {res.get('queued', 0)} 份，跳过已脱敏 {res.get('skipped_already_desensitized', 0)} 份）",
+        details={"queued": res.get("queued"), "force": force},
+    )
+    return res
 
 
 async def prepare_document_desensitization(request: Any, context: Any) -> dict[str, Any]:
@@ -3033,7 +3286,16 @@ async def apply_document_redactions(request: Any, context: Any) -> dict[str, Any
     document = await _require_document(context, store)
     payload = await _read_json_body(request)
     base_url = f"{_provider_base(context)}/documents/{document['id']}/desensitization"
-    return await desensitization_service.apply_document_redactions(context, store, document, payload, base_url)
+    res = await desensitization_service.apply_document_redactions(context, store, document, payload, base_url)
+    await admin_audit_service.record_event(
+        context, request=request, category="desensitization", action="desensitization.redact_update",
+        target_type="document", target_id=str(document["id"]), target_name=str(document.get("file_name") or ""),
+        document_id=str(document["id"]),
+        summary=f"调整文档「{document.get('file_name')}」脱敏涂黑框或自定义敏感词（最新校验码 {str(res.get('bundle_sha256') or '')[:12]}）",
+        details={"item_id": payload.get("item_id"), "bundle_sha256": res.get("bundle_sha256")},
+        document_snapshot=document,
+    )
+    return res
 
 
 async def replace_document_desensitization_item(request: Any, context: Any) -> dict[str, Any]:
@@ -3043,9 +3305,18 @@ async def replace_document_desensitization_item(request: Any, context: Any) -> d
     item_id = str(context.path_params.get("item_id") or "").strip()
     data, file_name = await _read_single_upload_bytes(request)
     base_url = f"{_provider_base(context)}/documents/{document['id']}/desensitization"
-    return await desensitization_service.replace_document_desensitization_item(
+    res = await desensitization_service.replace_document_desensitization_item(
         context, store, document, item_id, data, file_name, base_url,
     )
+    await admin_audit_service.record_event(
+        context, request=request, category="desensitization", action="desensitization.item_replace",
+        target_type="document", target_id=str(document["id"]), target_name=str(document.get("file_name") or ""),
+        document_id=str(document["id"]),
+        summary=f"替换文档「{document.get('file_name')}」送审包中的脱敏件（条目：{item_id}，新文件：{file_name}）",
+        details={"item_id": item_id, "uploaded_name": file_name, "bundle_sha256": res.get("bundle_sha256")},
+        document_snapshot=document,
+    )
+    return res
 
 
 async def patch_document_desensitization_item(request: Any, context: Any) -> dict[str, Any]:
@@ -3055,9 +3326,19 @@ async def patch_document_desensitization_item(request: Any, context: Any) -> dic
     item_id = str(context.path_params.get("item_id") or "").strip()
     payload = await _read_json_body(request)
     base_url = f"{_provider_base(context)}/documents/{document['id']}/desensitization"
-    return await desensitization_service.patch_document_desensitization_item(
+    res = await desensitization_service.patch_document_desensitization_item(
         context, document, item_id, payload, base_url,
     )
+    if "excluded" in payload:
+        await admin_audit_service.record_event(
+            context, request=request, category="desensitization", action="desensitization.item_patch",
+            target_type="document", target_id=str(document["id"]), target_name=str(document.get("file_name") or ""),
+            document_id=str(document["id"]),
+            summary=f"{'排除' if payload.get('excluded') else '恢复纳入'}文档「{document.get('file_name')}」送审材料（条目：{item_id}）",
+            details={"item_id": item_id, "excluded": bool(payload.get("excluded")), "bundle_sha256": res.get("bundle_sha256")},
+            document_snapshot=document,
+        )
+    return res
 
 
 async def confirm_document_desensitization(request: Any, context: Any) -> dict[str, Any]:
@@ -3073,9 +3354,31 @@ async def confirm_document_desensitization(request: Any, context: Any) -> dict[s
         context, store, document, payload, client_ip=client_ip,
     )
     updated = await store.get(document["id"], _user_id(context)) or document
+    sanitized = desensitization_service.sanitize_receipt_for_client(receipt) or {}
+    await admin_audit_service.record_event(
+        context,
+        request=request,
+        category="desensitization",
+        action="desensitization.confirm",
+        target_type="document",
+        target_id=str(document["id"]),
+        target_name=str(document.get("file_name") or ""),
+        document_id=str(document["id"]),
+        summary=(
+            f"确认文档脱敏合规并启动 AI 审核「{document.get('file_name')}」"
+            f"（覆盖 {sanitized.get('included_count', 1)} 份送审材料，校验码 {str(receipt.get('bundle_sha256') or '')[:12]}）"
+        ),
+        details={
+            "confirmation_id": receipt.get("confirmation_id"),
+            "bundle_sha256": receipt.get("bundle_sha256"),
+            "included_count": sanitized.get("included_count"),
+            "residual_warning_count": receipt.get("residual_warning_count"),
+        },
+        document_snapshot=updated,
+    )
     return {
         **(await _document_response(context, updated)),
-        "confirmation": desensitization_service.sanitize_receipt_for_client(receipt),
+        "confirmation": sanitized,
     }
 
 
@@ -3083,7 +3386,16 @@ async def cancel_document_desensitization(request: Any, context: Any) -> dict[st
     """Cancel a pending desensitization confirmation bundle and return to pending configuration."""
     store = _store(context)
     document = await _require_document(context, store)
-    return await desensitization_service.cancel_document_desensitization(context, store, document)
+    res = await desensitization_service.cancel_document_desensitization(context, store, document)
+    updated = await store.get(document["id"], _user_id(context)) or document
+    await admin_audit_service.record_event(
+        context, request=request, category="desensitization", action="desensitization.cancel",
+        target_type="document", target_id=str(document["id"]), target_name=str(document.get("file_name") or ""),
+        document_id=str(document["id"]),
+        summary=f"取消文档「{document.get('file_name')}」的脱敏确认会话并返回资料选择",
+        document_snapshot=updated,
+    )
+    return res
 
 
 async def get_desensitization_policy(request: Any, context: Any) -> dict[str, Any]:
@@ -3101,3 +3413,153 @@ async def get_document_desensitization_receipt(request: Any, context: Any) -> di
     if receipt is None:
         raise ProviderError("该文档暂无脱敏确认凭证。", status_code=404, code="receipt_not_found")
     return {"receipt": desensitization_service.sanitize_receipt_for_client(receipt)}
+
+
+# ---------------------------------------------------------------------------
+# Administrator Compliance & Operations Audit Center Handlers
+# ---------------------------------------------------------------------------
+
+
+async def admin_audit_overview(request: Any, context: Any) -> dict[str, Any]:
+    """Return KPI overview counts, distinct actors, and category breakdown for admin audit center."""
+    return await admin_audit_service.get_audit_overview(context, _provider_base(context))
+
+
+async def admin_list_audit_documents(request: Any, context: Any) -> dict[str, Any]:
+    """Return paginated tenant-wide document submission, desensitization, and AI audit ledger."""
+    params = getattr(request, "query_params", {}) if request is not None else {}
+    return await admin_audit_service.list_audit_documents(
+        context,
+        _provider_base(context),
+        q=str(params.get("q") or ""),
+        owner=str(params.get("owner") or ""),
+        desens_status=str(params.get("desens_status") or ""),
+        audit_status=str(params.get("audit_status") or ""),
+        lifecycle=str(params.get("lifecycle") or ""),
+        date_from=str(params.get("date_from") or ""),
+        date_to=str(params.get("date_to") or ""),
+        page=_query_int(params, "page", 1, minimum=1, maximum=100000),
+        page_size=_query_int(params, "page_size", 20, minimum=1, maximum=200),
+    )
+
+
+async def admin_get_audit_document_detail(request: Any, context: Any) -> dict[str, Any]:
+    """Return full lifecycle detail, desensitized bundle items, and event timeline for one document."""
+    doc_id = str(context.path_params.get("document_id") or "").strip()
+    return await admin_audit_service.get_audit_document_detail(context, doc_id, _provider_base(context))
+
+
+async def admin_preview_desensitized_pdf(request: Any, context: Any) -> Response:
+    """Return the desensitized main report PDF inline for admin compliance inspection."""
+    doc_id = str(context.path_params.get("document_id") or "").strip()
+    data, file_name = await admin_audit_service.preview_admin_desensitized_pdf(context, doc_id)
+    return Response(content=data, media_type="application/pdf", headers={
+        "Content-Disposition": f"inline; filename*=utf-8''{quote(file_name, safe='')}",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+async def admin_preview_desensitized_item(request: Any, context: Any) -> Response:
+    """Preview strictly the desensitized version of one bundle item (PDF page PNG, image, Excel, text)."""
+    doc_id = str(context.path_params.get("document_id") or "").strip()
+    item_id = str(context.path_params.get("item_id") or "").strip()
+    params = getattr(request, "query_params", {}) if request is not None else {}
+    page = _query_int(params, "page", 1, minimum=1, maximum=10000)
+    dpi = _query_int(params, "dpi", 130, minimum=72, maximum=220)
+    kind, body, headers = await admin_audit_service.preview_admin_desensitized_item(
+        context, doc_id, item_id, page=page, dpi=dpi,
+    )
+    return _preview_http_response(kind, body, headers)
+
+
+async def admin_download_desensitized_item(request: Any, context: Any) -> Response:
+    """Download one desensitized item from a live or archived document bundle."""
+    doc_id = str(context.path_params.get("document_id") or "").strip()
+    item_id = str(context.path_params.get("item_id") or "").strip()
+    data, file_name, media_type = await admin_audit_service.download_admin_desensitized_item(
+        context, doc_id, item_id,
+    )
+    return Response(content=data, media_type=media_type, headers={
+        "Content-Disposition": f"attachment; filename*=utf-8''{quote(file_name, safe='')}",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+async def admin_download_desensitized_zip(request: Any, context: Any) -> Response:
+    """Download the full desensitized bundle ZIP for admin compliance review."""
+    doc_id = str(context.path_params.get("document_id") or "").strip()
+    zip_bytes, zip_name = await admin_audit_service.download_admin_desensitized_zip(context, doc_id)
+    return Response(content=zip_bytes, media_type="application/zip", headers={
+        "Content-Disposition": f"attachment; filename*=utf-8''{quote(zip_name, safe='')}",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+async def admin_preview_audit_report(request: Any, context: Any) -> Response:
+    """Preview the generated HTML audit report for a live or archived document."""
+    doc_id = str(context.path_params.get("document_id") or "").strip()
+    params = getattr(request, "query_params", {}) if request is not None else {}
+    embedded = params.get("embedded") == "1"
+    data, file_name = await admin_audit_service.get_admin_audit_report_html(context, doc_id, embedded=embedded)
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f"inline; filename*=utf-8''{quote(file_name, safe='')}",
+    }
+    if embedded:
+        headers["Content-Security-Policy"] = (
+            "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
+            "img-src data: blob:; style-src 'unsafe-inline'; font-src data:; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        )
+    return Response(content=data, media_type="text/html; charset=utf-8", headers=headers)
+
+
+async def admin_download_audit_report(request: Any, context: Any) -> Response:
+    """Download the generated Word (.docx) audit report for a live or archived document."""
+    doc_id = str(context.path_params.get("document_id") or "").strip()
+    data, file_name = await admin_audit_service.get_admin_audit_report_docx(context, doc_id)
+    return Response(content=data, media_type=CONTENT_TYPES[".docx"], headers={
+        "Content-Disposition": f"attachment; filename*=utf-8''{quote(file_name, safe='')}",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+async def admin_list_audit_events(request: Any, context: Any) -> dict[str, Any]:
+    """Return paginated, filterable operation audit events across all categories."""
+    params = getattr(request, "query_params", {}) if request is not None else {}
+    return await admin_audit_service.list_audit_events(
+        context,
+        q=str(params.get("q") or ""),
+        actor=str(params.get("actor") or ""),
+        category=str(params.get("category") or ""),
+        action=str(params.get("action") or ""),
+        document_id=str(params.get("document_id") or ""),
+        status=str(params.get("status") or ""),
+        date_from=str(params.get("date_from") or ""),
+        date_to=str(params.get("date_to") or ""),
+        page=_query_int(params, "page", 1, minimum=1, maximum=100000),
+        page_size=_query_int(params, "page_size", 30, minimum=1, maximum=200),
+    )
+
+
+async def admin_export_audit_csv(request: Any, context: Any) -> Response:
+    """Export filtered document compliance ledger or operation events as UTF-8 BOM CSV."""
+    params = getattr(request, "query_params", {}) if request is not None else {}
+    kind = "documents" if str(params.get("kind") or "").strip().lower() == "documents" else "events"
+    csv_bytes, file_name = await admin_audit_service.export_audit_csv(
+        context,
+        request,
+        kind=kind,
+        q=str(params.get("q") or ""),
+        actor=str(params.get("actor") or params.get("owner") or ""),
+        category=str(params.get("category") or ""),
+        desens_status=str(params.get("desens_status") or ""),
+        audit_status=str(params.get("audit_status") or ""),
+        lifecycle=str(params.get("lifecycle") or ""),
+        date_from=str(params.get("date_from") or ""),
+        date_to=str(params.get("date_to") or ""),
+    )
+    return Response(content=csv_bytes, media_type="text/csv; charset=utf-8", headers={
+        "Content-Disposition": f"attachment; filename*=utf-8''{quote(file_name, safe='')}",
+        "X-Content-Type-Options": "nosniff",
+    })
