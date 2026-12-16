@@ -44,9 +44,10 @@ IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", 
 TEXT_EXTENSIONS = frozenset({".txt", ".md", ".markdown", ".json", ".xml", ".csv"})
 SPREADSHEET_EXTENSIONS = frozenset({".xlsx", ".xlsm"})
 
-_PREPARE_TASKS: dict[tuple[str, str], tuple[str, asyncio.Task]] = {}
-_BACKFILL_TASKS: set[asyncio.Task] = set()
-_PREWARM_TASKS: set[asyncio.Task] = set()
+_PREPARE_TASKS: dict[tuple[str, str], tuple[str, asyncio.Task]] = globals().get("_PREPARE_TASKS") or {}
+_BACKFILL_TASKS: set[asyncio.Task] = globals().get("_BACKFILL_TASKS") or set()
+_PREWARM_TASKS: set[asyncio.Task] = globals().get("_PREWARM_TASKS") or set()
+_LOADED_MTIME_NS = Path(__file__).stat().st_mtime_ns if Path(__file__).is_file() else 0
 _REPORT_CACHE_LOCKS_GUARD = threading.Lock()
 _REPORT_CACHE_LOCKS: dict[str, threading.Lock] = {}
 
