@@ -1763,6 +1763,35 @@ async def start_prepare_document_desensitization(
                 error_code="",
                 error_message="",
             )
+            try:
+                import admin_audit_service
+                refreshed_doc = await store.get(doc_id, user_id) or document
+                act_items = [i for i in items if not i.get("excluded")]
+                red_total = sum(int(i.get("redaction_count") or 0) for i in act_items)
+                warn_total = sum(len(i.get("residual_warnings") or []) for i in act_items)
+                await admin_audit_service.record_event(
+                    context,
+                    category="desensitization",
+                    action="desensitization.prepare",
+                    target_type="document",
+                    target_id=doc_id,
+                    target_name=str(document.get("file_name") or ""),
+                    document_id=doc_id,
+                    summary=(
+                        f"完成本地文档脱敏「{document.get('file_name')}」"
+                        f"（覆盖 {len(act_items)} 份送审材料，脱敏 {red_total} 处，疑似残留告警 {warn_total} 处）"
+                    ),
+                    details={
+                        "attempt_id": attempt_id,
+                        "bundle_sha256": bundle_sha,
+                        "item_count": len(act_items),
+                        "redaction_count": red_total,
+                        "residual_warning_count": warn_total,
+                    },
+                    document_snapshot=refreshed_doc,
+                )
+            except Exception:
+                logger.debug("Admin audit event log skipped on desensitization prepare", exc_info=True)
             return manifest
         except Exception as exc:
             logger.exception("Local desensitization preparation failed for document %s", doc_id)

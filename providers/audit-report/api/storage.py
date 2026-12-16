@@ -49,6 +49,16 @@ def report_data_dir(host: Any) -> Path:
     return root / tenant_id / user_id
 
 
+def tenant_report_root(host: Any) -> Path:
+    """Return the tenant-scoped report storage root shared across users in the same tenant."""
+    rdir = report_data_dir(host).resolve()
+    user = getattr(host, "user", None)
+    uid = str(getattr(user, "user_id", "") or "").strip()
+    if uid and rdir.name == uid:
+        return rdir.parent
+    return rdir
+
+
 def resolve_owned_document_dir(
     host: Any, document: dict[str, Any] | None = None, document_id: str = "",
 ) -> Path:

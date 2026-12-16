@@ -100,6 +100,17 @@
           "zh-CN": "为有效角色分配或撤销共享资料访问权。",
           "en-US": "Grant or revoke shared document access for roles."
         }
+      },
+      {
+        "id": "audit.trail.view",
+        "label": {
+          "zh-CN": "查看系统审计记录",
+          "en-US": "View system audit logs"
+        },
+        "description": {
+          "zh-CN": "查看全量文档提交、脱敏状态与脱敏文档内容、AI审核结果以及更新、删除、授权等操作审计记录。",
+          "en-US": "View document submissions, desensitization status and artifacts, AI audit results, and all update, delete, and authorization logs."
+        }
       }
     ],
     "role_resource_scope": {

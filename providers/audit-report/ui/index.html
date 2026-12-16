@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=38" />
+  <link rel="stylesheet" href="style.css?v=39" />
 </head>
 <body>
   <main class="audit-page">
@@ -18,6 +18,7 @@
     <nav class="view-tabs" role="tablist">
       <button type="button" class="view-tab is-active" data-view="audit" role="tab" aria-selected="true">文档审核</button>
       <button type="button" class="view-tab" data-view="standards" role="tab" aria-selected="false">共享检测标准库</button>
+      <button type="button" class="view-tab" id="adminAuditTab" data-view="admin-audit" role="tab" aria-selected="false" hidden>系统审计</button>
     </nav>
 
     <section id="auditView">
@@ -281,6 +282,134 @@
         </div>
       </footer>
     </section>
+
+    <section id="adminAuditView" class="admin-audit-view" hidden>
+      <header class="library-heading admin-audit-heading">
+        <div>
+          <h2>系统审计中心</h2>
+          <p class="library-desens-hint">管理员全局合规视图：统一追溯所有用户提交文档、是否完成脱敏与人工确认、脱敏后送审文档内容、审核执行时间与结果，以及上传、脱敏、审核、更新、删除、角色授权等全量操作记录。</p>
+        </div>
+      </header>
+
+      <section class="admin-kpi-grid" id="adminAuditKpis" aria-label="系统审计概览"></section>
+
+      <section class="admin-subnav-bar">
+        <div class="admin-subtabs" role="tablist" aria-label="审计视图切换">
+          <button type="button" class="admin-subtab is-active" data-admin-subview="documents" role="tab" aria-selected="true">文档脱敏与审核台账</button>
+          <button type="button" class="admin-subtab" data-admin-subview="events" role="tab" aria-selected="false">全量操作审计日志</button>
+        </div>
+        <div class="admin-toolbar-actions">
+          <button type="button" class="btn" id="adminAuditRefresh">↻ 刷新</button>
+          <button type="button" class="btn btn-primary" id="adminAuditExportCsv">⬇ 导出 CSV</button>
+        </div>
+      </section>
+
+      <section class="admin-filter-bar" aria-label="审计筛选条件">
+        <div class="admin-filter-row">
+          <label class="search-field admin-search-field">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input type="search" id="adminAuditSearch" placeholder="搜索文档名称、报告编号、提交人、脱敏确认人、结论…" autocomplete="off" />
+          </label>
+          <select id="adminAuditActorFilter" aria-label="操作人或提交人">
+            <option value="">全部操作人 / 提交人</option>
+          </select>
+          <select id="adminDesensFilter" aria-label="脱敏状态">
+            <option value="">全部脱敏状态</option>
+            <option value="confirmed">已脱敏（已人工确认）</option>
+            <option value="awaiting_confirmation">待确认脱敏</option>
+            <option value="preparing">脱敏处理中</option>
+            <option value="none">未脱敏</option>
+          </select>
+          <select id="adminAuditStatusFilter" aria-label="审核状态">
+            <option value="">全部审核状态</option>
+            <option value="completed">审核完成</option>
+            <option value="running">审核中</option>
+            <option value="failed">审核失败</option>
+            <option value="pending">未审核</option>
+          </select>
+          <select id="adminLifecycleFilter" aria-label="文档存续状态">
+            <option value="">全部存续状态</option>
+            <option value="active">正常在库</option>
+            <option value="deleted">已删除归档</option>
+          </select>
+          <select id="adminCategoryFilter" aria-label="操作分类" hidden>
+            <option value="">全部操作分类</option>
+            <option value="document">文档提交</option>
+            <option value="desensitization">文档脱敏</option>
+            <option value="audit">文档审核</option>
+            <option value="library">标准库管理</option>
+            <option value="update">资料更新</option>
+            <option value="deletion">删除操作</option>
+            <option value="authorization">权限与授权</option>
+          </select>
+        </div>
+        <div class="admin-filter-row admin-date-row">
+          <div class="admin-date-presets" role="group" aria-label="快捷时间范围">
+            <button type="button" class="admin-preset-btn is-active" data-admin-date-preset="all">全部时间</button>
+            <button type="button" class="admin-preset-btn" data-admin-date-preset="today">今日</button>
+            <button type="button" class="admin-preset-btn" data-admin-date-preset="7d">近 7 天</button>
+            <button type="button" class="admin-preset-btn" data-admin-date-preset="30d">近 30 天</button>
+          </div>
+          <div class="admin-date-inputs">
+            <input type="date" id="adminDateFrom" aria-label="开始日期" />
+            <span class="muted">至</span>
+            <input type="date" id="adminDateTo" aria-label="结束日期" />
+          </div>
+          <button type="button" class="action" id="adminFilterReset">重置筛选</button>
+        </div>
+      </section>
+
+      <section class="table-wrap" id="adminDocTableWrap">
+        <table class="document-table admin-audit-table">
+          <thead>
+            <tr>
+              <th>文档名称 / 存续状态</th>
+              <th>提交人 / 提交时间</th>
+              <th>是否脱敏 / 确认凭证</th>
+              <th>脱敏文档内容</th>
+              <th>审核时间 / 耗时</th>
+              <th>审核结果</th>
+              <th>操作审计</th>
+            </tr>
+          </thead>
+          <tbody id="adminDocRows"></tbody>
+        </table>
+        <div class="empty-state" id="adminDocEmpty" hidden>
+          <h2>未找到匹配的审计文档记录</h2>
+          <p>请调整筛选条件或重置查询。</p>
+        </div>
+      </section>
+
+      <section class="table-wrap" id="adminEventTableWrap" hidden>
+        <table class="document-table admin-audit-table">
+          <thead>
+            <tr>
+              <th>操作时间</th>
+              <th>操作人 / IP</th>
+              <th>操作分类</th>
+              <th>操作动作</th>
+              <th>操作对象</th>
+              <th>操作详情摘要</th>
+            </tr>
+          </thead>
+          <tbody id="adminEventRows"></tbody>
+        </table>
+        <div class="empty-state" id="adminEventEmpty" hidden>
+          <h2>未找到匹配的操作审计日志</h2>
+          <p>所有文档上传、脱敏、审核、更新、删除与角色授权操作均会自动记录于此。</p>
+        </div>
+      </section>
+
+      <footer class="page-footer">
+        <span id="adminAuditCount">共 0 条记录</span>
+        <div class="pagination-controls">
+          <button type="button" class="action" id="adminAuditPrev">上一页</button>
+          <span id="adminAuditPageLabel">第 1 / 1 页</span>
+          <button type="button" class="action" id="adminAuditNext">下一页</button>
+          <select id="adminAuditPageSize" aria-label="每页条数"><option value="20">20</option><option value="30">30</option><option value="50">50</option><option value="100">100</option></select>
+        </div>
+      </footer>
+    </section>
   </main>
 
   <div class="modal" id="uploadModal" hidden>
@@ -393,6 +522,22 @@
     </div>
   </div>
 
+  <div class="modal" id="adminAuditDetailModal" hidden>
+    <div class="modal-card admin-detail-card" role="dialog" aria-modal="true" aria-labelledby="adminAuditDetailTitle">
+      <div class="modal-header modal-header-sticky">
+        <div>
+          <h2 id="adminAuditDetailTitle">文档合规审计详情</h2>
+          <p class="progress-modal-subtitle" id="adminAuditDetailSubtitle"></p>
+        </div>
+        <button type="button" class="modal-close-btn" id="closeAdminAuditDetailIcon" aria-label="关闭">&times;</button>
+      </div>
+      <div id="adminAuditDetailBody" class="admin-detail-body"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" id="closeAdminAuditDetail">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="modal" id="managementDialog" hidden>
     <div class="modal-card"><h2 id="managementTitle"></h2><div id="managementBody"></div><div class="modal-actions"><button type="button" class="btn" id="managementCancel">取消</button><button type="button" class="btn btn-primary" id="managementSave">保存</button></div></div>
   </div>
@@ -401,6 +546,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=48"></script>
+  <script type="module" src="app.js?v=49"></script>
 </body>
 </html>

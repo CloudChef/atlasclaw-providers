@@ -683,6 +683,123 @@
       "capability": "documents",
       "access": "user",
       "response": "json"
+    },
+    {
+      "id": "admin.audit.overview",
+      "method": "GET",
+      "path": "admin/audit/overview",
+      "module": "api/handlers.py",
+      "handler": "admin_audit_overview",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "admin.audit.documents",
+      "method": "GET",
+      "path": "admin/audit/documents",
+      "module": "api/handlers.py",
+      "handler": "admin_list_audit_documents",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "admin.audit.document_detail",
+      "method": "GET",
+      "path": "admin/audit/documents/{document_id}",
+      "module": "api/handlers.py",
+      "handler": "admin_get_audit_document_detail",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "admin.audit.document_desensitized",
+      "method": "GET",
+      "path": "admin/audit/documents/{document_id}/desensitized",
+      "module": "api/handlers.py",
+      "handler": "admin_preview_desensitized_pdf",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 60
+    },
+    {
+      "id": "admin.audit.item_preview",
+      "method": "GET",
+      "path": "admin/audit/documents/{document_id}/items/{item_id}/preview",
+      "module": "api/handlers.py",
+      "handler": "admin_preview_desensitized_item",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 60
+    },
+    {
+      "id": "admin.audit.item_download",
+      "method": "GET",
+      "path": "admin/audit/documents/{document_id}/items/{item_id}/download",
+      "module": "api/handlers.py",
+      "handler": "admin_download_desensitized_item",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 60
+    },
+    {
+      "id": "admin.audit.download_zip",
+      "method": "GET",
+      "path": "admin/audit/documents/{document_id}/download-zip",
+      "module": "api/handlers.py",
+      "handler": "admin_download_desensitized_zip",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 120
+    },
+    {
+      "id": "admin.audit.report_preview",
+      "method": "GET",
+      "path": "admin/audit/documents/{document_id}/report",
+      "module": "api/handlers.py",
+      "handler": "admin_preview_audit_report",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 120
+    },
+    {
+      "id": "admin.audit.report_download",
+      "method": "GET",
+      "path": "admin/audit/documents/{document_id}/report/download",
+      "module": "api/handlers.py",
+      "handler": "admin_download_audit_report",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 120
+    },
+    {
+      "id": "admin.audit.events",
+      "method": "GET",
+      "path": "admin/audit/events",
+      "module": "api/handlers.py",
+      "handler": "admin_list_audit_events",
+      "capability": "documents",
+      "access": "user",
+      "response": "json"
+    },
+    {
+      "id": "admin.audit.export",
+      "method": "GET",
+      "path": "admin/audit/export",
+      "module": "api/handlers.py",
+      "handler": "admin_export_audit_csv",
+      "capability": "documents",
+      "access": "user",
+      "response": "binary",
+      "timeout_seconds": 60
     }
   ]
 }
