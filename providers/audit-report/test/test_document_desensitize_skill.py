@@ -334,3 +334,48 @@ def test_skill_loader_works_in_fresh_python_process() -> None:
     assert proc.returncode == 0, f"Fresh python import failed: {proc.stderr}"
     assert "document-desensitize" in proc.stdout
 
+
+def test_floating_table_docx_injects_do_not_break_wrapped_tables_for_libreoffice(tmp_path: Path) -> None:
+    import zipfile
+    import extract_report
+
+    # 1. Plain inline DOCX stays untouched
+    inline_docx = tmp_path / "inline.docx"
+    with zipfile.ZipFile(inline_docx, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:tbl><w:tblPr/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>",
+        )
+    stage_1 = tmp_path / "s1"
+    stage_1.mkdir()
+    assert extract_report._prepare_docx_for_libreoffice(inline_docx, stage_1) == inline_docx
+
+    # 2. Floating-table (<w:tblpPr/>) DOCX receives <w:doNotBreakWrappedTables/> in word/settings.xml
+    floating_docx = tmp_path / "floating.docx"
+    with zipfile.ZipFile(floating_docx, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body><w:tbl><w:tblPr><w:tblpPr w:tblpX="100" w:tblpY="200"/></w:tblPr>'
+            "<w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>",
+        )
+        zf.writestr(
+            "word/settings.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:zoom w:percent=\"100\"/></w:settings>",
+        )
+        zf.writestr("word/media/img1.bin", b"0123456789" * 100)
+    stage_2 = tmp_path / "s2"
+    stage_2.mkdir()
+    prepared = extract_report._prepare_docx_for_libreoffice(floating_docx, stage_2)
+    assert prepared != floating_docx and prepared.name == "floating.docx"
+    with zipfile.ZipFile(prepared) as zf:
+        settings_xml = zf.read("word/settings.xml").decode("utf-8")
+        assert "doNotBreakWrappedTables" in settings_xml
+        assert zf.read("word/media/img1.bin") == b"0123456789" * 100
+
+

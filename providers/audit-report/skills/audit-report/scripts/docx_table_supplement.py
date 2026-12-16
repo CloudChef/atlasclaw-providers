@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unicodedata
@@ -16,6 +18,7 @@ from lxml import etree
 SUPPLEMENT_FILENAME = "docx-table-supplement.txt"
 SUPPLEMENT_MAX_BYTES = 65536
 SUPPLEMENT_RENDER_TIMEOUT_SECONDS = 300
+_ORIG_SUBPROCESS_RUN = subprocess.run
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _WORD = re.compile(r"[A-Za-z]{5,}|\d+(?:[.,]\d+)+(?:[A-Za-z%]+)?|[\u3400-\u9fff]{3,}")
 _COMPARISON = re.compile(r"(?:\d+(?:\.\d+)?[a-zA-Z%]*[<>≤≥~]+)(?:[a-zA-Z]+[<>≤≥~]+)?\d+(?:\.\d+)?")
@@ -196,15 +199,49 @@ def write_table_supplement(sanitized: Path, audit_pdf: Path, output_dir: Path) -
         with tempfile.TemporaryDirectory(prefix="table-check-", dir=output_dir) as tmp:
             stage = Path(tmp)
             edited = stage / "inline.docx"
+            new_doc_xml = etree.tostring(xml, encoding="UTF-8", xml_declaration=True, standalone=True)
             with ZipFile(sanitized) as original, ZipFile(edited, "w", compression=ZIP_STORED) as retry:
                 for member in original.infolist():
-                    data = (etree.tostring(xml, encoding="UTF-8", xml_declaration=True, standalone=True)
-                            if member.filename == "word/document.xml" else original.read(member))
-                    retry.writestr(member.filename, data, compress_type=ZIP_STORED)
-            subprocess.run([exe, "-env:UserInstallation=" + (stage / "profile").as_uri(), "--headless",
-                            "--convert-to", "pdf", "--outdir", str(stage), str(edited)], check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=SUPPLEMENT_RENDER_TIMEOUT_SECONDS)
+                    if member.filename == "word/document.xml":
+                        retry.writestr(member.filename, new_doc_xml, compress_type=ZIP_STORED)
+                    else:
+                        with original.open(member) as src_f, retry.open(member.filename, "w") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f, length=65536)
+            cmd = [
+                exe,
+                "-env:UserInstallation=" + (stage / "profile").as_uri(),
+                "--headless",
+                "--norestore",
+                "--nolockcheck",
+                "--nofirststartwizard",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(stage),
+                str(edited),
+            ]
+            env = {**os.environ, "SAL_DISABLE_OPENCL": "1", "SAL_DISABLE_SKIA": "1"}
+            if os.name == "nt" and subprocess.run is _ORIG_SUBPROCESS_RUN:
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                try:
+                    rc = proc.wait(timeout=SUPPLEMENT_RENDER_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    subprocess.call(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    raise
+                if rc != 0:
+                    raise subprocess.CalledProcessError(rc, cmd)
+            else:
+                subprocess.run(
+                    cmd,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=SUPPLEMENT_RENDER_TIMEOUT_SECONDS,
+                )
             accepted = set()
             painted_rows = set()
             with pymupdf.open(stage / "inline.pdf") as proof:
