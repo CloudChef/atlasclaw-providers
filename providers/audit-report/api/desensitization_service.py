@@ -1714,9 +1714,13 @@ async def start_prepare_document_desensitization(
             items: list[dict[str, Any]] = []
             all_sig_presence: list[dict[str, Any]] = []
 
-            # 1. Main report (streams live sub-stage progress into state.json)
+            # 1. Main report (streams live monotonic sub-stage progress into state.json)
+            highest_pct = 12
+
             def _on_report_progress(pct: int, msg: str) -> None:
-                bounded = max(12, min(72, int(pct)))
+                nonlocal highest_pct
+                bounded = max(highest_pct, min(80, int(pct)))
+                highest_pct = bounded
                 _save_state("preparing", bounded, msg)
 
             report_item, sig_presence = await asyncio.to_thread(
