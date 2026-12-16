@@ -609,7 +609,7 @@ test('completed results expose only inline previews and obsolete Word controls a
   assert.match(source, /function openInlineReport\(/);
 });
 
-test('completed results expose desensitized and report previews without download actions', () => {
+test('completed results expose only report preview in result column without desensitized or download actions', () => {
   const render = helper('resultActions', {
     escapeHtml: value => String(value),
     serverUrl: value => value || '',
@@ -617,9 +617,9 @@ test('completed results expose desensitized and report previews without download
     t: key => ({ previewDesensitizedPdf: '脱敏文档', auditFindingsReport: '审核问题报告' }[key] || key),
   });
   const current = render({ id: 'current', status: 'completed', actions: ['view_result', 'preview_desensitized', 'download_report'], urls: { desensitized: '/inline.pdf', report_preview: '/report/preview', report_download: '/report/download' } });
-  assert.match(current, /data-action="preview-desensitized"/);
+  assert.doesNotMatch(current, /data-action="preview-desensitized"|脱敏文档/);
   assert.match(current, /data-action="preview-report"/);
-  assert.match(current, /脱敏文档[\s\S]*审核问题报告/);
+  assert.match(current, /审核问题报告/);
   assert.doesNotMatch(current, /data-action="(?:download-report|generate-word)"/);
 });
 
