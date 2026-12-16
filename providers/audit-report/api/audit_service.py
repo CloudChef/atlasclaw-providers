@@ -33,7 +33,8 @@ from errors import ProviderError
 from store import HostDocumentRepository
 
 logger = logging.getLogger(__name__)
-_TASKS: dict[tuple[str, str], tuple[str, asyncio.Task]] = {}
+_TASKS: dict[tuple[str, str], tuple[str, asyncio.Task]] = globals().get("_TASKS") or {}
+_LOADED_MTIME_NS = Path(__file__).stat().st_mtime_ns if Path(__file__).is_file() else 0
 
 BATCH_ATTEMPTS = 3
 AUDIT_SKILL_ID = "audit-report:audit-report"

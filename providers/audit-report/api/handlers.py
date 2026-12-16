@@ -25,10 +25,8 @@ _API_DIR = Path(__file__).resolve().parent
 if str(_API_DIR) not in sys.path:
     sys.path.insert(0, str(_API_DIR))
 
-from audit_service import (
-    _llm_report_metadata, _skill_dir, is_document_audit_active, reconcile_document, start_document_audit,
-    start_report_regeneration,
-)
+import importlib
+import audit_service as _audit_service_mod
 import admin_audit_service
 import desensitization_service
 from errors import ProviderError
@@ -37,6 +35,62 @@ from report_page_links import link_report_pages
 import standards_service
 from storage import report_data_dir, resolve_owned_document_dir
 from store import HostDocumentRepository
+
+
+def _hot_reload_sibling_if_stale(
+    mod: Any,
+    *,
+    preserve_dicts: tuple[str, ...] = (),
+    preserve_sets: tuple[str, ...] = (),
+) -> Any:
+    """Reload sibling API modules when handlers.py is hot-synced without a process restart."""
+    mod_file = getattr(mod, "__file__", None)
+    if not mod_file:
+        return mod
+    try:
+        resolved = Path(mod_file).resolve()
+        if resolved.parent != _API_DIR or not resolved.is_file():
+            return mod
+        disk_mtime = resolved.stat().st_mtime_ns
+    except OSError:
+        return mod
+    if getattr(mod, "_LOADED_MTIME_NS", None) == disk_mtime:
+        return mod
+    saved_dicts = {
+        k: dict(getattr(mod, k))
+        for k in preserve_dicts
+        if isinstance(getattr(mod, k, None), dict)
+    }
+    saved_sets = {
+        k: set(getattr(mod, k))
+        for k in preserve_sets
+        if isinstance(getattr(mod, k, None), set)
+    }
+    reloaded = importlib.reload(mod)
+    for k, val in saved_dicts.items():
+        target = getattr(reloaded, k, None)
+        if isinstance(target, dict):
+            target.update(val)
+    for k, val in saved_sets.items():
+        target = getattr(reloaded, k, None)
+        if isinstance(target, set):
+            target.update(val)
+    setattr(reloaded, "_LOADED_MTIME_NS", disk_mtime)
+    return reloaded
+
+
+_audit_service_mod = _hot_reload_sibling_if_stale(_audit_service_mod, preserve_dicts=("_TASKS",))
+admin_audit_service = _hot_reload_sibling_if_stale(admin_audit_service)
+desensitization_service = _hot_reload_sibling_if_stale(
+    desensitization_service,
+    preserve_dicts=("_PREPARE_TASKS",),
+    preserve_sets=("_BACKFILL_TASKS", "_PREWARM_TASKS"),
+)
+
+from audit_service import (  # noqa: E402
+    _llm_report_metadata, _skill_dir, is_document_audit_active, reconcile_document, start_document_audit,
+    start_report_regeneration,
+)
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 _LOCATE_PAGES_TIMEOUT_SECONDS = 120.0
@@ -544,7 +598,12 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
         document_snapshot=document,
     )
     if getattr(context, "host", None) is not None:
-        desensitization_service.schedule_document_desensitization_prewarm(context.host, document)
+        prewarm_fn = getattr(desensitization_service, "schedule_document_desensitization_prewarm", None)
+        if callable(prewarm_fn):
+            try:
+                prewarm_fn(context.host, document)
+            except Exception:
+                pass
     return await _document_response(context, document)
 
 
@@ -861,18 +920,24 @@ async def create_or_load_material_draft(request: Any, context: Any) -> dict[str,
     attachments = await store.list_attachments(document["id"], _user_id(context))
     invalid_ids = await _invalid_selection_ids(context, draft["standard_ids"])
     undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
+    reuse_fn = getattr(desensitization_service, "get_reusable_desensitization_info", None)
     reuse_info = (
         await asyncio.to_thread(
-            desensitization_service.get_reusable_desensitization_info,
+            reuse_fn,
             context.host,
             document,
             attachments,
         )
-        if getattr(context, "host", None) is not None
+        if getattr(context, "host", None) is not None and callable(reuse_fn)
         else {"can_reuse_desensitization": False, "confirmed_attachment_ids": [], "prior_confirmed_by": "", "prior_confirmed_at": ""}
     )
     if getattr(context, "host", None) is not None and not reuse_info.get("can_reuse_desensitization"):
-        desensitization_service.schedule_document_desensitization_prewarm(context.host, document)
+        prewarm_fn = getattr(desensitization_service, "schedule_document_desensitization_prewarm", None)
+        if callable(prewarm_fn):
+            try:
+                prewarm_fn(context.host, document)
+            except Exception:
+                pass
     return {"draft_id": draft["id"], "revision": draft["revision"],
             "selected_count": len(draft["standard_ids"]),
             "invalid_selection_count": len(invalid_ids),
@@ -3235,11 +3300,12 @@ async def prepare_document_desensitization(request: Any, context: Any) -> dict[s
         and payload.get("force_desensitize") is not True
         and not custom_terms
     )
-    if auto_start_if_confirmed and getattr(context, "host", None) is not None:
+    reuse_audit_fn = getattr(desensitization_service, "try_reuse_confirmed_desensitization_and_start_audit", None)
+    if auto_start_if_confirmed and getattr(context, "host", None) is not None and callable(reuse_audit_fn):
         client_ip = ""
         if getattr(request, "client", None) is not None:
             client_ip = str(getattr(request.client, "host", "") or "")
-        reused = await desensitization_service.try_reuse_confirmed_desensitization_and_start_audit(
+        reused = await reuse_audit_fn(
             context,
             store,
             document,

@@ -1104,6 +1104,49 @@ async def test_reaudit_skips_desensitization_step_when_already_confirmed_and_req
     assert len(launched_runs) == 2
 
 
+@pytest.mark.asyncio
+async def test_hot_sync_sibling_reload_preserves_tasks_and_upload_never_fails_on_prewarm(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    ctx = _context(tmp_path)
+
+    # 1. Simulate stale pre-hot-sync desensitization_service in sys.modules missing new helper
+    sentinel_key = ("scope-1", "doc-active")
+    dummy_task = asyncio.create_task(asyncio.sleep(0))
+    await dummy_task
+    desensitization_service._PREPARE_TASKS[sentinel_key] = ("doc-active", dummy_task)
+    try:
+        saved_attr = getattr(desensitization_service, "schedule_document_desensitization_prewarm", None)
+        if hasattr(desensitization_service, "schedule_document_desensitization_prewarm"):
+            delattr(desensitization_service, "schedule_document_desensitization_prewarm")
+        desensitization_service._LOADED_MTIME_NS = 0
+
+        reloaded = handlers._hot_reload_sibling_if_stale(
+            desensitization_service,
+            preserve_dicts=("_PREPARE_TASKS",),
+            preserve_sets=("_BACKFILL_TASKS", "_PREWARM_TASKS"),
+        )
+        assert hasattr(reloaded, "schedule_document_desensitization_prewarm")
+        assert reloaded._PREPARE_TASKS.get(sentinel_key) == ("doc-active", dummy_task)
+    finally:
+        desensitization_service._PREPARE_TASKS.pop(sentinel_key, None)
+        if saved_attr is not None and not hasattr(desensitization_service, "schedule_document_desensitization_prewarm"):
+            setattr(desensitization_service, "schedule_document_desensitization_prewarm", saved_attr)
+
+    # 2. Even if prewarm throws, upload_document succeeds cleanly without raising Provider HTTP 500
+    def broken_prewarm(*_a, **_kw):
+        raise RuntimeError("simulated prewarm glitch")
+
+    monkeypatch.setattr(handlers.desensitization_service, "schedule_document_desensitization_prewarm", broken_prewarm)
+    uploaded = await handlers.upload_document(
+        _Request(form={"file": _Upload("draft-report.pdf", _make_pdf_bytes(["Report No.: GDTSQ2509522"]))}),
+        ctx,
+    )
+    assert uploaded["file_name"] == "draft-report.pdf"
+    assert uploaded["status"] == "pending"
+
+
+
 
 
 
