@@ -202,7 +202,7 @@ test('document desensConfirmCell, statusActions, and resultActions separate dese
   });
   assert.match(histUndesensCell, /未脱敏/);
 
-  // Result column focuses strictly on audit artifacts without duplicate receipt button
+  // Result column focuses strictly on audit findings report without duplicate desensitized/receipt buttons
   const resHtml = resultActions({
     id: 'd3',
     status: 'completed',
@@ -211,7 +211,7 @@ test('document desensConfirmCell, statusActions, and resultActions separate dese
     urls: { desensitized: '/d', report: '/r' },
   });
   assert.doesNotMatch(resHtml, /data-action="view-receipt"/);
-  assert.match(resHtml, /data-action="preview-desensitized"/);
+  assert.doesNotMatch(resHtml, /data-action="preview-desensitized"/);
   assert.match(resHtml, /data-action="preview-report"/);
 
   // Receipt modal in desensitization.js exposes inline preview for all items + download links

@@ -840,9 +840,6 @@ function resultActions(document) {
     `<button type="button" class="action ${style}" data-action="${action}" data-id="${escapeHtml(document.id)}">${escapeHtml(label)}</button>`
   );
   if (document.status !== 'completed') return '';
-  if (actions.includes('preview_desensitized') && serverUrl(document.urls?.desensitized)) {
-    add('preview-desensitized', t('previewDesensitizedPdf'));
-  }
   if (actions.includes('view_result') && reportPreviewUrl(document)) {
     add('preview-report', t('auditFindingsReport'));
   }

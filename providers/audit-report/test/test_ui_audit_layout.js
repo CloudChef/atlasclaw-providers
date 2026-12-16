@@ -86,8 +86,9 @@ test('document row puts previews in Result and workflow actions under Status', (
   assert.match(row, /class="audit-time-cell"[\s\S]*time:audited/);
   assert.doesNotMatch(row, /class="actions-cell"|data-action="result"|data-action="download-report"/);
   const resultCell = row.match(/<td class="result-cell">([\s\S]*?)<\/td>/)?.[1] || '';
-  assert.deepEqual([...resultCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['preview-desensitized', 'preview-report']);
-  assert.match(resultCell, /脱敏文档[\s\S]*审核问题报告/);
+  assert.deepEqual([...resultCell.matchAll(/data-action="([^"]+)"/g)].map(match => match[1]), ['preview-report']);
+  assert.match(resultCell, /审核问题报告/);
+  assert.doesNotMatch(resultCell, /脱敏文档|preview-desensitized/);
   assert.doesNotMatch(resultCell, /0 finding|No findings|Download Word/);
   const statusCell = row.match(/<td><span class="status[\s\S]*?<\/td>/)?.[0] || '';
   assert.match(statusCell, /status-clickable[\s\S]*data-action="progress"[\s\S]*aria-label/);
