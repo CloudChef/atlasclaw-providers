@@ -813,3 +813,21 @@ async def test_material_draft_defaults_to_desensitized_standards_and_surfaces_cr
     assert replaced["selected_count"] == 3
     assert replaced["undesensitized_selected_count"] == 0
 
+    # 6. Deleting a selected standard auto-prunes its ghost ID for library.manage callers so Next Step works
+    await standards_service.delete_standard(ctx.host, "std-raw-2")
+    reloaded = await handlers.create_or_load_material_draft(_Request(), ctx)
+    assert reloaded["selected_count"] == 2
+    assert reloaded["invalid_selection_count"] == 0
+    assert reloaded["invalid_selection_ids"] == []
+    prep_after_del = await handlers.prepare_document_desensitization(
+        _Request(payload={
+            "draft_id": reloaded["draft_id"],
+            "revision": reloaded["revision"],
+            "attachment_ids": [],
+            "sync": True,
+        }),
+        ctx,
+    )
+    assert prep_after_del["status"] == "awaiting_confirmation"
+
+

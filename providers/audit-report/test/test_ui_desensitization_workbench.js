@@ -578,7 +578,18 @@ test('setup view exposes inline desensitize button, cross-page undesensitized tr
   assert.match(rawRow, /data-setup-desens-one="std-raw"[\s\S]*脱敏/);
   const readyRow = renderRowAdmin({ id: 'std-ok', file_name: 'ok.xlsx', desensitization_status: 'ready', selected: true, tags: [] });
   assert.doesNotMatch(readyRow, /data-setup-desens-one/);
+
+  // Invalid / deleted ghost selection remediation + updated wizard/button copy
+  const invalidActions = extractFunction('buildInvalidSetupActions')(2);
+  assert.match(invalidActions, /data-setup-prune-invalid[\s\S]*移除失效资料（2 份）/);
+  assert.match(html, /下一步：文档脱敏/);
+  assert.match(html, /确认脱敏文档/);
+  assert.match(html, /执行文档审核/);
+  assert.doesNotMatch(html, /生成脱敏预览|脱敏预览与人工确认|AI 审核执行/);
+  assert.doesNotMatch(appSource, /生成脱敏预览|脱敏预览与人工确认|AI 审核执行/);
+  assert.doesNotMatch(desensSource, /生成脱敏预览|脱敏预览与人工确认|AI 审核执行/);
 });
+
 
 
 

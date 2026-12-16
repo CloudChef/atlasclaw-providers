@@ -144,7 +144,7 @@ class HostDocumentRepository:
             if next_status != parent.get("status"):
                 updates["status"] = next_status
                 updates["progress"] = 0
-                updates["progress_text"] = "附件已变更，请重新生成脱敏预览"
+                updates["progress_text"] = "附件已变更，请重新执行文档脱敏"
             if updates:
                 updates["updated_at"] = datetime.now(timezone.utc).isoformat()
                 await tx.update(self.resource, document_id, updates)
@@ -216,7 +216,7 @@ class HostDocumentRepository:
         parent_updates: dict[str, Any] = {"status": next_status, "updated_at": datetime.now(timezone.utc).isoformat() if next_status != parent.get("status") else parent.get("updated_at")}
         if next_status != parent.get("status"):
             parent_updates["progress"] = 0
-            parent_updates["progress_text"] = "所选资料已变更，请重新生成脱敏预览"
+            parent_updates["progress_text"] = "所选资料已变更，请重新执行文档脱敏"
         async with self.db.transaction() as tx:
             parent_claimed = await tx.compare_and_update(self.resource, document_id,
                 {"status": parent.get("status"), "updated_at": parent.get("updated_at")},

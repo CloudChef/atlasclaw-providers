@@ -1719,12 +1719,12 @@ async def start_prepare_document_desensitization(
                     (des_root / "signature-presence.json").write_text,
                     json.dumps(all_sig_presence, ensure_ascii=False, indent=2), encoding="utf-8",
                 )
-            await asyncio.to_thread(_save_state, "awaiting_confirmation", 100, "脱敏预览已就绪，等待人工确认")
+            await asyncio.to_thread(_save_state, "awaiting_confirmation", 100, "文档脱敏已完成，等待确认脱敏文档")
             await store.update(
                 doc_id,
                 status="awaiting_confirmation",
                 progress=100,
-                progress_text="脱敏预览已就绪，请人工核对确认",
+                progress_text="文档脱敏已完成，请确认脱敏文档",
                 desensitized_path=report_item["desensitized_path"],
                 desensitized_name=f"{Path(str(document.get('file_name') or 'report')).stem}_脱敏.pdf",
                 error_code="",
@@ -1762,14 +1762,14 @@ def _load_active_manifest(host: Any, document: dict[str, Any]) -> tuple[Path, di
     doc_id = str(document["id"])
     attempt_id = str(document.get("snapshot_attempt_id") or "").strip()
     if not attempt_id or Path(attempt_id).name != attempt_id:
-        raise ProviderError("当前文档尚未生成脱敏确认包，请先点击「生成脱敏预览」。", status_code=404, code="desensitization_not_prepared")
+        raise ProviderError("当前文档尚未生成脱敏确认包，请先点击「下一步：文档脱敏」。", status_code=404, code="desensitization_not_prepared")
     des_root = _attempt_desens_dir(host, doc_id, attempt_id)
     manifest_path = des_root / "bundle-manifest.json"
     if not manifest_path.is_file():
-        raise ProviderError("脱敏确认清单不存在，请重新生成脱敏预览。", status_code=404, code="desensitization_not_prepared")
+        raise ProviderError("脱敏确认清单不存在，请重新执行文档脱敏。", status_code=404, code="desensitization_not_prepared")
     manifest = _read_json(manifest_path)
     if not manifest or not isinstance(manifest.get("items"), list):
-        raise ProviderError("脱敏确认清单已损坏，请重新生成脱敏预览。", status_code=500, code="desensitization_manifest_invalid")
+        raise ProviderError("脱敏确认清单已损坏，请重新执行文档脱敏。", status_code=500, code="desensitization_manifest_invalid")
     return des_root, manifest
 
 
