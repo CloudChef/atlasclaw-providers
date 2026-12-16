@@ -621,8 +621,8 @@ async def test_reused_standard_embedded_images_staged_inside_bundle_and_download
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Sheet1"
-    ws.append(["编号", "审核项目", "审核规则", "级别"])
-    ws.append(["R01", "报告编号一致性", "封面与正文报告编号应一致", "A"])
+    ws.append(["规则ID", "模块", "检查项", "不通过条件", "建议等级", "取证位置"])
+    ws.append(["R01", "基本信息", "报告编号一致性", "封面与正文报告编号不一致", "A", "封面与页眉"])
     ws.add_image(XLImage(img_buf), "E2")
     xlsx_buf = io.BytesIO()
     wb.save(xlsx_buf)
@@ -852,6 +852,133 @@ def test_resolve_owned_document_dir_supports_same_tenant_uuid_vs_username(tmp_pa
     other_tenant_file.write_bytes(b"PK")
     rejected = resolve_owned_document_dir(_FakeHost(), {"id": "doc-123", "file_path": str(other_tenant_file)})
     assert rejected == (_FakeHost.data_dir / "documents" / "doc-123")
+
+
+@pytest.mark.asyncio
+async def test_policy_endpoint_and_redaction_counter_accuracy(tmp_path: Path) -> None:
+    ctx = _context(tmp_path)
+    pol = await handlers.get_desensitization_policy(_Request(), ctx)
+    assert pol["policy_version"]
+    assert len(pol["forced_categories"]) == 8
+    assert len(pol["retained_whitelist"]) >= 5
+
+    # PDF stats use redacted_regions + removed_signature_widgets without dropping to 0
+    assert desensitization_service._count_redactions({
+        "type": "pdf",
+        "redacted_regions": 4,
+        "redacted_signatures": 1,
+        "removed_header_images": 1,
+        "removed_signature_widgets": 2,
+    }) == 6
+    # DOCX stats include redacted_partial_words and removed_images
+    assert desensitization_service._count_redactions({
+        "type": "docx",
+        "redacted_paragraphs": 2,
+        "redacted_cells": 3,
+        "redacted_partial_words": 1,
+        "removed_images": 2,
+    }) == 8
+    # Image stats do not double-count applied_boxes + ocr_masked_boxes + manual_boxes
+    assert desensitization_service._count_redactions({
+        "type": "image",
+        "ocr_masked_boxes": 1,
+        "manual_boxes": 1,
+        "applied_boxes": 2,
+    }) == 2
+
+
+@pytest.mark.asyncio
+async def test_embedded_image_redaction_preserves_shared_standard_inode_and_confirms_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import openpyxl
+    from openpyxl.drawing.image import Image as XLImage
+    from PIL import Image
+
+    launched: list[str] = []
+
+    async def fake_start_audit(_ctx, _store, document, **_kwargs):
+        launched.append(str(document["id"]))
+
+    monkeypatch.setattr(audit_service, "start_confirmed_document_audit", fake_start_audit)
+    monkeypatch.setattr(audit_service, "_preflight_visual_model", lambda *_a, **_kw: asyncio.sleep(0))
+
+    ctx = _context(tmp_path)
+    img_buf = io.BytesIO()
+    Image.new("RGB", (90, 50), color=(240, 240, 240)).save(img_buf, format="PNG")
+    img_buf.seek(0)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["规则ID", "模块", "检查项", "不通过条件", "建议等级", "取证位置"])
+    ws.append(["R01", "基本信息", "报告编号一致性", "封面与正文报告编号不一致", "A", "封面与页眉"])
+    ws.add_image(XLImage(img_buf), "E2")
+    xlsx_buf = io.BytesIO()
+    wb.save(xlsx_buf)
+
+    await _create_standard_record(
+        ctx, "std-hardlink", "rules-hardlink.xlsx", xlsx_buf.getvalue(), material_type="audit_rules",
+    )
+    await standards_service.prepare_standard(ctx.host, "std-hardlink")
+
+    std_rec_dir = standards_service.standard_dir(ctx.host, "std-hardlink")
+    std_des_dir = desensitization_service.standard_desensitized_dir(std_rec_dir)
+    std_manifest_path = std_des_dir / "manifest.json"
+    std_manifest_before = json.loads(std_manifest_path.read_text(encoding="utf-8"))
+    shared_img_path = Path(std_manifest_before["extracted_images"][0]["desensitized_path"])
+    shared_img_sha_before = desensitization_service._sha256_file(shared_img_path)
+
+    # Doc 1 stages hardlinked embedded image and draws a manual redaction box on it
+    doc1 = await _create_document_record(
+        ctx, "report1.pdf", _make_pdf_bytes(["Report No.: R-1", "Contact: Li Si  Tel: 13812345678"]),
+    )
+    ctx.path_params = {"document_id": doc1["id"]}
+    await handlers.prepare_document_desensitization(
+        _Request(payload={"standard_ids": ["std-hardlink"], "attachment_ids": [], "sync": True}), ctx,
+    )
+    m1 = await handlers.get_document_desensitization(_Request(), ctx)
+    report1 = next(i for i in m1["items"] if i["category"] == "report")
+    assert report1["redaction_count"] >= 1
+    img1 = next(i for i in m1["items"] if i["category"] == "image")
+    await handlers.apply_document_redactions(
+        _Request(payload={
+            "item_id": img1["item_id"],
+            "add_manual_box": {"page": 1, "bbox": [0.1, 0.1, 0.6, 0.6], "reason": "涂黑测试"},
+        }),
+        ctx,
+    )
+
+    # Shared library's pre-desensitized image file MUST remain completely untouched!
+    assert desensitization_service._sha256_file(shared_img_path) == shared_img_sha_before
+
+    # Even if an old manifest on disk had a stale metadata sha, Doc 2 computes live staged sha and confirms 200!
+    tampered = json.loads(std_manifest_path.read_text(encoding="utf-8"))
+    tampered["extracted_images"][0]["desensitized_sha256"] = "0" * 64
+    std_manifest_path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+
+    doc2 = await _create_document_record(ctx, "report2.pdf", _make_pdf_bytes(["Report No.: R-2"]))
+    ctx.path_params = {"document_id": doc2["id"]}
+    await handlers.prepare_document_desensitization(
+        _Request(payload={"standard_ids": ["std-hardlink"], "attachment_ids": [], "sync": True}), ctx,
+    )
+    ctx.path_params = {"document_id": doc2["id"], "item_id": "_bulk_group"}
+    m2_reviewed = await handlers.patch_document_desensitization_item(
+        _Request(payload={"category": "all", "reviewed": True}), ctx,
+    )
+    ctx.path_params = {"document_id": doc2["id"]}
+    confirmed = await handlers.confirm_document_desensitization(
+        _Request(payload={
+            "attempt_id": m2_reviewed["attempt_id"],
+            "bundle_sha256": m2_reviewed["bundle_sha256"],
+            "acknowledged_declaration": True,
+            "acknowledged_residual_risks": True,
+        }),
+        ctx,
+    )
+    assert confirmed["confirmation"]["bundle_sha256"] == m2_reviewed["bundle_sha256"]
+    assert doc2["id"] in launched
+
 
 
 

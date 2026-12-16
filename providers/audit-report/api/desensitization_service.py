@@ -213,12 +213,23 @@ def _normalize_manual_boxes(value: Any) -> list[dict[str, Any]]:
 
 
 def _count_redactions(stats: dict[str, Any]) -> int:
+    if not isinstance(stats, dict):
+        return 0
+    # PDF reports from desensitize_pdf: redacted_regions already sums text + signatures + header images + OCR + manual boxes
+    if isinstance(stats.get("redacted_regions"), int):
+        return max(0, int(stats.get("redacted_regions") or 0)) + max(0, int(stats.get("removed_signature_widgets") or 0))
+    # Images from desensitize_image: applied_boxes already equals ocr_masked_boxes + manual_boxes
+    if isinstance(stats.get("applied_boxes"), int):
+        return max(0, int(stats.get("applied_boxes") or 0))
+    # Spreadsheets from desensitize_spreadsheet: redacted_cells counts every modified cell (including inline PII cells)
+    if stats.get("type") == "spreadsheet" or ("sheets" in stats and isinstance(stats.get("redacted_cells"), int)):
+        return max(0, int(stats.get("redacted_cells") or 0))
     total = 0
     for key in (
         "redacted_fields", "redacted_table_cells", "redacted_images", "redacted_custom_terms",
         "redacted_manual_boxes", "redacted_ocr_boxes", "redacted_cells", "redacted_lines",
-        "redacted_paragraphs", "ocr_masked_boxes", "manual_boxes", "applied_boxes",
-        "redacted_inline_pii", "redacted_form_pairs",
+        "redacted_paragraphs", "redacted_partial_words", "removed_images",
+        "ocr_masked_boxes", "manual_boxes", "redacted_inline_pii", "redacted_form_pairs",
     ):
         val = stats.get(key)
         if isinstance(val, int) and val > 0:
@@ -1334,7 +1345,7 @@ def _prepare_main_report_item_sync(
         "source_pdf_path": str(source_pdf_path.resolve()) if source_pdf_path.is_file() else "",
         "desensitized_path": str(des_pdf),
         "source_sha256": str(prep.get("source_sha256") or _sha256_file(original_path)),
-        "desensitized_sha256": str(prep.get("pdf_sha256") or _sha256_file(des_pdf)),
+        "desensitized_sha256": _sha256_file(des_pdf),
         "page_count": int(prep.get("prepared_page_count") or prep.get("page_count") or 0),
         "reused_pre_desensitized": False,
         "library_confirmed": False,
@@ -1398,8 +1409,8 @@ def _build_embedded_image_items(
             "extension": ext,
             "source_path": str(final_orig_p) if (final_orig_p is not None and final_orig_p != final_des_p) else "",
             "desensitized_path": str(final_des_p),
-            "source_sha256": str(img.get("source_sha256") or (_sha256_file(final_orig_p) if final_orig_p is not None else "")),
-            "desensitized_sha256": str(img.get("desensitized_sha256") or _sha256_file(final_des_p)),
+            "source_sha256": _sha256_file(final_orig_p) if (final_orig_p is not None and final_orig_p.is_file()) else str(img.get("source_sha256") or ""),
+            "desensitized_sha256": _sha256_file(final_des_p),
             "page_count": 1,
             "reused_pre_desensitized": False,
             "library_confirmed": False,
@@ -1573,7 +1584,7 @@ async def start_prepare_document_desensitization(
                     "source_pdf_path": str(att_src) if att_ext == ".pdf" else "",
                     "desensitized_path": str(out_path),
                     "source_sha256": str(res.get("source_sha256") or _sha256_file(att_src)),
-                    "desensitized_sha256": str(res.get("desensitized_sha256") or _sha256_file(out_path)),
+                    "desensitized_sha256": _sha256_file(out_path),
                     "page_count": stats.get("pages") if att_ext == ".pdf" else (1 if is_img else None),
                     "reused_pre_desensitized": False,
                     "library_confirmed": False,
@@ -1664,7 +1675,7 @@ async def start_prepare_document_desensitization(
                     "source_pdf_path": str(s_src) if s_src.suffix.lower() == ".pdf" else "",
                     "desensitized_path": str(dest_file.resolve()),
                     "source_sha256": str(std_manifest.get("source_sha256") or s_sha),
-                    "desensitized_sha256": str(std_manifest.get("desensitized_sha256") or _sha256_file(dest_file)),
+                    "desensitized_sha256": _sha256_file(dest_file),
                     "page_count": std_manifest.get("page_count"),
                     "reused_pre_desensitized": reused_std,
                     "library_confirmed": bool(std_manifest.get("library_confirmed")),
@@ -1971,11 +1982,13 @@ def _rederive_item_sync(
     elif cat == "image":
         src = Path(str(item["source_path"])).resolve()
         out = Path(str(item["desensitized_path"])).resolve()
+        if out.exists() and out != src:
+            out.unlink(missing_ok=True)
         res = skill["visual"].desensitize_image(
             src, out, policy=pol, enable_ocr=True, ocr_cache_dir=ocr_cache,
             disabled_box_ids=set(disabled), manual_boxes=manual,
         )
-        item["desensitized_sha256"] = str(res["desensitized_sha256"])
+        item["desensitized_sha256"] = _sha256_file(out)
         item["ocr_boxes"] = list(res.get("boxes") or [])
         item["ocr_status"] = str(res.get("ocr_status") or "not_applicable")
         item["residual_warnings"] = list(res.get("residual_warnings") or [])
@@ -1997,6 +2010,9 @@ def _rederive_item_sync(
     else:
         src = Path(str(item["source_path"])).resolve()
         item_dir = des_root / cat / item_id
+        prev_out = Path(str(item.get("desensitized_path") or "")).resolve() if item.get("desensitized_path") else None
+        if prev_out is not None and prev_out.exists() and prev_out != src and _is_contained(prev_out, des_root):
+            prev_out.unlink(missing_ok=True)
         res = skill["bundle"].desensitize_file(
             src, item_dir, profile="lab-audit-report", custom_terms=global_terms or None,
             enable_ocr=True, ocr_cache_dir=ocr_cache,
@@ -2008,7 +2024,7 @@ def _rederive_item_sync(
             if k not in {"file", "output", "residual_warnings", "ocr_boxes", "boxes", "diff_preview", "extracted_images", "signature_presence"}
         }
         item["desensitized_path"] = str(out)
-        item["desensitized_sha256"] = str(res.get("desensitized_sha256") or _sha256_file(out))
+        item["desensitized_sha256"] = _sha256_file(out)
         item["reused_pre_desensitized"] = False
         item["library_confirmed"] = False
         item["replaced_by_user"] = False
@@ -2600,7 +2616,7 @@ async def confirm_document_desensitization(
         ],
     }
     await asyncio.to_thread(_write_json, des_root / "confirmation-receipt.json", receipt)
-    await asyncio.to_thread(_append_confirmation_history, host, doc_id, receipt)
+    await asyncio.to_thread(_append_confirmation_history, host, doc_id, receipt, document)
 
     # Start the audit using the confirmed attempt directory & confirmation receipt!
     await audit_service.start_confirmed_document_audit(
