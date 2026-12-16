@@ -154,6 +154,18 @@ def _user_id(context: Any) -> str:
     return str(getattr(context, "user_id", "") or getattr(getattr(context, "host", context), "user", None) and getattr(context.host.user, "user_id", "") or "")
 
 
+def _user_display_name(context: Any) -> str:
+    host_user = getattr(getattr(context, "host", None), "user", None)
+    for obj in (context, host_user):
+        if obj is None:
+            continue
+        for attr in ("display_name", "username", "user_name"):
+            val = str(getattr(obj, attr, "") or "").strip()
+            if val:
+                return val
+    return _user_id(context)
+
+
 def _normalize_custom_terms(value: Any) -> list[str]:
     if value is None:
         return []
@@ -906,7 +918,7 @@ async def confirm_standard_desensitization(
     manifest["desensitized_sha256"] = live_sha
     manifest["desensitization_status"] = "ready"
     manifest["library_confirmed"] = True
-    manifest["confirmed_by"] = _user_id(context)
+    manifest["confirmed_by"] = _user_display_name(context)
     manifest["confirmed_at"] = _now()
     manifest["updated_at"] = _now()
     await asyncio.to_thread(_write_json, standard_desensitized_dir(record_dir) / "manifest.json", manifest)
@@ -2578,7 +2590,7 @@ async def confirm_document_desensitization(
         "document_id": doc_id,
         "attempt_id": attempt_id,
         "owner_id": user_id,
-        "confirmed_by": user_id,
+        "confirmed_by": _user_display_name(context),
         "confirmed_at": confirmed_at,
         "bundle_sha256": live_bundle_sha,
         "policy_version": str(manifest.get("policy_version") or ""),
