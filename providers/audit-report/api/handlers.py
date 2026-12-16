@@ -34,7 +34,7 @@ from errors import ProviderError
 from report_no import extract_report_no
 from report_page_links import link_report_pages
 import standards_service
-from storage import report_data_dir
+from storage import report_data_dir, resolve_owned_document_dir
 from store import HostDocumentRepository
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -108,8 +108,8 @@ def _replace_html_title(data: bytes, title: str) -> bytes:
     return updated.encode("utf-8") if count else data
 
 
-def _document_dir(context: Any, document_id: str) -> Path:
-    return report_data_dir(context.host) / "documents" / document_id
+def _document_dir(context: Any, document_id: str, document: dict[str, Any] | None = None) -> Path:
+    return resolve_owned_document_dir(context.host, document, document_id)
 
 
 def _attachment_response(record: dict[str, Any]) -> dict[str, Any]:
@@ -170,11 +170,11 @@ def _snapshot_manifest(context: Any, document: dict[str, Any]) -> dict[str, Any]
             attempt_id = report_path.parent.name
     if not attempt_id or Path(attempt_id).name != attempt_id:
         return None
-    manifest_path = _document_dir(context, str(document["id"])) / "runs" / attempt_id / "library" / "audit-library-snapshot.json"
+    doc_dir = _document_dir(context, str(document["id"]), document)
+    manifest_path = doc_dir / "runs" / attempt_id / "library" / "audit-library-snapshot.json"
     try:
-        root = report_data_dir(context.host).resolve()
         manifest_path = manifest_path.resolve()
-        manifest_path.relative_to(root)
+        manifest_path.relative_to(doc_dir.resolve())
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return None
@@ -312,33 +312,46 @@ def _provider_base(context: Any) -> str:
     return f"/api/providers/{provider_type}/{instance}"
 
 
-def _owned_file_exists(context: Any, path_value: str) -> bool:
+def _is_within_owned_roots(context: Any, path: Path, owned_dir: Path | None = None) -> bool:
+    roots = [report_data_dir(context.host).resolve()]
+    extra = owned_dir or getattr(context, "_owned_doc_dir", None)
+    if isinstance(extra, Path):
+        roots.append(extra.resolve())
+    for root in roots:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _owned_file_exists(context: Any, path_value: str, *, owned_dir: Path | None = None) -> bool:
     if not path_value:
         return False
     try:
-        root = report_data_dir(context.host).resolve()
         path = Path(path_value).resolve()
-        path.relative_to(root)
-        return path.is_file()
+        return _is_within_owned_roots(context, path, owned_dir) and path.is_file()
     except (OSError, ValueError, AttributeError):
         return False
 
 
 async def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]:
     base = f"{_provider_base(context)}/documents/{document['id']}"
+    owned_dir = resolve_owned_document_dir(context.host, document) if getattr(context, "host", None) is not None else None
     report_path = str(document.get("report_path") or "")
     desensitized_path = str(document.get("desensitized_path") or "")
-    report_available = _owned_file_exists(context, report_path)
-    desensitized_available = _owned_file_exists(context, desensitized_path)
+    report_available = _owned_file_exists(context, report_path, owned_dir=owned_dir)
+    desensitized_available = _owned_file_exists(context, desensitized_path, owned_dir=owned_dir)
     report_format = (str(document.get("report_format") or "") or Path(report_path).suffix.lstrip(".").lower()) if report_available else ""
     snapshot = _snapshot_manifest(context, document)
     completion_status = None
     verification = None
     if document.get("status") == "completed" and report_path:
         verification_path = str(Path(report_path).parent / "verification.json")
-        if _owned_file_exists(context, verification_path):
+        if _owned_file_exists(context, verification_path, owned_dir=owned_dir):
             try:
-                verification_data, _ = _read_owned_file(context, verification_path)
+                verification_data, _ = _read_owned_file(context, verification_path, owned_dir=owned_dir)
                 verification = json.loads(verification_data.decode("utf-8"))
             except (ProviderError, OSError, UnicodeDecodeError, ValueError):
                 verification = None
@@ -394,9 +407,9 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
             **document,
             "has_confirmation_receipt": desens_meta["has_confirmation_receipt"],
             "can_regenerate_word": bool(report_path and Path(report_path).suffix.lower() in {".pdf", ".docx"}
-                and _owned_file_exists(context, str(Path(report_path).parent / "audit-raw.md"))
-                and _owned_file_exists(context, str(Path(report_path).parent / "audit-main-raw.md"))
-                and _owned_file_exists(context, str(document.get("desensitized_path") or ""))),
+                and _owned_file_exists(context, str(Path(report_path).parent / "audit-raw.md"), owned_dir=owned_dir)
+                and _owned_file_exists(context, str(Path(report_path).parent / "audit-main-raw.md"), owned_dir=owned_dir)
+                and _owned_file_exists(context, str(document.get("desensitized_path") or ""), owned_dir=owned_dir)),
             "has_frozen_snapshot": bool(snapshot),
         }),
         "urls": {
@@ -424,25 +437,27 @@ async def _require_document(context: Any, store: HostDocumentRepository) -> dict
     document = await store.get(document_id, _user_id(context))
     if document is None:
         raise ProviderError("Document not found", status_code=404, code="document_not_found")
+    if getattr(context, "host", None) is not None:
+        try:
+            setattr(context, "_owned_doc_dir", resolve_owned_document_dir(context.host, document))
+        except AttributeError:
+            pass
     return document
 
 
-def _owned_file_path(context: Any, path_value: str) -> Path:
+def _owned_file_path(context: Any, path_value: str, *, owned_dir: Path | None = None) -> Path:
     if not str(path_value or "").strip():
         raise ProviderError("File not found", status_code=404, code="file_not_found")
-    data_root = report_data_dir(context.host).resolve()
     path = Path(str(path_value or "")).resolve()
-    try:
-        path.relative_to(data_root)
-    except ValueError as exc:
-        raise ProviderError("File is outside provider storage", status_code=403, code="file_forbidden") from exc
+    if not _is_within_owned_roots(context, path, owned_dir):
+        raise ProviderError("File is outside provider storage", status_code=403, code="file_forbidden")
     if not path.is_file():
         raise ProviderError("File not found", status_code=404, code="file_not_found")
     return path
 
 
-def _read_owned_file(context: Any, path_value: str) -> tuple[bytes, Path]:
-    path = _owned_file_path(context, path_value)
+def _read_owned_file(context: Any, path_value: str, *, owned_dir: Path | None = None) -> tuple[bytes, Path]:
+    path = _owned_file_path(context, path_value, owned_dir=owned_dir)
     return path.read_bytes(), path
 
 
@@ -1281,11 +1296,7 @@ def _safe_read_owned_json(context: Any, path: Path) -> dict[str, Any] | None:
 
 def _resolve_document_run_dir(context: Any, document: dict[str, Any]) -> Path | None:
     """Resolve the active or latest run directory strictly inside provider report storage."""
-    try:
-        root = report_data_dir(context.host).resolve()
-    except Exception:
-        return None
-    doc_dir = _document_dir(context, str(document["id"]))
+    doc_dir = _document_dir(context, str(document["id"]), document)
     candidates: list[Path] = []
     attempt_id = str(document.get("snapshot_attempt_id") or "").strip()
     if attempt_id and Path(attempt_id).name == attempt_id:
@@ -1296,16 +1307,14 @@ def _resolve_document_run_dir(context: Any, document: dict[str, Any]) -> Path | 
     for cand in candidates:
         try:
             resolved = cand.resolve()
-            resolved.relative_to(root)
-            if resolved.is_dir():
+            if _is_within_owned_roots(context, resolved, doc_dir) and resolved.is_dir():
                 return resolved
         except (OSError, ValueError):
             continue
     runs_dir = doc_dir / "runs"
     try:
         resolved_runs = runs_dir.resolve()
-        resolved_runs.relative_to(root)
-        if resolved_runs.is_dir():
+        if _is_within_owned_roots(context, resolved_runs, doc_dir) and resolved_runs.is_dir():
             subdirs = [p for p in resolved_runs.iterdir() if p.is_dir()]
             if subdirs:
                 return max(subdirs, key=lambda p: p.stat().st_mtime)
@@ -1484,7 +1493,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     """Assemble safe, path-free stage progress from persisted run artifacts."""
     doc_id = str(document["id"])
     doc_status = str(document.get("status") or "pending")
-    doc_dir = _document_dir(context, doc_id)
+    doc_dir = _document_dir(context, doc_id, document)
     reserving = doc_status == "running" and document.get("progress") == 1
     # Reservation precedes snapshot publication. The row can still refer to the previous run.
     run_dir = None if reserving else _resolve_document_run_dir(context, document)
