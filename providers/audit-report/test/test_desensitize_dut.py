@@ -136,9 +136,13 @@ def test_preparation_version_invalidates_old_desensitization_cache() -> None:
 
 
 def test_only_confirmed_five_categories_are_sensitive() -> None:
-    for label in ("委托单位", "生产单位名称", "Supplier", "联系人", "Applicant address", "OEM", "车型", "项目名称", "Sample Name", "DUT"):
+    for label in (
+        "委托单位", "生产单位名称", "Supplier", "联系人", "Applicant address",
+        "OEM", "车型", "车型项目号", "Vehicle Project Number", "Project number of the vehicle model",
+        "项目名称", "Sample Name", "DUT",
+    ):
         assert desensitize_report.is_label(label), label
-    for label in ("零件号", "样件件号", "批次号", "车型项目号", "Vehicle Project Number", "合同号", "测试计划编号", "Test Plan Approval Number", "软件版本", "硬件版本", "生产日期", "Test phase", "Qty", "材质信息", "Coating information", "Specification", "Test plan", "Supplier Number"):
+    for label in ("零件号", "样件件号", "批次号", "合同号", "测试计划编号", "Test Plan Approval Number", "软件版本", "硬件版本", "生产日期", "Test phase", "Qty", "材质信息", "Coating information", "Specification", "Test plan", "Supplier Number"):
         assert not desensitize_report.is_label(label), label
 
 
@@ -171,7 +175,7 @@ def test_docx_masks_one_value_cell_without_clearing_material_table(tmp_path: Pat
     document = Document()
     table = document.add_table(rows=3, cols=4)
     for row, values in zip(table.rows, [
-        ["项目名称", "PRIVATE_PROJECT", "车型项目号", "KEEP-PROJECT-001"],
+        ["项目名称", "PRIVATE_PROJECT", "车型项目号", "PRIVATE_VEHICLE_PROJ_KO11"],
         ["表面处理信息", "Primer", "材质信息", "TPE LC65A Rand"],
         ["样品名称Sample Name", "PRIVATE_SAMPLE", "零件号Part No.", "KEEP-PART-001"],
     ]):
@@ -182,8 +186,8 @@ def test_docx_masks_one_value_cell_without_clearing_material_table(tmp_path: Pat
     desensitize_report.desensitize_docx(source, output)
     clean = Document(output)
     text = "\n".join(cell.text for row in clean.tables[0].rows for cell in row.cells)
-    assert "PRIVATE_PROJECT" not in text and "PRIVATE_SAMPLE" not in text
-    for retained in ("KEEP-PROJECT-001", "Primer", "TPE LC65A Rand", "KEEP-PART-001"):
+    assert "PRIVATE_PROJECT" not in text and "PRIVATE_SAMPLE" not in text and "PRIVATE_VEHICLE_PROJ_KO11" not in text
+    for retained in ("Primer", "TPE LC65A Rand", "KEEP-PART-001"):
         assert retained in text, retained
     assert "PRIVATE_OEM" not in clean.paragraphs[0].text
     assert "KEEP-CONTRACT-002" in clean.paragraphs[0].text
@@ -361,3 +365,93 @@ def test_signature_widgets_are_deleted_without_deleting_seal_widgets(tmp_path: P
         assert "WRITE_SIGN-private" not in names
         assert names == ["SEAL_SIGN-preserve"]
         assert "2025-03-28" in pdf[0].get_text()
+
+
+def test_pdf_redacts_vehicle_project_number_and_multiline_wrapped_addresses(tmp_path: Path) -> None:
+    source, output = tmp_path / "cover.pdf", tmp_path / "clean_cover.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        # Borderless 2-column cover block with wrapped 2-line English address
+        page.insert_text((48, 155), "委托单位名称：")
+        page.insert_text((183, 155), "乔路铭科技股份有限公司")
+        page.insert_text((48, 170), "Applicant name:")
+        page.insert_text((183, 170), "Qiao Luming Technology Co., Ltd")
+        page.insert_text((48, 186), "委托单位地址：")
+        page.insert_text((183, 186), "浙江省温州市瑞安市国际汽摩配产业基地")
+        page.insert_text((48, 200), "Applicant address:")
+        page.insert_text((183, 200), "Wenzhou City, Zhejiang Province Ruian international automobile and")
+        page.insert_text((183, 214), "motorcycle parts industrial base")
+        # Bordered table row with 3-line stacked label "车型项目号 / Project number of / the vehicle model" -> "KO11"
+        for x in (44, 180, 320, 424, 540):
+            page.draw_line((x, 248), (x, 325))
+        for y in (248, 292, 325):
+            page.draw_line((44, y), (540, y))
+        page.insert_text((48, 266), "车厂")
+        page.insert_text((48, 278), "OEM")
+        page.insert_text((184, 272), "GEELY")
+        page.insert_text((325, 261), "车型项目号")
+        page.insert_text((325, 272), "Project number of")
+        page.insert_text((325, 284), "the vehicle model")
+        page.insert_text((428, 272), "KO11")
+        page.insert_text((48, 304), "试验阶段")
+        page.insert_text((48, 315), "Test phase")
+        page.insert_text((184, 310), "ECV")
+        # Footer inline address wrapping onto centered continuation line
+        page.insert_text((62, 754), "Location B: Building A2, No. 208 Haishang Road, China (Shanghai) Pilot Free")
+        page.insert_text((228, 764), "Trade Zone, China / 201412")
+        page.insert_text((92, 790), "Report No.: GDTSQ2603799A01")
+        pdf.save(source)
+
+    desensitize_report.desensitize_pdf(source, output, tables=True)
+    with pymupdf.open(output) as pdf:
+        text = pdf[0].get_text()
+
+    for secret in (
+        "乔路铭",
+        "Qiao Luming",
+        "瑞安市国际汽摩配产业基地",
+        "Wenzhou City",
+        "motorcycle parts industrial base",
+        "GEELY",
+        "KO11",
+        "Haishang Road",
+        "Trade Zone, China",
+    ):
+        assert secret not in text, f"Expected {secret!r} to be redacted, got:\n{text}"
+    assert "ECV" in text
+    assert "GDTSQ2603799A01" in text
+
+
+def test_windows_replace_retry_and_friendly_error_sanitization(tmp_path: Path, monkeypatch) -> None:
+    import sys as _sys
+
+    api_dir = Path(__file__).resolve().parents[1] / "api"
+    if str(api_dir) not in _sys.path:
+        _sys.path.insert(0, str(api_dir))
+    import desensitization_service as ds
+
+    target = tmp_path / "state.json"
+    target.write_text('{"progress": 10}\n', encoding="utf-8")
+
+    real_replace = ds.os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            err = PermissionError(5, "拒绝访问。", str(src))
+            err.winerror = 5
+            raise err
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(ds.os, "replace", flaky_replace)
+    ds._write_json(target, {"progress": 55, "status": "preparing"})
+    assert calls["n"] == 3
+    assert '"progress": 55' in target.read_text(encoding="utf-8")
+
+    raw_err = r"[WinError 5] 拒绝访问。: 'C:\Users\Administrator\Desktop\atlasclaw\documents\state.json.tmp'"
+    friendly = ds._friendly_desensitization_error(raw_err)
+    assert "Administrator" not in friendly
+    assert "WinError" not in friendly
+    assert "重新执行文档脱敏" in friendly
+

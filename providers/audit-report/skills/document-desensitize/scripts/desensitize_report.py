@@ -57,10 +57,16 @@ ALL_LABELS = [
         "委托单位地址", "Client Address", "Client's Address", "Applicant address", "客户地址", "生产单位地址",
         "试验单位地址", "实验室地址", "中心地址", "检测单位地址", "Lab Address",
         "检测地点", "试验地点", "测试地点", "Test place", "Test location",
+        "场所A", "场所B", "场所C", "场所地址", "检测场所", "Location A", "Location B", "Location C",
         "Tel.", "Tel", "电话", "手机", "手机号", "联系电话", "Fax", "传真",
         "E-mail", "Email", "电子邮箱", "邮箱", "地址", "Address", "联系人", "CONTACT", "Attn.",
     ],
-    ["车厂", "OEM", "车型", "Vehicle Model", "整车项目", "车型项目", "车型代号", "项目名称", "项目代号", "内部项目", "Project Name", "Vehicle Project"],
+    [
+        "车厂", "OEM", "车型", "Vehicle Model",
+        "车型项目号", "整车项目号", "Vehicle Project Number", "Vehicle Project No.", "Vehicle Project No",
+        "Project number of the vehicle model", "Project number of",
+        "整车项目", "车型项目", "车型代号", "项目名称", "项目代号", "项目编号", "内部项目", "Project Name", "Vehicle Project",
+    ],
     [
         "样品名称", "Sample Name", "Samples Name", "Samples' name", "Sample's name",
         "样品规格", "Sample Specification", "样品信息", "Sample information",
@@ -71,7 +77,7 @@ ALL_LABELS = [
 
 RETAINED_LABELS = EXCLUDE_KEYWORDS + [
     "零件号", "Part No.", "Part Number", "批次号", "Batch No.", "样件件号", "Sample Part Number",
-    "车型项目号", "Vehicle Project Number", "合同号", "Contract No", "Contract No.",
+    "合同号", "Contract No", "Contract No.",
     "测试计划编号", "Test plan No", "Test Plan Approval Number", "测试计划版本", "Test plan Revision",
     "软件版本号", "Software Version", "软件版本", "硬件版本号", "Hardware Version", "硬件版本",
     "材质信息", "Material information", "材料名称", "Material name", "材料牌号", "Material brand",
@@ -84,7 +90,7 @@ RETAINED_LABELS = EXCLUDE_KEYWORDS + [
     "编号", "Number", "设备编号", "Equipment number", "设备名称", "Equipment name",
     "型号规格", "规格型号", "Model type", "校准有效期", "有效期", "Calibration due date",
     "状态确认", "Status check", "确认状态", "备注", "Remark", "Remarks",
-    "签发日期", "Issue Date", "Project number of the vehicle model", "Project number of", "the vehicle model", "Batch number", "production date",
+    "签发日期", "Issue Date", "Batch number", "production date",
 ]
 
 TECHNICAL_HEADER_MARKERS = (
@@ -168,6 +174,32 @@ def _sensitive_ranges(text: str):
             while end > start and text[end - 1].isspace():
                 end -= 1
             yield start, end
+            # If a multi-line paragraph has wrapped continuation lines below an inline Label: Value
+            tail_pos = match.end()
+            while tail_pos < len(text) and text[tail_pos] == "\n":
+                nl_end = text.find("\n", tail_pos + 1)
+                if nl_end == -1:
+                    nl_end = len(text)
+                cont_line = text[tail_pos + 1:nl_end]
+                cont_stripped = cont_line.strip()
+                if (
+                    not cont_stripped
+                    or cont_stripped in ("N/A", "/")
+                    or ":" in cont_stripped
+                    or "：" in cont_stripped
+                    or _is_field_label(cont_stripped)
+                    or is_excluded(cont_stripped)
+                ):
+                    break
+                c_start = tail_pos + 1
+                c_end = nl_end
+                while c_start < c_end and text[c_start].isspace():
+                    c_start += 1
+                while c_end > c_start and text[c_end - 1].isspace():
+                    c_end -= 1
+                if c_end > c_start:
+                    yield c_start, c_end
+                tail_pos = nl_end
 
 
 def _direct_pii_ranges(
@@ -995,8 +1027,37 @@ def desensitize_pdf(
 
             for line in lines:
                 text, area = line["text"], line["rect"]
+                inline_reaches_eol = False
                 for start, end in _sensitive_ranges(text):
                     rects.append(text_rect(line, start, end))
+                    if text[end:].strip() == "":
+                        inline_reaches_eol = True
+                if inline_reaches_eol and (area.x1 - area.x0) >= 200:
+                    inline_cell = next((c for c in table_cells if c.contains((area.tl + area.br) / 2)), None)
+                    inline_peers = lines if inline_cell is None else [
+                        other for other in lines if inline_cell.contains((other["rect"].tl + other["rect"].br) / 2)
+                    ]
+                    prev_inline_y1 = area.y1
+                    wrapped_inline = sorted(
+                        (other for other in inline_peers if other is not line and other["rect"].y0 >= area.y1 - 1.5),
+                        key=lambda other: (other["rect"].y0, other["rect"].x0),
+                    )
+                    for cont in wrapped_inline:
+                        c_txt = cont["text"].strip()
+                        if (
+                            cont["rect"].y0 - prev_inline_y1 > 11.0
+                            or not c_txt
+                            or c_txt in ("N/A", "/")
+                            or ":" in c_txt
+                            or "：" in c_txt
+                            or _is_field_label(c_txt)
+                            or is_excluded(c_txt)
+                            or cont["rect"].x0 < area.x0 - 6.0
+                            or cont["rect"].x1 > area.x1 + 16.0
+                        ):
+                            break
+                        rects.append(text_rect(cont))
+                        prev_inline_y1 = max(prev_inline_y1, cont["rect"].y1)
                 for start, end in _direct_pii_ranges(text, pol, include_companies=False):
                     rects.append(text_rect(line, start, end))
                 sensitive = is_label(text)
@@ -1018,28 +1079,72 @@ def desensitize_pdf(
                     key=lambda other: other["rect"].x0)
                 if candidates and not _is_field_label(candidates[0]["text"]):
                     first = candidates[0]
+                    row_targets = []
                     for target in candidates:
                         if abs(target["rect"].x0 - first["rect"].x0) > 2 or _is_field_label(target["text"]):
                             break
+                        row_targets.append(target)
                         if target["text"].strip() != "N/A":
                             if sensitive:
                                 rects.append(text_rect(target))
                             else:
                                 retained_lines.add(id(target))
+                    if row_targets:
+                        val_x0 = first["rect"].x0
+                        prev_y1 = max(t["rect"].y1 for t in row_targets)
+                        wrapped_below = sorted(
+                            (other for other in peers
+                             if other is not line and other not in row_targets and other["rect"].y0 >= prev_y1 - 1.5),
+                            key=lambda other: (other["rect"].y0, other["rect"].x0),
+                        )
+                        for cont in wrapped_below:
+                            c_txt = cont["text"].strip()
+                            if cont["rect"].y0 - prev_y1 > 16.0:
+                                break
+                            has_left_peer = any(
+                                p is not cont
+                                and p["rect"].x0 < val_x0 - 6.0
+                                and min(p["rect"].y1, cont["rect"].y1) > max(p["rect"].y0, cont["rect"].y0)
+                                for p in peers
+                            )
+                            if (
+                                has_left_peer
+                                or abs(cont["rect"].x0 - val_x0) > 8.0
+                                or not c_txt
+                                or ":" in c_txt
+                                or "：" in c_txt
+                                or _is_field_label(c_txt)
+                                or is_excluded(c_txt)
+                            ):
+                                break
+                            if c_txt != "N/A":
+                                if sensitive:
+                                    rects.append(text_rect(cont))
+                                else:
+                                    retained_lines.add(id(cont))
+                            prev_y1 = max(prev_y1, cont["rect"].y1)
                 else:
                     # A stacked value must align with this label and precede any new field.
                     below = sorted((other for other in peers if other["rect"].y0 >= area.y1
                         and (cell is not None or abs(other["rect"].x0 - area.x0) <= 2)), key=lambda other: other["rect"].y0)
+                    prev_below_y1 = area.y1
+                    first_below = True
                     for target in below:
-                        if _is_field_label(target["text"]) or (cell is None and target["rect"].y0 - area.y1 > 40):
+                        t_txt = target["text"].strip()
+                        max_gap = 40.0 if first_below else 14.0
+                        if (
+                            _is_field_label(t_txt)
+                            or (not first_below and (":" in t_txt or "：" in t_txt or is_excluded(t_txt)))
+                            or (cell is None and target["rect"].y0 - prev_below_y1 > max_gap)
+                        ):
                             break
-                        if target["text"].strip() != "N/A":
+                        if t_txt != "N/A":
                             if sensitive:
                                 rects.append(text_rect(target))
                             else:
                                 retained_lines.add(id(target))
-                        if cell is None:
-                            break
+                        prev_below_y1 = max(prev_below_y1, target["rect"].y1)
+                        first_below = False
 
             for line in lines:
                 if id(line) not in retained_lines:

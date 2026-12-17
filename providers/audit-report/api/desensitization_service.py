@@ -12,15 +12,18 @@ Coordinates two complementary workflows through the reusable `document-desensiti
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import io
 import json
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import sys
 import threading
+import time
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -82,12 +85,69 @@ def _read_json(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _replace_file_with_retry(
+    src: Path, dst: Path, *, retries: int = 12, fallback_copy: bool = True,
+) -> None:
+    """Replace `dst` with `src`, retrying transient Windows sharing/AV locks (WinError 5 / 32)."""
+    last_exc: OSError | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.02 * (attempt + 1))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (5, 32) or exc.errno in (errno.EACCES, errno.EBUSY):
+                last_exc = exc
+                time.sleep(0.02 * (attempt + 1))
+            else:
+                raise
+    if fallback_copy and src.is_file():
+        try:
+            dst.write_bytes(src.read_bytes())
+            src.unlink(missing_ok=True)
+            return
+        except OSError:
+            pass
+    if last_exc is not None:
+        raise last_exc
+
+
+_HOST_PATH_RE = re.compile(r"(?:[A-Za-z]:\\(?:[^'\"\r\n]+)|/(?:opt|var|tmp|home|root|Users)/[^'\"\s\r\n]+)")
+
+
+def _friendly_desensitization_error(exc: BaseException | str) -> str:
+    """Convert raw OS/runtime exceptions into safe, customer-friendly Chinese without host paths."""
+    if isinstance(exc, ProviderError):
+        msg = str(exc)
+    else:
+        raw = str(exc or "")
+        win_err = getattr(exc, "winerror", None)
+        if (
+            isinstance(exc, PermissionError)
+            or win_err in (5, 32)
+            or "WinError 5" in raw
+            or "WinError 32" in raw
+            or "拒绝访问" in raw
+            or "Permission denied" in raw
+        ):
+            return "文档脱敏写入时遇到临时文件占用冲突，请点击「重新执行文档脱敏」重试。"
+        msg = raw
+    cleaned = _HOST_PATH_RE.sub("", msg)
+    cleaned = re.sub(r"\[(?:WinError|Errno)\s*\d+\]\s*", "", cleaned)
+    cleaned = re.sub(r"[:：]\s*['\"]?\s*['\"]?\s*$", "", cleaned.strip())
+    if not cleaned or len(cleaned) < 4:
+        return "文档脱敏处理异常，请点击「重新执行文档脱敏」重试。"
+    return cleaned[:240]
+
+
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        _replace_file_with_retry(tmp, path, fallback_copy=True)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -340,11 +400,16 @@ def _render_pdf_page_preview(
         pix = p.get_pixmap(dpi=dpi, alpha=False)
         png_bytes = pix.tobytes("png")
         try:
-            tmp = cache_file.with_suffix(".tmp")
+            tmp = cache_file.with_name(f".{cache_file.name}.{uuid.uuid4().hex}.tmp")
             tmp.write_bytes(png_bytes)
-            tmp.replace(cache_file)
+            _replace_file_with_retry(tmp, cache_file, retries=6, fallback_copy=False)
         except OSError:
             pass
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
         return png_bytes, headers
 
 
@@ -602,7 +667,7 @@ def _sync_embedded_image_into_workbook(
                     ws_images[image_index - 1].ref = io.BytesIO(new_image_path.read_bytes())
         tmp = workbook_path.with_name(f".{workbook_path.name}.{uuid.uuid4().hex}.tmp")
         wb.save(str(tmp))
-        tmp.replace(workbook_path)
+        _replace_file_with_retry(tmp, workbook_path, fallback_copy=True)
     finally:
         wb.close()
     return _sha256_file(workbook_path)
@@ -1012,7 +1077,7 @@ async def replace_standard_desensitized_file(
         await asyncio.to_thread(tmp_path.write_bytes, file_bytes)
         await asyncio.to_thread(validate_upload, tmp_path, uploaded_name or f"desensitized{uploaded_ext}")
         dest_path = des_dir / f"desensitized{uploaded_ext}"
-        await asyncio.to_thread(tmp_path.replace, dest_path)
+        await asyncio.to_thread(_replace_file_with_retry, tmp_path, dest_path)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -1838,14 +1903,20 @@ async def start_prepare_document_desensitization(
     state_path = des_root / "state.json"
 
     def _save_state(stage: str, progress: int, message: str, *, error: str = "") -> None:
-        _write_json(state_path, {
+        payload = {
             "attempt_id": attempt_id,
             "status": stage,
             "progress": progress,
             "message": message,
             "error": error,
             "updated_at": _now(),
-        })
+        }
+        try:
+            _write_json(state_path, payload)
+        except OSError:
+            if stage != "preparing":
+                raise
+            logger.debug("Ignored transient state.json write contention during preparing for %s", doc_id, exc_info=True)
 
     async def _run_prepare() -> dict[str, Any]:
         try:
@@ -2121,14 +2192,18 @@ async def start_prepare_document_desensitization(
             return manifest
         except Exception as exc:
             logger.exception("Local desensitization preparation failed for document %s", doc_id)
-            await asyncio.to_thread(_save_state, "failed", 100, "脱敏准备失败", error=str(exc)[:300])
+            friendly_err = _friendly_desensitization_error(exc)
+            try:
+                await asyncio.to_thread(_save_state, "failed", 100, "脱敏准备失败", error=friendly_err)
+            except OSError:
+                logger.warning("Could not persist failed state.json for %s", doc_id, exc_info=True)
             await store.update(
                 doc_id,
                 status=previous_status if previous_status in {"pending", "completed", "failed"} else "failed",
                 progress=0,
                 progress_text="脱敏准备失败",
                 error_code="desensitization_prepare_failed",
-                error_message=str(exc)[:400],
+                error_message=friendly_err,
             )
             raise
         finally:
@@ -2197,7 +2272,9 @@ async def get_document_desensitization(
                     "file_name": document.get("file_name") or "",
                     "status": "failed",
                     "attempt_id": attempt_id,
-                    "error": str(state.get("error") or document.get("error_message") or "脱敏准备失败"),
+                    "error": _friendly_desensitization_error(
+                        str(state.get("error") or document.get("error_message") or "脱敏准备失败")
+                    ),
                     "policy_info": get_policy_info(),
                 }
     _des_root, manifest = _load_active_manifest(host, document)
