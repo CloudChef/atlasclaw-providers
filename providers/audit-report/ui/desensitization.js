@@ -372,10 +372,13 @@ export function renderDocxSheetHtml(data, escapeHtml = defaultEscapeHtml) {
     return `<pre class="desens-text-pre">${escapeHtml(data?.content || '')}</pre>`;
   }
   const isDesensMode = data.mode !== 'original';
+  const hasExactMask = Boolean(data.exact_cell_mask);
   const formatCellHtml = text => escapeHtml(text || '').replace(/\n/g, '<br>');
-  const isMaskedCell = text => {
-    const t = String(text || '').trim();
-    return t === 'N/A' || t.includes('[已脱敏]') || t.includes('[已移除]') || t.includes('[已物理移除]');
+  const isMaskedCell = cell => {
+    if (cell && cell.masked) return true;
+    const t = String(cell?.text || '').trim();
+    if (t.includes('[已脱敏]') || t.includes('[已移除]') || t.includes('[已物理移除]')) return true;
+    return !hasExactMask && t === 'N/A';
   };
 
   const renderTable = (tbl, nested = false) => {
@@ -390,7 +393,7 @@ export function renderDocxSheetHtml(data, escapeHtml = defaultEscapeHtml) {
         const imgTag = cell.has_image
           ? `<span class="desens-docx-img-chip">${isDesensMode ? '图片内容' : '原件内嵌图'}</span>`
           : '';
-        const cls = isDesensMode && isMaskedCell(txt) ? ' class="desens-cell-masked"' : '';
+        const cls = isDesensMode && isMaskedCell(cell) ? ' class="desens-cell-masked"' : '';
         const innerParts = [
           imgTag,
           txt ? `<div class="desens-docx-cell-text">${formatCellHtml(txt)}</div>` : '',

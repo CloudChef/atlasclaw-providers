@@ -1598,9 +1598,24 @@ def _resolve_doc_sources_sync(host: Any, entry: dict[str, Any]) -> dict[str, Any
             if (run_dir / "desensitization" / "bundle-manifest.json").is_file():
                 bundle_manifest = _read_json_file(run_dir / "desensitization" / "bundle-manifest.json")
                 receipt = _read_json_file(run_dir / "desensitization" / "confirmation-receipt.json")
-            cand_pdf = run_dir / "desensitization" / "report" / "report_main" / "prepared-v10" / "desensitized.pdf"
-            if cand_pdf.is_file():
-                des_pdf = cand_pdf
+            for it in bundle_manifest.get("items") or []:
+                if isinstance(it, dict) and it.get("category") == "report":
+                    dp_s = str(it.get("desensitized_path") or "").strip()
+                    if dp_s and Path(dp_s).suffix.lower() == ".pdf" and Path(dp_s).is_file() and _is_allowed_desensitized_path(Path(dp_s), host):
+                        des_pdf = Path(dp_s)
+                        break
+            if des_pdf is None:
+                direct_pdf = run_dir / "desensitization" / "report" / "report_main" / "desensitized.pdf"
+                if direct_pdf.is_file():
+                    des_pdf = direct_pdf
+                else:
+                    for cand_pdf in sorted(
+                        (run_dir / "desensitization" / "report" / "report_main").glob("prepared-v*/desensitized.pdf"),
+                        reverse=True,
+                    ):
+                        if cand_pdf.is_file():
+                            des_pdf = cand_pdf
+                            break
             if (run_dir / "audit-report.html").is_file():
                 report_html = run_dir / "audit-report.html"
                 ver_dir = run_dir
@@ -1671,7 +1686,11 @@ def _read_item_bytes_from_resolved_sync(
                 if dp_str:
                     target_path = Path(dp_str)
                 raw_name = str(it.get("file_name") or item_id)
-                diff_preview = list(it.get("diff_preview") or [])
+                diff_preview = [
+                    {k: v for k, v in d.items() if k != "before"}
+                    for d in (it.get("diff_preview") or [])
+                    if isinstance(d, dict)
+                ]
                 break
         if target_path is None and item_id == "report_main" and resolved["des_pdf"] is not None:
             target_path = resolved["des_pdf"]
@@ -1691,7 +1710,11 @@ def _read_item_bytes_from_resolved_sync(
                 arcname = str(it.get("archive_arcname") or "").strip()
                 raw_name = str(it.get("file_name") or item_id)
                 ext = str(it.get("extension") or Path(arcname).suffix or "").lower()
-                diff_preview = list(it.get("diff_preview") or [])
+                diff_preview = [
+                    {k: v for k, v in d.items() if k != "before"}
+                    for d in (it.get("diff_preview") or [])
+                    if isinstance(d, dict)
+                ]
                 break
         if (not arcname or arcname not in names) and item_id == "report_main" and "desensitized.pdf" in names:
             arcname = "desensitized.pdf"
@@ -1721,7 +1744,7 @@ async def get_audit_document_detail(context: Any, document_id: str, base_api: st
     items_public: list[dict[str, Any]] = []
 
     for it in bm_items:
-        if not isinstance(it, dict):
+        if not isinstance(it, dict) or desensitization_service._is_standard_embedded_image(it):
             continue
         iid = str(it.get("item_id") or "")
         if mode == "live":
@@ -1915,7 +1938,7 @@ async def download_admin_desensitized_zip(context: Any, document_id: str) -> tup
                     )
                 used: set[str] = set()
                 for it in resolved["bundle_manifest"].get("items") or []:
-                    if not isinstance(it, dict) or it.get("excluded"):
+                    if not isinstance(it, dict) or it.get("excluded") or desensitization_service._is_standard_embedded_image(it):
                         continue
                     item_bytes: bytes | None = None
                     ext = ""

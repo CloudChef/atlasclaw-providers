@@ -9,7 +9,7 @@ import {
   scrollToPdfPage,
   isEagerPdfPage,
   renderDocxSheetHtml,
-} from './desensitization.js?v=16';
+} from './desensitization.js?v=17';
 import { createAdminAuditController } from './admin-audit.js?v=6';
 
 let desensCtrl = null;
