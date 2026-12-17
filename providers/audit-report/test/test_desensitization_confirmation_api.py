@@ -707,6 +707,15 @@ async def test_docx_supplementary_attachment_bilingual_redaction_diff_and_struct
     sub.cell(1, 0).text = "DTS-SM-1557"
     sub.cell(1, 1).text = "高低温交变湿热试验箱"
     sub.cell(1, 2).text = "2027/8/19"
+    sub2 = equip_holder.add_table(rows=2, cols=4)
+    sub2.cell(0, 0).text = "编号\nNumber"
+    sub2.cell(0, 1).text = "外来设备/测试系统/工装名称\nName of client’s device / system / assemble"
+    sub2.cell(0, 2).text = "型号规格\nModel type"
+    sub2.cell(0, 3).text = "状态确认\nStatus check"
+    sub2.cell(1, 0).text = "/"
+    sub2.cell(1, 1).text = "保密客户测试台架"
+    sub2.cell(1, 2).text = "BENCH-X1"
+    sub2.cell(1, 3).text = "正常"
 
     buf = io.BytesIO()
     word.save(buf)
@@ -747,6 +756,8 @@ async def test_docx_supplementary_attachment_bilingual_redaction_diff_and_struct
     assert "2611290R-01001~01006" in serialized_blocks
     assert "DTS-SM-1557" in serialized_blocks
     assert "高低温交变湿热试验箱" in serialized_blocks
+    assert "型号规格" in serialized_blocks and "Model type" in serialized_blocks
+    assert "保密客户测试台架" not in serialized_blocks
     # Verify gridSpan merged cells have colspan=3 instead of repeating 3 duplicate cells
     table_blocks = [b for b in des_payload["blocks"] if b["type"] == "table"]
     assert len(table_blocks) == 1
@@ -755,7 +766,7 @@ async def test_docx_supplementary_attachment_bilingual_redaction_diff_and_struct
     assert row2_cells[1]["colspan"] == 3
     row3_cells = table_blocks[0]["rows"][3]
     assert len(row3_cells) == 2
-    assert len(row3_cells[1]["subtables"]) == 1
+    assert len(row3_cells[1]["subtables"]) == 2
 
 
 # ---------------------------------------------------------------------------
