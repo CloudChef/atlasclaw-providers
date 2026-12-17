@@ -49,7 +49,11 @@ export function categoryBadgeClass(category) {
 export function createAdminAuditController(deps) {
   const {
     api, apiBase, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
+    attachPdfScrollViewer, scrollToPdfPage, isEagerPdfPage,
   } = deps;
+  const checkEagerPage = typeof isEagerPdfPage === 'function'
+    ? isEagerPdfPage
+    : ((p, active = 1) => Math.abs(Number(p) - Number(active)) <= 1);
 
   const adm = {
     subview: 'documents', // 'documents' | 'events'
@@ -599,6 +603,16 @@ export function createAdminAuditController(deps) {
     }
   }
 
+  function syncAdminPagerInPlace(box, totalPages) {
+    if (!box) return;
+    const prevBtn = box.querySelector('[data-admin-preview-page="prev"]');
+    const nextBtn = box.querySelector('[data-admin-preview-page="next"]');
+    const input = box.querySelector('[data-admin-page-input]');
+    if (prevBtn) prevBtn.disabled = adm.previewPage <= 1;
+    if (nextBtn) nextBtn.disabled = adm.previewPage >= totalPages;
+    if (input && globalThis.document?.activeElement !== input) input.value = String(adm.previewPage);
+  }
+
   async function loadAdminItemPreview() {
     const data = adm.detailData;
     const docId = adm.detailDocId;
@@ -611,21 +625,23 @@ export function createAdminAuditController(deps) {
       return;
     }
     box.hidden = false;
-    const previewUrl = `${item.preview_url}?page=${adm.previewPage}&sha=${encodeURIComponent((item.desensitized_sha256 || '').slice(0, 10))}`;
+    const shaShort = encodeURIComponent((item.desensitized_sha256 || '').slice(0, 10));
+    const buildAdminPageUrl = p => `${item.preview_url}?page=${p}&sha=${shaShort}`;
+    const probeUrl = buildAdminPageUrl(1);
     box.innerHTML = `<div class="receipt-preview-head"><strong>📄 ${escapeHtml(item.file_name)}</strong><span class="muted loading-inline">正在加载脱敏后内容预览…</span></div>`;
 
     try {
-      const cacheKey = `${docId}:${iid}:p${adm.previewPage}`;
+      const cacheKey = `${docId}:${iid}:meta`;
       let cached = adm.previewCache[cacheKey];
       if (!cached) {
-        const res = await fetch(previewUrl, { credentials: 'same-origin' });
+        const res = await fetch(probeUrl, { credentials: 'same-origin' });
         if (!res.ok) throw new Error(`预览加载失败 (HTTP ${res.status})`);
         const ctype = String(res.headers.get('content-type') || '').toLowerCase();
         if (ctype.includes('application/json')) {
           cached = { kind: 'json', data: await res.json() };
         } else {
           const totalPages = Math.max(1, Number(res.headers.get('x-page-count') || item.page_count || 1));
-          cached = { kind: 'image', url: previewUrl, totalPages };
+          cached = { kind: 'image', url: probeUrl, totalPages };
         }
         adm.previewCache[cacheKey] = cached;
       }
@@ -641,22 +657,43 @@ export function createAdminAuditController(deps) {
         '<button type="button" class="action" data-admin-close-inline-preview>收起预览</button>',
       ].filter(Boolean).join(' · ');
 
+      let pagerHtml = '';
       let stageHtml = '';
+      let isMultiPdf = false;
       if (cached.kind === 'image') {
-        adm.previewPageCount = cached.totalPages || 1;
-        const pager = adm.previewPageCount > 1 ? `
-          <div class="desens-preview-pager" style="margin-bottom:8px;">
-            <button type="button" class="btn btn-sm" data-admin-preview-page="prev" ${adm.previewPage <= 1 ? 'disabled' : ''}>◀ 上一页</button>
-            <span>第 ${adm.previewPage} / ${adm.previewPageCount} 页</span>
-            <button type="button" class="btn btn-sm" data-admin-preview-page="next" ${adm.previewPage >= adm.previewPageCount ? 'disabled' : ''}>下一页 ▶</button>
-          </div>
-        ` : '';
-        stageHtml = `
-          ${pager}
-          <div class="desens-canvas-stage" style="max-width:780px;margin:0 auto;">
-            <img src="${escapeHtml(cached.url)}" alt="${escapeHtml(item.file_name)}" />
-          </div>
-        `;
+        adm.previewPageCount = Math.max(1, Number(cached.totalPages) || 1);
+        adm.previewPage = Math.max(1, Math.min(adm.previewPageCount, Number(adm.previewPage) || 1));
+        isMultiPdf = adm.previewPageCount > 1;
+        if (!isMultiPdf) {
+          stageHtml = `
+            <div class="desens-canvas-stage" style="max-width:780px;margin:0 auto;">
+              <img src="${escapeHtml(buildAdminPageUrl(1))}" alt="${escapeHtml(item.file_name)}" />
+            </div>
+          `;
+        } else {
+          pagerHtml = `
+            <div class="desens-preview-pager receipt-pdf-pager">
+              <button type="button" class="btn btn-sm" data-admin-preview-page="prev" ${adm.previewPage <= 1 ? 'disabled' : ''}>◀ 上一页</button>
+              <span>第 <input type="number" class="desens-page-input" data-admin-page-input min="1" max="${adm.previewPageCount}" value="${adm.previewPage}"> / ${adm.previewPageCount} 页</span>
+              <button type="button" class="btn btn-sm" data-admin-preview-page="next" ${adm.previewPage >= adm.previewPageCount ? 'disabled' : ''}>下一页 ▶</button>
+            </div>
+          `;
+          const rowsHtml = [];
+          for (let p = 1; p <= adm.previewPageCount; p += 1) {
+            const eager = checkEagerPage(p, adm.previewPage, 1);
+            const pUrl = buildAdminPageUrl(p);
+            const imgAttr = eager ? `src="${escapeHtml(pUrl)}"` : `data-lazy-src="${escapeHtml(pUrl)}"`;
+            rowsHtml.push(`
+              <div class="desens-pdf-page-row" data-pdf-page-row="${p}">
+                <div class="desens-pdf-page-meta"><span>第 ${p} / ${adm.previewPageCount} 页</span></div>
+                <div class="desens-canvas-stage is-unloaded" style="max-width:780px;margin:0 auto;">
+                  <img class="desens-pdf-page-img${eager ? '' : ' is-lazy'}" ${imgAttr} alt="${escapeHtml(item.file_name)} 第 ${p} 页" draggable="false" />
+                </div>
+              </div>
+            `);
+          }
+          stageHtml = `<div class="desens-pdf-scroll-stack">${rowsHtml.join('')}</div>`;
+        }
       } else {
         const j = cached.data || {};
         if (j.preview_type === 'spreadsheet') {
@@ -678,8 +715,20 @@ export function createAdminAuditController(deps) {
           <strong>📄 ${escapeHtml(item.file_name)}（脱敏后内容在线调阅）</strong>
           <div class="receipt-preview-actions">${headActions}</div>
         </div>
-        <div class="receipt-preview-stage admin-preview-stage">${stageHtml}</div>
+        ${pagerHtml}
+        <div class="receipt-preview-stage admin-preview-stage${isMultiPdf ? ' is-pdf-scroll' : ''}" data-admin-pdf-scroll>${stageHtml}</div>
       `;
+      if (isMultiPdf && typeof attachPdfScrollViewer === 'function') {
+        const scrollStage = box.querySelector('[data-admin-pdf-scroll]');
+        attachPdfScrollViewer(scrollStage, {
+          totalPages: adm.previewPageCount,
+          initialPage: adm.previewPage,
+          onPageChange: nextPage => {
+            adm.previewPage = nextPage;
+            syncAdminPagerInPlace(box, adm.previewPageCount);
+          },
+        });
+      }
     } catch (error) {
       box.innerHTML = `<div class="receipt-preview-head"><strong>${escapeHtml(item.file_name)}</strong><button type="button" class="action" data-admin-close-inline-preview>关闭</button></div><p class="error-line" style="padding:10px 14px;">${escapeHtml(error.message)}</p>`;
     }
@@ -868,15 +917,35 @@ export function createAdminAuditController(deps) {
       }
       const pgBtn = event.target.closest('[data-admin-preview-page]');
       if (pgBtn) {
+        const totalPages = Math.max(1, Number(adm.previewPageCount) || 1);
         if (pgBtn.dataset.adminPreviewPage === 'prev' && adm.previewPage > 1) adm.previewPage -= 1;
-        if (pgBtn.dataset.adminPreviewPage === 'next' && adm.previewPage < adm.previewPageCount) adm.previewPage += 1;
-        void loadAdminItemPreview();
+        if (pgBtn.dataset.adminPreviewPage === 'next' && adm.previewPage < totalPages) adm.previewPage += 1;
+        const box = els.adminAuditDetailBody?.querySelector('#adminInlinePreview');
+        syncAdminPagerInPlace(box, totalPages);
+        const scrollStage = box?.querySelector('[data-admin-pdf-scroll]');
+        if (typeof scrollToPdfPage !== 'function' || !scrollToPdfPage(scrollStage, adm.previewPage, { smooth: true })) {
+          void loadAdminItemPreview();
+        }
         return;
       }
       const shBtn = event.target.closest('[data-admin-preview-sheet]');
       if (shBtn) {
         adm.previewSheetIndex = Number(shBtn.dataset.adminPreviewSheet || 0);
         void loadAdminItemPreview();
+      }
+    });
+
+    els.adminAuditDetailBody?.addEventListener('change', event => {
+      if (event.target.matches?.('[data-admin-page-input]')) {
+        const totalPages = Math.max(1, Number(adm.previewPageCount) || 1);
+        adm.previewPage = Math.max(1, Math.min(totalPages, Number(event.target.value) || 1));
+        event.target.value = String(adm.previewPage);
+        const box = els.adminAuditDetailBody?.querySelector('#adminInlinePreview');
+        syncAdminPagerInPlace(box, totalPages);
+        const scrollStage = box?.querySelector('[data-admin-pdf-scroll]');
+        if (typeof scrollToPdfPage !== 'function' || !scrollToPdfPage(scrollStage, adm.previewPage, { smooth: true })) {
+          void loadAdminItemPreview();
+        }
       }
     });
   }

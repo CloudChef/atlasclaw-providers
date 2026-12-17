@@ -134,6 +134,217 @@ export function canConfirmBundle(manifest, declarationChecked) {
   return prog.allReviewed;
 }
 
+export function isEagerPdfPage(pageNo, activePage = 1, eagerRadius = 1) {
+  const p = Math.max(1, Number(pageNo) || 1);
+  const active = Math.max(1, Number(activePage) || 1);
+  return Math.abs(p - active) <= Math.max(0, Number(eagerRadius) ?? 1);
+}
+
+export function computeVisiblePdfPage(scrollContainer, rowElements = null) {
+  if (!scrollContainer) return 1;
+  const rows = rowElements || Array.from(scrollContainer.querySelectorAll('[data-pdf-page-row]'));
+  if (!rows.length) return 1;
+  const readPageNo = row => Number(row?.dataset?.pdfPageRow || row?.getAttribute?.('data-pdf-page-row')) || 1;
+  const firstPage = readPageNo(rows[0]);
+  const lastPage = readPageNo(rows[rows.length - 1]);
+  const scrollTop = Number(scrollContainer.scrollTop || 0);
+  const clientHeight = Number(scrollContainer.clientHeight || 0);
+  const scrollHeight = Number(scrollContainer.scrollHeight || 0);
+  if (scrollTop <= 4) return firstPage;
+  if (clientHeight > 0 && scrollHeight > clientHeight && (scrollHeight - (scrollTop + clientHeight)) <= 6) {
+    return lastPage;
+  }
+  const containerRect = typeof scrollContainer.getBoundingClientRect === 'function'
+    ? scrollContainer.getBoundingClientRect()
+    : { top: 0, height: clientHeight || 600 };
+  const viewportHeight = containerRect.height || clientHeight || 600;
+  const anchorY = containerRect.top + Math.min(180, viewportHeight * 0.38);
+
+  let bestPage = firstPage;
+  let bestDist = Infinity;
+  for (const row of rows) {
+    const p = readPageNo(row);
+    const rect = typeof row.getBoundingClientRect === 'function'
+      ? row.getBoundingClientRect()
+      : { top: 0, bottom: 0 };
+    if (rect.top <= anchorY && rect.bottom >= anchorY) {
+      return p;
+    }
+    const dist = rect.bottom < anchorY ? (anchorY - rect.bottom) : (rect.top - anchorY);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestPage = p;
+    }
+  }
+  return bestPage;
+}
+
+export function hydratePdfPageRow(rowEl) {
+  if (!rowEl || typeof rowEl.querySelectorAll !== 'function') return;
+  const markStageLoaded = img => {
+    const stage = typeof img.closest === 'function' ? img.closest('.desens-canvas-stage') : null;
+    if (stage && stage.classList) stage.classList.remove('is-unloaded');
+  };
+  for (const img of rowEl.querySelectorAll('img')) {
+    const lazySrc = typeof img.getAttribute === 'function' ? img.getAttribute('data-lazy-src') : '';
+    if (lazySrc) {
+      if (typeof img.addEventListener === 'function') {
+        img.addEventListener('load', () => markStageLoaded(img), { once: true });
+        img.addEventListener('error', () => markStageLoaded(img), { once: true });
+      }
+      img.src = lazySrc;
+      img.removeAttribute('data-lazy-src');
+      img.classList?.remove('is-lazy');
+    } else if (img.complete && Number(img.naturalWidth || 0) > 0) {
+      markStageLoaded(img);
+    } else if (typeof img.addEventListener === 'function' && !img._pdfLoadBound) {
+      img._pdfLoadBound = true;
+      img.addEventListener('load', () => markStageLoaded(img), { once: true });
+      img.addEventListener('error', () => markStageLoaded(img), { once: true });
+    }
+  }
+}
+
+function hydrateAroundPage(scrollContainer, centerPage, radius = 2) {
+  if (!scrollContainer || typeof scrollContainer.querySelector !== 'function') return;
+  const c = Math.max(1, Number(centerPage) || 1);
+  for (let p = Math.max(1, c - radius); p <= c + radius; p += 1) {
+    const row = scrollContainer.querySelector(`[data-pdf-page-row="${p}"]`);
+    if (row) hydratePdfPageRow(row);
+  }
+}
+
+export function scrollToPdfPage(scrollContainer, pageNo, options = {}) {
+  if (!scrollContainer || typeof scrollContainer.querySelector !== 'function') return false;
+  const smooth = options.smooth !== false;
+  const targetPage = Math.max(1, Number(pageNo) || 1);
+  const row = scrollContainer.querySelector(`[data-pdf-page-row="${targetPage}"]`);
+  if (!row) return false;
+  hydrateAroundPage(scrollContainer, targetPage, 1);
+  scrollContainer._pdfProgrammaticTarget = targetPage;
+  scrollContainer._pdfProgrammaticUntil = Date.now() + (smooth ? 450 : 90);
+  const containerRect = typeof scrollContainer.getBoundingClientRect === 'function'
+    ? scrollContainer.getBoundingClientRect()
+    : { top: 0 };
+  const rowRect = typeof row.getBoundingClientRect === 'function'
+    ? row.getBoundingClientRect()
+    : { top: Number(row.offsetTop || 0) };
+  const nextTop = Math.max(0, Number(scrollContainer.scrollTop || 0) + (rowRect.top - containerRect.top) - 6);
+  if (typeof scrollContainer.scrollTo === 'function') {
+    scrollContainer.scrollTo({ top: nextTop, behavior: smooth ? 'smooth' : 'auto' });
+  } else {
+    scrollContainer.scrollTop = nextTop;
+  }
+  return true;
+}
+
+export function attachPdfScrollViewer(scrollContainer, options = {}) {
+  if (!scrollContainer || typeof scrollContainer.querySelectorAll !== 'function') return () => {};
+  if (typeof scrollContainer._pdfScrollCleanup === 'function') {
+    scrollContainer._pdfScrollCleanup();
+  }
+  const rows = Array.from(scrollContainer.querySelectorAll('[data-pdf-page-row]'));
+  if (!rows.length) return () => {};
+  const initialPage = Math.max(1, Number(options.initialPage) || 1);
+  const onPageChange = typeof options.onPageChange === 'function' ? options.onPageChange : null;
+  let currentPage = initialPage;
+  let rafId = 0;
+  let tickPending = false;
+  const scheduleFrame = typeof globalThis.requestAnimationFrame === 'function'
+    ? globalThis.requestAnimationFrame.bind(globalThis)
+    : (fn => setTimeout(fn, 16));
+  const cancelFrame = typeof globalThis.cancelAnimationFrame === 'function'
+    ? globalThis.cancelAnimationFrame.bind(globalThis)
+    : clearTimeout;
+
+  hydrateAroundPage(scrollContainer, initialPage, 1);
+
+  let observer = null;
+  if (typeof globalThis.IntersectionObserver === 'function') {
+    observer = new globalThis.IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting || entry.intersectionRatio > 0) {
+          hydratePdfPageRow(entry.target);
+          observer?.unobserve(entry.target);
+        }
+      }
+    }, {
+      root: scrollContainer,
+      rootMargin: '900px 0px 1200px 0px',
+      threshold: 0.01,
+    });
+    for (const row of rows) observer.observe(row);
+  }
+
+  const clearProgrammaticLock = () => {
+    scrollContainer._pdfProgrammaticUntil = 0;
+  };
+
+  const handleScrollTick = () => {
+    const visible = computeVisiblePdfPage(scrollContainer, rows);
+    hydrateAroundPage(scrollContainer, visible, 2);
+    const lockedUntil = Number(scrollContainer._pdfProgrammaticUntil || 0);
+    if (lockedUntil > Date.now()) {
+      if (visible === scrollContainer._pdfProgrammaticTarget) {
+        scrollContainer._pdfProgrammaticUntil = 0;
+      } else {
+        return;
+      }
+    }
+    if (visible !== currentPage) {
+      currentPage = visible;
+      if (onPageChange) onPageChange(visible);
+    }
+  };
+
+  const onScroll = () => {
+    if (tickPending) return;
+    tickPending = true;
+    rafId = scheduleFrame(() => {
+      tickPending = false;
+      rafId = 0;
+      handleScrollTick();
+    });
+  };
+
+  if (typeof scrollContainer.addEventListener === 'function') {
+    scrollContainer.addEventListener('scroll', onScroll, { passive: true });
+    scrollContainer.addEventListener('wheel', clearProgrammaticLock, { passive: true });
+    scrollContainer.addEventListener('touchstart', clearProgrammaticLock, { passive: true });
+  }
+
+  if (initialPage > 1) {
+    scrollToPdfPage(scrollContainer, initialPage, { smooth: false });
+    scheduleFrame(() => {
+      if (rows[0]?.isConnected !== false) {
+        scrollToPdfPage(scrollContainer, initialPage, { smooth: false });
+      }
+    });
+  } else {
+    scrollContainer.scrollTop = 0;
+  }
+
+  const cleanup = () => {
+    tickPending = false;
+    if (rafId) {
+      cancelFrame(rafId);
+      rafId = 0;
+    }
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    if (typeof scrollContainer.removeEventListener === 'function') {
+      scrollContainer.removeEventListener('scroll', onScroll);
+      scrollContainer.removeEventListener('wheel', clearProgrammaticLock);
+      scrollContainer.removeEventListener('touchstart', clearProgrammaticLock);
+    }
+    scrollContainer._pdfScrollCleanup = null;
+  };
+  scrollContainer._pdfScrollCleanup = cleanup;
+  return cleanup;
+}
+
 export function createDesensitizationController(deps) {
   const {
     api,
@@ -709,37 +920,110 @@ export function createDesensitizationController(deps) {
     return overlays.join('');
   }
 
+  function syncWorkbenchPagerInPlace(totalPages) {
+    if (!els.desensPreviewPager || els.desensPreviewPager.hidden) return;
+    const prevBtn = els.desensPreviewPager.querySelector('[data-page-nav="prev"]');
+    const nextBtn = els.desensPreviewPager.querySelector('[data-page-nav="next"]');
+    const pageInput = els.desensPreviewPager.querySelector('#desensPageInput');
+    if (prevBtn) prevBtn.disabled = wb.page <= 1;
+    if (nextBtn) nextBtn.disabled = wb.page >= totalPages;
+    if (pageInput && globalThis.document?.activeElement !== pageInput) {
+      pageInput.value = String(wb.page);
+    }
+  }
+
   function renderVisualPreviewStage(item) {
-    const desUrl = itemPreviewUrl(wb.documentId, item.item_id, { mode: 'desensitized', page: wb.page, sha: item.desensitized_sha256 });
-    const origUrl = wb.compareMode ? itemPreviewUrl(wb.documentId, item.item_id, { mode: 'original', page: wb.page, sha: item.source_sha256 }) : '';
-    const overlaysHtml = buildBoxesOverlayHtml(item, wb.page);
+    const isMultiPagePdf = item.extension === '.pdf' && Number(item.page_count || 0) > 1;
     const widthStyle = `width:${wb.zoom}%;`;
 
-    const desPane = `
-      <div class="desens-visual-col">
-        ${wb.compareMode ? '<div class="desens-col-label">脱敏后送审版（可点 OCR 框撤销 / 拖框补涂黑）</div>' : ''}
-        <div class="desens-canvas-stage${wb.drawMode ? ' is-drawing' : ''}" id="desensCanvasStage" style="${widthStyle}">
-          <img src="${escapeHtml(desUrl)}" alt="${escapeHtml(item.file_name)}" draggable="false" />
-          <div class="desens-box-layer" id="desensBoxLayer">${overlaysHtml}</div>
-          <div class="desens-drag-rect" id="desensDragRect" hidden></div>
+    if (!isMultiPagePdf) {
+      if (typeof els.desensPreviewBody?._pdfScrollCleanup === 'function') {
+        els.desensPreviewBody._pdfScrollCleanup();
+      }
+      const desUrl = itemPreviewUrl(wb.documentId, item.item_id, { mode: 'desensitized', page: 1, sha: item.desensitized_sha256 });
+      const origUrl = wb.compareMode ? itemPreviewUrl(wb.documentId, item.item_id, { mode: 'original', page: 1, sha: item.source_sha256 }) : '';
+      const overlaysHtml = buildBoxesOverlayHtml(item, 1);
+
+      const desPane = `
+        <div class="desens-visual-col">
+          ${wb.compareMode ? '<div class="desens-col-label">脱敏后送审版（可点 OCR 框撤销 / 拖框补涂黑）</div>' : ''}
+          <div class="desens-canvas-stage${wb.drawMode ? ' is-drawing' : ''}" data-redactable="1" data-page-no="1" style="${widthStyle}">
+            <img src="${escapeHtml(desUrl)}" alt="${escapeHtml(item.file_name)}" draggable="false" />
+            <div class="desens-box-layer">${overlaysHtml}</div>
+            <div class="desens-drag-rect" hidden></div>
+          </div>
         </div>
-      </div>
-    `;
-    const origPane = wb.compareMode ? `
-      <div class="desens-visual-col">
+      `;
+      const origPane = wb.compareMode ? `
+        <div class="desens-visual-col">
+          <div class="desens-col-label">原始文件（仅本地对照，永不发给模型）</div>
+          <div class="desens-canvas-stage" style="${widthStyle}">
+            <img src="${escapeHtml(origUrl)}" alt="原件" draggable="false" />
+          </div>
+        </div>
+      ` : '';
+
+      els.desensPreviewBody.innerHTML = `<div class="desens-visual-grid${wb.compareMode ? ' is-compare' : ''}">${origPane}${desPane}</div>`;
+      return;
+    }
+
+    const totalPages = Math.max(1, Number(item.page_count) || 1);
+    wb.page = Math.max(1, Math.min(totalPages, Number(wb.page) || 1));
+    const warnPagesSet = new Set((item.residual_warnings || []).map(w => Number(w.page)).filter(p => p >= 1));
+    const compareHeaderHtml = wb.compareMode ? `
+      <div class="desens-pdf-compare-head">
         <div class="desens-col-label">原始文件（仅本地对照，永不发给模型）</div>
-        <div class="desens-canvas-stage" style="${widthStyle}">
-          <img src="${escapeHtml(origUrl)}" alt="原件" draggable="false" />
-        </div>
+        <div class="desens-col-label">脱敏后送审版（可点 OCR 框撤销 / 拖框补涂黑）</div>
       </div>
     ` : '';
 
-    els.desensPreviewBody.innerHTML = `<div class="desens-visual-grid${wb.compareMode ? ' is-compare' : ''}">${origPane}${desPane}</div>`;
-    bindCanvasDrag(document.getElementById('desensCanvasStage'), async bbox => {
-      await mutateRedactions({
-        item_id: item.item_id,
-        add_manual_box: { page: wb.page, bbox, reason: '人工框选涂黑' },
-      });
+    const pageRows = [];
+    for (let p = 1; p <= totalPages; p += 1) {
+      const eager = isEagerPdfPage(p, wb.page, 1);
+      const desUrl = itemPreviewUrl(wb.documentId, item.item_id, { mode: 'desensitized', page: p, sha: item.desensitized_sha256 });
+      const origUrl = wb.compareMode ? itemPreviewUrl(wb.documentId, item.item_id, { mode: 'original', page: p, sha: item.source_sha256 }) : '';
+      const overlaysHtml = buildBoxesOverlayHtml(item, p);
+      const desImgAttr = eager ? `src="${escapeHtml(desUrl)}"` : `data-lazy-src="${escapeHtml(desUrl)}"`;
+      const origImgAttr = eager ? `src="${escapeHtml(origUrl)}"` : `data-lazy-src="${escapeHtml(origUrl)}"`;
+
+      const origCol = wb.compareMode ? `
+        <div class="desens-visual-col">
+          <div class="desens-canvas-stage is-unloaded" style="${widthStyle}">
+            <img class="desens-pdf-page-img${eager ? '' : ' is-lazy'}" ${origImgAttr} alt="原件 第 ${p} 页" draggable="false" />
+          </div>
+        </div>
+      ` : '';
+      const desCol = `
+        <div class="desens-visual-col">
+          <div class="desens-canvas-stage is-unloaded${wb.drawMode ? ' is-drawing' : ''}" data-redactable="1" data-page-no="${p}" style="${widthStyle}">
+            <img class="desens-pdf-page-img${eager ? '' : ' is-lazy'}" ${desImgAttr} alt="${escapeHtml(item.file_name)} 第 ${p} 页" draggable="false" />
+            <div class="desens-box-layer">${overlaysHtml}</div>
+            <div class="desens-drag-rect" hidden></div>
+          </div>
+        </div>
+      `;
+
+      pageRows.push(`
+        <div class="desens-pdf-page-row" data-pdf-page-row="${p}">
+          <div class="desens-pdf-page-meta">
+            <span>第 ${p} / ${totalPages} 页</span>
+            ${warnPagesSet.has(p) ? '<span class="desens-page-warn-pill">⚠️ 疑似敏感残留</span>' : ''}
+          </div>
+          <div class="desens-visual-grid${wb.compareMode ? ' is-compare' : ''}">${origCol}${desCol}</div>
+        </div>
+      `);
+    }
+
+    els.desensPreviewBody.innerHTML = `<div class="desens-pdf-scroll-stack" data-pdf-item-id="${escapeHtml(item.item_id)}">${compareHeaderHtml}${pageRows.join('')}</div>`;
+    attachPdfScrollViewer(els.desensPreviewBody, {
+      totalPages,
+      initialPage: wb.page,
+      onPageChange: nextPage => {
+        if (wb.page !== nextPage) {
+          wb.page = nextPage;
+          syncWorkbenchPagerInPlace(totalPages);
+        }
+      },
     });
   }
 
@@ -785,14 +1069,16 @@ export function createDesensitizationController(deps) {
     `;
   }
 
-  function bindCanvasDrag(stageEl, onBoxDrawn) {
-    if (!stageEl || !wb.drawMode) return;
+  function bindDelegatedCanvasDrag(containerEl, isDrawEnabledFn, onBoxDrawn) {
+    if (!containerEl || containerEl._redactDragBound) return;
+    containerEl._redactDragBound = true;
+
+    let activeStage = null;
+    let dragRect = null;
     let startX = 0;
     let startY = 0;
-    let dragging = false;
-    const dragRect = stageEl.querySelector('#desensDragRect');
 
-    const getRel = evt => {
+    const getRel = (stageEl, evt) => {
       const rect = stageEl.getBoundingClientRect();
       return {
         x: Math.max(0, Math.min(1, (evt.clientX - rect.left) / Math.max(1, rect.width))),
@@ -800,24 +1086,9 @@ export function createDesensitizationController(deps) {
       };
     };
 
-    stageEl.onmousedown = evt => {
-      if (evt.button !== 0 || evt.target.closest('button')) return;
-      evt.preventDefault();
-      const pt = getRel(evt);
-      startX = pt.x;
-      startY = pt.y;
-      dragging = true;
-      if (dragRect) {
-        dragRect.hidden = false;
-        dragRect.style.left = `${startX * 100}%`;
-        dragRect.style.top = `${startY * 100}%`;
-        dragRect.style.width = '0%';
-        dragRect.style.height = '0%';
-      }
-    };
-    stageEl.onmousemove = evt => {
-      if (!dragging || !dragRect) return;
-      const pt = getRel(evt);
+    const onMouseMove = evt => {
+      if (!activeStage || !dragRect) return;
+      const pt = getRel(activeStage, evt);
       const x0 = Math.min(startX, pt.x);
       const y0 = Math.min(startY, pt.y);
       dragRect.style.left = `${x0 * 100}%`;
@@ -825,19 +1096,48 @@ export function createDesensitizationController(deps) {
       dragRect.style.width = `${Math.abs(pt.x - startX) * 100}%`;
       dragRect.style.height = `${Math.abs(pt.y - startY) * 100}%`;
     };
-    stageEl.onmouseup = async evt => {
-      if (!dragging) return;
-      dragging = false;
-      if (dragRect) dragRect.hidden = true;
-      const pt = getRel(evt);
+
+    const onMouseUp = async evt => {
+      if (!activeStage) return;
+      const stageEl = activeStage;
+      const rectEl = dragRect;
+      activeStage = null;
+      dragRect = null;
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      if (rectEl) rectEl.hidden = true;
+      const pt = getRel(stageEl, evt);
       const x0 = Math.min(startX, pt.x);
       const y0 = Math.min(startY, pt.y);
       const x1 = Math.max(startX, pt.x);
       const y1 = Math.max(startY, pt.y);
       if ((x1 - x0) >= 0.01 && (y1 - y0) >= 0.01) {
-        await onBoxDrawn([x0, y0, x1, y1]);
+        const pageNo = Math.max(1, Number(stageEl.dataset.pageNo) || 1);
+        await onBoxDrawn([x0, y0, x1, y1], pageNo);
       }
     };
+
+    containerEl.addEventListener('mousedown', evt => {
+      if (evt.button !== 0 || !isDrawEnabledFn()) return;
+      if (evt.target.closest('button')) return;
+      const stageEl = evt.target.closest('.desens-canvas-stage[data-redactable="1"]');
+      if (!stageEl || !containerEl.contains(stageEl)) return;
+      evt.preventDefault();
+      activeStage = stageEl;
+      dragRect = stageEl.querySelector('.desens-drag-rect');
+      const pt = getRel(stageEl, evt);
+      startX = pt.x;
+      startY = pt.y;
+      if (dragRect) {
+        dragRect.hidden = false;
+        dragRect.style.left = `${startX * 100}%`;
+        dragRect.style.top = `${startY * 100}%`;
+        dragRect.style.width = '0%';
+        dragRect.style.height = '0%';
+      }
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    });
   }
 
   async function mutateRedactions(payload) {
@@ -1053,22 +1353,46 @@ export function createDesensitizationController(deps) {
     ` : '';
 
     let previewHtml = '';
+    const isMultiStdPdf = isPdf && Number(d.page_count || 0) > 1;
     if (isPdf || isImg) {
-      const url = standardPreviewUrl(d.standard_id, { mode: wb.stdMode, page: wb.stdPage, sha: wb.stdMode === 'original' ? d.source_sha256 : d.desensitized_sha256 });
-      const pager = isPdf && (d.page_count || 0) > 1 ? `
-        <div class="desens-preview-pager" style="margin-top:8px;">
-          <button type="button" class="btn btn-sm" data-std-page="prev" ${wb.stdPage <= 1 ? 'disabled' : ''}>◀ 上一页</button>
-          <span>第 ${wb.stdPage} / ${d.page_count} 页</span>
-          <button type="button" class="btn btn-sm" data-std-page="next" ${wb.stdPage >= d.page_count ? 'disabled' : ''}>下一页 ▶</button>
-        </div>
-      ` : '';
-      previewHtml = `
-        <div class="desens-canvas-stage${wb.stdDrawMode ? ' is-drawing' : ''}" id="stdCanvasStage" style="max-width:720px;margin:0 auto;">
-          <img src="${escapeHtml(url)}" alt="${escapeHtml(d.file_name)}" draggable="false" />
-          <div class="desens-drag-rect" id="desensDragRect" hidden></div>
-        </div>
-        ${pager}
-      `;
+      const sha = wb.stdMode === 'original' ? d.source_sha256 : d.desensitized_sha256;
+      if (!isMultiStdPdf) {
+        const url = standardPreviewUrl(d.standard_id, { mode: wb.stdMode, page: 1, sha });
+        previewHtml = `
+          <div class="desens-canvas-stage${wb.stdDrawMode ? ' is-drawing' : ''}" data-redactable="1" data-page-no="1" style="max-width:720px;margin:0 auto;">
+            <img src="${escapeHtml(url)}" alt="${escapeHtml(d.file_name)}" draggable="false" />
+            <div class="desens-drag-rect" hidden></div>
+          </div>
+        `;
+      } else {
+        const totalPages = Math.max(1, Number(d.page_count) || 1);
+        wb.stdPage = Math.max(1, Math.min(totalPages, Number(wb.stdPage) || 1));
+        const rowsHtml = [];
+        for (let p = 1; p <= totalPages; p += 1) {
+          const eager = isEagerPdfPage(p, wb.stdPage, 1);
+          const url = standardPreviewUrl(d.standard_id, { mode: wb.stdMode, page: p, sha });
+          const imgAttr = eager ? `src="${escapeHtml(url)}"` : `data-lazy-src="${escapeHtml(url)}"`;
+          rowsHtml.push(`
+            <div class="desens-pdf-page-row" data-pdf-page-row="${p}">
+              <div class="desens-pdf-page-meta"><span>第 ${p} / ${totalPages} 页</span></div>
+              <div class="desens-canvas-stage is-unloaded${wb.stdDrawMode ? ' is-drawing' : ''}" data-redactable="1" data-page-no="${p}" style="max-width:720px;margin:0 auto;">
+                <img class="desens-pdf-page-img${eager ? '' : ' is-lazy'}" ${imgAttr} alt="${escapeHtml(d.file_name)} 第 ${p} 页" draggable="false" />
+                <div class="desens-drag-rect" hidden></div>
+              </div>
+            </div>
+          `);
+        }
+        previewHtml = `
+          <div class="desens-preview-pager" style="margin-bottom:8px;">
+            <button type="button" class="btn btn-sm" data-std-page="prev" ${wb.stdPage <= 1 ? 'disabled' : ''}>◀ 上一页</button>
+            <span>第 <input type="number" class="desens-page-input" data-std-page-input min="1" max="${totalPages}" value="${wb.stdPage}"> / ${totalPages} 页</span>
+            <button type="button" class="btn btn-sm" data-std-page="next" ${wb.stdPage >= totalPages ? 'disabled' : ''}>下一页 ▶</button>
+          </div>
+          <div class="standard-pdf-scroll-box" data-std-pdf-scroll>
+            <div class="desens-pdf-scroll-stack">${rowsHtml.join('')}</div>
+          </div>
+        `;
+      }
     } else {
       const res = await fetch(standardPreviewUrl(d.standard_id, { mode: wb.stdMode, sha: d.desensitized_sha256 }), { credentials: 'same-origin' });
       const j = await res.json();
@@ -1091,12 +1415,38 @@ export function createDesensitizationController(deps) {
       escapeHtml,
     });
     els.standardDesensBody.innerHTML = `${scopeHtml}${toolbar}${warnHtml}<div class="standard-desens-preview">${previewHtml}</div>`;
-    if (d.can_manage && (isPdf || isImg) && wb.stdDrawMode) {
-      bindCanvasDrag(document.getElementById('stdCanvasStage'), async bbox => {
-        const boxes = [...(d.manual_boxes || []), { page: wb.stdPage, bbox, reason: '库级手动涂黑' }];
-        await applyStandardRedaction({ manual_boxes: boxes });
+    if (isMultiStdPdf) {
+      const totalPages = Math.max(1, Number(d.page_count) || 1);
+      const scrollBox = els.standardDesensBody.querySelector('[data-std-pdf-scroll]');
+      attachPdfScrollViewer(scrollBox, {
+        totalPages,
+        initialPage: wb.stdPage,
+        onPageChange: nextPage => {
+          wb.stdPage = nextPage;
+          syncStdPagerInPlace(totalPages);
+        },
       });
     }
+  }
+
+  function syncStdPagerInPlace(totalPages) {
+    if (!els.standardDesensBody) return;
+    const prevBtn = els.standardDesensBody.querySelector('[data-std-page="prev"]');
+    const nextBtn = els.standardDesensBody.querySelector('[data-std-page="next"]');
+    const input = els.standardDesensBody.querySelector('[data-std-page-input]');
+    if (prevBtn) prevBtn.disabled = wb.stdPage <= 1;
+    if (nextBtn) nextBtn.disabled = wb.stdPage >= totalPages;
+    if (input && globalThis.document?.activeElement !== input) input.value = String(wb.stdPage);
+  }
+
+  function syncReceiptPagerInPlace(box, totalPages) {
+    if (!box) return;
+    const prevBtn = box.querySelector('[data-receipt-page="prev"]');
+    const nextBtn = box.querySelector('[data-receipt-page="next"]');
+    const input = box.querySelector('[data-receipt-page-input]');
+    if (prevBtn) prevBtn.disabled = wb.receiptPage <= 1;
+    if (nextBtn) nextBtn.disabled = wb.receiptPage >= totalPages;
+    if (input && globalThis.document?.activeElement !== input) input.value = String(wb.receiptPage);
   }
 
   async function applyStandardRedaction(payload) {
@@ -1278,20 +1628,22 @@ export function createDesensitizationController(deps) {
     box.hidden = false;
     const docBase = `${apiBase()}/documents/${encodeURIComponent(documentId)}`;
     const dlUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download`;
-    const previewApiUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized&page=${wb.receiptPage}&sha=${encodeURIComponent((item.desensitized_sha256 || '').slice(0, 10))}`;
+    const shaShort = encodeURIComponent((item.desensitized_sha256 || '').slice(0, 10));
+    const buildReceiptPageUrl = p => `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized&page=${p}&sha=${shaShort}`;
+    const probeApiUrl = buildReceiptPageUrl(1);
     box.innerHTML = `<div class="receipt-preview-head"><strong>${escapeHtml(item.file_name)}</strong><span class="muted loading-inline">正在加载脱敏内容预览…</span></div>`;
     try {
-      const cacheKey = `${documentId}:${iid}:p${wb.receiptPage}`;
+      const cacheKey = `${documentId}:${iid}:meta`;
       let cached = wb.receiptStructuredCache[cacheKey];
       if (!cached) {
-        const res = await fetch(previewApiUrl, { credentials: 'same-origin' });
+        const res = await fetch(probeApiUrl, { credentials: 'same-origin' });
         if (!res.ok) throw new Error(`预览加载失败 (HTTP ${res.status})`);
         const ctype = String(res.headers.get('content-type') || '').toLowerCase();
         if (ctype.includes('application/json')) {
           cached = { kind: 'json', data: await res.json() };
         } else {
-          const totalPages = Math.max(1, Number(res.headers.get('x-page-count') || 1));
-          cached = { kind: 'image', url: previewApiUrl, totalPages };
+          const totalPages = Math.max(1, Number(res.headers.get('x-page-count') || item.page_count || 1));
+          cached = { kind: 'image', url: probeApiUrl, totalPages };
         }
         wb.receiptStructuredCache[cacheKey] = cached;
       }
@@ -1301,22 +1653,43 @@ export function createDesensitizationController(deps) {
         `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">⬇ 下载该脱敏件</a>`,
         `<button type="button" class="action" data-receipt-close-preview>关闭预览</button>`,
       ].filter(Boolean).join(' · ');
+      let pagerHtml = '';
       let bodyHtml = '';
+      let isMultiPdf = false;
       if (cached.kind === 'image') {
-        wb.receiptPageCount = cached.totalPages || 1;
-        const pager = wb.receiptPageCount > 1 ? `
-          <div class="desens-preview-pager" style="margin-bottom:8px;">
-            <button type="button" class="btn btn-sm" data-receipt-page="prev" ${wb.receiptPage <= 1 ? 'disabled' : ''}>◀ 上一页</button>
-            <span>第 ${wb.receiptPage} / ${wb.receiptPageCount} 页</span>
-            <button type="button" class="btn btn-sm" data-receipt-page="next" ${wb.receiptPage >= wb.receiptPageCount ? 'disabled' : ''}>下一页 ▶</button>
-          </div>
-        ` : '';
-        bodyHtml = `
-          ${pager}
-          <div class="desens-canvas-stage" style="max-width:760px;margin:0 auto;">
-            <img src="${escapeHtml(cached.url)}" alt="${escapeHtml(item.file_name)}" />
-          </div>
-        `;
+        wb.receiptPageCount = Math.max(1, Number(cached.totalPages) || 1);
+        wb.receiptPage = Math.max(1, Math.min(wb.receiptPageCount, Number(wb.receiptPage) || 1));
+        isMultiPdf = wb.receiptPageCount > 1;
+        if (!isMultiPdf) {
+          bodyHtml = `
+            <div class="desens-canvas-stage" style="max-width:760px;margin:0 auto;">
+              <img src="${escapeHtml(buildReceiptPageUrl(1))}" alt="${escapeHtml(item.file_name)}" />
+            </div>
+          `;
+        } else {
+          pagerHtml = `
+            <div class="desens-preview-pager receipt-pdf-pager">
+              <button type="button" class="btn btn-sm" data-receipt-page="prev" ${wb.receiptPage <= 1 ? 'disabled' : ''}>◀ 上一页</button>
+              <span>第 <input type="number" class="desens-page-input" data-receipt-page-input min="1" max="${wb.receiptPageCount}" value="${wb.receiptPage}"> / ${wb.receiptPageCount} 页</span>
+              <button type="button" class="btn btn-sm" data-receipt-page="next" ${wb.receiptPage >= wb.receiptPageCount ? 'disabled' : ''}>下一页 ▶</button>
+            </div>
+          `;
+          const rowsHtml = [];
+          for (let p = 1; p <= wb.receiptPageCount; p += 1) {
+            const eager = isEagerPdfPage(p, wb.receiptPage, 1);
+            const pUrl = buildReceiptPageUrl(p);
+            const imgAttr = eager ? `src="${escapeHtml(pUrl)}"` : `data-lazy-src="${escapeHtml(pUrl)}"`;
+            rowsHtml.push(`
+              <div class="desens-pdf-page-row" data-pdf-page-row="${p}">
+                <div class="desens-pdf-page-meta"><span>第 ${p} / ${wb.receiptPageCount} 页</span></div>
+                <div class="desens-canvas-stage is-unloaded" style="max-width:780px;margin:0 auto;">
+                  <img class="desens-pdf-page-img${eager ? '' : ' is-lazy'}" ${imgAttr} alt="${escapeHtml(item.file_name)} 第 ${p} 页" draggable="false" />
+                </div>
+              </div>
+            `);
+          }
+          bodyHtml = `<div class="desens-pdf-scroll-stack">${rowsHtml.join('')}</div>`;
+        }
       } else {
         const j = cached.data || {};
         if (j.preview_type === 'spreadsheet') {
@@ -1337,8 +1710,20 @@ export function createDesensitizationController(deps) {
           <strong>📄 ${escapeHtml(item.file_name)}（脱敏后内容预览）</strong>
           <div class="receipt-preview-actions">${headRight}</div>
         </div>
-        <div class="receipt-preview-stage">${bodyHtml}</div>
+        ${pagerHtml}
+        <div class="receipt-preview-stage${isMultiPdf ? ' is-pdf-scroll' : ''}" data-receipt-pdf-scroll>${bodyHtml}</div>
       `;
+      if (isMultiPdf) {
+        const scrollStage = box.querySelector('[data-receipt-pdf-scroll]');
+        attachPdfScrollViewer(scrollStage, {
+          totalPages: wb.receiptPageCount,
+          initialPage: wb.receiptPage,
+          onPageChange: nextPage => {
+            wb.receiptPage = nextPage;
+            syncReceiptPagerInPlace(box, wb.receiptPageCount);
+          },
+        });
+      }
     } catch (err) {
       box.innerHTML = `<div class="receipt-preview-head"><strong>${escapeHtml(item.file_name)}</strong><button type="button" class="action" data-receipt-close-preview>关闭</button></div><p class="error-line">${escapeHtml(err.message || String(err))}</p>`;
     }
@@ -1417,6 +1802,32 @@ export function createDesensitizationController(deps) {
       }
     });
 
+    bindDelegatedCanvasDrag(
+      els.desensPreviewBody,
+      () => Boolean(wb.drawMode && !wb.busy && currentItem() && !currentItem().excluded),
+      async (bbox, pageNo) => {
+        const item = currentItem();
+        if (!item) return;
+        wb.page = pageNo;
+        await mutateRedactions({
+          item_id: item.item_id,
+          add_manual_box: { page: pageNo, bbox, reason: '人工框选涂黑' },
+        });
+      },
+    );
+
+    bindDelegatedCanvasDrag(
+      els.standardDesensBody,
+      () => Boolean(wb.stdDrawMode && !wb.stdBusy && wb.stdData?.can_manage),
+      async (bbox, pageNo) => {
+        const d = wb.stdData;
+        if (!d) return;
+        wb.stdPage = pageNo;
+        const boxes = [...(d.manual_boxes || []), { page: pageNo, bbox, reason: '库级手动涂黑' }];
+        await applyStandardRedaction({ manual_boxes: boxes });
+      },
+    );
+
     els.desensPreviewToolbar?.addEventListener('click', async e => {
       const btn = e.target.closest('[data-desens-action]');
       if (!btn) return;
@@ -1429,7 +1840,16 @@ export function createDesensitizationController(deps) {
       const item = currentItem();
       if (action === 'mode-single') { wb.compareMode = false; renderPreviewChrome(); await loadSelectedItemPreview(); }
       else if (action === 'mode-compare') { wb.compareMode = true; renderPreviewChrome(); await loadSelectedItemPreview(); }
-      else if (action === 'toggle-draw') { wb.drawMode = !wb.drawMode; renderPreviewChrome(); await loadSelectedItemPreview(); }
+      else if (action === 'toggle-draw') {
+        wb.drawMode = !wb.drawMode;
+        renderPreviewChrome();
+        const redactableStages = els.desensPreviewBody?.querySelectorAll('.desens-canvas-stage[data-redactable="1"]');
+        if (redactableStages?.length) {
+          for (const st of redactableStages) st.classList.toggle('is-drawing', wb.drawMode);
+        } else {
+          await loadSelectedItemPreview();
+        }
+      }
       else if (action === 'toggle-ocr') { wb.showOcrBoxes = !wb.showOcrBoxes; renderPreviewChrome(); await loadSelectedItemPreview(); }
       else if (action === 'add-terms') {
         openCustomTermsDialog(wb.manifest?.custom_terms || [], terms => mutateRedactions({ custom_terms: terms }));
@@ -1476,9 +1896,13 @@ export function createDesensitizationController(deps) {
     els.desensWarningsBar?.addEventListener('click', async e => {
       const jump = e.target.closest('[data-jump-page]');
       if (jump) {
-        wb.page = Number(jump.dataset.jumpPage) || 1;
-        renderPreviewChrome();
-        await loadSelectedItemPreview();
+        const item = currentItem();
+        wb.page = Math.max(1, Math.min(item?.page_count || 1, Number(jump.dataset.jumpPage) || 1));
+        syncWorkbenchPagerInPlace(item?.page_count || 1);
+        if (!scrollToPdfPage(els.desensPreviewBody, wb.page, { smooth: true })) {
+          renderPreviewChrome();
+          await loadSelectedItemPreview();
+        }
         return;
       }
       const quick = e.target.closest('[data-quick-term]');
@@ -1496,11 +1920,15 @@ export function createDesensitizationController(deps) {
       }
       const ocrBtn = e.target.closest('[data-toggle-ocr-box]');
       if (ocrBtn && currentItem()) {
+        const pageRow = e.target.closest('[data-pdf-page-row]');
+        if (pageRow) wb.page = Number(pageRow.dataset.pdfPageRow) || wb.page;
         await mutateRedactions({ item_id: currentItem().item_id, toggle_box_id: ocrBtn.dataset.toggleOcrBox });
         return;
       }
       const delManual = e.target.closest('[data-remove-manual-box]');
       if (delManual && currentItem()) {
+        const pageRow = e.target.closest('[data-pdf-page-row]');
+        if (pageRow) wb.page = Number(pageRow.dataset.pdfPageRow) || wb.page;
         await mutateRedactions({ item_id: currentItem().item_id, remove_manual_box_id: delManual.dataset.removeManualBox });
         return;
       }
@@ -1531,33 +1959,51 @@ export function createDesensitizationController(deps) {
     els.desensPreviewPager?.addEventListener('click', async e => {
       const item = currentItem();
       if (!item) return;
+      const totalPages = Math.max(1, Number(item.page_count) || 1);
       const nav = e.target.closest('[data-page-nav]');
       if (nav) {
-        wb.page = nav.dataset.pageNav === 'prev' ? Math.max(1, wb.page - 1) : Math.min(item.page_count || 1, wb.page + 1);
-        renderPreviewChrome();
-        await loadSelectedItemPreview();
+        wb.page = nav.dataset.pageNav === 'prev' ? Math.max(1, wb.page - 1) : Math.min(totalPages, wb.page + 1);
+        syncWorkbenchPagerInPlace(totalPages);
+        if (!scrollToPdfPage(els.desensPreviewBody, wb.page, { smooth: true })) {
+          renderPreviewChrome();
+          await loadSelectedItemPreview();
+        }
         return;
       }
       const jump = e.target.closest('[data-jump-page]');
       if (jump) {
-        wb.page = Number(jump.dataset.jumpPage) || 1;
-        renderPreviewChrome();
-        await loadSelectedItemPreview();
+        wb.page = Math.max(1, Math.min(totalPages, Number(jump.dataset.jumpPage) || 1));
+        syncWorkbenchPagerInPlace(totalPages);
+        if (!scrollToPdfPage(els.desensPreviewBody, wb.page, { smooth: true })) {
+          renderPreviewChrome();
+          await loadSelectedItemPreview();
+        }
         return;
       }
       const zoomBtn = e.target.closest('[data-zoom]');
       if (zoomBtn) {
         wb.zoom = Math.max(60, Math.min(180, wb.zoom + Number(zoomBtn.dataset.zoom)));
         renderPreviewChrome();
-        await loadSelectedItemPreview();
+        const stages = els.desensPreviewBody?.querySelectorAll('.desens-pdf-scroll-stack .desens-canvas-stage');
+        if (stages?.length) {
+          for (const st of stages) st.style.width = `${wb.zoom}%`;
+          scrollToPdfPage(els.desensPreviewBody, wb.page, { smooth: false });
+        } else {
+          await loadSelectedItemPreview();
+        }
       }
     });
 
     els.desensPreviewPager?.addEventListener('change', async e => {
       if (e.target.id === 'desensPageInput' && currentItem()) {
-        wb.page = Math.max(1, Math.min(currentItem().page_count || 1, Number(e.target.value) || 1));
-        renderPreviewChrome();
-        await loadSelectedItemPreview();
+        const totalPages = Math.max(1, Number(currentItem().page_count) || 1);
+        wb.page = Math.max(1, Math.min(totalPages, Number(e.target.value) || 1));
+        e.target.value = String(wb.page);
+        syncWorkbenchPagerInPlace(totalPages);
+        if (!scrollToPdfPage(els.desensPreviewBody, wb.page, { smooth: true })) {
+          renderPreviewChrome();
+          await loadSelectedItemPreview();
+        }
       }
     });
 
@@ -1584,7 +2030,17 @@ export function createDesensitizationController(deps) {
         const act = btn.dataset.stdAction;
         if (act === 'mode-des') { wb.stdMode = 'desensitized'; await renderStandardDesensBody(); }
         else if (act === 'mode-orig') { wb.stdMode = 'original'; await renderStandardDesensBody(); }
-        else if (act === 'toggle-draw') { wb.stdDrawMode = !wb.stdDrawMode; await renderStandardDesensBody(); }
+        else if (act === 'toggle-draw') {
+          wb.stdDrawMode = !wb.stdDrawMode;
+          btn.classList.toggle('btn-warn-active', wb.stdDrawMode);
+          btn.textContent = wb.stdDrawMode ? '🖌️ 拖框涂黑中' : '🖌️ 拖框涂黑';
+          const stages = els.standardDesensBody?.querySelectorAll('.desens-canvas-stage[data-redactable="1"]');
+          if (stages?.length) {
+            for (const st of stages) st.classList.toggle('is-drawing', wb.stdDrawMode);
+          } else {
+            await renderStandardDesensBody();
+          }
+        }
         else if (act === 'add-terms') {
           openCustomTermsDialog(wb.stdData.custom_terms || [], terms => applyStandardRedaction({ custom_terms: terms }));
         } else if (act === 'replace') {
@@ -1602,14 +2058,32 @@ export function createDesensitizationController(deps) {
       }
       const pNav = e.target.closest('[data-std-page]');
       if (pNav && wb.stdData) {
-        wb.stdPage = pNav.dataset.stdPage === 'prev' ? Math.max(1, wb.stdPage - 1) : Math.min(wb.stdData.page_count || 1, wb.stdPage + 1);
-        await renderStandardDesensBody();
+        const totalPages = Math.max(1, Number(wb.stdData.page_count) || 1);
+        wb.stdPage = pNav.dataset.stdPage === 'prev' ? Math.max(1, wb.stdPage - 1) : Math.min(totalPages, wb.stdPage + 1);
+        syncStdPagerInPlace(totalPages);
+        const scrollBox = els.standardDesensBody?.querySelector('[data-std-pdf-scroll]');
+        if (!scrollToPdfPage(scrollBox, wb.stdPage, { smooth: true })) {
+          await renderStandardDesensBody();
+        }
         return;
       }
       const sBtn = e.target.closest('[data-std-sheet]');
       if (sBtn) {
         wb.stdSheetIndex = Number(sBtn.dataset.stdSheet) || 0;
         await renderStandardDesensBody();
+      }
+    });
+
+    els.standardDesensBody?.addEventListener('change', async e => {
+      if (e.target.matches?.('[data-std-page-input]') && wb.stdData) {
+        const totalPages = Math.max(1, Number(wb.stdData.page_count) || 1);
+        wb.stdPage = Math.max(1, Math.min(totalPages, Number(e.target.value) || 1));
+        e.target.value = String(wb.stdPage);
+        syncStdPagerInPlace(totalPages);
+        const scrollBox = els.standardDesensBody?.querySelector('[data-std-pdf-scroll]');
+        if (!scrollToPdfPage(scrollBox, wb.stdPage, { smooth: true })) {
+          await renderStandardDesensBody();
+        }
       }
     });
 
@@ -1696,16 +2170,36 @@ export function createDesensitizationController(deps) {
       }
       const pBtn = e.target.closest('[data-receipt-page]');
       if (pBtn) {
+        const totalPages = Math.max(1, Number(wb.receiptPageCount) || 1);
         wb.receiptPage = pBtn.dataset.receiptPage === 'prev'
           ? Math.max(1, wb.receiptPage - 1)
-          : Math.min(wb.receiptPageCount || 1, wb.receiptPage + 1);
-        void loadReceiptItemPreview();
+          : Math.min(totalPages, wb.receiptPage + 1);
+        const box = els.receiptModalBody?.querySelector('#receiptInlinePreview');
+        syncReceiptPagerInPlace(box, totalPages);
+        const scrollStage = box?.querySelector('[data-receipt-pdf-scroll]');
+        if (!scrollToPdfPage(scrollStage, wb.receiptPage, { smooth: true })) {
+          void loadReceiptItemPreview();
+        }
         return;
       }
       const sBtn = e.target.closest('[data-receipt-sheet]');
       if (sBtn) {
         wb.receiptSheetIndex = Number(sBtn.dataset.receiptSheet) || 0;
         void loadReceiptItemPreview();
+      }
+    });
+
+    els.receiptModalBody?.addEventListener('change', e => {
+      if (e.target.matches?.('[data-receipt-page-input]')) {
+        const totalPages = Math.max(1, Number(wb.receiptPageCount) || 1);
+        wb.receiptPage = Math.max(1, Math.min(totalPages, Number(e.target.value) || 1));
+        e.target.value = String(wb.receiptPage);
+        const box = els.receiptModalBody?.querySelector('#receiptInlinePreview');
+        syncReceiptPagerInPlace(box, totalPages);
+        const scrollStage = box?.querySelector('[data-receipt-pdf-scroll]');
+        if (!scrollToPdfPage(scrollStage, wb.receiptPage, { smooth: true })) {
+          void loadReceiptItemPreview();
+        }
       }
     });
   }

@@ -3,8 +3,13 @@
  *  文件审核 provider UI (Provider Extension Standard v1).
  */
 
-import { createDesensitizationController } from './desensitization.js?v=11';
-import { createAdminAuditController } from './admin-audit.js?v=2';
+import {
+  createDesensitizationController,
+  attachPdfScrollViewer,
+  scrollToPdfPage,
+  isEagerPdfPage,
+} from './desensitization.js?v=12';
+import { createAdminAuditController } from './admin-audit.js?v=3';
 
 let desensCtrl = null;
 let adminAuditCtrl = null;
@@ -4237,6 +4242,7 @@ function start() {
   desensCtrl.bindDesensitizationEvents();
   adminAuditCtrl = createAdminAuditController({
     api, apiBase, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
+    attachPdfScrollViewer, scrollToPdfPage, isEagerPdfPage,
   });
   adminAuditCtrl.bindAdminAuditEvents();
   if (els.reportPreview && typeof els.reportPreview.addEventListener === 'function') {

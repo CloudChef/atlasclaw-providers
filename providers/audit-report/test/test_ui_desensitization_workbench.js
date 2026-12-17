@@ -764,6 +764,146 @@ test('upload modal and busy buttons render spinning loader animation during acti
   assert.equal(closeUploadIconEl.disabled, false);
 });
 
+test('multi-page PDF continuous scroll viewer lazy-loads distant pages, tracks visible page on scroll, and jumps smoothly', async () => {
+  const mod = await import(pathToFileURL(path.join(uiPath, 'desensitization.js')).href);
+  assert.equal(typeof mod.isEagerPdfPage, 'function');
+  assert.equal(typeof mod.computeVisiblePdfPage, 'function');
+  assert.equal(typeof mod.hydratePdfPageRow, 'function');
+  assert.equal(typeof mod.scrollToPdfPage, 'function');
+  assert.equal(typeof mod.attachPdfScrollViewer, 'function');
+
+  // 1. Eager radius guard prevents loading 200+ pages upfront
+  assert.equal(mod.isEagerPdfPage(1, 1, 1), true);
+  assert.equal(mod.isEagerPdfPage(2, 1, 1), true);
+  assert.equal(mod.isEagerPdfPage(3, 1, 1), false);
+  assert.equal(mod.isEagerPdfPage(120, 1, 1), false);
+  assert.equal(mod.isEagerPdfPage(15, 16, 1), true);
+
+  // 2. Simulated 10-page vertical scroll container (each page 800px tall + 20px gap, viewport 600px)
+  const PAGE_SPAN = 820;
+  const PAGE_HEIGHT = 800;
+  const TOTAL_PAGES = 10;
+  const listeners = Object.create(null);
+
+  const makeImg = (pageNo, eager) => {
+    const attrs = new Map();
+    if (!eager) attrs.set('data-lazy-src', `/preview?page=${pageNo}`);
+    const classes = new Set(eager ? ['desens-pdf-page-img'] : ['desens-pdf-page-img', 'is-lazy']);
+    const stageClasses = new Set(['desens-canvas-stage', 'is-unloaded']);
+    const stage = { classList: { remove: c => stageClasses.delete(c), has: c => stageClasses.has(c) } };
+    return {
+      src: eager ? `/preview?page=${pageNo}` : '',
+      complete: false,
+      naturalWidth: 0,
+      classList: { remove: c => classes.delete(c), has: c => classes.has(c) },
+      getAttribute: k => attrs.get(k) || '',
+      removeAttribute: k => attrs.delete(k),
+      addEventListener(ev, fn) {
+        if (ev === 'load') this._onload = fn;
+      },
+      closest: sel => (sel === '.desens-canvas-stage' ? stage : null),
+      _stageClasses: stageClasses,
+    };
+  };
+
+  let container = null;
+  const rows = Array.from({ length: TOTAL_PAGES }, (_, idx) => {
+    const p = idx + 1;
+    const img = makeImg(p, mod.isEagerPdfPage(p, 1, 1));
+    return {
+      dataset: { pdfPageRow: String(p) },
+      getAttribute: k => (k === 'data-pdf-page-row' ? String(p) : ''),
+      querySelectorAll: sel => (sel === 'img' ? [img] : []),
+      getBoundingClientRect: () => {
+        const top = 100 + idx * PAGE_SPAN - container.scrollTop;
+        return { top, bottom: top + PAGE_HEIGHT, height: PAGE_HEIGHT };
+      },
+      _img: img,
+    };
+  });
+
+  container = {
+    scrollTop: 0,
+    clientHeight: 600,
+    scrollHeight: TOTAL_PAGES * PAGE_SPAN,
+    getBoundingClientRect: () => ({ top: 100, height: 600, bottom: 700 }),
+    querySelectorAll: sel => (sel === '[data-pdf-page-row]' ? rows : []),
+    querySelector: sel => {
+      const m = sel.match(/^\[data-pdf-page-row="(\d+)"\]$/);
+      if (!m) return null;
+      return rows[Number(m[1]) - 1] || null;
+    },
+    scrollTo({ top }) {
+      this.scrollTop = top;
+    },
+    addEventListener(ev, fn) {
+      listeners[ev] = listeners[ev] || [];
+      listeners[ev].push(fn);
+    },
+    removeEventListener(ev, fn) {
+      listeners[ev] = (listeners[ev] || []).filter(f => f !== fn);
+    },
+  };
+
+  // Distant pages start unloaded (no src, only data-lazy-src)
+  assert.equal(rows[0]._img.src, '/preview?page=1');
+  assert.equal(rows[1]._img.src, '/preview?page=2');
+  assert.equal(rows[2]._img.src, '');
+  assert.equal(rows[7]._img.src, '');
+
+  const seenPages = [];
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = fn => { fn(); return 1; };
+  try {
+    const cleanup = mod.attachPdfScrollViewer(container, {
+      totalPages: TOTAL_PAGES,
+      initialPage: 1,
+      onPageChange: p => seenPages.push(p),
+    });
+
+    // User scrolls down to page 4
+    container.scrollTop = 3 * PAGE_SPAN + 40;
+    for (const fn of (listeners.scroll || [])) fn();
+
+    assert.equal(mod.computeVisiblePdfPage(container), 4);
+    assert.deepEqual(seenPages, [4]);
+    // Nearby pages (2..6) hydrated automatically on scroll; distant page 10 still lazy!
+    assert.equal(rows[3]._img.src, '/preview?page=4');
+    assert.equal(rows[4]._img.src, '/preview?page=5');
+    assert.equal(rows[9]._img.src, '');
+
+    // When image finishes loading, .is-unloaded placeholder class is cleared
+    rows[3]._img._onload();
+    assert.equal(rows[3]._img._stageClasses.has('is-unloaded'), false);
+
+    // Clicking jump / typing page 8 scrolls container directly to page 8 and hydrates 7..9
+    const jumped = mod.scrollToPdfPage(container, 8, { smooth: false });
+    assert.equal(jumped, true);
+    assert.equal(rows[7]._img.src, '/preview?page=8');
+    assert.equal(rows[8]._img.src, '/preview?page=9');
+    assert.ok(Math.abs(container.scrollTop - (7 * PAGE_SPAN - 6)) <= 10);
+
+    // Scrolling all the way to the bottom reports page 10
+    container._pdfProgrammaticUntil = 0;
+    container.scrollTop = container.scrollHeight - container.clientHeight;
+    for (const fn of (listeners.scroll || [])) fn();
+    assert.equal(mod.computeVisiblePdfPage(container), 10);
+    assert.equal(seenPages[seenPages.length - 1], 10);
+
+    cleanup();
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+
+  // Verify scroll-stack markup & CSS hooks exist across workbench, standard modal, receipt modal, and admin audit
+  assert.match(desensSource, /desens-pdf-scroll-stack/);
+  assert.match(desensSource, /data-std-pdf-scroll/);
+  assert.match(desensSource, /data-receipt-pdf-scroll/);
+  const adminSource = fs.readFileSync(path.join(uiPath, 'admin-audit.js'), 'utf8');
+  assert.match(adminSource, /data-admin-pdf-scroll/);
+  assert.match(css, /\.desens-canvas-stage\.is-unloaded\b/);
+});
+
 
 
 
