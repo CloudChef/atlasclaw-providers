@@ -599,7 +599,7 @@ export function createDesensitizationController(deps) {
       const p = m.prior_confirmation;
       els.desensPriorBanner.hidden = false;
       els.desensPriorBanner.innerHTML = `
-        <div><strong>检测到完全一致的已确认脱敏包</strong>（校验码 <code>${escapeHtml((p.bundle_sha256 || '').slice(0, 12))}</code>，曾由 ${escapeHtml(p.confirmed_by || '当前用户')} 于 ${escapeHtml(formatTime(p.confirmed_at))} 确认）。如复审无需修改，可直接复用上次确认。</div>
+        <div><strong>检测到一致的已确认脱敏记录</strong>（曾由 ${escapeHtml(p.confirmed_by || '当前用户')} 于 ${escapeHtml(formatTime(p.confirmed_at))} 确认）。如复审无需修改，可直接复用上次确认。</div>
         <button type="button" class="btn btn-primary btn-sm" id="desensReusePriorBtn">复用上次确认并立即审核</button>
       `;
     } else {
@@ -1143,7 +1143,7 @@ export function createDesensitizationController(deps) {
     if (wb.busy || !wb.documentId) return;
     wb.busy = true;
     renderSignoffBar();
-    showToast('正在本地重新脱敏并刷新校验码…', 'info');
+    showToast('正在重新脱敏并更新预览…', 'info');
     try {
       wb.manifest = await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/redactions`, {
         method: 'POST',
@@ -1152,7 +1152,7 @@ export function createDesensitizationController(deps) {
       });
       renderWorkbench();
       await loadSelectedItemPreview();
-      showToast('已更新脱敏结果并刷新锁定摘要', 'success');
+      showToast('已更新脱敏结果', 'success');
     } catch (error) {
       showToast(error.message, 'error');
     } finally {
@@ -1185,7 +1185,7 @@ export function createDesensitizationController(deps) {
       <label>自定义敏感词（每行或逗号分隔，将全量物理擦除）：
         <textarea id="desensCustomTermsInput" rows="5" placeholder="例如：某主机厂简称&#10;保密车型代号&#10;项目内部名称">${escapeHtml((currentTerms || []).join('\n'))}</textarea>
       </label>
-      <p class="muted" style="margin:6px 0 0;">保存后将自动重新脱敏并刷新锁定哈希，请勿填入标准号、样品编号或设备编号。</p>
+      <p class="muted" style="margin:6px 0 0;">保存后将自动重新执行脱敏，请勿填入标准号、样品编号或设备编号。</p>
     `;
     openManagementDialog('追加自定义敏感词', body, async () => {
       const raw = els.managementBody.querySelector('#desensCustomTermsInput')?.value || '';
@@ -1574,7 +1574,6 @@ export function createDesensitizationController(deps) {
         <div><span>确认人：</span><strong>${escapeHtml(r.confirmed_by || '')}</strong></div>
         <div><span>确认时间：</span>${escapeHtml(formatTime(r.confirmed_at))}</div>
         <div><span>送审材料：</span><strong>${Number(r.included_count || 0)} 份</strong>${excCount > 0 ? `（已排除 ${excCount} 项）` : ''}</div>
-        <div><span>全包校验码：</span><code>${escapeHtml((r.bundle_sha256 || '').slice(0, 12))}</code></div>
         ${(r.custom_terms || []).length ? `<div><span>追加敏感词：</span>${escapeHtml(r.custom_terms.join('、'))}</div>` : ''}
       </div>
       <div id="receiptInlinePreview" class="receipt-inline-preview" ${wb.receiptSelectedId ? '' : 'hidden'}></div>
@@ -1870,7 +1869,7 @@ export function createDesensitizationController(deps) {
         wb.page = 1;
         renderWorkbench();
         await loadSelectedItemPreview();
-        showToast('已替换为人工精修脱敏件并刷新校验码', 'success');
+        showToast('已替换为上传的脱敏件', 'success');
       } catch (error) {
         showToast(error.message, 'error');
       } finally {
