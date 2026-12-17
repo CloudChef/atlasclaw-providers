@@ -303,3 +303,50 @@ def test_lean_cross_group_plan_isolates_visual_cross_rules_from_text_cross_rules
     for g in plan["groups"]:
         if "R32" not in g["rule_ids"]:
             assert not any(audit_cross_groups.is_visual_cross_rule(rules_map[rid]) for rid in g["rule_ids"])
+
+
+def test_single_project_report_prunes_inter_project_rules_and_packs_into_two_groups() -> None:
+    import audit_cross_groups
+    import audit_workflow
+
+    rules_map = {
+        **{f"R{i:02d}": {"title": f"封面目录与页码核查 {i}", "fail_when": "目录章节号跳号或报告编号不一致"} for i in range(1, 13)},
+        "R08": {"title": "检测标准的一致性", "fail_when": "相同检测标准在正文不同位置写法不一致"},
+        "R10": {"title": "目录结果评价验证", "fail_when": "目录部分的结果评价与正文不一致"},
+        "R12": {"title": "顺序试验日期冲突", "fail_when": "顺序试验中检测日期出现不合理先后"},
+        "R20": {"title": "环境箱档期重合", "fail_when": "一天以上的重合检测日期内使用了相同设备"},
+        "R22": {"title": "设备重复性检查", "fail_when": "在有重合的检测日期时段内重复使用相同编号设备"},
+        "R32": {"title": "照片复用或误用检查", "fail_when": "不同检测项目存在照片复用或误用", "requires": ["image"]},
+        "R35": {"title": "相同信息一致性核查", "fail_when": "报告中重复出现的内容信息需一致"},
+        "R38": {"title": "签发日期逻辑性", "fail_when": "签发日期早于检测日期或到样日期"},
+    }
+    facts = [
+        {"project_id": "3.1", "id": "F1", "rule_ids": ["R08", "R10", "R20", "R22", "R32", "R35", "R38"]},
+    ]
+    plan, errs = audit_cross_groups.build_lean_cross_group_plan(
+        ["3.1"], facts, list(rules_map.keys()), [1, 2, 3, 4, 5],
+        rules_map=rules_map, has_report_attachments=False, has_standard_library=True,
+    )
+    assert errs == []
+    disp_map = {d["rule_id"]: d["disposition"] for d in plan["rule_dispositions"]}
+    # Pure inter-project comparison rules are pruned on a 1-project report
+    for pruned_id in ("R12", "R20", "R22", "R32"):
+        assert disp_map[pruned_id] == "project_only"
+    # Remaining 15 rules pack into 2 balanced groups (G1/G2) instead of 5 fragmented groups (G1..G5)!
+    assert len(plan["groups"]) == 2
+    assert [g["id"] for g in plan["groups"]] == ["G1", "G2"]
+
+    # Bare numeric rule_id ("22" -> "R22", "2" -> "R02") normalizes cleanly without triggering retry
+    raw_contract = (
+        "正文说明\n```audit_contract\n"
+        '{"rules":[{"rule_id":"22","evidence":null},{"rule_id":"2","evidence":[]}],'
+        '"materials":[{"reference_id":"M01","status":"used","rule_ids":["22"],"evidence":[]}],'
+        '"facts":[{"id":"F1","rule_ids":"r22","evidence":[]}]}\n```'
+    )
+    normalized = audit_workflow._normalize_contract_json_safe(
+        raw_contract, "audit_contract", expected_rule_ids=["R02", "R22"],
+    )
+    assert '"rule_id":"R22"' in normalized
+    assert '"rule_id":"R02"' in normalized
+    assert '"rule_ids":["R22"]' in normalized
+

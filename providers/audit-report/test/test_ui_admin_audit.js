@@ -116,3 +116,96 @@ test('admin-audit badge and time format helpers classify desensitization, audit,
   assert.equal(mod.categoryBadgeClass('deletion'), 'admin-cat-deletion');
   assert.match(mod.formatTimeWithSeconds('2026-12-16T03:30:45Z'), /2026年12月16日/);
 });
+
+test('createAdminAuditController renders loading state immediately and deduplicates in-flight overview across subview switches', async () => {
+  const mod = await import(pathToFileURL(path.join(uiPath, 'admin-audit.js')).href);
+  const calls = [];
+  let resolveOverview;
+  let resolveDocs;
+  let resolveEvents;
+
+  const docTable = { hidden: true };
+  const eventTable = { hidden: true };
+  const subBtns = [
+    { dataset: { adminSubview: 'documents' }, classList: { toggle() {} }, setAttribute() {} },
+    { dataset: { adminSubview: 'events' }, classList: { toggle() {} }, setAttribute() {} },
+  ];
+  let clickHandler = null;
+  const els = {
+    adminAuditView: {
+      querySelectorAll: sel => (sel === '[data-admin-subview]' ? subBtns : []),
+      addEventListener: (ev, fn) => { if (ev === 'click') clickHandler = fn; },
+    },
+    adminAuditKpis: { innerHTML: '' },
+    adminAuditCount: { textContent: '共 0 条记录' },
+    adminAuditPageLabel: { textContent: '' },
+    adminAuditPrev: { disabled: false, addEventListener() {} },
+    adminAuditNext: { disabled: false, addEventListener() {} },
+    adminAuditPageSize: { value: '20', addEventListener() {} },
+    adminDocTableWrap: { hidden: false, querySelector: () => docTable },
+    adminDocRows: { innerHTML: '' },
+    adminDocEmpty: { hidden: true },
+    adminEventTableWrap: { hidden: true, querySelector: () => eventTable },
+    adminEventRows: { innerHTML: '' },
+    adminEventEmpty: { hidden: true },
+  };
+
+  const api = url => {
+    calls.push(url);
+    if (url === '/admin/audit/overview') {
+      return new Promise(r => { resolveOverview = r; });
+    }
+    if (url.startsWith('/admin/audit/documents')) {
+      return new Promise(r => { resolveDocs = r; });
+    }
+    if (url.startsWith('/admin/audit/events')) {
+      return new Promise(r => { resolveEvents = r; });
+    }
+    return Promise.resolve({});
+  };
+
+  const ctrl = mod.createAdminAuditController({
+    api,
+    apiBase: () => '/api/providers/audit-report/default',
+    escapeHtml: s => String(s ?? ''),
+    formatTime: s => String(s ?? ''),
+    formatDurationHuman: s => `${s}s`,
+    showToast() {},
+    fileBadge: () => '',
+    els,
+  });
+  ctrl.bindAdminAuditEvents();
+
+  // Start initial load -> loading skeleton & count appear immediately (never blank / '共 0 条记录')
+  const p1 = ctrl.loadAdminAudit({ refreshOverview: true });
+  assert.match(els.adminAuditKpis.innerHTML, /加载中/);
+  assert.equal(els.adminAuditCount.textContent, '正在加载系统审计数据…');
+  assert.match(els.adminDocRows.innerHTML, /正在加载文档脱敏与审核台账/);
+
+  // User switches to 'events' subview BEFORE overview finishes -> overview is NOT re-fetched!
+  clickHandler({
+    target: {
+      closest: sel => (sel === '[data-admin-subview]' ? { dataset: { adminSubview: 'events' } } : null),
+    },
+  });
+  assert.equal(calls.filter(u => u === '/admin/audit/overview').length, 1);
+  assert.match(els.adminEventRows.innerHTML, /正在加载全量操作审计日志/);
+
+  resolveOverview({
+    summary: { total_documents: 22, active_documents: 21, deleted_documents: 1, total_events: 84, today_events: 12, sensitive_ops_count: 2 },
+    actors: ['admin'],
+  });
+  resolveEvents({
+    items: [{ event_id: 'e1', timestamp: '2026-12-17T04:00:00Z', actor_name: 'admin', category: 'audit', category_label: 'AI 审核', action: 'audit.completed', action_label: '文档审核完成', target_name: '测试报告.pdf', summary: '审核完成' }],
+    total: 84,
+    page: 1,
+  });
+  resolveDocs({ items: [], total: 22, page: 1 });
+  await p1;
+  await new Promise(r => setTimeout(r, 10));
+
+  assert.match(els.adminAuditKpis.innerHTML, /84/);
+  assert.equal(els.adminAuditCount.textContent, '共 84 条操作审计日志');
+  assert.match(els.adminEventRows.innerHTML, /测试报告\.pdf/);
+});
+

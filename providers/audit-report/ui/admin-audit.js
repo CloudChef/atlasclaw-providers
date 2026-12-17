@@ -75,6 +75,9 @@ export function createAdminAuditController(deps) {
     eventTotal: 0,
     eventItems: [],
     overview: null,
+    overviewPromise: null,
+    loading: false,
+    loadError: '',
     reqVersion: 0,
     searchTimer: null,
     // Detail modal state
@@ -361,15 +364,88 @@ export function createAdminAuditController(deps) {
     if (els.adminAuditPageSize) els.adminAuditPageSize.value = String(pageSize);
   }
 
+  function renderLoadingState() {
+    if (!adm.overview && els.adminAuditKpis) {
+      els.adminAuditKpis.innerHTML = ['提交文档总数', '脱敏合规统计', 'AI 审核结果统计', '全量操作审计流水']
+        .map(label => `
+          <div class="admin-kpi-card">
+            <span class="admin-kpi-label">${escapeHtml(label)}</span>
+            <strong class="admin-kpi-value"><span class="loading-inline">加载中…</span></strong>
+            <span class="admin-kpi-sub">正在同步系统审计台账</span>
+          </div>
+        `).join('');
+    }
+    if (els.adminAuditCount) {
+      els.adminAuditCount.textContent = '正在加载系统审计数据…';
+    }
+    const isDocs = adm.subview === 'documents';
+    if (isDocs && !adm.docItems.length && els.adminDocRows) {
+      if (els.adminDocEmpty) els.adminDocEmpty.hidden = true;
+      const table = els.adminDocTableWrap?.querySelector('table');
+      if (table) table.hidden = false;
+      els.adminDocRows.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:28px;"><span class="loading-inline">正在加载文档脱敏与审核台账…</span></td></tr>';
+    } else if (!isDocs && !adm.eventItems.length && els.adminEventRows) {
+      if (els.adminEventEmpty) els.adminEventEmpty.hidden = true;
+      const table = els.adminEventTableWrap?.querySelector('table');
+      if (table) table.hidden = false;
+      els.adminEventRows.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:28px;"><span class="loading-inline">正在加载全量操作审计日志…</span></td></tr>';
+    }
+  }
+
+  function renderErrorState(message) {
+    const isDocs = adm.subview === 'documents';
+    const rowsEl = isDocs ? els.adminDocRows : els.adminEventRows;
+    const emptyEl = isDocs ? els.adminDocEmpty : els.adminEventEmpty;
+    const wrapEl = isDocs ? els.adminDocTableWrap : els.adminEventTableWrap;
+    const colspan = isDocs ? 7 : 6;
+    if (emptyEl) emptyEl.hidden = true;
+    const table = wrapEl?.querySelector('table');
+    if (table) table.hidden = false;
+    if (rowsEl) {
+      rowsEl.innerHTML = `<tr><td colspan="${colspan}" style="text-align:center;padding:28px;color:#b91c1c;">加载系统审计记录失败：${escapeHtml(message || '网络或服务异常')}（请点击右上角「刷新」重试）</td></tr>`;
+    }
+    if (els.adminAuditCount) {
+      els.adminAuditCount.textContent = '加载系统审计记录失败';
+    }
+  }
+
+  function ensureOverview(force = false) {
+    if (!force && adm.overview) {
+      renderKpis();
+      return Promise.resolve(adm.overview);
+    }
+    if (!force && adm.overviewPromise) {
+      return adm.overviewPromise;
+    }
+    const p = api('/admin/audit/overview')
+      .then(res => {
+        adm.overview = res;
+        renderKpis();
+        return res;
+      })
+      .finally(() => {
+        if (adm.overviewPromise === p) adm.overviewPromise = null;
+      });
+    adm.overviewPromise = p;
+    return p;
+  }
+
   async function loadAdminAudit({ refreshOverview = true } = {}) {
     const ver = ++adm.reqVersion;
+    adm.loading = true;
+    adm.loadError = '';
     syncSubviewControls();
     syncDatePresetButtons();
+    renderLoadingState();
     try {
-      const tasks = [];
-      if (refreshOverview || !adm.overview) {
-        tasks.push(api('/admin/audit/overview').then(res => { adm.overview = res; }));
-      }
+      const overviewTask = ensureOverview(Boolean(refreshOverview)).catch(err => {
+        // Keep overview failure non-fatal to the main table if table succeeds, unless both fail
+        if (!adm.overview && ver === adm.reqVersion) {
+          showToast(`加载审计统计概览失败：${err.message}`, 'error');
+        }
+        return null;
+      });
+      let listTask;
       if (adm.subview === 'documents') {
         const params = new URLSearchParams({
           page: String(adm.docPage),
@@ -382,11 +458,12 @@ export function createAdminAuditController(deps) {
         if (adm.lifecycle) params.set('lifecycle', adm.lifecycle);
         if (adm.dateFrom) params.set('date_from', adm.dateFrom);
         if (adm.dateTo) params.set('date_to', adm.dateTo);
-        tasks.push(api(`/admin/audit/documents?${params.toString()}`).then(res => {
+        listTask = api(`/admin/audit/documents?${params.toString()}`).then(res => {
+          if (ver !== adm.reqVersion) return;
           adm.docItems = res.items || [];
           adm.docTotal = Number(res.total || 0);
           adm.docPage = Number(res.page || 1);
-        }));
+        });
       } else {
         const params = new URLSearchParams({
           page: String(adm.eventPage),
@@ -397,20 +474,25 @@ export function createAdminAuditController(deps) {
         if (adm.category) params.set('category', adm.category);
         if (adm.dateFrom) params.set('date_from', adm.dateFrom);
         if (adm.dateTo) params.set('date_to', adm.dateTo);
-        tasks.push(api(`/admin/audit/events?${params.toString()}`).then(res => {
+        listTask = api(`/admin/audit/events?${params.toString()}`).then(res => {
+          if (ver !== adm.reqVersion) return;
           adm.eventItems = res.items || [];
           adm.eventTotal = Number(res.total || 0);
           adm.eventPage = Number(res.page || 1);
-        }));
+        });
       }
-      await Promise.all(tasks);
+      await Promise.all([listTask, overviewTask]);
       if (ver !== adm.reqVersion) return;
-      renderKpis();
+      adm.loading = false;
+      if (adm.overview) renderKpis();
       if (adm.subview === 'documents') renderDocumentsTable();
       else renderEventsTable();
     } catch (error) {
       if (ver === adm.reqVersion) {
-        showToast(`加载系统审计记录失败：${error.message}`, 'error');
+        adm.loading = false;
+        adm.loadError = error?.message || '未知错误';
+        renderErrorState(adm.loadError);
+        showToast(`加载系统审计记录失败：${adm.loadError}`, 'error');
       }
     }
   }

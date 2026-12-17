@@ -49,6 +49,36 @@ ADMIN_AUDIT_OPERATION = "audit.trail.view"
 AUDIT_RESOURCE = "report_audit"
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _USER_CACHE: dict[int, tuple[float, dict[str, str]]] = {}
+_DOC_INSPECT_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_SYNC_STATE_TTL_SECONDS = 3.0
+_TENANT_SYNC_CACHE: dict[tuple[str, str], tuple[float, dict[str, dict[str, Any]], list[dict[str, Any]]]] = {}
+_INFLIGHT_TENANT_SYNC: dict[tuple[str, str], tuple[int, asyncio.Task[tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]]]] = {}
+_TENANT_CACHE_EPOCH: dict[str, int] = {}
+
+
+def _stat_mtime_ns(path: Path | None) -> int:
+    if path is None:
+        return 0
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _tenant_cache_root_key(host: Any) -> str:
+    try:
+        return str(tenant_report_root(host).resolve())
+    except Exception:
+        return str(getattr(host, "data_dir", "default"))
+
+
+def invalidate_tenant_audit_cache(host: Any) -> None:
+    """Immediately invalidate cached audit state for a tenant upon any mutation."""
+    root_key = _tenant_cache_root_key(host)
+    _TENANT_CACHE_EPOCH[root_key] = _TENANT_CACHE_EPOCH.get(root_key, 0) + 1
+    for key in list(_TENANT_SYNC_CACHE):
+        if key[0] == root_key:
+            _TENANT_SYNC_CACHE.pop(key, None)
 
 CATEGORY_LABELS: dict[str, str] = {
     "document": "文档提交",
@@ -297,6 +327,33 @@ def _inspect_doc_artifacts_sync(
             run_dir = candidates[0]
             attempt_id = run_dir.name
 
+    raw_owner_hint = str(doc_record.get("owner_id") or doc_record.get("user_id") or "").strip()
+    if not raw_owner_hint and doc_dir.parent.name == "documents":
+        raw_owner_hint = doc_dir.parent.parent.name
+    inspect_cache_key = (
+        str(doc_dir),
+        doc_id,
+        str(doc_record.get("status") or ""),
+        str(doc_record.get("updated_at") or ""),
+        str(doc_record.get("report_generated_at") or ""),
+        str(doc_record.get("desensitized_path") or ""),
+        str(doc_record.get("report_path") or ""),
+        int(doc_record.get("findings_total") or 0),
+        int(doc_record.get("findings_review") or 0),
+        str(run_dir or ""),
+        _stat_mtime_ns(doc_dir),
+        _stat_mtime_ns(run_dir / "desensitization" / "confirmation-receipt.json") if run_dir else 0,
+        _stat_mtime_ns(run_dir / "desensitization" / "bundle-manifest.json") if run_dir else 0,
+        _stat_mtime_ns(run_dir / "verification.json") if run_dir else 0,
+        _stat_mtime_ns(run_dir / "workflow.json") if run_dir else 0,
+        _stat_mtime_ns(run_dir / "audit-report.html") if run_dir else 0,
+        _stat_mtime_ns(run_dir / "audit-report.docx") if run_dir else 0,
+        str(user_map.get(raw_owner_hint) or user_map.get(raw_owner_hint.lower()) or ""),
+    )
+    cached_inspected = _DOC_INSPECT_CACHE.get(inspect_cache_key)
+    if cached_inspected is not None:
+        return dict(cached_inspected)
+
     receipt: dict[str, Any] = {}
     bundle_manifest: dict[str, Any] = {}
     if run_dir is not None:
@@ -420,7 +477,7 @@ def _inspect_doc_artifacts_sync(
         or (ver_dir and (ver_dir / "audit-report.docx").is_file())
     )
 
-    return {
+    inspected_result = {
         "document_id": doc_id,
         "file_name": str(doc_record.get("file_name") or (bundle_manifest.get("items") or [{}])[0].get("file_name") or doc_id),
         "extension": str(doc_record.get("extension") or Path(str(doc_record.get("file_name") or "")).suffix.lower() or ""),
@@ -467,6 +524,10 @@ def _inspect_doc_artifacts_sync(
         "has_report_docx": docx_exists,
         "_doc_dir": str(doc_dir.resolve()) if doc_dir.exists() else "",
     }
+    if len(_DOC_INSPECT_CACHE) >= 2048:
+        _DOC_INSPECT_CACHE.pop(next(iter(_DOC_INSPECT_CACHE)), None)
+    _DOC_INSPECT_CACHE[inspect_cache_key] = dict(inspected_result)
+    return inspected_result
 
 
 def _db_row_to_event(row: dict[str, Any]) -> dict[str, Any]:
@@ -550,6 +611,7 @@ async def record_event(
                 "created_at": now_iso,
             },
         )
+        invalidate_tenant_audit_cache(host)
         return _db_row_to_event(row)
     except Exception:
         logger.warning("Failed to insert report_audit event action=%s target=%s", action, target_id, exc_info=True)
@@ -726,6 +788,7 @@ async def archive_document_before_delete(
                 "created_at": now_iso,
             },
         )
+        invalidate_tenant_audit_cache(host)
     except Exception:
         logger.warning("Failed to archive desensitized ZIP before deleting %s", document.get("id"), exc_info=True)
 
@@ -920,7 +983,45 @@ async def _fetch_all_tenant_db_documents(host: Any) -> list[dict[str, Any]]:
         return []
 
 
+def _clone_audit_state(
+    ledger: dict[str, dict[str, Any]],
+    events: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    return {k: dict(v) for k, v in ledger.items()}, [dict(e) for e in events]
+
+
 async def sync_tenant_audit_state(context: Any) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Coalesce concurrent tenant audit queries via singleflight + short TTL cache."""
+    host = getattr(context, "host", context)
+    root_key = _tenant_cache_root_key(host)
+    can_lib_chg = "1" if standards_service.can_operation(context, "library.access.manage") else "0"
+    cache_key = (root_key, can_lib_chg)
+
+    now_ts = time.monotonic()
+    cached = _TENANT_SYNC_CACHE.get(cache_key)
+    if cached is not None and (now_ts - cached[0]) < _SYNC_STATE_TTL_SECONDS:
+        return _clone_audit_state(cached[1], cached[2])
+
+    epoch_before = _TENANT_CACHE_EPOCH.get(root_key, 0)
+    inflight = _INFLIGHT_TENANT_SYNC.get(cache_key)
+    if inflight is not None and inflight[0] == epoch_before and not inflight[1].done():
+        ledger_res, events_res = await asyncio.shield(inflight[1])
+        return _clone_audit_state(ledger_res, events_res)
+
+    task = asyncio.create_task(_sync_tenant_audit_state_uncached(context))
+    _INFLIGHT_TENANT_SYNC[cache_key] = (epoch_before, task)
+    try:
+        ledger_res, events_res = await asyncio.shield(task)
+        if _TENANT_CACHE_EPOCH.get(root_key, 0) == epoch_before:
+            _TENANT_SYNC_CACHE[cache_key] = (time.monotonic(), ledger_res, events_res)
+        return _clone_audit_state(ledger_res, events_res)
+    finally:
+        cur_inflight = _INFLIGHT_TENANT_SYNC.get(cache_key)
+        if cur_inflight is not None and cur_inflight[1] is task:
+            _INFLIGHT_TENANT_SYNC.pop(cache_key, None)
+
+
+async def _sync_tenant_audit_state_uncached(context: Any) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     """Synchronize live documents + `report_audit` DB rows + idempotent historical backfill into `report_audit`."""
     host = getattr(context, "host", context)
     db = getattr(host, "db", None)

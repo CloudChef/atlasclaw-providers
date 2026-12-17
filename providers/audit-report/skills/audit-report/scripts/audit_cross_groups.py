@@ -638,6 +638,10 @@ _CROSS_PROJECT_KEYWORDS = (
     "日期的逻辑性", "签发日期", "到样日期", "收样日期", "标准库",
 )
 _CROSS_ATTACHMENT_KEYWORDS = ("多份文档交叉", "委托单", "试验大纲", "测试计划", "原始记录")
+_SINGLE_PROJECT_PRUNABLE_CROSS_KEYWORDS = (
+    "顺序试验", "一天以上的重合", "重合的检测日期", "日期冲突", "不同检测项目",
+)
+_PUBLIC_OR_COVER_ANCHORS = ("目录", "封面", "签发", "到样", "收样", "标准库", "页眉", "页脚")
 _PROJECT_ONLY_KEYWORDS = (
     "单项测试", "单项试验", "校准有效期", "覆盖到检测日期",
     "散发类", "生产日期大于15天", "要求时长", "时间的有效性",
@@ -684,6 +688,7 @@ def classify_rule_cross_scope(
     *,
     has_report_attachments: bool = False,
     has_standard_library: bool = True,
+    project_count: int | None = None,
 ) -> tuple[str, str]:
     """Dynamically classify ANY rule into `project_only` | `public_page` | `cross`.
 
@@ -732,6 +737,14 @@ def classify_rule_cross_scope(
         c in text for c in ("日期冲突", "重合的检测日期", "重复使用", "复用", "误用", "目录部分的结果评价", "相同信息一致性")
     ):
         return "project_only", "单项检测内部规则，已在各分项审核内完整核查，公共页无需重复核验"
+
+    if (
+        project_count is not None
+        and project_count <= 1
+        and any(k in text for k in _SINGLE_PROJECT_PRUNABLE_CROSS_KEYWORDS)
+        and not any(a in text for a in _PUBLIC_OR_COVER_ANCHORS)
+    ):
+        return "project_only", "报告仅含单个检测项目，无跨项目对比对象，已在分项审核内完整核查"
 
     if any(k in text for k in _CROSS_PROJECT_KEYWORDS):
         return "cross", "涉及跨项目对比或全文一致性，纳入跨项目一致性核查组"
@@ -791,6 +804,7 @@ def build_lean_cross_group_plan(
             rmap.get(rid),
             has_report_attachments=has_report_attachments,
             has_standard_library=has_standard_library,
+            project_count=len(project_ids),
         )
         rel_facts = list(fact_ids_by_rule.get(rid, []))
         if bucket == "project_only":
@@ -846,16 +860,18 @@ def build_lean_cross_group_plan(
             pos += sz
         return chunks
 
-    combined_active = public_rules + cross_rules
     visual_cross_rules = [rid for rid in cross_rules if is_visual_cross_rule(rmap.get(rid))]
     text_cross_rules = [rid for rid in cross_rules if rid not in set(visual_cross_rules)]
-    needs_sharding = len(project_ids) >= 4 or len(facts) >= 20 or len(combined_active) > max_rules_per_group
-    public_cap = min(max_rules_per_group, 6) if needs_sharding else max_rules_per_group
-    cross_cap = min(max_rules_per_group, 5) if needs_sharding else max_rules_per_group
-    if not combined_active:
+    ordered_active = public_rules + text_cross_rules + visual_cross_rules
+    needs_heavy_sharding = len(project_ids) >= 6 or len(facts) >= 24
+    public_cap = min(max_rules_per_group, 6) if needs_heavy_sharding else max_rules_per_group
+    cross_cap = min(max_rules_per_group, 5) if needs_heavy_sharding else max_rules_per_group
+    if not ordered_active:
         rule_buckets: list[list[str]] = []
-    elif not needs_sharding and len(combined_active) <= max_rules_per_group:
-        rule_buckets = [combined_active]
+    elif not needs_heavy_sharding:
+        # Small/medium reports (1–5 projects, <24 cross facts): pack into 1–2 balanced groups
+        # of up to `max_rules_per_group` (12) instead of over-sharding into 5 contending LLM calls.
+        rule_buckets = _split_chunks(ordered_active, max_rules_per_group)
     else:
         rule_buckets = (
             _split_chunks(public_rules, public_cap)
