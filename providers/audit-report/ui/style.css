@@ -1467,6 +1467,7 @@ button.is-loading::before {
 
 .desens-struct-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
 .desens-struct-grid.is-compare { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.desens-struct-col { min-width: 0; }
 .desens-sheet-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
 .desens-sheet-tab {
   border: 1px solid var(--audit-border); background: #fff; border-radius: 6px; padding: 4px 10px;
@@ -2091,7 +2092,8 @@ button.progress-doc-link,
   color: #0f172a;
   font-size: 13px;
   line-height: 1.5;
-  overflow-x: auto;
+  max-height: 62vh;
+  overflow: auto;
 }
 
 .desens-docx-header {

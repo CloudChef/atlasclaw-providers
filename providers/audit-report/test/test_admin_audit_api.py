@@ -371,6 +371,22 @@ def test_cross_user_lifecycle_desensitized_content_and_post_delete_compliance_ar
         assert live_row["verdict"] == "不通过"
         assert live_row["findings_total"] == 2
         assert live_row["grade_summary"] == {"A": 1, "B": 1, "C": 0}
+        assert live_row["has_desensitized_pdf"] is True
+
+        admin.path_params = {"document_id": doc_id}
+        live_detail = await handlers.admin_get_audit_document_detail(_Request(), admin)
+        assert live_detail["document"]["urls"]["desensitized_pdf"]
+        live_pdf_resp = await handlers.admin_preview_desensitized_pdf(_Request(), admin)
+        assert live_pdf_resp.status_code == 200
+        live_att_item = next(i for i in live_detail["desensitized_items"] if i["category"] == "attachment")
+        admin.path_params = {"document_id": doc_id, "item_id": live_att_item["item_id"]}
+        live_att_resp = await handlers.admin_preview_desensitized_item(_Request(), admin)
+        assert live_att_resp.status_code == 200
+        live_att_raw = live_att_resp.body.decode("utf-8")
+        assert secret_client not in live_att_raw
+        assert "13812345678" not in live_att_raw
+        live_att_json = json.loads(live_att_raw)
+        assert all("before" not in d for d in (live_att_json.get("diff_preview") or []))
 
         # 4. Now Bob DELETES his own document!
         bob.path_params = {"document_id": doc_id}

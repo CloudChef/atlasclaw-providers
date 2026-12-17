@@ -571,6 +571,23 @@ def _extract_docx_table_struct(tbl_el: Any, depth: int = 0) -> dict[str, Any]:
     return {"rows": clean_rows}
 
 
+def _mark_changed_docx_table_cells(des_tbl: dict[str, Any], orig_tbl: dict[str, Any]) -> None:
+    des_rows = des_tbl.get("rows") or []
+    orig_rows = orig_tbl.get("rows") or []
+    for r_idx, d_row in enumerate(des_rows):
+        o_row = orig_rows[r_idx] if r_idx < len(orig_rows) else []
+        for c_idx, d_cell in enumerate(d_row):
+            o_cell = o_row[c_idx] if c_idx < len(o_row) else None
+            if o_cell is not None:
+                if d_cell.get("text") != o_cell.get("text") or bool(d_cell.get("has_image")) != bool(o_cell.get("has_image")):
+                    d_cell["masked"] = True
+                d_subs = d_cell.get("subtables") or []
+                o_subs = o_cell.get("subtables") or []
+                for s_idx, d_sub in enumerate(d_subs):
+                    if s_idx < len(o_subs):
+                        _mark_changed_docx_table_cells(d_sub, o_subs[s_idx])
+
+
 def _build_docx_preview(
     desensitized_path: Path,
     original_path: Path | None,
@@ -581,10 +598,16 @@ def _build_docx_preview(
 ) -> dict[str, Any]:
     import docx
 
-    target = original_path if (mode == "original" and original_path and original_path.is_file()) else desensitized_path
+    has_orig = bool(original_path and original_path.is_file())
+    target = original_path if (mode == "original" and has_orig) else desensitized_path
     if not target.is_file():
         raise ProviderError("DOCX file not found.", status_code=404, code="file_not_found")
     document = docx.Document(str(target))
+    orig_doc = (
+        docx.Document(str(original_path))
+        if (mode != "original" and has_orig and original_path.resolve() != target.resolve())
+        else None
+    )
     w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
     headers_out: list[dict[str, Any]] = []
@@ -609,6 +632,11 @@ def _build_docx_preview(
                         seen_hdr_texts.add(p_txt)
                     headers_out.append({"type": "paragraph", "text": p_txt, **({"has_image": True} if has_img else {})})
 
+    orig_body_tables = (
+        [ch for ch in orig_doc.element.body if str(ch.tag) == f"{w_ns}tbl"]
+        if orig_doc is not None
+        else []
+    )
     blocks_out: list[dict[str, Any]] = []
     fallback_lines: list[str] = []
     table_counter = 0
@@ -623,6 +651,9 @@ def _build_docx_preview(
             table_counter += 1
             if table_counter <= 40:
                 t_struct = _extract_docx_table_struct(child, 0)
+                if orig_doc is not None and (table_counter - 1) < len(orig_body_tables):
+                    orig_struct = _extract_docx_table_struct(orig_body_tables[table_counter - 1], 0)
+                    _mark_changed_docx_table_cells(t_struct, orig_struct)
                 if t_struct["rows"]:
                     blocks_out.append({"type": "table", **t_struct})
                     for r in t_struct["rows"]:
@@ -634,6 +665,7 @@ def _build_docx_preview(
     return {
         "preview_type": "docx",
         "mode": mode,
+        "exact_cell_mask": orig_doc is not None,
         "headers": headers_out,
         "blocks": blocks_out,
         "content": text[:max_chars],
@@ -2598,7 +2630,7 @@ async def replace_document_desensitization_item(
     try:
         await asyncio.to_thread(tmp_path.write_bytes, file_bytes)
         await asyncio.to_thread(validate_upload, tmp_path, uploaded_name or f"desensitized{uploaded_ext}")
-        await asyncio.to_thread(tmp_path.replace, dest_path)
+        await asyncio.to_thread(_replace_file_with_retry, tmp_path, dest_path)
     finally:
         tmp_path.unlink(missing_ok=True)
 

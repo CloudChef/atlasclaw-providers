@@ -495,3 +495,82 @@ def test_windows_replace_retry_and_friendly_error_sanitization(tmp_path: Path, m
     assert "WinError" not in friendly
     assert "重新执行文档脱敏" in friendly
 
+
+def test_self_review_table_detection_fast_skip_and_overredaction_guards(tmp_path: Path) -> None:
+    source = tmp_path / "guards.pdf"
+    output = tmp_path / "guards-out.pdf"
+    with pymupdf.open() as pdf:
+        # Page 1: Short single-line inline company name stopping mid-page with subtitle directly below
+        p1 = pdf.new_page()
+        p1.insert_text((60, 100), "委托单位名称：上海星辰汽车部件有限公司", fontname="china-s")
+        p1.insert_text((60, 114), "检测报告正文", fontname="china-s")
+        p1.insert_text((60, 128), "第 1 页 共 14 页", fontname="china-s")
+
+        # Page 2: Pure technical data page with "Report No." and "Page No." header/footer
+        p2 = pdf.new_page()
+        p2.insert_text((60, 40), "Report No.: GDTSQ2603799A01   Page No.: 2 / 14")
+        p2.insert_text((60, 100), "Test Item: Low Temperature Storage (-40C, 48h)")
+        p2.insert_text((60, 120), "Test Result: Appearance normal, ΔE = 0.42, Verdict: OK")
+
+        # Page 3: Wrapped address page that SHOULD trigger table detection
+        p3 = pdf.new_page()
+        p3.insert_text((60, 40), "Report No.: GDTSQ2603799A01   Page No.: 3 / 14")
+        p3.insert_text((60, 100), "No. 351 Jinqian Road, Changxing County, Huzhou City")
+        pdf.save(source)
+
+    def _parse_page_lines(page):
+        flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+        parsed = []
+        for block in page.get_text("rawdict", flags=flags).get("blocks", []):
+            for ln in block.get("lines", []):
+                spans = ln.get("spans", [])
+                chars = [c for sp in spans for c in sp.get("chars", [])]
+                txt = "".join(c["c"] for c in chars)
+                if txt.strip():
+                    parsed.append({
+                        "text": txt,
+                        "rect": pymupdf.Rect(ln["bbox"]),
+                        "chars": chars,
+                        "span_texts": ["".join(c["c"] for c in sp.get("chars", [])).strip() for sp in spans],
+                        "span_items": [
+                            ("".join(c["c"] for c in sp.get("chars", [])).strip(), pymupdf.Rect(sp["bbox"]))
+                            for sp in spans
+                            if "".join(c["c"] for c in sp.get("chars", [])).strip() and sp.get("bbox")
+                        ],
+                    })
+        has_tech = desensitize_report._is_technical_header(" ".join(x["text"] for x in parsed))
+        hints = [(x["text"], x["rect"]) for x in parsed]
+        return parsed, has_tech, hints
+
+    with pymupdf.open(source) as check_pdf:
+        p2_lines, p2_tech, p2_hints = _parse_page_lines(check_pdf[1])
+        p3_lines, p3_tech, p3_hints = _parse_page_lines(check_pdf[2])
+        assert desensitize_report._page_needs_table_detection(p2_lines, p2_tech, p2_hints) is False
+        assert desensitize_report._page_needs_table_detection(p3_lines, p3_tech, p3_hints) is True
+
+    # 6-column horizontal key-value form row and data-value row must NOT be treated as vertical column headers
+    assert desensitize_report._is_column_header_row(
+        ["样品名称", "左饰板", "样品数量", "6", "检测日期", "2026-01-13"]
+    ) is False
+    assert desensitize_report._is_column_header_row(
+        ["客户样品编号", "N/A", "样品状态", "OK"]
+    ) is False
+
+    # Numbered list lines after an address must not be swallowed by paragraph continuation
+    para = "委托单位地址：浙江省温州市瑞安市国际汽摩配产业基地\n1. 试验前样品外观正常"
+    spans = list(desensitize_report._sensitive_ranges(para))
+    assert len(spans) == 1
+    assert para[spans[0][0]:spans[0][1]] == "浙江省温州市瑞安市国际汽摩配产业基地"
+
+    desensitize_report.desensitize_pdf(source, output, tables=True)
+    with pymupdf.open(output) as out_pdf:
+        p1_text = out_pdf[0].get_text()
+        p2_text = out_pdf[1].get_text()
+
+    assert "上海星辰汽车部件有限公司" not in p1_text
+    assert "检测报告正文" in p1_text
+    assert "第 1 页 共 14 页" in p1_text
+    assert "GDTSQ2603799A01" in p2_text
+    assert "Page No.: 2 / 14" in p2_text
+
+

@@ -186,6 +186,25 @@ def _is_sensitive_column_header(text: str) -> bool:
     return False
 
 
+_HEADER_DATA_LITERAL_RE = re.compile(
+    r"^(?:N/A|NA|/|—|-|OK|NG|PASS|FAIL|合格|不合格|无|见清单|"
+    r"20\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?|"
+    r"[+-]?\d+(?:\.\d+)?(?:\s*(?:%|℃|°C|mm|cm|m|g|kg|h|min|s|V|A|Hz|N|MPa|Pa|kPa))?)$",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_data_value_cell(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return True
+    if _HEADER_DATA_LITERAL_RE.fullmatch(s):
+        return True
+    if any(k in s for k in ("有限公司", "股份有限", "Co.,", "GmbH", "Ltd.", "LTD")):
+        return True
+    return False
+
+
 def _is_column_header_row(header_texts: list[str], next_row_first_cell: str = "") -> bool:
     if len(header_texts) < 2:
         return False
@@ -194,17 +213,18 @@ def _is_column_header_row(header_texts: list[str], next_row_first_cell: str = ""
     if all(_matches_labels(h, FIELD_LABELS) for h in header_texts):
         return True
     if len(header_texts) >= 3 and any(_is_sensitive_column_header(h) for h in header_texts):
-        # Exclude 4-column alternating key-value forms (Label | Value | Label | Value)
-        if (
-            len(header_texts) == 4
-            and _is_field_label(header_texts[0])
-            and not _is_field_label(header_texts[1])
-            and not _is_sensitive_column_header(header_texts[1])
-            and _is_field_label(header_texts[2])
-            and not _is_field_label(header_texts[3])
-            and not _is_sensitive_column_header(header_texts[3])
-        ):
+        if any(_looks_like_data_value_cell(h) for h in header_texts):
             return False
+        # Exclude 2k-column alternating key-value forms (Label | Value | Label | Value ...)
+        if len(header_texts) % 2 == 0:
+            pairs = [(header_texts[i], header_texts[i + 1]) for i in range(0, len(header_texts), 2)]
+            kv_pairs = sum(
+                1
+                for k, v in pairs
+                if _is_field_label(k) and not _is_field_label(v) and not _is_sensitive_column_header(v)
+            )
+            if kv_pairs >= 2:
+                return False
         if next_row_first_cell and _is_field_label(next_row_first_cell):
             return False
         return True
@@ -239,6 +259,7 @@ def _sensitive_ranges(text: str):
                     or "：" in cont_stripped
                     or _is_field_label(cont_stripped)
                     or is_excluded(cont_stripped)
+                    or re.match(r"^(?:第\s*\d+\s*页|\d+[.、)）]\s|\d+\.\d+|[（(]\d+[)）]|[-•*]\s)", cont_stripped)
                 ):
                     break
                 c_start = tail_pos + 1
@@ -753,10 +774,16 @@ def _page_needs_table_detection(
 ) -> bool:
     """Return True only when a page has sensitive-label or partial-word candidates that table analysis can affect."""
     words_lower = PARTIAL_REPLACE_WORDS_LOWER + extra_words_lower
-    _TABLE_MULTILINE_HINTS = ("有限公司", "股份有限", "co.,", "ltd", "供应商", "生产商", "地址", "no.", "road")
+    # Avoid broad tokens like "no." (which appear in "Page No." / "Report No." on every page)
+    # so pure data/curve/photo pages skip expensive PyMuPDF `find_tables()` completely.
+    _TABLE_MULTILINE_HINTS = ("有限公司", "股份有限", "co.,", "gmbh", "供应商", "生产商", "地址", "road,", "street,")
     for line in lines:
         low = line["text"].casefold()
         if any(word in low for word in words_lower) or any(h in low for h in _TABLE_MULTILINE_HINTS):
+            return True
+        if "no." in low and re.search(r"\bno\.\s*\d", low) and any(
+            addr_kw in low for addr_kw in ("road", "rd.", "street", "avenue", "district", "county", "province")
+        ):
             return True
 
     candidates: list[tuple[str, object]] = []
@@ -1088,30 +1115,33 @@ def desensitize_pdf(
                         inline_reaches_eol = True
                 if inline_reaches_eol and (area.x1 - area.x0) >= 200:
                     inline_cell = next((c for c in table_cells if c.contains((area.tl + area.br) / 2)), None)
-                    inline_peers = lines if inline_cell is None else [
-                        other for other in lines if inline_cell.contains((other["rect"].tl + other["rect"].br) / 2)
-                    ]
-                    prev_inline_y1 = area.y1
-                    wrapped_inline = sorted(
-                        (other for other in inline_peers if other is not line and other["rect"].y0 >= area.y1 - 1.5),
-                        key=lambda other: (other["rect"].y0, other["rect"].x0),
-                    )
-                    for cont in wrapped_inline:
-                        c_txt = cont["text"].strip()
-                        if (
-                            cont["rect"].y0 - prev_inline_y1 > 11.0
-                            or not c_txt
-                            or c_txt in ("N/A", "/")
-                            or ":" in c_txt
-                            or "：" in c_txt
-                            or _is_field_label(c_txt)
-                            or is_excluded(c_txt)
-                            or cont["rect"].x0 < area.x0 - 6.0
-                            or cont["rect"].x1 > area.x1 + 16.0
-                        ):
-                            break
-                        rects.append(text_rect(cont))
-                        prev_inline_y1 = max(prev_inline_y1, cont["rect"].y1)
+                    right_margin_limit = (inline_cell.x1 - 28.0) if inline_cell is not None else (page.rect.width * 0.78)
+                    if area.x1 >= right_margin_limit:
+                        inline_peers = lines if inline_cell is None else [
+                            other for other in lines if inline_cell.contains((other["rect"].tl + other["rect"].br) / 2)
+                        ]
+                        prev_inline_y1 = area.y1
+                        wrapped_inline = sorted(
+                            (other for other in inline_peers if other is not line and other["rect"].y0 >= area.y1 - 1.5),
+                            key=lambda other: (other["rect"].y0, other["rect"].x0),
+                        )
+                        for cont in wrapped_inline:
+                            c_txt = cont["text"].strip()
+                            if (
+                                cont["rect"].y0 - prev_inline_y1 > 11.0
+                                or not c_txt
+                                or c_txt in ("N/A", "/")
+                                or ":" in c_txt
+                                or "：" in c_txt
+                                or _is_field_label(c_txt)
+                                or is_excluded(c_txt)
+                                or re.match(r"^(?:第\s*\d+\s*页|\d+[.、)）]\s|\d+\.\d+)", c_txt)
+                                or cont["rect"].x0 < area.x0 - 6.0
+                                or cont["rect"].x1 > area.x1 + 16.0
+                            ):
+                                break
+                            rects.append(text_rect(cont))
+                            prev_inline_y1 = max(prev_inline_y1, cont["rect"].y1)
                 for start, end in _direct_pii_ranges(text, pol, include_companies=False):
                     rects.append(text_rect(line, start, end))
                 sensitive = is_label(text)

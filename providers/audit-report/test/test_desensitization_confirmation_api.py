@@ -759,11 +759,15 @@ async def test_docx_supplementary_attachment_bilingual_redaction_diff_and_struct
     assert "型号规格" in serialized_blocks and "Model type" in serialized_blocks
     assert "保密客户测试台架" not in serialized_blocks
     # Verify gridSpan merged cells have colspan=3 instead of repeating 3 duplicate cells
+    assert des_payload["exact_cell_mask"] is True
     table_blocks = [b for b in des_payload["blocks"] if b["type"] == "table"]
     assert len(table_blocks) == 1
+    assert table_blocks[0]["rows"][0][1].get("masked") is True
+    assert not table_blocks[0]["rows"][1][3].get("masked")
     row2_cells = table_blocks[0]["rows"][2]
     assert len(row2_cells) == 2
     assert row2_cells[1]["colspan"] == 3
+    assert row2_cells[1].get("masked") is True
     row3_cells = table_blocks[0]["rows"][3]
     assert len(row3_cells) == 2
     assert len(row3_cells[1]["subtables"]) == 2
