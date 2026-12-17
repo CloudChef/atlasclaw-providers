@@ -17,6 +17,14 @@ _EXCEL_IDENTIFIER = re.compile(
     r"(?![A-Za-z0-9])"
 )
 _PURE_DATE_TOKEN = re.compile(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$")
+_SHORT_EQUIPMENT_CELL = re.compile(r"^[A-Za-z]{1,2}[0-9]{2,3}$")
+_PRINTED_STANDARD_CODE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:GB/T|GB/Z|GB|ISO/IEC|ISO|IEC|ASTM|DIN(?:\s+EN)?|SAE|QC/T|Q/[A-Za-z0-9]{2,8}|SMTC|VW|GMW|JASO|JIS)"
+    r"\s*[A-Za-z]{0,2}[0-9][A-Za-z0-9./-]*"
+    r"(?:\s+[0-9][A-Za-z0-9./-]*){0,3}",
+    flags=re.IGNORECASE,
+)
 
 
 def _digest(text: str) -> str:
@@ -476,7 +484,14 @@ class EvidenceStore:
                 continue
             for cell_match in _EXCEL_CELL_VALUE.finditer(line):
                 cell_val = cell_match.group(1).strip()
-                if not cell_val or len(cell_val) < 5:
+                if not cell_val:
+                    continue
+                if _SHORT_EQUIPMENT_CELL.fullmatch(cell_val):
+                    norm_short = _normalize(cell_val)
+                    if 3 <= len(norm_short) < 5 and norm_short not in code_map:
+                        code_map[norm_short] = cell_val
+                    continue
+                if len(cell_val) < 5:
                     continue
                 for token_match in _EXCEL_IDENTIFIER.finditer(cell_val):
                     raw_token = token_match.group(0).strip(" .-/")
@@ -504,7 +519,8 @@ class EvidenceStore:
         without making any audit judgment, so project review can avoid an initial
         search-only LLM roundtrip for codes explicitly printed on its pages.
         """
-        norm_text = _normalize(str(text or ""))
+        raw_text = str(text or "")
+        norm_text = _normalize(raw_text)
         if not norm_text or max_terms_per_source < 1 or max_result_chars < 1:
             return []
         compact_text = re.sub(r"\s+", "", norm_text)
@@ -524,37 +540,100 @@ class EvidenceStore:
             # Match longer identifiers first and deduplicate substrings so specific
             # edition codes take priority over shorter prefixes. Also match
             # whitespace-insensitive standard/equipment codes (len >= 6) so minor
-            # spacing typos like "Q/JLY J7110335D" still prefetch "Q/JLYJ7110335D".
+            # spacing typos like "Q/JLY J7110335D" still prefetch "Q/JLYJ7110335D",
+            # and standalone short asset IDs (3-4 chars, e.g. "S41") on token boundaries.
             matched_terms: list[str] = []
             matched_norms: list[str] = []
             for norm_code, raw_code in sorted(code_map.items(), key=lambda pair: len(pair[0]), reverse=True):
                 compact_code = re.sub(r"\s+", "", norm_code)
-                if norm_code not in norm_text and not (len(compact_code) >= 6 and compact_code in compact_text):
-                    continue
-                if any(norm_code in existing or compact_code in re.sub(r"\s+", "", existing) for existing in matched_norms):
-                    continue
+                if len(norm_code) < 5:
+                    if not re.search(
+                        rf"(?<![A-Za-z0-9_/-]){re.escape(raw_code)}(?![A-Za-z0-9_/-])",
+                        raw_text,
+                        flags=re.IGNORECASE,
+                    ):
+                        continue
+                    if norm_code in matched_norms:
+                        continue
+                else:
+                    if norm_code not in norm_text and not (len(compact_code) >= 6 and compact_code in compact_text):
+                        continue
+                    if any(
+                        len(existing) >= 5 and (norm_code in existing or compact_code in re.sub(r"\s+", "", existing))
+                        for existing in matched_norms
+                    ):
+                        continue
                 matched_norms.append(norm_code)
                 matched_terms.append(raw_code)
                 if len(matched_terms) >= max_terms_per_source:
                     break
-            if not matched_terms:
-                continue
-            req = {"reference_id": ref, "operation": "search", "terms": matched_terms}
-            response = self.resolve(req, max_search_chars=max_result_chars)
-            if response.get("error") == "search_budget_exceeded":
-                # Common model codes can fill the budget before individual asset IDs.
-                # Drop broad terms as a whole so every returned query still has complete results.
-                source = _normalize(self._records[ref]["text"])
-                broadest_first = sorted(matched_terms, key=lambda term: (-source.count(_normalize(term)), len(term)))
-                for term in broadest_first:
-                    matched_terms.remove(term)
-                    if not matched_terms:
-                        break
-                    response = self.resolve(req, max_search_chars=max_result_chars)
-                    if response.get("error") != "search_budget_exceeded":
-                        break
-            if response.get("status") == "ok":
-                prefetched.append({**response, "request": req})
+
+            unmatched_terms: list[str] = []
+            if self._records.get(ref, {}).get("kind") == "standard":
+                seen_unmatched: set[str] = set()
+                for m in _PRINTED_STANDARD_CODE.finditer(raw_text):
+                    cand = m.group(0).strip(" .-/")
+                    cand_norm = _normalize(cand)
+                    if len(cand_norm) < 6:
+                        continue
+                    cand_compact = re.sub(r"\s+", "", cand_norm)
+                    if any(
+                        len(ex) >= 5 and (
+                            ex in cand_norm
+                            or cand_norm in ex
+                            or re.sub(r"\s+", "", ex) in cand_compact
+                            or cand_compact in re.sub(r"\s+", "", ex)
+                        )
+                        for ex in matched_norms
+                    ):
+                        continue
+                    base_cand = re.sub(r"[-\s](?:19|20)\d{2}[A-Za-z]?$", "", cand).strip(" .-/")
+                    base_norm = _normalize(base_cand)
+                    base_compact = re.sub(r"\s+", "", base_norm)
+                    # Check whether a different edition of the same base standard exists in code_map
+                    edition_hits = [
+                        raw_c
+                        for norm_c, raw_c in code_map.items()
+                        if len(base_compact) >= 6 and (
+                            base_norm in norm_c or base_compact in re.sub(r"\s+", "", norm_c)
+                        )
+                    ]
+                    if edition_hits:
+                        for hit in edition_hits:
+                            hit_norm = _normalize(hit)
+                            if hit_norm not in matched_norms and len(matched_terms) < max_terms_per_source:
+                                matched_norms.append(hit_norm)
+                                matched_terms.append(hit)
+                        continue
+                    for term_variant in (cand, base_cand if len(base_norm) >= 6 else ""):
+                        tv_norm = _normalize(term_variant)
+                        if term_variant and tv_norm not in seen_unmatched and len(unmatched_terms) < 8:
+                            seen_unmatched.add(tv_norm)
+                            unmatched_terms.append(term_variant)
+
+            if matched_terms:
+                req = {"reference_id": ref, "operation": "search", "terms": matched_terms}
+                response = self.resolve(req, max_search_chars=max_result_chars)
+                if response.get("error") == "search_budget_exceeded":
+                    # Common model codes can fill the budget before individual asset IDs.
+                    # Drop broad terms as a whole so every returned query still has complete results.
+                    source = _normalize(self._records[ref]["text"])
+                    broadest_first = sorted(matched_terms, key=lambda term: (-source.count(_normalize(term)), len(term)))
+                    for term in broadest_first:
+                        matched_terms.remove(term)
+                        if not matched_terms:
+                            break
+                        response = self.resolve(req, max_search_chars=max_result_chars)
+                        if response.get("error") != "search_budget_exceeded":
+                            break
+                if response.get("status") == "ok":
+                    prefetched.append({**response, "request": req})
+
+            if unmatched_terms:
+                unmatched_req = {"reference_id": ref, "operation": "search", "terms": unmatched_terms}
+                unmatched_resp = self.resolve(unmatched_req, max_search_chars=max_result_chars)
+                if unmatched_resp.get("status") in {"no_match", "ok"}:
+                    prefetched.append({**unmatched_resp, "request": unmatched_req})
         return prefetched
 
     def prefetch_attachment_part_rows(self, report_frontmatter: str) -> list[dict[str, Any]]:

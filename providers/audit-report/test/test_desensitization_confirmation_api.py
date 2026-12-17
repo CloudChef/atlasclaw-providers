@@ -355,7 +355,7 @@ async def test_document_confirmation_full_lifecycle_and_zero_bypass(tmp_path: Pa
     items_by_id = {i["item_id"]: i for i in bundle["items"]}
     assert "report_main" in items_by_id
     assert f"att_{att_txt['id']}" in items_by_id
-    assert f"img_att_{att_img['id']}" in items_by_id
+    assert f"att_{att_img['id']}" in items_by_id and items_by_id[f"att_{att_img['id']}"]["category"] == "attachment"
     assert "std_std-rules" in items_by_id and items_by_id["std_std-rules"]["reused_pre_desensitized"] is True
     assert "std_std-ledger" in items_by_id and items_by_id["std_std-ledger"]["reused_pre_desensitized"] is True
     # Ensure ZERO host paths are leaked in API response
@@ -404,7 +404,7 @@ async def test_document_confirmation_full_lifecycle_and_zero_bypass(tmp_path: Pa
         await handlers.patch_document_desensitization_item(_Request(payload={"excluded": True}), ctx)
     assert no_exc_rule.value.code == "item_not_excludable"
 
-    ctx.path_params = {"document_id": doc["id"], "item_id": f"img_att_{att_img['id']}"}
+    ctx.path_params = {"document_id": doc["id"], "item_id": f"att_{att_img['id']}"}
     after_exc = await handlers.patch_document_desensitization_item(_Request(payload={"excluded": True}), ctx)
     sha_after_exc = after_exc["bundle_sha256"]
     assert sha_after_exc != refined["bundle_sha256"]
@@ -606,7 +606,7 @@ async def test_desensitize_failure_blocks_standard_compilation(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-async def test_reused_standard_embedded_images_staged_inside_bundle_and_downloadable_in_zip(tmp_path: Path) -> None:
+async def test_shared_standard_embedded_images_excluded_from_bundle_and_zip(tmp_path: Path) -> None:
     import io
     import zipfile
     import openpyxl
@@ -645,33 +645,117 @@ async def test_reused_standard_embedded_images_staged_inside_bundle_and_download
     std_items = [it for it in manifest["items"] if it["category"] == "standard"]
     img_items = [it for it in manifest["items"] if it["category"] == "image"]
     rpt_items = [it for it in manifest["items"] if it["category"] == "report"]
-    assert len(img_items) >= 1
-    # Shared standards and embedded images default to pre-confirmed (reviewed=True), while main report stays reviewed=False
+    # Shared-standard embedded images are excluded from the user confirmation bundle
+    assert img_items == []
     assert all(it["reviewed"] is True for it in std_items)
-    assert all(it["reviewed"] is True for it in img_items)
     assert all(it["reviewed"] is False for it in rpt_items)
 
-    # Download ZIP must succeed and contain report PDF + standard XLSX + embedded image
+    # Download ZIP must succeed and contain report PDF + standard XLSX, without standard embedded PNGs
     zip_resp = await handlers.download_document_desensitization_zip(_Request(), ctx)
     assert zip_resp.media_type == "application/zip"
     with zipfile.ZipFile(io.BytesIO(zip_resp.body), "r") as zf:
         names = zf.namelist()
     assert any(n.endswith(".pdf") for n in names)
     assert any(n.endswith(".xlsx") for n in names)
-    assert any(n.endswith(".png") for n in names)
+    assert not any(n.endswith(".png") for n in names)
 
-    # Atomic _bulk_group confirm works per category (image, standard, all)
     ctx.path_params = {"document_id": doc["id"], "item_id": "_bulk_group"}
-    m_img = await handlers.patch_document_desensitization_item(
-        _Request(payload={"category": "image", "reviewed": True}), ctx,
-    )
-    assert all(i["reviewed"] for i in m_img["items"] if i["category"] == "image")
-    assert not all(i["reviewed"] for i in m_img["items"] if i["category"] == "report")
-
     m_all = await handlers.patch_document_desensitization_item(
         _Request(payload={"category": "all", "reviewed": True}), ctx,
     )
     assert all(i["reviewed"] for i in m_all["items"] if not i.get("excluded"))
+
+
+@pytest.mark.asyncio
+async def test_docx_supplementary_attachment_bilingual_redaction_diff_and_structured_table_preview(tmp_path: Path) -> None:
+    import io
+    import json
+    from docx import Document
+
+    ctx = _context(tmp_path)
+    await _create_standard_record(ctx, "std-r", "rules.md", RULE_MD.encode("utf-8"), material_type="audit_rules")
+    await standards_service.prepare_standard(ctx.host, "std-r")
+    doc = await _create_document_record(ctx, "report.pdf", _make_pdf_bytes(["Report No.: GDTSQ2611290R01"]))
+    doc_id = doc["id"]
+
+    # Build a realistic bilingual test-record DOCX attachment with header, merged gridSpan cells,
+    # bilingual labels ("样品名称\nSamples’ name", "检测地点 Test place: GDTS"), and a nested equipment sub-table.
+    word = Document()
+    hdr_p = word.sections[0].header.paragraphs[0]
+    hdr_p.text = "试验原始记录 Test Record"
+    word.add_paragraph("报告编号 Report number: GDTSQ2611290R01    测试项目 Test Item: 低温工作试验")
+    tbl = word.add_table(rows=4, cols=4)
+    tbl.cell(0, 0).text = "样品名称\nSamples’ name"
+    tbl.cell(0, 1).text = "舱驾融合计算平台模块总成"
+    tbl.cell(0, 2).text = "试验前样品外观\nAppearance pre-test"
+    tbl.cell(0, 3).text = "OK"
+    tbl.cell(1, 0).text = "样品编号\nSamples’ numbers"
+    tbl.cell(1, 1).text = "2611290R-01001~01006"
+    tbl.cell(1, 2).text = "客户样品编号\nClient’s Sample No."
+    tbl.cell(1, 3).text = "N/A"
+    # Merged 3-column span (colspan=3)
+    merged_std = tbl.cell(2, 1).merge(tbl.cell(2, 3))
+    tbl.cell(2, 0).text = "偏离说明\nDeviations mark"
+    merged_std.text = "检测地点 Test place: GDTS"
+    # Nested equipment sub-table inside row 3 merged cell
+    tbl.cell(3, 0).text = "检测设备\nTest equipment"
+    equip_holder = tbl.cell(3, 1).merge(tbl.cell(3, 3))
+    sub = equip_holder.add_table(rows=2, cols=3)
+    sub.cell(0, 0).text = "设备编号"
+    sub.cell(0, 1).text = "设备名称"
+    sub.cell(0, 2).text = "校准有效期"
+    sub.cell(1, 0).text = "DTS-SM-1557"
+    sub.cell(1, 1).text = "高低温交变湿热试验箱"
+    sub.cell(1, 2).text = "2027/8/19"
+
+    buf = io.BytesIO()
+    word.save(buf)
+    ctx.path_params = {"document_id": doc_id}
+    att = await handlers.upload_attachment(
+        _Request(form={"file": _Upload("2.低温工作试验.docx", buf.getvalue())}), ctx,
+    )
+
+    prep = await handlers.prepare_document_desensitization(
+        _Request(payload={"standard_ids": ["std-r"], "attachment_ids": [att["id"]], "sync": True}), ctx,
+    )
+    assert prep["status"] == "awaiting_confirmation"
+    manifest = await handlers.get_document_desensitization(_Request(), ctx)
+    att_items = [it for it in manifest["items"] if it["category"] == "attachment"]
+    assert len(att_items) == 1
+    att_item = att_items[0]
+    assert att_item["reviewed"] is False
+    assert att_item["extension"] == ".docx"
+
+    ctx.path_params = {"document_id": doc_id, "item_id": att_item["item_id"]}
+    des_resp = await handlers.preview_document_desensitization_item(
+        _Request(query={"mode": "desensitized"}), ctx,
+    )
+    des_payload = json.loads(des_resp.body.decode("utf-8"))
+    assert des_payload["preview_type"] == "docx"
+    assert any(
+        "试验原始记录 Test Record" in str(h.get("text") if isinstance(h, dict) else h)
+        for h in des_payload["headers"]
+    )
+    # Verify before/after diff table entries captured both bilingual redactions
+    diffs = des_payload["diff_preview"]
+    assert any("舱驾融合计算平台模块总成" in str(d.get("before") or "") for d in diffs)
+    assert any("GDTS" in str(d.get("before") or "") for d in diffs)
+    # Verify sensitive values are masked in desensitized preview while retained sample IDs and nested equipment table remain intact
+    serialized_blocks = json.dumps(des_payload["blocks"], ensure_ascii=False)
+    assert "舱驾融合计算平台模块总成" not in serialized_blocks
+    assert "Test place: GDTS" not in serialized_blocks
+    assert "2611290R-01001~01006" in serialized_blocks
+    assert "DTS-SM-1557" in serialized_blocks
+    assert "高低温交变湿热试验箱" in serialized_blocks
+    # Verify gridSpan merged cells have colspan=3 instead of repeating 3 duplicate cells
+    table_blocks = [b for b in des_payload["blocks"] if b["type"] == "table"]
+    assert len(table_blocks) == 1
+    row2_cells = table_blocks[0]["rows"][2]
+    assert len(row2_cells) == 2
+    assert row2_cells[1]["colspan"] == 3
+    row3_cells = table_blocks[0]["rows"][3]
+    assert len(row3_cells) == 2
+    assert len(row3_cells[1]["subtables"]) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -935,18 +1019,23 @@ async def test_embedded_image_redaction_preserves_shared_standard_inode_and_conf
     shared_img_path = Path(std_manifest_before["extracted_images"][0]["desensitized_path"])
     shared_img_sha_before = desensitization_service._sha256_file(shared_img_path)
 
-    # Doc 1 stages hardlinked embedded image and draws a manual redaction box on it
+    # Doc 1 uploads an image supplementary attachment while using std-hardlink;
+    # standard-embedded images are excluded from the confirmation bundle while user image attachments remain redactable
     doc1 = await _create_document_record(
         ctx, "report1.pdf", _make_pdf_bytes(["Report No.: R-1", "Contact: Li Si  Tel: 13812345678"]),
     )
     ctx.path_params = {"document_id": doc1["id"]}
+    user_img = await handlers.upload_attachment(
+        _Request(form={"file": _Upload("user-photo.png", _make_png_bytes())}), ctx,
+    )
     await handlers.prepare_document_desensitization(
-        _Request(payload={"standard_ids": ["std-hardlink"], "attachment_ids": [], "sync": True}), ctx,
+        _Request(payload={"standard_ids": ["std-hardlink"], "attachment_ids": [user_img["id"]], "sync": True}), ctx,
     )
     m1 = await handlers.get_document_desensitization(_Request(), ctx)
     report1 = next(i for i in m1["items"] if i["category"] == "report")
     assert report1["redaction_count"] >= 1
-    img1 = next(i for i in m1["items"] if i["category"] == "image")
+    assert [i for i in m1["items"] if i["category"] == "image"] == []
+    img1 = next(i for i in m1["items"] if i["item_id"] == f"att_{user_img['id']}")
     await handlers.apply_document_redactions(
         _Request(payload={
             "item_id": img1["item_id"],

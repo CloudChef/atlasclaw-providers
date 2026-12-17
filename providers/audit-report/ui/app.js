@@ -8,8 +8,9 @@ import {
   attachPdfScrollViewer,
   scrollToPdfPage,
   isEagerPdfPage,
-} from './desensitization.js?v=14';
-import { createAdminAuditController } from './admin-audit.js?v=5';
+  renderDocxSheetHtml,
+} from './desensitization.js?v=15';
+import { createAdminAuditController } from './admin-audit.js?v=6';
 
 let desensCtrl = null;
 let adminAuditCtrl = null;
@@ -1101,7 +1102,12 @@ async function loadDocuments() {
       }
     }
     if (state.items.some(item => item.status === 'running' || item.status === 'preparing')) {
-      state.pollTimer = window.setTimeout(loadDocuments, 3000);
+      const auditVisible = !els.auditView || !els.auditView.hidden;
+      const resultModalOpen = Boolean(els.resultModal && !els.resultModal.hidden && state.currentResultId);
+      if (auditVisible || resultModalOpen) {
+        const progressModalOpen = Boolean(els.progressModal && !els.progressModal.hidden && state.currentProgressId);
+        state.pollTimer = window.setTimeout(loadDocuments, progressModalOpen ? 12000 : 4000);
+      }
     }
   } catch (error) {
     showToast(error.message, 'error');
@@ -1556,7 +1562,9 @@ function downloadStandard(standardId) {
 }
 
 function switchView(view) {
+  const wasAuditHidden = Boolean(els.auditView?.hidden);
   state.view = view;
+  if (view !== 'audit') clearTimeout(state.pollTimer);
   els.setupView.hidden = true;
   if (els.desensitizationConfirmView) els.desensitizationConfirmView.hidden = true;
   if (typeof desensCtrl !== 'undefined' && desensCtrl?.clearPoll) desensCtrl.clearPoll();
@@ -1572,6 +1580,7 @@ function switchView(view) {
     tab.classList.toggle('is-active', active);
     tab.setAttribute('aria-selected', active ? 'true' : 'false');
   });
+  if (view === 'audit' && state.started && wasAuditHidden && typeof loadDocuments === 'function') void loadDocuments();
   if (view === 'standards') loadStandards();
   if (view === 'admin-audit' && typeof adminAuditCtrl !== 'undefined' && adminAuditCtrl?.loadAdminAudit) {
     adminAuditCtrl.loadAdminAudit();
@@ -2212,6 +2221,7 @@ async function openMaterialSetup(documentId, queue = []) {
   els.addAttachmentButton.disabled = true;
   els.attachmentInput.disabled = true;
   els.startConfiguredAudit.disabled = true;
+  clearTimeout(state.pollTimer);
   els.setupView.hidden = false;
   els.auditView.hidden = true;
   els.standardsView.hidden = true;
@@ -2835,6 +2845,10 @@ function closeProgressModal() {
   state.progressLastPayload = null;
   state.progressRequestVersion += 1;
   if (els.progressModal) els.progressModal.hidden = true;
+  if (!els.auditView?.hidden && state.items.some(item => item.status === 'running' || item.status === 'preparing')) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = setTimeout(loadDocuments, 4000);
+  }
 }
 
 function stageStatusLabel(status) {
@@ -3307,7 +3321,8 @@ async function fetchDocumentProgress(documentId, { silent = false } = {}) {
       }
     } else {
       els.progressPollHint.textContent = t('progressUpdatedAt', { time: nowTime });
-      if (prevStatus === 'running' && typeof loadDocuments === 'function') {
+      const docStatus = findDocument(documentId)?.status;
+      if ((prevStatus === 'running' || docStatus === 'running') && typeof loadDocuments === 'function') {
         loadDocuments({ silent: true });
       }
     }
@@ -4240,7 +4255,7 @@ function start() {
   desensCtrl.bindDesensitizationEvents();
   adminAuditCtrl = createAdminAuditController({
     api, apiBase, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
-    attachPdfScrollViewer, scrollToPdfPage, isEagerPdfPage,
+    attachPdfScrollViewer, scrollToPdfPage, isEagerPdfPage, renderDocxSheetHtml,
   });
   adminAuditCtrl.bindAdminAuditEvents();
   if (els.reportPreview && typeof els.reportPreview.addEventListener === 'function') {
@@ -4261,6 +4276,7 @@ window.addEventListener('message', event => {
   if (event.origin !== window.location.origin) return;
   const data = event.data;
   if (!data || data.type !== 'atlasclaw:init') return;
+  const prevApiBase = apiBase();
   state.basePath = String(data.basePath || '');
   state.providerInstance = String(
     data.provider?.instance || data.provider?.instanceName || data.providerInstance || '',
@@ -4268,8 +4284,10 @@ window.addEventListener('message', event => {
   state.locale = String(data.locale || 'zh-CN');
   document.documentElement.dataset.theme = data.theme || 'light';
   applyLocale();
-  loadDocuments();
-  void refreshLibraryAccess();
+  if (!state.started || apiBase() !== prevApiBase) {
+    loadDocuments();
+    void refreshLibraryAccess();
+  }
 });
 
 try {

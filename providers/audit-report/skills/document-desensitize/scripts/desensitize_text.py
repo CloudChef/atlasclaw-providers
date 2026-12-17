@@ -92,8 +92,10 @@ def desensitize_text_content(
             if len(diff_preview) < 80:
                 diff_preview.append({
                     "line": line_no,
+                    "before": line.strip()[:120],
                     "before_len": len(line),
                     "after": new_line[:120],
+                    "reason": "敏感文本行脱敏",
                 })
         out_lines.append(new_line)
 

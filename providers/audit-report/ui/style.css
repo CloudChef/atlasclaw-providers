@@ -2080,3 +2080,132 @@ button.progress-doc-link,
   background-color: #f0f6ff;
   border-color: #bfdbfe;
 }
+
+/* Word (.docx) structured paper preview & desensitization before/after diff table */
+.desens-docx-sheet {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+  padding: 20px 24px;
+  color: #0f172a;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-x: auto;
+}
+
+.desens-docx-header {
+  border-bottom: 1.5px solid #94a3b8;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  color: #334155;
+}
+
+.desens-docx-hdr-line {
+  font-size: 12.5px;
+  font-weight: 600;
+  margin: 2px 0;
+}
+
+.desens-docx-para {
+  margin: 6px 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.desens-docx-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 12.5px;
+  background: #ffffff;
+}
+
+.desens-docx-table td {
+  border: 1px solid #475569;
+  padding: 6px 8px;
+  vertical-align: middle;
+  word-break: break-word;
+}
+
+.desens-docx-table.is-nested {
+  margin: 4px 0;
+  font-size: 12px;
+}
+
+.desens-docx-table.is-nested td {
+  border-color: #64748b;
+  padding: 4px 6px;
+}
+
+.desens-docx-img-chip {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #cbd5e1;
+}
+
+.desens-diff-details {
+  margin: 0 0 12px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+
+.desens-diff-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  color: #1e293b;
+}
+
+.desens-diff-table-wrap {
+  margin-top: 8px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  background: #ffffff;
+}
+
+.desens-diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.desens-diff-table th,
+.desens-diff-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid #e2e8f0;
+  text-align: left;
+  vertical-align: top;
+}
+
+.desens-diff-table th {
+  position: sticky;
+  top: 0;
+  background: #f1f5f9;
+  font-weight: 600;
+  color: #334155;
+}
+
+.desens-diff-before {
+  color: #991b1b;
+  background: #fef2f2;
+  word-break: break-word;
+}
+
+.desens-diff-clean-note {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #166534;
+  font-size: 12.5px;
+}

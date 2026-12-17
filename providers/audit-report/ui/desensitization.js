@@ -345,6 +345,71 @@ export function attachPdfScrollViewer(scrollContainer, options = {}) {
   return cleanup;
 }
 
+const IMAGE_EXT_SET = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif']);
+
+function isVisualPreviewItem(item) {
+  const ext = String(item?.extension || '').toLowerCase();
+  return ext === '.pdf' || item?.category === 'image' || IMAGE_EXT_SET.has(ext);
+}
+
+export function renderDocxSheetHtml(data, escapeHtml = defaultEscapeHtml) {
+  if (!data || data.preview_type !== 'docx') {
+    return `<pre class="desens-text-pre">${escapeHtml(data?.content || '')}</pre>`;
+  }
+  const isDesensMode = data.mode !== 'original';
+  const formatCellHtml = text => escapeHtml(text || '').replace(/\n/g, '<br>');
+  const isMaskedCell = text => {
+    const t = String(text || '').trim();
+    return t === 'N/A' || t.includes('[已脱敏]') || t.includes('[已移除]') || t.includes('[已物理移除]');
+  };
+
+  const renderTable = (tbl, nested = false) => {
+    const rows = tbl?.rows || [];
+    if (!rows.length) return '';
+    const trs = rows.map(row => {
+      const tds = (row || []).map(cell => {
+        const cs = Number(cell.colspan || 1) > 1 ? ` colspan="${Number(cell.colspan)}"` : '';
+        const rs = Number(cell.rowspan || 1) > 1 ? ` rowspan="${Number(cell.rowspan)}"` : '';
+        const txt = String(cell.text || '');
+        const subs = Array.isArray(cell.subtables) ? cell.subtables.map(st => renderTable(st, true)).join('') : '';
+        const imgTag = cell.has_image
+          ? `<span class="desens-docx-img-chip">${isDesensMode ? '图片内容' : '原件内嵌图'}</span>`
+          : '';
+        const cls = isDesensMode && isMaskedCell(txt) ? ' class="desens-cell-masked"' : '';
+        const innerParts = [
+          imgTag,
+          txt ? `<div class="desens-docx-cell-text">${formatCellHtml(txt)}</div>` : '',
+          subs,
+        ].filter(Boolean).join('');
+        return `<td${cs}${rs}${cls}>${innerParts || '&nbsp;'}</td>`;
+      }).join('');
+      return `<tr>${tds}</tr>`;
+    }).join('');
+    return `<table class="desens-docx-table${nested ? ' is-nested' : ''}"><tbody>${trs}</tbody></table>`;
+  };
+
+  const headers = (data.headers || []).map(h => {
+    if (typeof h === 'string') return `<div class="desens-docx-hdr-line">${formatCellHtml(h)}</div>`;
+    if (h && h.type === 'table') return renderTable(h, false);
+    return `<div class="desens-docx-hdr-line">${h?.has_image ? '<span class="desens-docx-img-chip">页眉图</span> ' : ''}${formatCellHtml(h?.text || '')}</div>`;
+  }).filter(Boolean).join('');
+
+  const blocks = (data.blocks || []).map(b => {
+    if (b.type === 'table') return renderTable(b, false);
+    return `<p class="desens-docx-para">${formatCellHtml(b.text || '')}</p>`;
+  }).filter(Boolean).join('');
+
+  if (!headers && !blocks) {
+    return `<pre class="desens-text-pre">${escapeHtml(data.content || '')}</pre>`;
+  }
+  return `
+    <div class="desens-docx-sheet">
+      ${headers ? `<div class="desens-docx-header">${headers}</div>` : ''}
+      <div class="desens-docx-body">${blocks}</div>
+    </div>
+  `;
+}
+
 export function createDesensitizationController(deps) {
   const {
     api,
@@ -533,7 +598,7 @@ export function createDesensitizationController(deps) {
             summaryTitle: '正在自动脱敏以下内容',
           });
         }
-        wb.pollTimer = window.setTimeout(fetchWorkbenchState, 800);
+        wb.pollTimer = window.setTimeout(fetchWorkbenchState, 1500);
         return;
       }
       if (data.status === 'failed') {
@@ -730,7 +795,7 @@ export function createDesensitizationController(deps) {
       </div>
     `;
 
-    const isVisual = item.extension === '.pdf' || item.category === 'image';
+    const isVisual = isVisualPreviewItem(item);
     const tools = [];
     if (item.has_original_compare) {
       tools.push(`<button type="button" class="btn btn-sm${!wb.compareMode ? ' btn-primary' : ''}" data-desens-action="mode-single">脱敏结果</button>`);
@@ -826,7 +891,7 @@ export function createDesensitizationController(deps) {
       return;
     }
     const reqVer = ++wb.previewRequestVersion;
-    const isVisual = item.extension === '.pdf' || item.category === 'image';
+    const isVisual = isVisualPreviewItem(item);
     if (isVisual) {
       renderVisualPreviewStage(item);
       return;
@@ -1027,6 +1092,7 @@ export function createDesensitizationController(deps) {
   }
 
   function renderStructuredPreview(desData, origData) {
+    const item = currentItem();
     const renderOne = (data, label) => {
       if (!data) return '';
       if (data.preview_type === 'spreadsheet') {
@@ -1044,6 +1110,14 @@ export function createDesensitizationController(deps) {
           </div>
         `;
       }
+      if (data.preview_type === 'docx') {
+        return `
+          <div class="desens-struct-col">
+            ${label ? `<div class="desens-col-label">${escapeHtml(label)}</div>` : ''}
+            ${renderDocxSheetHtml(data, escapeHtml)}
+          </div>
+        `;
+      }
       return `
         <div class="desens-struct-col">
           ${label ? `<div class="desens-col-label">${escapeHtml(label)}</div>` : ''}
@@ -1052,19 +1126,45 @@ export function createDesensitizationController(deps) {
         </div>
       `;
     };
-    const diffs = (desData.diff_preview || []).slice(0, 40);
-    const diffHtml = diffs.length ? `
-      <details class="desens-diff-details">
-        <summary>查看脱敏变更明细（${diffs.length} 处）</summary>
-        <ul>${diffs.map(d => `<li>${escapeHtml([d.sheet, d.cell, d.line ? `第${d.line}行` : ''].filter(Boolean).join(' '))} · ${escapeHtml(d.reason || '')} → <code>${escapeHtml(d.after || '[已脱敏]')}</code></li>`).join('')}</ul>
-      </details>
-    ` : '';
+    const diffs = (desData.diff_preview || []).slice(0, 60);
+    let diffHtml = '';
+    if (diffs.length) {
+      const rows = diffs.map(d => {
+        const loc = [d.location, d.sheet, d.cell, d.line ? `第 ${d.line} 行` : '', d.field ? `「${d.field}」` : '']
+          .filter(Boolean).join(' · ') || '文档内容';
+        const beforeTxt = d.before ? d.before : (d.before_len ? `原内容（${d.before_len} 字符）` : '已擦除敏感项');
+        const afterTxt = d.after || '[已脱敏]';
+        return `
+          <tr>
+            <td class="pr-nowrap">${escapeHtml(loc)}</td>
+            <td class="desens-diff-before">${escapeHtml(beforeTxt)}</td>
+            <td class="pr-nowrap"><code>${escapeHtml(afterTxt)}</code></td>
+            <td class="muted">${escapeHtml(d.reason || '按脱敏规范自动处理')}</td>
+          </tr>
+        `;
+      }).join('');
+      diffHtml = `
+        <details class="desens-diff-details" open>
+          <summary>脱敏前后对照表（共 ${diffs.length} 处脱敏变更，原件内容仅在本地展示用于核对）</summary>
+          <div class="desens-diff-table-wrap">
+            <table class="desens-diff-table">
+              <thead><tr><th>位置 / 字段</th><th>脱敏前原件内容（仅本地核对）</th><th>脱敏后送审内容</th><th>脱敏说明</th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </details>
+      `;
+    } else if (item?.category === 'attachment') {
+      diffHtml = `
+        <div class="desens-diff-clean-note">✓ 本份补充附件未检出需替换的敏感字段（如有隐藏属性/批注作者已自动清除）；您也可点击上方「原件/脱敏对照」或「+ 追加敏感词」核验。</div>
+      `;
+    }
     els.desensPreviewBody.innerHTML = `
+      ${diffHtml}
       <div class="desens-struct-grid${origData ? ' is-compare' : ''}">
-        ${origData ? renderOne(origData, '原始文件（本地对照）') : ''}
+        ${origData ? renderOne(origData, '原始文件（仅本地对照，永不发给模型）') : ''}
         ${renderOne(desData, origData ? '脱敏后送审版' : '')}
       </div>
-      ${diffHtml}
     `;
   }
 
@@ -1402,6 +1502,8 @@ export function createDesensitizationController(deps) {
           <div class="desens-sheet-tabs">${sheets.map((s, i) => `<button type="button" class="desens-sheet-tab${i === sIdx ? ' is-active' : ''}" data-std-sheet="${i}">${escapeHtml(s.name)}</button>`).join('')}</div>
           <div class="desens-sheet-scroll"><table class="desens-sheet-table"><tbody>${(sh?.rows || []).map(r => `<tr>${r.map(c => `<td class="${String(c).includes('[已脱敏]') ? 'desens-cell-masked' : ''}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
         `;
+      } else if (j.preview_type === 'docx') {
+        previewHtml = renderDocxSheetHtml(j, escapeHtml);
       } else {
         previewHtml = `<pre class="desens-text-pre">${escapeHtml(j.content || '')}</pre>`;
       }
@@ -1698,6 +1800,8 @@ export function createDesensitizationController(deps) {
             <div class="desens-sheet-scroll"><table class="desens-sheet-table"><tbody>${(sh?.rows || []).map(row => `<tr>${row.map(c => `<td class="${String(c).includes('[已脱敏]') ? 'desens-cell-masked' : ''}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
             ${sh?.truncated ? `<p class="muted" style="font-size:12px;margin:6px 0 0;">仅预览前 120 行（共 ${sh.total_rows} 行），点击「下载该脱敏件」可查看完整工作簿。</p>` : ''}
           `;
+        } else if (j.preview_type === 'docx') {
+          bodyHtml = renderDocxSheetHtml(j, escapeHtml);
         } else {
           bodyHtml = `<pre class="desens-text-pre">${escapeHtml(j.content || '')}</pre>`;
         }

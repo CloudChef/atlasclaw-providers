@@ -136,6 +136,8 @@ def desensitize_spreadsheet(
                         diff_preview.append({
                             "sheet": ws.title,
                             "cell": cell.coordinate,
+                            "field": sensitive_cols[c_idx],
+                            "before": text.strip()[:120],
                             "reason": f"敏感列「{sensitive_cols[c_idx]}」",
                             "before_len": len(text),
                             "after": rep,
@@ -155,6 +157,8 @@ def desensitize_spreadsheet(
                                 diff_preview.append({
                                     "sheet": ws.title,
                                     "cell": right_cell.coordinate,
+                                    "field": text.strip()[:30],
+                                    "before": str(rv).strip()[:120],
                                     "reason": f"敏感表单字段「{text.strip()[:20]}」",
                                     "before_len": len(str(rv)),
                                     "after": rep,
@@ -182,6 +186,7 @@ def desensitize_spreadsheet(
                         diff_preview.append({
                             "sheet": ws.title,
                             "cell": cell.coordinate,
+                            "before": text.strip()[:120],
                             "reason": "命中直接敏感信息/自定义词",
                             "before_len": len(text),
                             "after": new_text[:80],
