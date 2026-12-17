@@ -955,6 +955,20 @@ test('renderDocxSheetHtml renders headers, merged colspan/rowspan cells, nested 
   assert.match(desensSource, /脱敏前后对照表/);
 });
 
+test('custom keyword update uses blocking progress bar modal without active-terms chip bar', () => {
+  assert.doesNotMatch(desensSource, /desens-active-terms|已追加敏感词/);
+  assert.doesNotMatch(css, /\.desens-active-terms\b|\.desens-term-chip\b/);
+  for (const id of ['desensBusyModal', 'desensBusyTitle', 'desensBusyPct', 'desensBusyBar', 'desensBusyMessage']) {
+    assert.match(html, new RegExp(`id="${id}"`), `Missing #${id} in index.html`);
+    assert.match(appSource, new RegExp(`\\b${id}:\\s*document\\.`), `Missing els.${id} in app.js`);
+  }
+  assert.match(desensSource, /function withRedactionProgressOverlay\(/);
+  assert.match(desensSource, /is-desens-busy-locked/);
+  assert.match(desensSource, /beforeunload/);
+  assert.match(css, /\.desens-busy-modal\b/);
+  assert.match(css, /\.desens-busy-bar-track\b/);
+});
+
 
 
 

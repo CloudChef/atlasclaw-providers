@@ -2212,48 +2212,60 @@ button.progress-doc-link,
   font-size: 12.5px;
 }
 
-.desens-active-terms {
-  flex-basis: 100%;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 2px;
-  padding-top: 6px;
-  border-top: 1px dashed #e2e8f0;
-  font-size: 12px;
+body.is-desens-busy-locked {
+  overflow: hidden !important;
 }
 
-.desens-active-terms-label {
-  color: #475569;
-  font-weight: 500;
+.desens-busy-modal {
+  z-index: 1300;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(1.5px);
 }
 
-.desens-term-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
+.desens-busy-card {
+  max-width: 520px;
+  width: 92vw;
+  padding: 24px 26px;
+  box-shadow: 0 20px 40px -12px rgba(15, 23, 42, 0.28);
+}
+
+.desens-busy-pct {
+  margin-left: auto;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--audit-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.desens-busy-bar-track {
+  height: 10px;
   border-radius: 999px;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #1d4ed8;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.4;
+  overflow: hidden;
 }
 
-.desens-term-chip-del {
-  border: 0;
-  background: transparent;
-  padding: 0 1px;
-  margin: 0;
-  color: #3b82f6;
-  font-size: 14px;
-  line-height: 1;
-  cursor: pointer;
+.desens-busy-bar-track > span {
+  transition: width 0.18s ease-out;
+  background-image: linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.22) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.22) 50%,
+    rgba(255, 255, 255, 0.22) 75%,
+    transparent 75%,
+    transparent
+  );
+  background-size: 24px 24px;
+  animation: desens-busy-stripes 0.8s linear infinite;
 }
 
-.desens-term-chip-del:hover {
-  color: #dc2626;
+@keyframes desens-busy-stripes {
+  from { background-position: 0 0; }
+  to { background-position: 24px 0; }
+}
+
+.desens-busy-card #desensBusyMessage {
+  margin: 12px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
 }

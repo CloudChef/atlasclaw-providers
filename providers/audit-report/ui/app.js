@@ -9,7 +9,7 @@ import {
   scrollToPdfPage,
   isEagerPdfPage,
   renderDocxSheetHtml,
-} from './desensitization.js?v=18';
+} from './desensitization.js?v=19';
 import { createAdminAuditController } from './admin-audit.js?v=6';
 
 let desensCtrl = null;
@@ -4214,6 +4214,11 @@ function start() {
     desensSpecBody: document.getElementById('desensSpecBody'),
     closeDesensSpec: document.getElementById('closeDesensSpec'),
     closeDesensSpecIcon: document.getElementById('closeDesensSpecIcon'),
+    desensBusyModal: document.getElementById('desensBusyModal'),
+    desensBusyTitle: document.getElementById('desensBusyTitle'),
+    desensBusyPct: document.getElementById('desensBusyPct'),
+    desensBusyBar: document.getElementById('desensBusyBar'),
+    desensBusyMessage: document.getElementById('desensBusyMessage'),
     adminAuditTab: document.getElementById('adminAuditTab'),
     adminAuditView: document.getElementById('adminAuditView'),
     adminAuditKpis: document.getElementById('adminAuditKpis'),

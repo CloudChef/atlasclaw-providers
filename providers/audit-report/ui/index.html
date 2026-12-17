@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=47" />
+  <link rel="stylesheet" href="style.css?v=48" />
 </head>
 <body>
   <main class="audit-page">
@@ -546,7 +546,19 @@
     <div class="modal-card"><h2 id="confirmTitle">确认操作</h2><p id="confirmMessage"></p><div class="modal-actions"><button type="button" class="btn" id="confirmCancel">取消</button><button type="button" class="btn btn-primary" id="confirmAccept">确认</button></div></div>
   </div>
 
+  <div class="modal desens-busy-modal" id="desensBusyModal" hidden>
+    <div class="modal-card desens-busy-card" role="alertdialog" aria-modal="true" aria-live="polite" aria-labelledby="desensBusyTitle">
+      <div class="desens-preparing-head">
+        <i class="document-progress-spinner" aria-hidden="true"></i>
+        <strong id="desensBusyTitle">正在应用自定义敏感词并重新脱敏…</strong>
+        <span class="desens-busy-pct" id="desensBusyPct">15%</span>
+      </div>
+      <div class="progress-bar desens-busy-bar-track"><span id="desensBusyBar" style="width:15%"></span></div>
+      <p class="muted" id="desensBusyMessage">后台正在扫描并擦除敏感内容，请稍候，切勿离开当前页面…</p>
+    </div>
+  </div>
+
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=65"></script>
+  <script type="module" src="app.js?v=66"></script>
 </body>
 </html>
