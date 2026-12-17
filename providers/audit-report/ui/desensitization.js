@@ -839,13 +839,6 @@ export function createDesensitizationController(deps) {
     if (!item.excluded) {
       tools.push(`<button type="button" class="btn btn-sm" data-desens-action="replace-item">⬆ 上传替换版</button>`);
     }
-    const activeTerms = wb.manifest?.custom_terms || [];
-    if (activeTerms.length > 0) {
-      const chipsHtml = activeTerms.map(term => (
-        `<span class="desens-term-chip">${escapeHtml(term)}<button type="button" class="desens-term-chip-del" data-desens-remove-term="${escapeHtml(term)}" title="移除敏感词「${escapeHtml(term)}」">&times;</button></span>`
-      )).join('');
-      tools.push(`<div class="desens-active-terms"><span class="desens-active-terms-label">已追加敏感词：</span>${chipsHtml}<button type="button" class="action" data-desens-action="clear-terms">清空</button></div>`);
-    }
     els.desensPreviewToolbar.innerHTML = tools.join('');
 
     // Residual warnings bar
@@ -1276,6 +1269,58 @@ export function createDesensitizationController(deps) {
     });
   }
 
+  async function withRedactionProgressOverlay({ title, message }, workFn) {
+    const modal = els.desensBusyModal;
+    let pct = 15;
+    let timer = null;
+    const setStage = (nextPct, nextMsg) => {
+      pct = Math.max(pct, Math.min(100, Math.round(nextPct)));
+      if (els.desensBusyBar) els.desensBusyBar.style.width = `${pct}%`;
+      if (els.desensBusyPct) els.desensBusyPct.textContent = `${pct}%`;
+      if (nextMsg && els.desensBusyMessage) els.desensBusyMessage.textContent = nextMsg;
+    };
+    const blockScroll = evt => {
+      evt.preventDefault();
+    };
+    const onBeforeUnload = evt => {
+      evt.preventDefault();
+      evt.returnValue = '';
+    };
+    if (modal) {
+      if (els.desensBusyTitle) els.desensBusyTitle.textContent = title || '正在重新执行脱敏…';
+      if (els.desensBusyMessage) els.desensBusyMessage.textContent = message || '后台正在处理脱敏内容，请稍候，请勿离开当前页面…';
+      if (els.desensBusyBar) els.desensBusyBar.style.width = '15%';
+      if (els.desensBusyPct) els.desensBusyPct.textContent = '15%';
+      modal.hidden = false;
+      modal.addEventListener('wheel', blockScroll, { passive: false });
+      modal.addEventListener('touchmove', blockScroll, { passive: false });
+      globalThis.document?.body?.classList?.add('is-desens-busy-locked');
+      globalThis.window?.addEventListener?.('beforeunload', onBeforeUnload);
+      timer = setInterval(() => {
+        if (pct < 86) {
+          setStage(pct + Math.max(1, Math.round((88 - pct) * 0.14)));
+        }
+      }, 180);
+    }
+    try {
+      const res = await workFn(setStage);
+      if (modal) {
+        setStage(100, '脱敏预览已更新完成');
+        await new Promise(resolve => setTimeout(resolve, 90));
+      }
+      return res;
+    } finally {
+      if (timer) clearInterval(timer);
+      if (modal) {
+        modal.removeEventListener('wheel', blockScroll);
+        modal.removeEventListener('touchmove', blockScroll);
+        modal.hidden = true;
+      }
+      globalThis.document?.body?.classList?.remove('is-desens-busy-locked');
+      globalThis.window?.removeEventListener?.('beforeunload', onBeforeUnload);
+    }
+  }
+
   async function mutateRedactions(payload) {
     if (wb.busy || !wb.documentId) return;
     wb.busy = true;
@@ -1284,18 +1329,23 @@ export function createDesensitizationController(deps) {
     if (addBtn && isTermEdit) {
       addBtn.disabled = true;
       addBtn.classList?.add('is-loading');
-      addBtn.textContent = '正在追加脱敏…';
     }
     renderSignoffBar();
-    showToast(isTermEdit ? '正在应用自定义敏感词并刷新预览…' : '正在重新脱敏并更新预览…', 'info');
+    const overlayTitle = isTermEdit ? '正在应用自定义敏感词并重新脱敏…' : '正在更新脱敏涂黑并刷新预览…';
+    const overlayMsg = isTermEdit
+      ? '后台正在跨全文、表格与嵌图物理擦除敏感词，请稍候，请勿离开当前页面…'
+      : '后台正在重新生成脱敏文件并校验残留风险，请稍候，请勿离开当前页面…';
     try {
-      wb.manifest = await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/redactions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+      await withRedactionProgressOverlay({ title: overlayTitle, message: overlayMsg }, async setStage => {
+        wb.manifest = await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/redactions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        setStage(92, '后台脱敏已完成，正在刷新预览画面…');
+        renderWorkbench();
+        await loadSelectedItemPreview();
       });
-      renderWorkbench();
-      await loadSelectedItemPreview();
       const fb = wb.manifest?.redaction_feedback;
       if (fb && isTermEdit) {
         const activeList = fb.custom_terms || [];
@@ -1617,14 +1667,20 @@ export function createDesensitizationController(deps) {
   async function applyStandardRedaction(payload) {
     if (wb.stdBusy || !wb.stdId) return;
     wb.stdBusy = true;
-    showToast('正在更新标准库脱敏缓存…', 'info');
+    const isTermEdit = Boolean(payload && ('custom_terms' in payload || 'add_terms' in payload));
     try {
-      wb.stdData = await api(`/standards/${encodeURIComponent(wb.stdId)}/desensitization/redactions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+      await withRedactionProgressOverlay({
+        title: isTermEdit ? '正在应用标准库自定义敏感词…' : '正在更新标准库脱敏缓存…',
+        message: '后台正在更新共享标准脱敏文件，请稍候，请勿离开当前页面…',
+      }, async setStage => {
+        wb.stdData = await api(`/standards/${encodeURIComponent(wb.stdId)}/desensitization/redactions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        setStage(92, '正在刷新标准脱敏预览…');
+        await renderStandardDesensBody();
       });
-      await renderStandardDesensBody();
       void loadStandards();
       showToast('标准脱敏已更新', 'success');
     } catch (error) {
@@ -1995,13 +2051,6 @@ export function createDesensitizationController(deps) {
     );
 
     els.desensPreviewToolbar?.addEventListener('click', async e => {
-      const rmBtn = e.target.closest('[data-desens-remove-term]');
-      if (rmBtn) {
-        const target = String(rmBtn.dataset.desensRemoveTerm || '').trim().toLowerCase();
-        const nextTerms = (wb.manifest?.custom_terms || []).filter(t => String(t).trim().toLowerCase() !== target);
-        await mutateRedactions({ custom_terms: nextTerms });
-        return;
-      }
       const btn = e.target.closest('[data-desens-action]');
       if (!btn) return;
       const action = btn.dataset.desensAction;
@@ -2016,8 +2065,6 @@ export function createDesensitizationController(deps) {
       else if (action === 'toggle-ocr') { wb.showOcrBoxes = !wb.showOcrBoxes; renderPreviewChrome(); await loadSelectedItemPreview(); }
       else if (action === 'add-terms') {
         openCustomTermsDialog(wb.manifest?.custom_terms || [], terms => mutateRedactions({ custom_terms: terms, force_reapply: true }));
-      } else if (action === 'clear-terms') {
-        await mutateRedactions({ custom_terms: [] });
       } else if (action === 'download-item' && item) {
         window.open(`${apiBase()}/documents/${encodeURIComponent(wb.documentId)}/desensitization/items/${encodeURIComponent(item.item_id)}/download`, '_blank', 'noopener');
       } else if (action === 'replace-item' && item) {
@@ -2038,15 +2085,20 @@ export function createDesensitizationController(deps) {
       }
       const form = new FormData();
       form.append('file', file);
-      showToast('正在上传替换脱敏件并扫描残留风险…', 'info');
       try {
-        wb.manifest = await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/items/${encodeURIComponent(item.item_id)}/replace`, {
-          method: 'POST',
-          body: form,
+        await withRedactionProgressOverlay({
+          title: '正在上传替换脱敏件并扫描残留风险…',
+          message: '后台正在校验替换文件与脱敏合规状态，请稍候，请勿离开当前页面…',
+        }, async setStage => {
+          wb.manifest = await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/items/${encodeURIComponent(item.item_id)}/replace`, {
+            method: 'POST',
+            body: form,
+          });
+          setStage(92, '正在刷新替换后预览…');
+          wb.page = 1;
+          renderWorkbench();
+          await loadSelectedItemPreview();
         });
-        wb.page = 1;
-        renderWorkbench();
-        await loadSelectedItemPreview();
         showToast('已替换为上传的脱敏件', 'success');
       } catch (error) {
         showToast(error.message, 'error');
