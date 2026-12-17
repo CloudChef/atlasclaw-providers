@@ -1540,15 +1540,15 @@ button.is-loading::before {
   background: #e0f2fe; color: #0369a1; font-size: 11px; font-weight: 600;
 }
 .desens-scope-details > summary {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex-wrap: wrap;
   cursor: pointer; font-weight: 600; color: #1e293b; list-style: none;
 }
 .desens-scope-details > summary::-webkit-details-marker { display: none; }
 .desens-scope-details > summary::before {
-  content: '▸'; display: inline-block; margin-right: 6px; color: var(--audit-accent); transition: transform 0.15s ease;
+  content: '▸'; display: inline-block; margin-right: 2px; color: var(--audit-accent); transition: transform 0.15s ease;
 }
 .desens-scope-details[open] > summary::before { transform: rotate(90deg); }
-.desens-scope-toggle-hint { font-size: 11px; font-weight: 500; color: var(--audit-accent); }
+.desens-scope-toggle-hint { margin-left: auto; font-size: 11px; font-weight: 500; color: var(--audit-accent); }
 .desens-scope-details[open] .desens-scope-grid { margin-top: 10px; }
 .desens-scope-grid {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;

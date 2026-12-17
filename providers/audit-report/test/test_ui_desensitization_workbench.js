@@ -436,7 +436,11 @@ test('startConfiguredAudit immediately blocks when selected shared standard is n
 test('desensitization scope description is rendered for 脱敏 button dialog, library hint, and workbench views', async () => {
   const mod = await import(pathToFileURL(path.join(uiPath, 'desensitization.js')).href);
   const expanded = mod.renderDesensScopeSummaryHtml(null, { collapsible: false });
-  assert.match(expanded, /document-desensitize/);
+  assert.doesNotMatch(expanded, /document-desensitize|脱敏技能/);
+  assert.doesNotMatch(html, /document-desensitize|脱敏技能/);
+  assert.doesNotMatch(desensSource, /document-desensitize|脱敏技能/);
+  assert.doesNotMatch(appSource, /document-desensitize|脱敏技能/);
+  assert.match(expanded, /脱敏内容说明/);
   assert.match(expanded, /企业与机构身份/);
   assert.match(expanded, /试验\/检测单位/);
   assert.match(expanded, /供应链与供应商身份/);

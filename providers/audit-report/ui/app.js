@@ -1232,7 +1232,7 @@ function renderLibraryToolbar(access, selectedCount) {
       return s === 'ready' || s === 'pending_review' || Boolean(row?.desensitization_summary?.library_confirmed);
     };
     let desensDisabled = Boolean(state.libraryBusy);
-    let desensTitle = '调用 document-desensitize 技能仅对未脱敏文档执行本地脱敏并编译（自动擦除客户/供应商、联系方式、车型项目、样品保密名、个人签名、图片敏感文字及文档元数据；保留标准号、设备与实测技术数据）';
+    let desensTitle = '仅对未脱敏文档执行自动脱敏并编译';
     if (!desensDisabled) {
       if (selectedIds.length > 0) {
         const known = selectedIds.map(id => loadedById.get(id)).filter(Boolean);
