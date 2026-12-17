@@ -39,11 +39,11 @@ export function renderDesensScopeSummaryHtml(policyInfo = null, options = {}) {
   const forced = info.forced_categories || DEFAULT_DESENS_POLICY.forced_categories;
   const retained = info.retained_whitelist || DEFAULT_DESENS_POLICY.retained_whitelist;
   const summaryTitle = options.summaryTitle
-    || `脱敏技能（document-desensitize）脱敏内容说明：自动脱敏 ${forced.length} 大类敏感信息，保留 ${retained.length} 类检测技术白名单`;
+    || `脱敏内容说明：自动脱敏 ${forced.length} 大类敏感信息，保留 ${retained.length} 类检测技术信息`;
   const bodyHtml = `
     <div class="desens-scope-grid">
       <div class="desens-scope-col desens-scope-forced">
-        <h4>将自动本地脱敏的内容（${forced.length} 大类 · 物理擦除/打码）</h4>
+        <h4>自动脱敏范围（${forced.length} 大类）</h4>
         <ul>${forced.map(c => `<li><strong>${esc(c.title)}</strong>：<span>${esc(c.examples)}</span></li>`).join('')}</ul>
       </div>
       <div class="desens-scope-col desens-scope-retained">
@@ -57,7 +57,7 @@ export function renderDesensScopeSummaryHtml(policyInfo = null, options = {}) {
       <div class="desens-scope-box">
         <div class="desens-scope-head">
           <strong>${esc(summaryTitle)}</strong>
-          <span class="desens-scope-tag">本地零出网执行</span>
+          <span class="desens-scope-tag">本地自动处理</span>
         </div>
         ${bodyHtml}
       </div>
@@ -230,7 +230,7 @@ export function createDesensitizationController(deps) {
     const forced = info?.forced_categories || DEFAULT_DESENS_POLICY.forced_categories;
     const retained = info?.retained_whitelist || DEFAULT_DESENS_POLICY.retained_whitelist;
     els.desensSpecBody.innerHTML = `
-      <p class="muted" style="margin:0 0 12px;">脱敏技能：<code>document-desensitize</code> · 策略版本：<code>${escapeHtml(info?.policy_version || '1.0.0')}</code> · 任何送审文本、表格、页面图与嵌图在发送给外部大模型前，均须完成以下本地脱敏并由人工核验确认。</p>
+      <p class="muted" style="margin:0 0 12px;">送审文档、表格与图片在提交 AI 审核前，均在本地自动完成以下脱敏处理并由人工核对确认。</p>
       <div class="desens-spec-grid">
         <div class="desens-spec-col desens-spec-forced">
           <h3>必须脱敏范围（8 大类 · 物理擦除）</h3>
@@ -319,7 +319,7 @@ export function createDesensitizationController(deps) {
           els.desensPreparingScope.innerHTML = renderDesensScopeSummaryHtml(wb.policyInfo, {
             collapsible: false,
             escapeHtml,
-            summaryTitle: '脱敏技能（document-desensitize）正在本地脱敏以下内容',
+            summaryTitle: '正在自动脱敏以下内容',
           });
         }
         wb.pollTimer = window.setTimeout(fetchWorkbenchState, 800);
@@ -371,11 +371,8 @@ export function createDesensitizationController(deps) {
       <div class="desens-gate-title">脱敏确认：以下为本次将发送给大模型的【全部】内容。未点击底部「确认符合脱敏规范并开始 AI 审核」前，系统不会向任何外部大模型发送任何数据进行审核。</div>
     `;
     if (els.desensWorkbenchScope) {
-      els.desensWorkbenchScope.innerHTML = renderDesensScopeSummaryHtml(m.policy_info || wb.policyInfo, {
-        collapsible: true,
-        open: false,
-        escapeHtml,
-      });
+      els.desensWorkbenchScope.hidden = true;
+      els.desensWorkbenchScope.innerHTML = '';
     }
 
     // OCR degraded notice
@@ -1172,7 +1169,7 @@ export function createDesensitizationController(deps) {
       ${renderDesensScopeSummaryHtml(policy, {
         collapsible: false,
         escapeHtml,
-        summaryTitle: '脱敏技能（document-desensitize）将对以下内容执行本地脱敏',
+        summaryTitle: '将对以下内容执行自动脱敏',
       })}
       <p class="muted" style="margin:8px 0 0;font-size:12px;">注：仅完成脱敏且编译通过的文档会标记为「可使用」并允许参与审核；脱敏完成后可点击「已脱敏」标签预览或追加自定义敏感词。</p>
     `;

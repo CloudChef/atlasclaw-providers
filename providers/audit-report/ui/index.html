@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=41" />
+  <link rel="stylesheet" href="style.css?v=42" />
 </head>
 <body>
   <main class="audit-page">
@@ -186,13 +186,13 @@
         <div class="wizard-step-line is-done" aria-hidden="true"></div>
         <div class="wizard-step is-current"><span class="wizard-step-num">2</span><span class="wizard-step-text"><strong>确认脱敏文档</strong><small>核验脱敏合规后放行</small></span></div>
         <div class="wizard-step-line" aria-hidden="true"></div>
-        <div class="wizard-step"><span class="wizard-step-num">3</span><span class="wizard-step-text"><strong>执行文档审核</strong><small>仅发送锁定脱敏包</small></span></div>
+        <div class="wizard-step"><span class="wizard-step-num">3</span><span class="wizard-step-text"><strong>执行文档审核</strong><small>仅发送已确认脱敏件</small></span></div>
       </div>
 
       <div id="desensPreparingPanel" class="desens-preparing-card" hidden>
         <div class="desens-preparing-head">
           <i class="document-progress-spinner" aria-hidden="true"></i>
-          <strong id="desensPreparingTitle">正在本地生成全量脱敏包（零外部模型调用）…</strong>
+          <strong id="desensPreparingTitle">正在生成脱敏文档…</strong>
         </div>
         <div class="progress-bar"><span id="desensPreparingBar" style="width:15%"></span></div>
         <p class="muted" id="desensPreparingMessage">共享标准库复用已脱敏文件，主报告与补充附件正在实时脱敏与扫描…</p>
@@ -204,7 +204,7 @@
 
       <div id="desensWorkbenchBody" hidden>
         <div class="desens-gate-banner" id="desensGateBanner"></div>
-        <div id="desensWorkbenchScope"></div>
+        <div id="desensWorkbenchScope" hidden></div>
         <div class="desens-ocr-banner" id="desensOcrBanner" hidden></div>
         <div class="desens-prior-banner" id="desensPriorBanner" hidden></div>
         <div class="desens-split">
@@ -240,7 +240,7 @@
       <header class="library-heading">
         <div>
           <h2 id="libraryTitle">共享检测标准库</h2>
-          <p class="library-desens-hint">脱敏技能（<code>document-desensitize</code>）将自动本地脱敏<strong>客户/供应商、联系方式与地址、车型/项目代号、样品保密名、个人签名、图片敏感文字及文档元数据</strong>等 8 类信息，保留标准号、设备与实测技术数据。<button type="button" class="action" id="libraryDesensSpecLink">查看完整脱敏内容说明</button></p>
+          <p class="library-desens-hint">系统自动脱敏<strong>企业与机构名称、供应商、联系方式与详细地址、车型/项目代号、样品保密名称、个人签名、图片敏感文字及文档元数据</strong>等 8 类信息，保留标准号、设备与实测技术数据。<button type="button" class="action" id="libraryDesensSpecLink">查看脱敏内容说明</button></p>
         </div>
       </header>
       <section class="library-toolbar">
@@ -547,6 +547,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=56"></script>
+  <script type="module" src="app.js?v=57"></script>
 </body>
 </html>
