@@ -54,13 +54,18 @@ ALL_LABELS = [
     ],
     ["材质供应商", "Material Supplier", "材料供应商", "表面处理供应商", "Coating Supplier", "零部件一级供应商", "Tier 1 Supplier", "一级供应商", "供应商", "Supplier"],
     [
-        "委托单位地址", "Client Address", "Applicant address", "客户地址", "生产单位地址",
+        "委托单位地址", "Client Address", "Client's Address", "Applicant address", "客户地址", "生产单位地址",
         "试验单位地址", "实验室地址", "中心地址", "检测单位地址", "Lab Address",
+        "检测地点", "试验地点", "测试地点", "Test place", "Test location",
         "Tel.", "Tel", "电话", "手机", "手机号", "联系电话", "Fax", "传真",
         "E-mail", "Email", "电子邮箱", "邮箱", "地址", "Address", "联系人", "CONTACT", "Attn.",
     ],
     ["车厂", "OEM", "车型", "Vehicle Model", "整车项目", "车型项目", "车型代号", "项目名称", "项目代号", "内部项目", "Project Name", "Vehicle Project"],
-    ["样品名称", "Sample Name", "样品规格", "Sample Specification", "样品信息", "Sample information", "零件名称", "被测件名称", "DUT"],
+    [
+        "样品名称", "Sample Name", "Samples Name", "Samples' name", "Sample's name",
+        "样品规格", "Sample Specification", "样品信息", "Sample information",
+        "零件名称", "被测件名称", "外来设备/测试系统/工装名称", "Name of client's device", "DUT",
+    ],
     SIGNATURE_LABELS,
 ]
 
@@ -73,6 +78,9 @@ RETAINED_LABELS = EXCLUDE_KEYWORDS + [
     "表面处理信息", "Coating information", "生产日期", "Manufacture date", "测试阶段", "试验阶段", "Test phase",
     "零件数量", "Qty", "试验标准", "Specification", "试验大纲", "Test plan", "Report No", "Report No.",
     "收样日期", "Samples received date", "Test date", "序号", "No.", "No",
+    "样品编号", "Sample No.", "Sample No", "Samples' numbers", "Samples numbers",
+    "客户样品编号", "Client's Sample No.", "Client Sample No.",
+    "试验样品类型", "Samples' type", "Samples type",
     "签发日期", "Issue Date", "Project number of the vehicle model", "Project number of", "the vehicle model", "Batch number", "production date",
 ]
 
@@ -91,14 +99,14 @@ PARTIAL_REPLACE_WORDS_LOWER = tuple(word.casefold() for word in PARTIAL_REPLACE_
 SENSITIVE_LABELS = [label for group in ALL_LABELS for label in group]
 SENSITIVE_LABEL_TOKENS = tuple(
     sorted(
-        {re.sub(r"[\s:：/／()（）\[\]【】]", "", label).casefold() for label in SENSITIVE_LABELS},
+        {re.sub(r"[\s:：/／()（）\[\]【】'’.]", "", label).casefold() for label in SENSITIVE_LABELS},
         key=len,
         reverse=True,
     )
 )
 FIELD_LABELS = SENSITIVE_LABELS + RETAINED_LABELS
 FIELD_ALTERNATIVES = "|".join(re.escape(label) for label in sorted(FIELD_LABELS, key=len, reverse=True))
-LABEL_SEPARATORS = re.compile(r"[\s:：/／()（）\[\]【】]")
+LABEL_SEPARATORS = re.compile(r"[\s:：/／()（）\[\]【】'’.]")
 INLINE_LABEL = (
     rf"(?:{FIELD_ALTERNATIVES})(?:[ \t/／()（）\[\]【】]+(?:{FIELD_ALTERNATIVES}))*"
     r"[ \t)）\]】]*\s*[:：]\s*"
@@ -122,7 +130,21 @@ def is_excluded(text: str) -> bool:
 
 def _matches_labels(text: str, labels: list[str]) -> bool:
     clean = LABEL_SEPARATORS.sub("", text).casefold()
-    return bool(clean and LABEL_MATCHERS[tuple(labels)].fullmatch(clean))
+    key = tuple(labels)
+    if clean and LABEL_MATCHERS[key].fullmatch(clean):
+        return True
+    if "\n" in text and key == tuple(SENSITIVE_LABELS) and not is_excluded(text):
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if lines and not any(
+            LABEL_MATCHERS[tuple(RETAINED_LABELS)].fullmatch(LABEL_SEPARATORS.sub("", ln).casefold())
+            for ln in lines
+        ):
+            return any(
+                bool(LABEL_SEPARATORS.sub("", ln))
+                and LABEL_MATCHERS[key].fullmatch(LABEL_SEPARATORS.sub("", ln).casefold())
+                for ln in lines
+            )
+    return False
 
 
 def is_label(text: str) -> bool:
@@ -234,12 +256,39 @@ def _record_signature_presence(stats: dict, *, field: str, present: bool, kind: 
     stats.setdefault("signature_presence", []).append(entry)
 
 
+def _append_docx_diff(
+    stats: dict | None,
+    *,
+    location: str,
+    field: str = "",
+    before: str = "",
+    after: str = "N/A",
+    reason: str = "敏感字段脱敏",
+) -> None:
+    if stats is None:
+        return
+    diffs = stats.setdefault("diff_preview", [])
+    if len(diffs) >= 80:
+        return
+    clean_field = re.sub(r"\s+", " ", str(field or "")).strip(" :：")[:60]
+    clean_before = re.sub(r"\s+", " ", str(before or "")).strip()[:120]
+    diffs.append({
+        "location": location,
+        "field": clean_field,
+        "before": clean_before,
+        "before_len": len(clean_before),
+        "after": str(after)[:120],
+        "reason": reason,
+    })
+
+
 def _process_paragraph(
     paragraph,
     stats: dict | None = None,
     policy: DesensitizationPolicy | None = None,
     *,
     include_companies: bool = True,
+    location: str = "段落",
 ) -> int:
     text = "".join(run.text for run in paragraph.runs)
     left_label = text.split(":", 1)[0].split("：", 1)[0]
@@ -254,6 +303,11 @@ def _process_paragraph(
                 present=True,
                 kind="image" if removed else "text",
             )
+            if removed:
+                _append_docx_diff(
+                    stats, location=location, field=left_label,
+                    before="手写签名图片", after="[已移除]", reason="手写签名脱敏",
+                )
     new_text = text
     ranges = sorted(
         set(list(_sensitive_ranges(text)) + list(_direct_pii_ranges(text, policy, include_companies=include_companies))),
@@ -267,6 +321,11 @@ def _process_paragraph(
         else:
             merged_desc.append((s, e))
     for start, end in merged_desc:
+        orig_frag = new_text[start:end]
+        _append_docx_diff(
+            stats, location=location, field=left_label if len(left_label) <= 32 else "",
+            before=orig_frag, after="N/A", reason="敏感键值/实体脱敏",
+        )
         new_text = new_text[:start] + "N/A" + new_text[end:]
     if new_text != text:
         _set_paragraph_text(paragraph, new_text)
@@ -289,7 +348,12 @@ def _partial_word_ranges(text: str, extra_words: tuple[str, ...] = ()):
                 yield match.span()
 
 
-def _process_partial_paragraph(paragraph, extra_words: tuple[str, ...] = ()) -> int:
+def _process_partial_paragraph(
+    paragraph,
+    extra_words: tuple[str, ...] = (),
+    stats: dict | None = None,
+    location: str = "正文",
+) -> int:
     text = "".join(run.text for run in paragraph.runs)
     new_text = text
     spans = sorted(set(_partial_word_ranges(text, extra_words)), reverse=True)
@@ -300,6 +364,10 @@ def _process_partial_paragraph(paragraph, extra_words: tuple[str, ...] = ()) -> 
         else:
             merged_desc.append((s, e))
     for start, end in merged_desc:
+        _append_docx_diff(
+            stats, location=location, field="主机厂/自定义敏感词",
+            before=new_text[start:end], after="N/A", reason="敏感词匹配脱敏",
+        )
         new_text = new_text[:start] + "N/A" + new_text[end:]
     if new_text != text:
         _set_paragraph_text(paragraph, new_text)
@@ -344,10 +412,18 @@ def _process_table(table, stats: dict) -> None:
                             kind="image" if removed else ("text" if has_val else "empty"),
                         )
                     if removed or has_val:
+                        _append_docx_diff(
+                            stats,
+                            location="表格列",
+                            field=header.text,
+                            before=cell_txt if has_val else "签名图片",
+                            after="N/A",
+                            reason="手写签名脱敏" if is_sig else f"敏感列「{re.sub(r'\\s+', ' ', header.text).strip()[:24]}」",
+                        )
                         _clear_cell_text(row.cells[index])
                         stats["redacted_cells"] += 1
         return
-    for row in table.rows:
+    for row_idx, row in enumerate(table.rows, 1):
         unique_cells = []
         seen = set()
         for cell in row.cells:
@@ -372,7 +448,15 @@ def _process_table(table, stats: dict) -> None:
                     present=bool(removed or has_val),
                     kind="image" if removed else ("text" if has_val else "empty"),
                 )
-            if (removed or target_text and target_text != "N/A") and not _is_field_label(target_text):
+            if (removed or (target_text and target_text not in ("N/A", "/"))) and not _is_field_label(target_text):
+                _append_docx_diff(
+                    stats,
+                    location=f"表格第 {row_idx} 行",
+                    field=text,
+                    before=target_text if target_text else "签名图片",
+                    after="N/A",
+                    reason="手写签名脱敏" if is_sig else f"敏感字段「{re.sub(r'\\s+', ' ', text).strip()[:24]}」",
+                )
                 _clear_cell_text(target)
                 stats["redacted_cells"] += 1
 
@@ -402,6 +486,7 @@ def desensitize_docx(
         "redacted_partial_words": 0,
         "removed_images": 0,
         "signature_presence": [],
+        "diff_preview": [],
         "metadata_cleared": False,
     }
 
@@ -412,23 +497,33 @@ def desensitize_docx(
             section.footer, section.first_page_footer, section.even_page_footer,
         ]
         for part in parts:
-            stats["removed_images"] += _remove_images(part._element)
+            removed_hdr_imgs = _remove_images(part._element)
+            if removed_hdr_imgs > 0:
+                stats["removed_images"] += removed_hdr_imgs
+                _append_docx_diff(
+                    stats,
+                    location="页眉/页脚",
+                    field="机构或客户标识图片",
+                    before=f"嵌入 Logo/图形 ×{removed_hdr_imgs}",
+                    after="[已物理移除]",
+                    reason="视觉敏感元素（页眉页脚标识）",
+                )
             for paragraph in part.paragraphs:
-                stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words)
-                stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats, pol)
+                stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words, stats, "页眉/页脚")
+                stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats, pol, location="页眉/页脚")
             for table in part.tables:
                 _process_table(table, stats)
 
     # Body: partial OEM / custom words first, then labels/tables.
     for paragraph in doc.paragraphs:
-        stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words)
+        stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words, stats, "正文段落")
     for table in _iter_tables(doc):
         for row in table.rows:
             for index, cell in enumerate(row.cells):
                 if index and _matches_labels(row.cells[index - 1].text, RETAINED_LABELS):
                     continue
                 for paragraph in cell.paragraphs:
-                    stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words)
+                    stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words, stats, "表格单元格")
 
     # Only the identified value cell is cleared; adjacent fields remain intact.
     for table in _iter_tables(doc):
@@ -436,14 +531,20 @@ def desensitize_docx(
 
     # Label-value paragraphs (body + table cells).
     for paragraph in doc.paragraphs:
-        stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats, pol)
+        stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats, pol, location="正文段落")
     for table in _iter_tables(doc):
-        for row in table.rows:
-            for index, cell in enumerate(row.cells):
-                prev_retained = bool(index and _matches_labels(row.cells[index - 1].text, RETAINED_LABELS))
+        for row_idx, row in enumerate(table.rows, 1):
+            seen_tcs = set()
+            unique_cells = []
+            for cell in row.cells:
+                if id(cell._tc) not in seen_tcs:
+                    seen_tcs.add(id(cell._tc))
+                    unique_cells.append(cell)
+            for index, cell in enumerate(unique_cells):
+                prev_retained = bool(index and _matches_labels(unique_cells[index - 1].text, RETAINED_LABELS))
                 for paragraph in cell.paragraphs:
                     stats["redacted_paragraphs"] += _process_paragraph(
-                        paragraph, stats, pol, include_companies=not prev_retained,
+                        paragraph, stats, pol, include_companies=not prev_retained, location=f"表格第 {row_idx} 行",
                     )
 
     # Office exports picture descriptions as PDF Alt text, including source paths.
@@ -854,7 +955,8 @@ def desensitize_pdf(
                             if cell is not None and _cell_text_from_lines(pymupdf.Rect(cell), lines, cell_text_cache)
                         ] if table.rows else []
                         if len(headers) > 1 and all(
-                            _matches_labels(_cell_text_from_lines(cell, lines, cell_text_cache), FIELD_LABELS)
+                            not _cell_text_from_lines(cell, lines, cell_text_cache).rstrip().endswith((":", "："))
+                            and _matches_labels(_cell_text_from_lines(cell, lines, cell_text_cache), FIELD_LABELS)
                             for cell in headers
                         ):
                             for header in headers:

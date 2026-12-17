@@ -410,12 +410,109 @@ def _build_text_preview(
     }
 
 
+def _extract_docx_table_struct(tbl_el: Any, depth: int = 0) -> dict[str, Any]:
+    """Parse a Word `<w:tbl>` into rows with exact `colspan` (`gridSpan`), `rowspan` (`vMerge`), and nested sub-tables."""
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    raw_rows: list[list[dict[str, Any]]] = []
+    for tr in tbl_el.findall(f"{w_ns}tr")[:120]:
+        row_cells: list[dict[str, Any]] = []
+        col_cursor = 0
+        for tc in tr.findall(f"{w_ns}tc")[:32]:
+            colspan = 1
+            vmerge_state = ""  # "", "restart", "continue"
+            tc_pr = tc.find(f"{w_ns}tcPr")
+            if tc_pr is not None:
+                gs = tc_pr.find(f"{w_ns}gridSpan")
+                if gs is not None:
+                    try:
+                        colspan = max(1, int(gs.get(f"{w_ns}val") or 1))
+                    except (TypeError, ValueError):
+                        colspan = 1
+                vm = tc_pr.find(f"{w_ns}vMerge")
+                if vm is not None:
+                    vm_val = str(vm.get(f"{w_ns}val") or "").strip().lower()
+                    vmerge_state = "restart" if vm_val == "restart" else "continue"
+
+            para_lines: list[str] = []
+            sub_tables: list[dict[str, Any]] = []
+            has_drawing = False
+            for child in tc:
+                tag = str(child.tag)
+                if tag == f"{w_ns}p":
+                    if any(str(n.tag).endswith(("}drawing", "}pict")) for n in child.iter()):
+                        has_drawing = True
+                    p_txt = "".join(t.text or "" for t in child.iter(f"{w_ns}t")).strip()
+                    if p_txt:
+                        para_lines.append(p_txt)
+                elif tag == f"{w_ns}tbl" and depth < 2:
+                    sub_tables.append(_extract_docx_table_struct(child, depth + 1))
+
+            cell_text = "\n".join(para_lines)
+            row_cells.append({
+                "col": col_cursor,
+                "colspan": colspan,
+                "rowspan": 1,
+                "vmerge": vmerge_state,
+                "text": cell_text[:2000],
+                "has_image": has_drawing,
+                "subtables": sub_tables,
+                "skip": False,
+            })
+            col_cursor += colspan
+        if row_cells:
+            raw_rows.append(row_cells)
+
+    # Resolve vertical merges (`vMerge="continue"` OR WPS-style consecutive `vMerge="restart"` with identical text)
+    active_by_col: dict[tuple[int, int], dict[str, Any]] = {}
+    for row in raw_rows:
+        next_active: dict[tuple[int, int], dict[str, Any]] = {}
+        for cell in row:
+            key = (cell["col"], cell["colspan"])
+            vm = cell["vmerge"]
+            prev = active_by_col.get(key)
+            if vm == "continue" and prev is not None:
+                prev["rowspan"] += 1
+                cell["skip"] = True
+                next_active[key] = prev
+            elif (
+                vm == "restart"
+                and prev is not None
+                and not cell["subtables"]
+                and not prev["subtables"]
+                and cell["text"] == prev["text"]
+            ):
+                prev["rowspan"] += 1
+                cell["skip"] = True
+                next_active[key] = prev
+            elif vm == "restart":
+                next_active[key] = cell
+        active_by_col = next_active
+
+    clean_rows: list[list[dict[str, Any]]] = []
+    for row in raw_rows:
+        visible = [
+            {
+                "text": c["text"],
+                "colspan": c["colspan"],
+                "rowspan": c["rowspan"],
+                **({"has_image": True} if c["has_image"] else {}),
+                **({"subtables": c["subtables"]} if c["subtables"] else {}),
+            }
+            for c in row
+            if not c["skip"]
+        ]
+        if visible:
+            clean_rows.append(visible)
+    return {"rows": clean_rows}
+
+
 def _build_docx_preview(
     desensitized_path: Path,
     original_path: Path | None,
     *,
     mode: str = "desensitized",
     max_chars: int = 60000,
+    diff_preview: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     import docx
 
@@ -423,24 +520,61 @@ def _build_docx_preview(
     if not target.is_file():
         raise ProviderError("DOCX file not found.", status_code=404, code="file_not_found")
     document = docx.Document(str(target))
-    lines: list[str] = []
-    for p in document.paragraphs:
-        if p.text.strip():
-            lines.append(p.text.strip())
-    for t_idx, table in enumerate(document.tables[:30], 1):
-        lines.append(f"\n[表格 {t_idx}]")
-        for row in table.rows[:60]:
-            cells = [c.text.strip().replace("\n", " ") for c in row.cells]
-            if any(cells):
-                lines.append(" | ".join(cells))
-    text = "\n".join(lines)
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+    headers_out: list[dict[str, Any]] = []
+    seen_hdr_texts: set[str] = set()
+    for sec in document.sections[:3]:
+        hdr = sec.header
+        if hdr is None:
+            continue
+        for child in hdr._element:
+            tag = str(child.tag)
+            if tag == f"{w_ns}tbl":
+                t_struct = _extract_docx_table_struct(child, 0)
+                sig = json.dumps(t_struct, ensure_ascii=False)
+                if t_struct["rows"] and sig not in seen_hdr_texts:
+                    seen_hdr_texts.add(sig)
+                    headers_out.append({"type": "table", **t_struct})
+            elif tag == f"{w_ns}p":
+                p_txt = "".join(t.text or "" for t in child.iter(f"{w_ns}t")).strip()
+                has_img = any(str(n.tag).endswith(("}drawing", "}pict")) for n in child.iter())
+                if (p_txt or has_img) and p_txt not in seen_hdr_texts:
+                    if p_txt:
+                        seen_hdr_texts.add(p_txt)
+                    headers_out.append({"type": "paragraph", "text": p_txt, **({"has_image": True} if has_img else {})})
+
+    blocks_out: list[dict[str, Any]] = []
+    fallback_lines: list[str] = []
+    table_counter = 0
+    for child in document.element.body:
+        tag = str(child.tag)
+        if tag == f"{w_ns}p":
+            p_txt = "".join(t.text or "" for t in child.iter(f"{w_ns}t")).strip()
+            if p_txt:
+                blocks_out.append({"type": "paragraph", "text": p_txt[:4000]})
+                fallback_lines.append(p_txt)
+        elif tag == f"{w_ns}tbl":
+            table_counter += 1
+            if table_counter <= 40:
+                t_struct = _extract_docx_table_struct(child, 0)
+                if t_struct["rows"]:
+                    blocks_out.append({"type": "table", **t_struct})
+                    for r in t_struct["rows"]:
+                        line_txt = " | ".join(c["text"].replace("\n", " ") for c in r if c.get("text"))
+                        if line_txt:
+                            fallback_lines.append(line_txt)
+
+    text = "\n".join(fallback_lines)
     return {
-        "preview_type": "text",
+        "preview_type": "docx",
         "mode": mode,
+        "headers": headers_out,
+        "blocks": blocks_out,
         "content": text[:max_chars],
         "truncated": len(text) > max_chars,
         "total_chars": len(text),
-        "diff_preview": [],
+        "diff_preview": list(diff_preview or [])[:100],
     }
 
 
@@ -806,7 +940,9 @@ async def preview_standard_desensitization(
         )
         return "json", data, {}
     if ext == ".docx":
-        data = await asyncio.to_thread(_build_docx_preview, des_path, source_path, mode=mode)
+        data = await asyncio.to_thread(
+            _build_docx_preview, des_path, source_path, mode=mode, diff_preview=manifest.get("diff_preview"),
+        )
         return "json", data, {}
     data = await asyncio.to_thread(
         _build_text_preview, des_path, source_path, mode=mode,
@@ -1206,6 +1342,14 @@ def _find_prior_confirmation(
                 "item_count": len(entry.get("items") or []),
             }
     return None
+
+
+def _is_standard_embedded_image(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and str(item.get("category") or "") == "image"
+        and str(item.get("parent_kind") or "") == "standard"
+    )
 
 
 def _recompute_bundle_sha(items: list[dict[str, Any]]) -> str:
@@ -1745,8 +1889,8 @@ async def start_prepare_document_desensitization(
                 att_name = str(att.get("file_name") or att_src.name)
                 att_ext = att_src.suffix.lower()
                 is_img = att_ext in IMAGE_EXTENSIONS
-                item_id = f"img_att_{att_id}" if is_img else f"att_{att_id}"
-                item_dir = des_root / ("image" if is_img else "attachment") / item_id
+                item_id = f"att_{att_id}"
+                item_dir = des_root / "attachment" / item_id
                 res = await asyncio.to_thread(
                     skill["bundle"].desensitize_file,
                     att_src, item_dir,
@@ -1765,8 +1909,8 @@ async def start_prepare_document_desensitization(
                 }
                 att_item = {
                     "item_id": item_id,
-                    "category": "image" if is_img else "attachment",
-                    "parent_kind": "attachment" if is_img else "",
+                    "category": "attachment",
+                    "parent_kind": "",
                     "attachment_id": att_id,
                     "file_name": att_name,
                     "extension": out_path.suffix.lower(),
@@ -1780,7 +1924,7 @@ async def start_prepare_document_desensitization(
                     "library_confirmed": False,
                     "excludable": True,
                     "excluded": False,
-                    "reviewed": bool(is_img),
+                    "reviewed": False,
                     "replaced_by_user": False,
                     "redaction_count": _count_redactions(stats),
                     "stats": stats,
@@ -1883,10 +2027,6 @@ async def start_prepare_document_desensitization(
                     "diff_preview": list(std_manifest.get("diff_preview") or []),
                 }
                 items.append(std_item)
-                items.extend(_build_embedded_image_items(
-                    item_id, s_name, "standard", std_manifest.get("extracted_images") or [],
-                    target_dir=item_dir / "embedded_images",
-                ))
 
             # Verify every active item has a valid on-disk desensitized file distinct from source
             undes_prepared: list[str] = []
@@ -2018,6 +2158,13 @@ def _load_active_manifest(host: Any, document: dict[str, Any]) -> tuple[Path, di
     manifest = _read_json(manifest_path)
     if not manifest or not isinstance(manifest.get("items"), list):
         raise ProviderError("脱敏确认清单已损坏，请重新执行文档脱敏。", status_code=500, code="desensitization_manifest_invalid")
+    if any(_is_standard_embedded_image(i) for i in manifest["items"]):
+        manifest["items"] = [i for i in manifest["items"] if not _is_standard_embedded_image(i)]
+        manifest["bundle_sha256"] = _recompute_bundle_sha(manifest["items"])
+        try:
+            _write_json(manifest_path, manifest)
+        except OSError:
+            pass
     return des_root, manifest
 
 
@@ -2094,7 +2241,9 @@ async def preview_document_desensitization_item(
         )
         return "json", data, {}
     if ext == ".docx":
-        data = await asyncio.to_thread(_build_docx_preview, des_path, src_path, mode=mode)
+        data = await asyncio.to_thread(
+            _build_docx_preview, des_path, src_path, mode=mode, diff_preview=item.get("diff_preview"),
+        )
         return "json", data, {}
     data = await asyncio.to_thread(
         _build_text_preview, des_path, src_path, mode=mode, diff_preview=item.get("diff_preview"),
@@ -2206,8 +2355,8 @@ def _rederive_item_sync(
             (des_root / "signature-presence.json").write_text(
                 json.dumps(sig_presence, ensure_ascii=False, indent=2), encoding="utf-8",
             )
-    elif cat == "image":
-        was_reviewed = bool(item.get("reviewed", True))
+    elif cat == "image" or (cat == "attachment" and Path(str(item.get("desensitized_path") or "")).suffix.lower() in IMAGE_EXTENSIONS):
+        was_reviewed = bool(item.get("reviewed", cat == "image"))
         out = Path(str(item["desensitized_path"])).resolve()
         src_raw = str(item.get("source_path") or "").strip()
         src = Path(src_raw).resolve() if (src_raw and Path(src_raw).is_file()) else out
@@ -2864,7 +3013,7 @@ async def confirm_document_desensitization(
 def sanitize_receipt_for_client(receipt: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(receipt, dict) or not receipt.get("confirmation_id"):
         return None
-    items = receipt.get("items") or []
+    items = [i for i in (receipt.get("items") or []) if not _is_standard_embedded_image(i)]
     active_items = [i for i in items if isinstance(i, dict) and not i.get("excluded")]
     excluded_items = [i for i in items if isinstance(i, dict) and i.get("excluded")]
     return {
@@ -2879,8 +3028,16 @@ def sanitize_receipt_for_client(receipt: dict[str, Any] | None) -> dict[str, Any
         "acknowledged_residual_risks": bool(receipt.get("acknowledged_residual_risks")),
         "residual_warning_count": int(receipt.get("residual_warning_count") or 0),
         "custom_terms": list(receipt.get("custom_terms") or []),
-        "included_count": len(active_items),
-        "excluded_count": len(excluded_items),
+        "included_count": (
+            len(active_items)
+            if isinstance(receipt.get("items"), list) and len(receipt.get("items") or []) > 0
+            else int(receipt.get("included_count") or 0)
+        ),
+        "excluded_count": (
+            len(excluded_items)
+            if isinstance(receipt.get("items"), list) and len(receipt.get("items") or []) > 0
+            else int(receipt.get("excluded_count") or 0)
+        ),
         "items": items,
     }
 
@@ -3420,12 +3577,6 @@ async def try_reuse_confirmed_desensitization_and_start_audit(
                 "manual_boxes": [],
                 "diff_preview": list(std_manifest.get("diff_preview") or []),
             })
-            for emb_it in _build_embedded_image_items(
-                item_id, s_name, "standard", std_manifest.get("extracted_images") or [],
-                target_dir=item_dir / "embedded_images",
-            ):
-                emb_it["reviewed"] = True
-                items.append(emb_it)
 
         bundle_sha = _recompute_bundle_sha(items)
         now_iso = _now()

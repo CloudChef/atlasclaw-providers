@@ -396,7 +396,10 @@ def _inspect_doc_artifacts_sync(
     else:
         desens_status = "none"
 
-    items_src = receipt.get("items") or bundle_manifest.get("items") or []
+    items_src = [
+        i for i in (receipt.get("items") or bundle_manifest.get("items") or [])
+        if not desensitization_service._is_standard_embedded_image(i)
+    ]
     active_items = [i for i in items_src if isinstance(i, dict) and not i.get("excluded")]
     redaction_total = sum(int(i.get("redaction_count") or 0) for i in active_items)
     warning_total = int(
@@ -688,6 +691,11 @@ def _pack_deleted_doc_zip_sync(host: Any, doc_dir: Path, document: dict[str, Any
                             it_copy["source_path"] = ""
                             it_copy["source_pdf_path"] = ""
                             it_copy["desensitized_path"] = ""
+                            it_copy["diff_preview"] = [
+                                {k: v for k, v in d.items() if k != "before"}
+                                for d in (it.get("diff_preview") or [])
+                                if isinstance(d, dict)
+                            ]
                             dp_raw = str(it.get("desensitized_path") or "").strip()
                             dp = Path(dp_raw) if dp_raw else None
                             if not it.get("excluded") and dp and dp.is_file() and _is_allowed_desensitized_path(dp, host):
@@ -1853,7 +1861,9 @@ async def preview_admin_desensitized_item(
                 )
                 return "json", data, {}
             if ext == ".docx":
-                data = desensitization_service._build_docx_preview(tmp_p, None, mode="desensitized")
+                data = desensitization_service._build_docx_preview(
+                    tmp_p, None, mode="desensitized", diff_preview=diff_preview,
+                )
                 return "json", data, {}
             data = desensitization_service._build_text_preview(
                 tmp_p, None, mode="desensitized", diff_preview=diff_preview,

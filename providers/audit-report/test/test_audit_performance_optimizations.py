@@ -273,6 +273,58 @@ def test_evidence_store_prefetch_matches_whitespace_variant_standard_code() -> N
     assert "Q/JLYJ7110335D" in results[0]["content"]
 
 
+def test_evidence_store_prefetch_short_equipment_ids_and_unmatched_standard_no_match() -> None:
+    materials = [
+        {
+            "reference_id": "M01",
+            "filename": "0-检测标准实时更新表202609.xlsx",
+            "kind": "standard",
+            "content": (
+                "### Sheet: 标准查新表\n"
+                "[标准查新表!A1:C1] A1=标准号 | B1=标准名称 | C1=状态\n"
+                "[标准查新表!A12:C12] A12=GB/T 9286-2021 | B12=色漆和清漆 漆膜的划格试验 | C12=现行有效\n"
+            ),
+        },
+        {
+            "reference_id": "M03",
+            "filename": "2026年度仪器设备台账.xlsx",
+            "kind": "ledger",
+            "content": (
+                "### Sheet: 试验设备\n"
+                "[试验设备!A1:D1] A1=设备编号 | B1=设备名称 | C1=型号规格 | D1=校准有效期\n"
+                "[试验设备!A10:D10] A10=DTS-PM-017 | B10=美工刀 | C10=N/A | D10=N/A\n"
+                "[试验设备!A11:D11] A11=S41 | B11=变色灰卡 | C11=N/A | D11=2026-08-09\n"
+                "[试验设备!A15:D15] A15=DTS-SM-097 | B15=标准光源箱 | C15=P60+ | D15=2026-03-02\n"
+                "[试验设备!A20:D20] A20=S44 | B20=评定变色用灰色样卡 | C20=N/A | D20=2026-10-12\n"
+            ),
+        },
+    ]
+    project_text = (
+        "### Page 42\n"
+        "检测项目：耐热老化\n"
+        "检测依据：Q/SK J05.53-2022_5.18\n"
+        "检测方法：根据 GB/T 9286-1998 进行划格\n"
+        "检测设备：| DTS-PM-017 | 美工刀 | / | S41 | 变色灰卡 | / | DTS-S44-X |\n"
+    )
+    store = audit_evidence.EvidenceStore(materials, project_text, page_count=48)
+    results = store.prefetch_excel_matches(project_text)
+    m01_ok = [r for r in results if r["reference_id"] == "M01" and r["status"] == "ok"]
+    m01_nomatch = [r for r in results if r["reference_id"] == "M01" and r["status"] == "no_match"]
+    m03_ok = [r for r in results if r["reference_id"] == "M03" and r["status"] == "ok"]
+    # Edition mismatch GB/T 9286-1998 prefetches GB/T 9286-2021 row on Round 0
+    assert len(m01_ok) == 1
+    assert "GB/T 9286-2021" in m01_ok[0]["content"]
+    # Unregistered standard Q/SK J05.53-2022 records deterministic no_match on Round 0
+    assert len(m01_nomatch) == 1
+    assert "Q/SK J05.53-2022" in m01_nomatch[0]["request"]["terms"]
+    # Short asset ID S41 is prefetched while hyphen-embedded DTS-S44-X does not false-match S44
+    assert len(m03_ok) == 1
+    assert "S41" in m03_ok[0]["request"]["terms"]
+    assert "S44" not in m03_ok[0]["request"]["terms"]
+    assert "S41" in m03_ok[0]["content"]
+    assert "S44" not in m03_ok[0]["content"]
+
+
 def test_lean_cross_group_plan_isolates_visual_cross_rules_from_text_cross_rules() -> None:
     import audit_cross_groups
 

@@ -49,7 +49,7 @@ export function categoryBadgeClass(category) {
 export function createAdminAuditController(deps) {
   const {
     api, apiBase, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
-    attachPdfScrollViewer, scrollToPdfPage, isEagerPdfPage,
+    attachPdfScrollViewer, scrollToPdfPage, isEagerPdfPage, renderDocxSheetHtml,
   } = deps;
   const checkEagerPage = typeof isEagerPdfPage === 'function'
     ? isEagerPdfPage
@@ -784,6 +784,8 @@ export function createAdminAuditController(deps) {
             <div class="desens-sheet-scroll"><table class="desens-sheet-table"><tbody>${(sh?.rows || []).map(row => `<tr>${row.map(c => `<td class="${String(c).includes('[已脱敏]') ? 'desens-cell-masked' : ''}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
             ${sh?.truncated ? `<p class="muted" style="font-size:12px;margin:6px 0 0;">仅展示前 120 行（共 ${sh.total_rows} 行），点击「下载该脱敏件」可查看完整工作簿。</p>` : ''}
           `;
+        } else if (j.preview_type === 'docx' && typeof renderDocxSheetHtml === 'function') {
+          stageHtml = renderDocxSheetHtml(j, escapeHtml);
         } else {
           stageHtml = `<pre class="desens-text-pre">${escapeHtml(j.content || '')}</pre>`;
         }

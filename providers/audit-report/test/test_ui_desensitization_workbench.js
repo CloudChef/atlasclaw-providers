@@ -906,6 +906,56 @@ test('multi-page PDF continuous scroll viewer lazy-loads distant pages, tracks v
   assert.match(css, /\.desens-canvas-stage\.is-unloaded\b/);
 });
 
+test('renderDocxSheetHtml renders headers, merged colspan/rowspan cells, nested subtables, and masked highlight', async () => {
+  const mod = await import(`file:///${path.join(uiPath, 'desensitization.js').replace(/\\/g, '/')}`);
+  const html = mod.renderDocxSheetHtml({
+    preview_type: 'docx',
+    headers: ['试验原始记录 Test Record'],
+    blocks: [
+      { type: 'paragraph', text: '报告编号 Report number: GDTSQ2611290R01' },
+      {
+        type: 'table',
+        rows: [
+          [
+            { text: '样品名称\nSamples’ name', colspan: 1, rowspan: 1 },
+            { text: '[已脱敏]', colspan: 3, rowspan: 1 },
+          ],
+          [
+            { text: '检测设备\nTest equipment', colspan: 1, rowspan: 1 },
+            {
+              text: '',
+              colspan: 3,
+              rowspan: 1,
+              subtables: [
+                {
+                  rows: [
+                    [
+                      { text: '设备编号', colspan: 1, rowspan: 1 },
+                      { text: '设备名称', colspan: 1, rowspan: 1 },
+                    ],
+                    [
+                      { text: 'DTS-SM-1557', colspan: 1, rowspan: 1 },
+                      { text: '高低温交变湿热试验箱', colspan: 1, rowspan: 1 },
+                    ],
+                  ],
+                },
+              ],
+            },
+          ],
+        ],
+      },
+    ],
+  });
+  assert.match(html, /desens-docx-sheet/);
+  assert.match(html, /试验原始记录 Test Record/);
+  assert.match(html, /colspan="3"/);
+  assert.match(html, /desens-cell-masked/);
+  assert.match(html, /is-nested/);
+  assert.match(html, /DTS-SM-1557/);
+  assert.match(desensSource, /脱敏前后对照表/);
+});
+
+
 
 
 
