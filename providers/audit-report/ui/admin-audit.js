@@ -302,9 +302,6 @@ export function createAdminAuditController(deps) {
     if (Array.isArray(d.tag_names) && d.tag_names.length) {
       tags.push(`标签：${d.tag_names.join('、')}`);
     }
-    if (d.bundle_sha256) {
-      tags.push(`校验码 ${String(d.bundle_sha256).slice(0, 10)}`);
-    }
     if (d.verdict) {
       tags.push(`结论：${d.verdict}`);
     }

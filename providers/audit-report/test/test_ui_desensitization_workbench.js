@@ -521,7 +521,9 @@ test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress mod
     ],
   });
   assert.match(htmlOut, /前置脱敏已确认/);
-  assert.match(htmlOut, /确认人 admin · 2026年12月15日 17:38 · 覆盖 2 份送审文件 · 校验码 2d24f814/);
+  assert.match(htmlOut, /确认人 admin · 2026年12月15日 17:38 · 覆盖 2 份送审文件/);
+  assert.doesNotMatch(htmlOut, /校验码/);
+  assert.match(htmlOut, /class="progress-prereq-head"[\s\S]*progress-prereq-tag[\s\S]*progress-prereq-action/);
   assert.match(htmlOut, /查看脱敏文档（2份）/);
   assert.match(htmlOut, /打包下载全部脱敏文档/);
   assert.match(htmlOut, /\/documents\/doc-99\/desensitized/);

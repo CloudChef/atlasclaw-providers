@@ -1635,28 +1635,32 @@ button.is-loading::before {
   background: #f0fdf4; font-size: 12px; color: #166534;
 }
 .progress-prereq-static {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 12px;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px;
 }
 .progress-prereq-details > summary {
-  list-style: none; cursor: pointer; display: flex; align-items: center;
-  justify-content: space-between; gap: 10px; padding: 9px 12px; user-select: none;
+  list-style: none; cursor: pointer; display: flex; flex-direction: column;
+  align-items: stretch; gap: 5px; padding: 10px 12px; user-select: none;
 }
 .progress-prereq-details > summary::-webkit-details-marker { display: none; }
-.progress-prereq-summary-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.progress-prereq-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%;
+}
 .progress-prereq-tag {
   display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
-  background: #dcfce7; color: #15803d; font-weight: 700; font-size: 11px; white-space: nowrap;
+  background: #dcfce7; color: #15803d; font-weight: 700; font-size: 11px; line-height: 1.3; white-space: nowrap;
 }
-.progress-prereq-meta { color: #14532d; line-height: 1.4; }
+.progress-prereq-meta { color: #14532d; line-height: 1.45; }
 .progress-prereq-action {
-  color: var(--audit-accent); font-weight: 600; white-space: nowrap; flex-shrink: 0;
+  display: inline-flex; align-items: center; gap: 3px;
+  color: var(--audit-accent); font-weight: 600; line-height: 1.3; white-space: nowrap; flex-shrink: 0;
 }
-.progress-prereq-details[open] .progress-prereq-action::after { content: ' ▴'; }
-.progress-prereq-details:not([open]) .progress-prereq-action::after { content: ' ▾'; }
+.progress-prereq-details[open] .progress-prereq-action::after { content: '▴'; font-size: 11px; }
+.progress-prereq-details:not([open]) .progress-prereq-action::after { content: '▾'; font-size: 11px; }
 .progress-prereq-body {
   padding: 2px 12px 10px; border-top: 1px solid #dcfce7; background: #ffffff;
   border-radius: 0 0 10px 10px; color: #334155;
 }
+.progress-prereq-body .progress-rules-table td { vertical-align: middle; }
 .progress-desens-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   margin: 8px 0 6px; font-size: 12px;

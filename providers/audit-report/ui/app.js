@@ -8,8 +8,8 @@ import {
   attachPdfScrollViewer,
   scrollToPdfPage,
   isEagerPdfPage,
-} from './desensitization.js?v=13';
-import { createAdminAuditController } from './admin-audit.js?v=3';
+} from './desensitization.js?v=14';
+import { createAdminAuditController } from './admin-audit.js?v=4';
 
 let desensCtrl = null;
 let adminAuditCtrl = null;
@@ -3105,7 +3105,6 @@ function renderProgressPayload(payload) {
     const rawItems = Array.isArray(basis.items) ? basis.items : [];
     const activeDesensItems = rawItems.filter(it => it && !it.excluded);
     const incCount = Number(basis.included_count) || activeDesensItems.length;
-    const shortHash = String(basis.bundle_sha256 || '').slice(0, 8);
     const confTime = basis.confirmed_at
       ? (typeof formatTime === 'function' ? formatTime(basis.confirmed_at) : String(basis.confirmed_at))
       : '';
@@ -3115,18 +3114,17 @@ function renderProgressPayload(payload) {
       cleanBy ? `确认人 ${cleanBy}` : '人工核对放行',
       confTime,
       incCount ? `覆盖 ${incCount} 份送审文件` : '',
-      shortHash ? `校验码 ${shortHash}` : '',
     ].filter(Boolean).join(' · ');
     const catLabelMap = { report: '主报告', attachment: '补充附件', standard: '共享标准', image: '文档嵌图' };
     if (docBase && activeDesensItems.length) {
       prereqBasisHtml = `
         <details class="progress-prereq-details" data-progress-details="desens">
           <summary>
-            <span class="progress-prereq-summary-left">
+            <span class="progress-prereq-head">
               <span class="progress-prereq-tag">前置脱敏已确认</span>
-              <span class="progress-prereq-meta">${escapeHtml(summaryBits)}</span>
+              <span class="progress-prereq-action">查看脱敏文档（${activeDesensItems.length}份）</span>
             </span>
-            <span class="progress-prereq-action">查看脱敏文档（${activeDesensItems.length}份）</span>
+            <span class="progress-prereq-meta">${escapeHtml(summaryBits)}</span>
           </summary>
           <div class="progress-prereq-body">
             <div class="progress-desens-bar">
