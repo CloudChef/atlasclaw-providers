@@ -64,7 +64,7 @@ ALL_LABELS = [
     [
         "样品名称", "Sample Name", "Samples Name", "Samples' name", "Sample's name",
         "样品规格", "Sample Specification", "样品信息", "Sample information",
-        "零件名称", "被测件名称", "外来设备/测试系统/工装名称", "Name of client's device", "DUT",
+        "零件名称", "被测件名称", "外来设备/测试系统/工装名称", "Name of client's device / system / assemble", "Name of client's device", "DUT",
     ],
     SIGNATURE_LABELS,
 ]
@@ -81,6 +81,9 @@ RETAINED_LABELS = EXCLUDE_KEYWORDS + [
     "样品编号", "Sample No.", "Sample No", "Samples' numbers", "Samples numbers",
     "客户样品编号", "Client's Sample No.", "Client Sample No.",
     "试验样品类型", "Samples' type", "Samples type",
+    "编号", "Number", "设备编号", "Equipment number", "设备名称", "Equipment name",
+    "型号规格", "规格型号", "Model type", "校准有效期", "有效期", "Calibration due date",
+    "状态确认", "Status check", "确认状态", "备注", "Remark", "Remarks",
     "签发日期", "Issue Date", "Project number of the vehicle model", "Project number of", "the vehicle model", "Batch number", "production date",
 ]
 
@@ -403,7 +406,7 @@ def _process_table(table, stats: dict) -> None:
                     removed = _remove_images(row.cells[index]._tc) if is_sig else 0
                     stats["removed_images"] += removed
                     cell_txt = row.cells[index].text.strip()
-                    has_val = cell_txt not in ("", "N/A")
+                    has_val = cell_txt not in ("", "N/A", "/")
                     if is_sig:
                         _record_signature_presence(
                             stats,
