@@ -114,6 +114,7 @@ def _extract_runtime_properties(
         custom = exts.get("customProperty")
         if isinstance(custom, dict):
             _merge_first_wins(runtime, _simple_fields(custom))
+        _merge_first_wins(runtime, _simple_fields(exts))
     return runtime
 
 

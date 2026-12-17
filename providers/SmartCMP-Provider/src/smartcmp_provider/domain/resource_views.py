@@ -50,6 +50,31 @@ def build_resource_detail_view(
     )
     cpu = normalize_cpu_count(properties)
     memory_gb = normalize_memory_gb(properties)
+    explicit_disks = extract_explicit_disk_entries(resource)
+    disk_breakdown_available = bool(explicit_disks)
+    disk_count = normalize_disk_count(properties)
+    if not disk_count and explicit_disks:
+        disk_count = str(len(explicit_disks))
+    disk_capacity_gb = normalize_storage_gb(properties)
+    if not disk_capacity_gb and explicit_disks:
+        explicit_sizes = [
+            parse_number(item.size_gb) for item in explicit_disks if item.size_gb
+        ]
+        if explicit_sizes and all(item is not None for item in explicit_sizes):
+            disk_capacity_gb = format_decimal(
+                sum(item for item in explicit_sizes if item is not None)
+            )
+    disks = (
+        explicit_disks
+        if explicit_disks
+        else extract_disk_entries(resource, properties)
+    )
+    disk_note = (
+        "Only aggregate disk count and total capacity are returned by the resource view; "
+        "per-disk breakdown (system vs. data disk) is unavailable."
+        if not disk_breakdown_available and (disk_count or disk_capacity_gb)
+        else ""
+    )
     sections: list[ResourceSectionView] = []
     _add_section(
         sections,
@@ -60,7 +85,14 @@ def build_resource_detail_view(
                 "OS Hostname",
                 first_present_for_keys(
                     properties,
-                    ("hostName", "hostname", "fqdn"),
+                    (
+                        "hostName",
+                        "hostname",
+                        "fqdn",
+                        "host_name",
+                        "externalHostname",
+                        "external_hostname",
+                    ),
                 ),
             ),
             (
@@ -89,14 +121,15 @@ def build_resource_detail_view(
             ),
             ("CPU", cpu),
             ("Memory (GB)", memory_gb),
+            ("Disk Count", disk_count),
+            ("Disk Capacity (GB)", disk_capacity_gb),
             (
-                "Disk Count",
+                "Disk Provision Mode",
                 first_present_for_keys(
                     properties,
-                    ("diskTotalNum", "diskNum", "diskCount"),
+                    ("diskProvisionMode", "disk_provision_mode"),
                 ),
             ),
-            ("Disk Capacity (GB)", normalize_storage_gb(properties)),
             (
                 "Host",
                 first_present_for_keys(
@@ -286,9 +319,13 @@ def build_resource_detail_view(
         status=status,
         cpu=cpu,
         memory_gb=memory_gb,
+        disk_count=disk_count,
+        disk_capacity_gb=disk_capacity_gb,
+        disk_breakdown_available=disk_breakdown_available,
+        disk_note=disk_note,
         ip_addresses=tuple(normalize_ip_addresses(properties)),
         sections=tuple(sections),
-        disks=tuple(extract_disk_entries(resource, properties)),
+        disks=tuple(disks),
         available_operations=available_resource_operations(
             str(first_present(resource.get("id"), resource_id)),
             category=category,
@@ -416,23 +453,63 @@ def normalize_cpu_count(properties: dict[str, Any]) -> str:
     )
 
 
+_DISK_COUNT_KEYS = (
+    "diskTotalNum",
+    "disk_total_num",
+    "diskNum",
+    "disk_num",
+    "diskCount",
+    "disk_count",
+)
+
+_STORAGE_GB_KEYS = (
+    "storageInGB",
+    "storageInGb",
+    "storage_in_gb",
+    "storageGB",
+    "storage_gb",
+    "totalStorageInGB",
+    "totalStorageInGb",
+    "total_storage_in_gb",
+    "serverStorageInGb",
+    "server_storage_in_gb",
+    "diskTotalSizeGb",
+    "diskTotalSizeGB",
+    "disk_total_size_gb",
+)
+
+_STORAGE_RAW_KEYS = (
+    "diskTotalSize",
+    "disk_total_size",
+    "storage",
+    "diskSize",
+    "disk_size",
+)
+
+
+def normalize_disk_count(properties: dict[str, Any]) -> str:
+    """Normalize known SmartCMP aggregate disk count aliases."""
+
+    raw = first_present_for_keys(properties, _DISK_COUNT_KEYS)
+    if raw in (None, "") or isinstance(raw, bool):
+        return ""
+    parsed = parse_number(raw)
+    if parsed is not None:
+        return format_decimal(parsed)
+    return str(raw).strip()
+
+
 def normalize_storage_gb(properties: dict[str, Any]) -> str:
     """Normalize known SmartCMP storage aliases to GB."""
 
+    parsed_gb = parse_number(
+        first_present_for_keys(properties, _STORAGE_GB_KEYS)
+    )
+    if parsed_gb is not None:
+        return format_decimal(parsed_gb)
+
     parsed = parse_number(
-        first_present_for_keys(
-            properties,
-            (
-                "storageInGB",
-                "storageGB",
-                "totalStorageInGB",
-                "serverStorageInGb",
-                "diskTotalSizeGb",
-                "storage",
-                "diskTotalSize",
-                "diskSize",
-            ),
-        )
+        first_present_for_keys(properties, _STORAGE_RAW_KEYS)
     )
     if parsed is None:
         return ""
@@ -465,20 +542,22 @@ def normalize_ip_addresses(properties: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(values))
 
 
-def extract_disk_entries(
+def extract_explicit_disk_entries(
     resource: dict[str, Any],
-    properties: dict[str, Any],
 ) -> list[ResourceDiskView]:
-    """Normalize explicit disk rows or a single aggregate fallback."""
+    """Extract explicit per-disk rows when SmartCMP returns a disk list."""
 
     nested_properties = resource.get("properties")
     nested_properties = (
         nested_properties if isinstance(nested_properties, dict) else {}
     )
+    exts = resource.get("exts")
+    exts = exts if isinstance(exts, dict) else {}
     for key in ("disks", "diskInfos", "diskInfoList", "diskList"):
         candidates = first_present(
             resource.get(key),
             nested_properties.get(key),
+            exts.get(key),
         )
         if not isinstance(candidates, list):
             continue
@@ -486,17 +565,29 @@ def extract_disk_entries(
         for index, item in enumerate(candidates, start=1):
             if not isinstance(item, dict):
                 continue
-            size = first_present(
+            explicit_gb = first_present(
                 item.get("sizeGB"),
                 item.get("sizeGb"),
+                item.get("size_gb"),
+            )
+            raw_size = first_present(
+                explicit_gb,
                 item.get("size"),
                 item.get("diskSize"),
+                item.get("disk_size"),
             )
-            size_number = parse_number(size)
-            if size_number is not None and size_number > 100000:
-                size = format_decimal(
-                    size_number / (1024.0 * 1024.0 * 1024.0)
-                )
+            size_number = parse_number(raw_size)
+            if size_number is not None:
+                if explicit_gb not in (None, ""):
+                    rendered_size = format_decimal(size_number)
+                elif size_number > 100000:
+                    rendered_size = format_decimal(
+                        size_number / (1024.0 * 1024.0 * 1024.0)
+                    )
+                else:
+                    rendered_size = format_decimal(size_number)
+            else:
+                rendered_size = str(first_present(raw_size, ""))
             rows.append(
                 ResourceDiskView(
                     name=str(first_present(item.get("name"), f"Disk {index}")),
@@ -504,6 +595,7 @@ def extract_disk_entries(
                         first_present(
                             item.get("type"),
                             item.get("diskType"),
+                            item.get("disk_type"),
                             "",
                         )
                     ),
@@ -511,35 +603,56 @@ def extract_disk_entries(
                         first_present(
                             item.get("mode"),
                             item.get("provisionMode"),
+                            item.get("provision_mode"),
                             item.get("diskProvisionMode"),
+                            item.get("disk_provision_mode"),
                             "",
                         )
                     ),
-                    size_gb=str(first_present(size, "")),
+                    size_gb=rendered_size,
                 )
             )
         if rows:
             return rows
+    return []
+
+
+def extract_disk_entries(
+    resource: dict[str, Any],
+    properties: dict[str, Any],
+) -> list[ResourceDiskView]:
+    """Normalize explicit disk rows or a clearly labeled aggregate fallback."""
+
+    explicit_rows = extract_explicit_disk_entries(resource)
+    if explicit_rows:
+        return explicit_rows
+
     storage_gb = normalize_storage_gb(properties)
-    disk_count = first_present_for_keys(
-        properties,
-        ("diskTotalNum", "diskNum", "diskCount"),
-    )
-    if not storage_gb and not disk_count:
+    disk_count = normalize_disk_count(properties)
+    parsed_count = parse_number(disk_count)
+    if (not storage_gb and not disk_count) or (
+        not storage_gb and parsed_count is not None and parsed_count <= 0
+    ):
         return []
+    if disk_count == "1":
+        summary_name = "Aggregate Summary (1 disk)"
+    elif disk_count:
+        summary_name = f"Aggregate Summary ({disk_count} disks)"
+    else:
+        summary_name = "Aggregate Summary"
     return [
         ResourceDiskView(
-            name="Disk 1",
+            name=summary_name,
             type=str(
                 first_present_for_keys(
                     properties,
-                    ("imageName", "diskPolicy"),
+                    ("diskPolicy", "storagePolicy"),
                 )
             ),
             mode=str(
                 first_present_for_keys(
                     properties,
-                    ("diskProvisionMode",),
+                    ("diskProvisionMode", "disk_provision_mode"),
                 )
             ),
             size_gb=storage_gb,

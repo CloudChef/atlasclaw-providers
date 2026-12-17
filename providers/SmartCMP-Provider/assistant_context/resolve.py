@@ -105,6 +105,11 @@ try:
     from smartcmp_provider.domain.resource_normalization import (  # noqa: E402
         build_flat_resource_properties,
     )
+    from smartcmp_provider.domain.resource_views import (  # noqa: E402
+        normalize_disk_count,
+        normalize_memory_gb,
+        normalize_storage_gb,
+    )
     from smartcmp_provider.operations.security_compliance import (  # noqa: E402
         is_security_category,
     )
@@ -137,10 +142,8 @@ _RESOURCE_ATTRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("eol_date", ("eol_date", "eolDate")),
     ("eos_date", ("eos_date", "eosDate")),
     ("cve_risk_level", ("cve_risk_level", "cveRiskLevel")),
-    ("hostname", ("hostName", "hostname", "external_hostname")),
+    ("hostname", ("hostName", "hostname", "host_name", "externalHostname", "external_hostname")),
     ("cpu", ("cpu",)),
-    ("memory_gb", ("memoryInGb", "memory")),
-    ("disk_total_size_gb", ("totalStorageInGb", "disk_total_size")),
     ("business_group_name", ("businessGroupName",)),
     ("project_name", ("groupName", "projectName")),
     ("deployment_name", ("deploymentName",)),
@@ -157,6 +160,16 @@ def _project_resource_attributes(resource: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(val, bool) and text(val):
                 attrs[target] = text(val)[:512]
                 break
+
+    memory_gb = normalize_memory_gb(flat)
+    if memory_gb:
+        attrs["memory_gb"] = memory_gb[:512]
+    disk_count = normalize_disk_count(flat)
+    if disk_count:
+        attrs["disk_count"] = disk_count[:512]
+    disk_total_size_gb = normalize_storage_gb(flat)
+    if disk_total_size_gb:
+        attrs["disk_total_size_gb"] = disk_total_size_gb[:512]
 
     raw_sw = resource.get("softwares") or flat.get("softwares")
     if isinstance(raw_sw, str):
