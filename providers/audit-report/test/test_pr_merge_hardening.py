@@ -44,11 +44,11 @@ def test_desensitize_pdf_strips_figure_alt_and_t_paths_only(tmp_path: Path) -> N
         "/T (D:\\\\Clients\\\\acme\\\\photo.jpg) >>",
     )
     xref_cn = doc.get_new_xref()
+    alt_hex = _pdf_utf16be(r"C:\客户资料\样品图.png")
+    t_hex = _pdf_utf16be(r"D:\委托单位\现场图.jpg")
     doc.update_object(
         xref_cn,
-        f"<< /Type /StructElem /S /Figure /ID (fig-cn) "
-        f"/Alt {_pdf_utf16be(r'C:\客户资料\样品图.png')} "
-        f"/T {_pdf_utf16be(r'D:\委托单位\现场图.jpg')} >>",
+        f"<< /Type /StructElem /S /Figure /ID (fig-cn) /Alt {alt_hex} /T {t_hex} >>",
     )
     xref_benign = doc.get_new_xref()
     doc.update_object(

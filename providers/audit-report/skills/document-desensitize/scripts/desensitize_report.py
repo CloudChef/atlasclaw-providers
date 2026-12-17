@@ -418,7 +418,7 @@ def _process_table(table, stats: dict) -> None:
                             field=header.text,
                             before=cell_txt if has_val else "签名图片",
                             after="N/A",
-                            reason="手写签名脱敏" if is_sig else f"敏感列「{re.sub(r'\\s+', ' ', header.text).strip()[:24]}」",
+                            reason="手写签名脱敏" if is_sig else f"敏感列「{' '.join(header.text.split())[:24]}」",
                         )
                         _clear_cell_text(row.cells[index])
                         stats["redacted_cells"] += 1
@@ -455,7 +455,7 @@ def _process_table(table, stats: dict) -> None:
                     field=text,
                     before=target_text if target_text else "签名图片",
                     after="N/A",
-                    reason="手写签名脱敏" if is_sig else f"敏感字段「{re.sub(r'\\s+', ' ', text).strip()[:24]}」",
+                    reason="手写签名脱敏" if is_sig else f"敏感字段「{' '.join(text.split())[:24]}」",
                 )
                 _clear_cell_text(target)
                 stats["redacted_cells"] += 1
