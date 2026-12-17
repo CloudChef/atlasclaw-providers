@@ -3540,6 +3540,34 @@ function closeResultModal() {
   state.currentMaterialsRequestVersion += 1;
 }
 
+function isInteractiveRowTarget(event) {
+  if (!event || !event.target || typeof event.target.closest !== 'function') return true;
+  if (event.target.closest('a, button, input, select, textarea, label, [role="button"], [data-action], [data-standard-desens], [data-standard-action], [data-setup-desens-one], [data-material-download], [data-remove-attachment], [data-unselect-attachment]')) {
+    return true;
+  }
+  const sel = typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null;
+  if (sel && String(sel.toString() || '').trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
+function handleRowCheckboxClick(event, rowSelector, checkboxSelector) {
+  if (isInteractiveRowTarget(event)) return false;
+  const row = event.target.closest(rowSelector);
+  if (!row || (row.classList && typeof row.classList.contains === 'function' && row.classList.contains('unavailable'))) {
+    return false;
+  }
+  const checkbox = typeof row.querySelector === 'function' ? row.querySelector(checkboxSelector) : null;
+  if (!checkbox || checkbox.disabled) return false;
+  if (typeof checkbox.click === 'function') {
+    checkbox.click();
+  } else {
+    checkbox.checked = !checkbox.checked;
+  }
+  return true;
+}
+
 function bindEvents() {
   els.uploadButton.addEventListener('click', openUploadModal);
   els.cancelUpload.addEventListener('click', closeUploadModal);
@@ -3579,7 +3607,10 @@ function bindEvents() {
       renderTable(); return;
     }
     const button = event.target.closest('[data-action]');
-    if (!button) return;
+    if (!button) {
+      handleRowCheckboxClick(event, 'tr', 'input[type="checkbox"][data-document-select]');
+      return;
+    }
     const { action, id } = button.dataset;
     if (action === 'audit') startAudit(id);
     else if (action === 'confirm-desensitization') desensCtrl?.openConfirmWorkbench(id);
@@ -3677,7 +3708,9 @@ function bindEvents() {
     if (button) {
       event.preventDefault();
       downloadStandard(button.dataset.id);
+      return;
     }
+    handleRowCheckboxClick(event, 'tr', 'input[type="checkbox"][data-library-select]');
   });
   els.libraryActions.addEventListener('click', event => {
     const button = event.target.closest('[data-library-action]');
@@ -3781,7 +3814,10 @@ function bindEvents() {
       return;
     }
     const link = event.target.closest('[data-material-download]');
-    if (!link) return;
+    if (!link) {
+      handleRowCheckboxClick(event, 'tr', 'input[type="checkbox"][data-material-kind]');
+      return;
+    }
     event.preventDefault();
     downloadStandard(link.dataset.materialDownload);
   });
@@ -3873,6 +3909,10 @@ function bindEvents() {
       const draft = materialDraft();
       draft.attachmentIds = draft.attachmentIds.filter(id => id !== unselect.dataset.unselectAttachment);
       renderMaterialSetup();
+      return;
+    }
+    if (!button) {
+      handleRowCheckboxClick(event, '.material-choice', 'input[type="checkbox"][data-attachment-select]');
     }
   });
   els.attachmentUploadErrors.addEventListener('click', event => {

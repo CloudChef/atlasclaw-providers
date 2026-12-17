@@ -22,10 +22,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from desensitize_core import (
+    CN_ADDRESS_RE,
     CN_ID_CARD_RE,
     CN_LANDLINE_RE,
     CN_MOBILE_RE,
     EMAIL_RE,
+    EN_ADDRESS_RE,
     DesensitizationPolicy,
     find_sensitive_company_spans,
     load_policy,
@@ -35,9 +37,8 @@ from desensitize_core import (
 from desensitize_visual import detect_pdf_page_ocr_boxes, normalize_bbox
 
 EXCLUDE_KEYWORDS = [
-    "检测项目", "试验单位地址", "检测依据", "判定依据", "检测方法", "检测标准",
-    "试验单位名称", "试验日期", "检测日期", "校准有效期", "报告编号",
-    "实验室名称", "实验室地址",
+    "检测项目", "检测依据", "判定依据", "检测方法", "检测标准",
+    "试验日期", "检测日期", "校准有效期", "报告编号",
 ]
 
 SIGNATURE_LABELS = [
@@ -46,11 +47,20 @@ SIGNATURE_LABELS = [
 ]
 
 ALL_LABELS = [
-    ["委托单位名称", "Client Name", "Applicant name", "生产单位名称", "委托单位", "Client", "Customer", "零件生产商", "Part Manufacturer"],
+    [
+        "委托单位名称", "Client Name", "Applicant name", "Applicant", "生产单位名称", "委托单位",
+        "客户名称", "受检方", "试验单位名称", "实验室名称", "检测单位名称", "检测机构名称", "试验单位",
+        "Testing Laboratory", "Test Lab", "Client", "Customer", "零件生产商", "Part Manufacturer",
+    ],
     ["材质供应商", "Material Supplier", "材料供应商", "表面处理供应商", "Coating Supplier", "零部件一级供应商", "Tier 1 Supplier", "一级供应商", "供应商", "Supplier"],
-    ["委托单位地址", "Client Address", "Applicant address", "Tel.", "Tel", "电话", "E-mail", "电子邮箱", "邮箱", "地址", "Address", "联系人", "CONTACT", "Attn."],
-    ["车厂", "OEM", "车型", "Vehicle Model", "项目名称", "Project Name"],
-    ["样品名称", "Sample Name", "样品规格", "Sample Specification", "样品信息", "Sample information", "零件名称", "DUT"],
+    [
+        "委托单位地址", "Client Address", "Applicant address", "客户地址", "生产单位地址",
+        "试验单位地址", "实验室地址", "中心地址", "检测单位地址", "Lab Address",
+        "Tel.", "Tel", "电话", "手机", "手机号", "联系电话", "Fax", "传真",
+        "E-mail", "Email", "电子邮箱", "邮箱", "地址", "Address", "联系人", "CONTACT", "Attn.",
+    ],
+    ["车厂", "OEM", "车型", "Vehicle Model", "整车项目", "车型项目", "车型代号", "项目名称", "项目代号", "内部项目", "Project Name", "Vehicle Project"],
+    ["样品名称", "Sample Name", "样品规格", "Sample Specification", "样品信息", "Sample information", "零件名称", "被测件名称", "DUT"],
     SIGNATURE_LABELS,
 ]
 
@@ -62,7 +72,7 @@ RETAINED_LABELS = EXCLUDE_KEYWORDS + [
     "材质信息", "Material information", "材料名称", "Material name", "材料牌号", "Material brand",
     "表面处理信息", "Coating information", "生产日期", "Manufacture date", "测试阶段", "试验阶段", "Test phase",
     "零件数量", "Qty", "试验标准", "Specification", "试验大纲", "Test plan", "Report No", "Report No.",
-    "收样日期", "Samples received date", "Test date", "Fax", "传真", "序号", "No.", "No",
+    "收样日期", "Samples received date", "Test date", "序号", "No.", "No",
     "签发日期", "Issue Date", "Project number of the vehicle model", "Project number of", "the vehicle model", "Batch number", "production date",
 ]
 
@@ -142,7 +152,7 @@ def _direct_pii_ranges(
     include_companies: bool = True,
 ):
     pol = policy or _DEFAULT_LAB_POLICY
-    for regex in (EMAIL_RE, CN_ID_CARD_RE, CN_MOBILE_RE, CN_LANDLINE_RE):
+    for regex in (EMAIL_RE, CN_ID_CARD_RE, CN_MOBILE_RE, CN_LANDLINE_RE, CN_ADDRESS_RE, EN_ADDRESS_RE):
         for match in regex.finditer(text):
             yield match.span()
     if include_companies:

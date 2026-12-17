@@ -149,15 +149,20 @@ def test_external_document_template_escapes_title_and_footer():
     assert "<p>safe body</p>" in result
 
 
-def test_pending_publication_keeps_model_pass_verdict_neutral_but_complete_pass_stays_green(tmp_path: Path):
+def test_pending_publication_strips_internal_pipeline_commentary_and_renders_clean_verdict(tmp_path: Path):
     notice = render_report.load_template("incomplete-notice.md").strip()
-    pending_html = markdown_to_html(notice + "\n\n# 审核报告\n\n**总评：通过**\n", tmp_path)
+    flow_block = "## 流程状态\n\n- 耐刮擦的规则 R42 核查未能确认完整回答。\n\n页码说明：本报告的页码是转换后审核 PDF 的物理页码。\n"
+    pending_html = markdown_to_html(notice + "\n\n# 检测报告审核报告\n\n文件名：`GDTSQ2509522A01C-1#草稿报告.docx`　报告编号：`—`\n\n" + flow_block + "\n**总评：不通过**\n", tmp_path)
     complete_html = markdown_to_html("# 审核报告\n\n**总评：通过**\n", tmp_path)
 
-    assert 'class="verdict verdict-pending"' in pending_html
-    assert "审核结论（待复核）：通过" in pending_html
-    assert "已核实依据与具体未决原因见审核结论和规则覆盖表" in pending_html
-    assert 'class="verdict verdict-pass"' not in pending_html
+    assert "<h1>GDTSQ2509522A01C审核报告</h1>" in pending_html
+    assert "<strong>报告编号</strong>：GDTSQ2509522A01C" in pending_html
+    assert 'class="verdict verdict-fail"' in pending_html
+    assert "<strong>审核结论：不通过</strong>" in pending_html
+    assert "流程状态" not in pending_html
+    assert "报告已生成，部分结果待复核" not in pending_html
+    assert "审核结论（待复核）" not in pending_html
+    assert "报告仍有待复核项" not in pending_html
     assert 'class="verdict verdict-pass"' in complete_html
     assert "审核结论（待复核）" not in complete_html
     assert "不表示审核已完整确认" not in complete_html
@@ -388,9 +393,10 @@ def test_source_identity_is_displayed_once_and_only_with_allowed_fields():
     )
     rendered_markdown = prepare_publication_markdown(identified)
 
+    assert "# R-001审核报告" in rendered_markdown
     assert rendered_markdown.index("**文件名**：trusted.pdf") < rendered_markdown.index("**报告编号**：R-001")
     assert rendered_markdown.count("trusted.pdf") == 1
-    assert rendered_markdown.count("R-001") == 1
+    assert rendered_markdown.count("**报告编号**：R-001") == 1
     assert rendered_markdown.count("**文件名**：trusted.pdf") == 1
     assert "old.pdf" not in rendered_markdown
     assert "secret-hash" not in rendered_markdown

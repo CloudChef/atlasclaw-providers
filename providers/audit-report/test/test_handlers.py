@@ -1131,7 +1131,11 @@ def test_coverage_row_cannot_override_final_disposition_grade() -> None:
 def test_report_number_extraction() -> None:
     assert extract_report_no("报告编号：RPT-2026-0214") == "RPT-2026-0214"
     assert extract_report_no("Sample JC-2026-1234567A") == "JC-2026-1234567A"
-    assert extract_report_no("no number here") == ""
+    assert extract_report_no("文件编号（版本号）：GDTS-RD-043-01(V 1.0)\n报 告 编\n号：\nGDTSQ2509522A01C") == "GDTSQ2509522A01C"
+    assert extract_report_no("报告编号 Report No.\nGDTSQ2502519C01C") == "GDTSQ2502519C01C"
+    assert extract_report_no("", "GDTSQ2509522A01C-1#侧除霜风口（左右）-深黑色-草稿报告.docx") == "GDTSQ2509522A01C"
+    assert extract_report_no("", "【20250328】GDTSQ2504004A03- 门板总成.pdf") == "GDTSQ2504004A03"
+    assert extract_report_no("no number here", "色差计算错误&照片温湿度错误.docx") == ""
 
 
 def test_summary_from_verification_results(tmp_path: Path) -> None:

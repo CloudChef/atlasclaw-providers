@@ -174,3 +174,58 @@ test('incomplete result cannot render green on a Pass verdict and keeps result t
   assert.match(html, /No conclusion/);
   assert.match(css, /\.result-incomplete-note/);
 });
+
+test('clicking non-interactive table row cells toggles row checkbox while sparing actions and text selection', () => {
+  let selectedText = '';
+  const windowStub = {
+    getSelection: () => ({ toString: () => selectedText }),
+  };
+  const isInteractiveRowTarget = extractFunction('isInteractiveRowTarget', { window: windowStub });
+  const handleRowCheckboxClick = extractFunction('handleRowCheckboxClick', { isInteractiveRowTarget });
+
+  let clickedCount = 0;
+  const checkbox = {
+    disabled: false,
+    checked: false,
+    click() {
+      clickedCount += 1;
+      this.checked = !this.checked;
+    },
+  };
+  const row = {
+    classList: { contains: () => false },
+    querySelector: sel => (sel.includes('data-document-select') ? checkbox : null),
+  };
+
+  // 1. Clicking plain cell / filename span toggles checkbox
+  const plainTarget = {
+    closest: sel => (sel === 'tr' ? row : null),
+  };
+  assert.equal(handleRowCheckboxClick({ target: plainTarget }, 'tr', 'input[type="checkbox"][data-document-select]'), true);
+  assert.equal(clickedCount, 1);
+  assert.equal(checkbox.checked, true);
+
+  // 2. Clicking interactive button/link/status badge does NOT toggle checkbox
+  const interactiveTarget = {
+    closest: sel => (sel.includes('[data-action]') ? { dataset: { action: 'progress' } } : (sel === 'tr' ? row : null)),
+  };
+  assert.equal(handleRowCheckboxClick({ target: interactiveTarget }, 'tr', 'input[type="checkbox"][data-document-select]'), false);
+  assert.equal(clickedCount, 1);
+
+  // 3. Drag-selecting text on the row does NOT toggle checkbox
+  selectedText = 'GDTSQ2509522A01C';
+  assert.equal(handleRowCheckboxClick({ target: plainTarget }, 'tr', 'input[type="checkbox"][data-document-select]'), false);
+  assert.equal(clickedCount, 1);
+  selectedText = '';
+
+  // 4. Unavailable row does NOT toggle checkbox
+  const unavailableRow = {
+    classList: { contains: cls => cls === 'unavailable' },
+    querySelector: () => checkbox,
+  };
+  const unavailTarget = { closest: sel => (sel === 'tr' ? unavailableRow : null) };
+  assert.equal(handleRowCheckboxClick({ target: unavailTarget }, 'tr', 'input[type="checkbox"][data-document-select]'), false);
+  assert.equal(clickedCount, 1);
+
+  assert.match(css, /#documentRows tr:has\(input\[data-document-select\]:checked\)\s*td/);
+});

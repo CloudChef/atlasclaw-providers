@@ -16,6 +16,8 @@
     "不规范说明": "问题说明"
   },
   "orchestration_patterns": [
+    "^报告已生成，部分结果待复核[：:]",
+    "^页码说明[：:]本报告的页码是转换后审核\\s*PDF\\s*的物理页码",
     "^关于项目附录",
     "^本次项目候选均复核为成立，无撤回或待复核候选[。；]",
     "^项目问题\\s*F-R[\\w-]+至F-R[\\w-]+的完整详情.*不再重复创建同一项目 FID 的详情标题。?$"
@@ -69,10 +71,10 @@
   "audit_object_heading": "审核对象",
   "original_appendix_heading": "附录：分项目审核原文",
   "omitted_section_headings": [
-    "审核范围", "审核方式", "不适用项", "补充观察", "结构性缺失说明", "结构性缺失",
+    "流程状态", "审核范围", "审核方式", "不适用项", "补充观察", "结构性缺失说明", "结构性缺失",
     "审核记录", "资料完整性与核查限制", "批量审核汇总"
   ],
-  "partial_omitted_section_headings": ["审核范围", "审核方式"],
+  "partial_omitted_section_headings": ["流程状态", "审核范围", "审核方式"],
   "presentation_only_headings": ["候选处置表"],
   "metadata_order": ["文件名", "报告编号"],
   "internal_field_labels": ["证据类型", "证据区域", "对照证据区域", "规则来源"],

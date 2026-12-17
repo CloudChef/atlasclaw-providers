@@ -899,11 +899,14 @@ def _apply_source_identity(markdown: str, source_metadata: dict[str, Any] | None
         return markdown
     section = re.search(r"(?m)^##\s*1[.、 ]*审核对象\s*$", markdown)
     filename = str(source_metadata.get("file_name") or "").replace("|", r"\|").replace("`", r"\`")
+    report_no = str(source_metadata.get("report_no") or "").strip().replace("|", r"\|").replace("`", r"\`")
     size = source_metadata.get("size")
     sha256 = str(source_metadata.get("sha256") or "").strip()
     values: dict[str, str] = {}
     if filename:
         values["文件名"] = f"`{filename}`"
+    if report_no and report_no not in {"—", "-", "未提供"}:
+        values["报告编号"] = report_no
     if size is not None and str(size).strip():
         try:
             values["文件大小"] = f"{int(size):,} bytes"
