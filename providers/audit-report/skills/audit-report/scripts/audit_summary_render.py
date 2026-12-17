@@ -1379,12 +1379,19 @@ def render_summary_from_decision(
 
     meta_info = report_meta or {}
     file_name = str(meta_info.get("file_name") or "report").strip()
-    report_no = str(meta_info.get("report_no") or decision.get("report_no") or "—").strip()
+    raw_report_no = str(meta_info.get("report_no") or decision.get("report_no") or "").strip()
+    if raw_report_no in {"", "—", "-", "未提供", "无", "N/A"} and file_name and file_name != "report":
+        stem = re.sub(r"^[\s【\[（(]*\d{6,8}[\]】）)\s\-_]*", "", Path(file_name).stem).strip()
+        fn_match = re.match(r"^([A-Z]{2,8}\d{5,14}[A-Z0-9]{0,6})(?=$|[\s\-_#（(【\[]|[\u4e00-\u9fff])", stem)
+        if fn_match:
+            raw_report_no = fn_match.group(1)
+    report_no = raw_report_no if raw_report_no not in {"", "—", "-", "未提供", "无", "N/A"} else "—"
+    report_heading = f"# {report_no}审核报告" if report_no != "—" else "# 检测报告审核报告"
 
     # 4. Assemble canonical Markdown aligned with references/report-template.md,
     #    audit_service._llm_report_metadata, and report_presentation.
     parts: list[str] = [
-        "# 检测报告审核报告",
+        report_heading,
         "",
         f"文件名：`{file_name}`　报告编号：`{report_no}`",
         "",

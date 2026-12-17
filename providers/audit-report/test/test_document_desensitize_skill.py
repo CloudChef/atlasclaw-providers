@@ -132,7 +132,9 @@ def test_spreadsheet_desensitization_redacts_sensitive_cols_and_preserves_ledger
     ws2 = wb.create_sheet("委托单")
     ws2.append(["委托单位", "星辰汽车有限公司"])
     ws2.append(["试验单位名称", "帅测（上海）检测技术有限公司"])
-    ws2.append(["备注", "紧急联系 test@client.cn 项目Alpha"])
+    ws2.append(["试验单位地址", "上海市奉贤区新四平公路 2779 号"])
+    ws2.append(["报告编号", "GDTSQ2509522A01C"])
+    ws2.append(["备注", "紧急联系 test@client.cn (+86)-21-57531080 项目Alpha"])
     wb.properties.creator = "PrivateEngineer"
     wb.save(src_xlsx)
     wb.close()
@@ -141,7 +143,7 @@ def test_spreadsheet_desensitization_redacts_sensitive_cols_and_preserves_ledger
     assert out_xlsx.is_file()
     assert stats["metadata_cleared"] is True
     assert stats["redacted_columns"] >= 3
-    assert stats["redacted_cells"] >= 5
+    assert stats["redacted_cells"] >= 6
 
     wb_out = openpyxl.load_workbook(out_xlsx)
     try:
@@ -158,9 +160,12 @@ def test_spreadsheet_desensitization_redacts_sensitive_cols_and_preserves_ledger
 
         s2 = wb_out["委托单"]
         assert s2["B1"].value == "[已脱敏]"
-        assert s2["B2"].value == "帅测（上海）检测技术有限公司"
-        assert "test@client.cn" not in str(s2["B3"].value)
-        assert "项目Alpha" not in str(s2["B3"].value)
+        assert s2["B2"].value == "[已脱敏]"
+        assert s2["B3"].value == "[已脱敏]"
+        assert s2["B4"].value == "GDTSQ2509522A01C"
+        assert "test@client.cn" not in str(s2["B5"].value)
+        assert "57531080" not in str(s2["B5"].value)
+        assert "项目Alpha" not in str(s2["B5"].value)
     finally:
         wb_out.close()
 
@@ -174,22 +179,25 @@ def test_text_desensitization_and_residual_scanner(tmp_path: Path) -> None:
     src.write_text(
         "- **委托单位**：蓝鲸科技有限公司\n"
         "- **试验单位名称**：帅测（上海）检测技术有限公司\n"
-        "- **联系人**：李雷 13788889999 lilei@whale.com\n"
+        "- **试验单位地址**：上海市奉贤区新四平公路 2779 号\n"
+        "- **联系人**：李雷 13788889999 (+86)-21-57531080 lilei@whale.com\n"
         "- **报告编号**：GDTSQ2509522A01C\n"
         '{"Client": "BlueWhale", "Report No": "GDTSQ2509522A01C"}\n'
-        "正文提及大客户蓝鲸科技和帅测（上海）检测技术有限公司。\n",
+        "正文提及大客户蓝鲸科技、帅测（上海）检测技术有限公司及中国上海市奉贤区新四平公路2779号。\n",
         encoding="utf-8",
     )
     stats = dt.desensitize_text_file(src, out, custom_terms=["蓝鲸科技"])
     txt = out.read_text(encoding="utf-8")
     assert "蓝鲸科技" not in txt
+    assert "帅测" not in txt
+    assert "新四平公路" not in txt
     assert "13788889999" not in txt
+    assert "57531080" not in txt
     assert "lilei@whale.com" not in txt
     assert "BlueWhale" not in txt
     # Whitelisted items remain intact
-    assert "帅测（上海）检测技术有限公司" in txt
     assert "GDTSQ2509522A01C" in txt
-    assert stats["redacted_lines"] >= 4
+    assert stats["redacted_lines"] >= 5
 
 
 def test_visual_image_desensitization_ocr_mask_undo_and_manual_box(tmp_path: Path) -> None:
@@ -477,11 +485,13 @@ def test_enterprise_standard_cover_company_names_auto_redacted_and_residual_dedu
     page.insert_text((50, 260), "Issued by Zhejiang Geely Automobile Research Institute Co.，Ltd.", fontname="helv", fontsize=11)
     page.insert_text((50, 310), "本标准由浙江吉利汽车研究院有限公司提出并归口。", fontname="china-s", fontsize=11)
     page.insert_text((50, 350), "第三方比对机构：帅测（上海）检测技术有限公司 / SGS Testing Laboratory Co., Ltd.", fontname="china-s", fontsize=9)
+    page.insert_text((50, 390), "试验单位地址：上海市奉贤区新四平公路 2779 号  No. 2779, Xinsiping Road, Fengxian District, Shanghai, China", fontname="china-s", fontsize=9)
+    page.insert_text((50, 420), "电话：(+86)-21-57531080  整车项目：（Seres）V32", fontname="china-s", fontsize=9)
     doc.save(src_pdf)
     doc.close()
 
     stats = dr.desensitize_pdf(src_pdf, out_pdf, tables=True, scan_residual=True)
-    assert stats["redacted_regions"] >= 4
+    assert stats["redacted_regions"] >= 7
     assert stats["residual_warnings"] == []
 
     with pymupdf.open(out_pdf) as cleaned:
@@ -490,12 +500,16 @@ def test_enterprise_standard_cover_company_names_auto_redacted_and_residual_dedu
         assert "研究院有限公司" not in txt
         assert "Zhejiang Geely" not in txt
         assert "Research Institute Co." not in txt
-        # Standard code, dates, title technical terms, and whitelisted testing labs remain intact
+        assert "帅测" not in txt
+        assert "SGS Testing Laboratory" not in txt
+        assert "新四平公路" not in txt
+        assert "Xinsiping Road" not in txt
+        assert "57531080" not in txt
+        assert "Seres" not in txt
+        # Standard code, dates, and title technical terms remain intact
         assert "Q/JLY J7111172B-2025" in txt
         assert "汽车内饰覆膜工艺产品技术要求" in txt
         assert "2025-10-30" in txt and "2026-01-30" in txt
-        assert "帅测（上海）检测技术有限公司" in txt
-        assert "SGS Testing Laboratory Co., Ltd." in txt
 
     # 2. Same-page residual warnings deduplicate identical matches on different lines of the same page
     dup_warns = dc.scan_residual_risks(

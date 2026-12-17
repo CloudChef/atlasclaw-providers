@@ -2015,3 +2015,28 @@ button.progress-doc-link,
 @media (max-width: 640px) {
   .admin-kpi-grid { grid-template-columns: 1fr; }
 }
+
+/* Row-click checkbox selection affordance & selected highlight */
+#documentRows tr,
+#standardChoices tr:not(.unavailable),
+#standardRows tr:has(input[data-library-select]:not(:disabled)),
+.material-choice:not(.unavailable) {
+  cursor: pointer;
+}
+
+#documentRows tr:has(input[data-document-select]:checked) td,
+#standardChoices tr:has(input[data-material-kind]:checked) td,
+#standardRows tr:has(input[data-library-select]:checked) td {
+  background-color: #f0f6ff;
+}
+
+#documentRows tr:has(input[data-document-select]:checked):hover td,
+#standardChoices tr:has(input[data-material-kind]:checked):hover td,
+#standardRows tr:has(input[data-library-select]:checked):hover td {
+  background-color: #e5effe;
+}
+
+.material-choice:has(input[data-attachment-select]:checked) {
+  background-color: #f0f6ff;
+  border-color: #bfdbfe;
+}

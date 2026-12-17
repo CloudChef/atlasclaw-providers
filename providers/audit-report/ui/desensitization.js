@@ -5,19 +5,18 @@
  */
 
 export const DEFAULT_DESENS_POLICY = {
-  policy_version: '1.0.0',
+  policy_version: '1.2.0',
   forced_categories: [
-    { title: '1. 委托方与客户身份', examples: '委托单位、生产单位、客户名称、受检方等' },
+    { title: '1. 企业与机构身份', examples: '委托单位、生产单位、试验/检测单位、客户名称、受检方等' },
     { title: '2. 供应链与供应商身份', examples: '材质/材料/表面处理/一级供应商等' },
-    { title: '3. 联系信息与客户地址', examples: '客户地址、联系人、手机、座机、传真、邮箱等' },
-    { title: '4. 主机厂与保密车型/项目', examples: '车厂、OEM、车型、项目名称、保密代号等' },
+    { title: '3. 联系信息与详细地址', examples: '委托方地址、试验/实验室/中心地址、联系人、手机、座机、传真、邮箱等' },
+    { title: '4. 主机厂与保密车型/项目', examples: '车厂、OEM、车型、整车项目、项目名称、保密代号等' },
     { title: '5. 样品/零件保密名称与描述', examples: '样品名称、规格、零件名称、被测件名称等' },
     { title: '6. 个人身份与手写签名', examples: '编制/审核/批准人姓名与手写签名、身份证号、工号等' },
-    { title: '7. 图片与视觉敏感元素', examples: '客户 Logo、手写签名图、扫描件/照片敏感文字与车标、EXIF 路径' },
+    { title: '7. 图片与视觉敏感元素', examples: '机构/客户 Logo、手写签名图、扫描件/照片敏感文字与车标、EXIF 路径' },
     { title: '8. 文档隐藏元数据与批注', examples: '作者/公司属性、批注/修订者姓名、源本地路径' },
   ],
   retained_whitelist: [
-    { title: '试验/检测机构自身信息', examples: '实验室名称、试验单位地址等' },
     { title: '编号与版本标识', examples: '报告编号、委托单号、合同号、软硬件版本号' },
     { title: '样品与零件编码', examples: '样品编号、零件号（Part No.）、批次号、样品数量' },
     { title: '标准与测试技术内容', examples: '检测项目、标准号与版本、方法、评判要求、工艺' },
@@ -40,7 +39,7 @@ export function renderDesensScopeSummaryHtml(policyInfo = null, options = {}) {
   const forced = info.forced_categories || DEFAULT_DESENS_POLICY.forced_categories;
   const retained = info.retained_whitelist || DEFAULT_DESENS_POLICY.retained_whitelist;
   const summaryTitle = options.summaryTitle
-    || '脱敏技能（document-desensitize）脱敏内容说明：自动脱敏 8 大类敏感信息，保留 6 类检测技术白名单';
+    || `脱敏技能（document-desensitize）脱敏内容说明：自动脱敏 ${forced.length} 大类敏感信息，保留 ${retained.length} 类检测技术白名单`;
   const bodyHtml = `
     <div class="desens-scope-grid">
       <div class="desens-scope-col desens-scope-forced">

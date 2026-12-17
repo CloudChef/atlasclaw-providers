@@ -326,8 +326,19 @@ def _probe_document(path: Path, extension: str) -> dict[str, Any]:
         import docx
 
         document = docx.Document(str(path))
-        paragraphs = [item.text for item in document.paragraphs if item.text.strip()]
-        return {"pages": None, "text": "\n".join(paragraphs)}
+        chunks: list[str] = []
+        for section in document.sections[:3]:
+            header = getattr(section, "header", None)
+            if header is not None:
+                chunks.extend(p.text.strip() for p in header.paragraphs if p.text.strip())
+                for tbl in header.tables[:3]:
+                    for row in tbl.rows[:6]:
+                        chunks.extend(cell.text.strip() for cell in row.cells if cell.text.strip())
+        chunks.extend(item.text.strip() for item in document.paragraphs[:120] if item.text.strip())
+        for tbl in document.tables[:5]:
+            for row in tbl.rows[:20]:
+                chunks.extend(cell.text.strip() for cell in row.cells if cell.text.strip())
+        return {"pages": None, "text": "\n".join(chunks)}
     except Exception:  # noqa: BLE001 - probe is best effort
         return {"pages": None, "text": ""}
 
@@ -432,7 +443,7 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
     response = {
         "id": document["id"],
         "file_name": document["file_name"],
-        "report_no": document.get("report_no") or "",
+        "report_no": document.get("report_no") or extract_report_no("", str(document.get("file_name") or "")),
         "pages": document.get("pages"),
         "size": document.get("size") or 0,
         "status": document.get("status") or "pending",
@@ -568,7 +579,7 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
         await asyncio.to_thread(shutil.rmtree, document_dir, True)
         raise
 
-    report_no = str(form.get("report_no") or "").strip() or extract_report_no(probe.get("text", ""))
+    report_no = str(form.get("report_no") or "").strip() or extract_report_no(probe.get("text", ""), file_name)
 
     store = _store(context)
     document = await store.create({

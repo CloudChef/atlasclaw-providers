@@ -550,11 +550,16 @@ async def _run_saved_report_regeneration(
     import run_document_audit
     from _rules import load_rules
 
+    from report_no import extract_report_no
+    resolved_report_no = str(document.get("report_no") or "").strip() or extract_report_no(
+        "", str(document.get("file_name") or ""),
+    )
     delivery = await run_document_audit.render_saved_report(
         raw_markdown, new_attempt, prepared_pdf, load_rules(rules_dir).ids,
         rules_dir=rules_dir,
         source_metadata={
             "file_name": document.get("file_name"),
+            "report_no": resolved_report_no,
             "size": document.get("size"),
             "sha256": document.get("sha256"),
         },
@@ -916,6 +921,10 @@ async def _run_document_audit(
         if signature_presence and "signature_presence" in audit_prepared_params:
             extra_audit_kwargs["signature_presence"] = signature_presence
 
+        from report_no import extract_report_no
+        resolved_report_no = str(document.get("report_no") or "").strip() or extract_report_no(
+            "", str(document.get("file_name") or ""),
+        )
         delivery = await run_document_audit.audit_prepared(
             prepared_pdf, material_paths, attempt_dir, submit,
             on_progress=on_progress, rules_dir=rules_dir,
@@ -931,6 +940,7 @@ async def _run_document_audit(
             **extra_audit_kwargs,
             source_metadata={
                 "file_name": document.get("file_name"),
+                "report_no": resolved_report_no,
                 "size": document.get("size"),
                 "sha256": document.get("sha256"),
                 **{key: prepared.get(key) for key in (
@@ -1577,13 +1587,16 @@ async def _extract_document(document: dict[str, Any], extract_dir: Path) -> tupl
     return markdown_path, manifest
 
 
-async def _render_report(source: Path, destination: Path) -> None:
+async def _render_report(source: Path, destination: Path, report_no: str = "") -> None:
     """Render the audit markdown into the deliverable HTML report."""
     script = _skill_dir() / "scripts" / "render_report.py"
     destination.parent.mkdir(parents=True, exist_ok=True)
+    clean_no = str(report_no or "").strip()
+    cmd = [sys.executable, str(script), str(source), "--out", str(destination), "--delivery"]
+    if clean_no and clean_no not in {"—", "-", "未提供"}:
+        cmd.extend(["--title", f"{clean_no}审核报告"])
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, str(script), str(source), "--out", str(destination), "--delivery",
-        "--title", "检测报告审核报告",
+        *cmd,
         cwd=str(source.parent),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

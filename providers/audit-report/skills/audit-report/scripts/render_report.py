@@ -262,23 +262,15 @@ def render_paragraph(lines: list[str], start: int, *, pending_publication: bool 
         index += 1
     text = " ".join(buffer)
     css = ""
-    pending_verdict = False
     if text.startswith("**总评："):
-        if pending_publication:
-            label = load_template("pending-verdict-label.md").strip()
-            note = load_template("pending-verdict-note.md").strip()
-            text = text.replace("**总评：", f"**{label}：", 1)
-            css = ' class="verdict verdict-pending"'
-            pending_verdict = True
-        elif "不通过" in text:
+        text = text.replace("**总评：", "**审核结论：", 1)
+        if "不通过" in text:
             css = ' class="verdict verdict-fail"'
         elif "通过" in text:
             css = ' class="verdict verdict-pass"'
         else:
             css = ' class="verdict verdict-unknown"'
     content = f"<p{css}>{inline(text)}</p>"
-    if pending_verdict:
-        content += f'<p class="verdict-note">{inline(note)}</p>'
     return content, index
 
 
@@ -451,11 +443,17 @@ def render_markdown_file(
         raise FileNotFoundError(f"File not found: {source_path}")
     markdown = source_path.read_text(encoding="utf-8")
     if delivery:
-        markdown = strip_sections(markdown, ["补充观察", "审核记录"], strip_rule_tables=True)
+        markdown = strip_sections(markdown, ["流程状态", "补充观察", "审核记录"], strip_rule_tables=True)
         markdown = renumber_h2(markdown)
+    prepared_for_title = prepare_publication_markdown(markdown)
+    h1_match = re.search(r"(?m)^#\s+(.+?)\s*$", prepared_for_title)
     body = markdown_to_html(markdown, source_path.parent)
     now = datetime.now()
-    if title:
+    if title and (title != "检测报告审核报告" or not h1_match):
+        resolved_title = title
+    elif h1_match and h1_match.group(1).strip() != "检测报告审核报告":
+        resolved_title = h1_match.group(1).strip()
+    elif title:
         resolved_title = title
     elif source_path.stem in {"audit-report", "audit-report.enriched", "audit"}:
         resolved_title = f"文件审核_{now:%Y%m%d_%H%M%S}"

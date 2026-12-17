@@ -437,9 +437,11 @@ test('desensitization scope description is rendered for 脱敏 button dialog, li
   const mod = await import(pathToFileURL(path.join(uiPath, 'desensitization.js')).href);
   const expanded = mod.renderDesensScopeSummaryHtml(null, { collapsible: false });
   assert.match(expanded, /document-desensitize/);
-  assert.match(expanded, /委托方与客户身份/);
+  assert.match(expanded, /企业与机构身份/);
+  assert.match(expanded, /试验\/检测单位/);
   assert.match(expanded, /供应链与供应商身份/);
-  assert.match(expanded, /联系信息与客户地址/);
+  assert.match(expanded, /联系信息与详细地址/);
+  assert.match(expanded, /试验\/实验室\/中心地址/);
   assert.match(expanded, /主机厂与保密车型\/项目/);
   assert.match(expanded, /样品\/零件保密名称与描述/);
   assert.match(expanded, /个人身份与手写签名/);

@@ -10,32 +10,62 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-POLICY_VERSION = "1.1.0"
+POLICY_VERSION = "1.2.0"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_POLICY_PATH = SKILL_ROOT / "references" / "desensitization-policy.json"
 
-# Direct PII / contact regex patterns (safe for lab reports: avoid matching sample/part/report IDs)
+# Direct PII / contact / detailed address regex patterns (safe for lab reports: avoid matching sample/part/report IDs)
 CN_MOBILE_RE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
-CN_LANDLINE_RE = re.compile(r"(?<!\d)0\d{2,3}[-\s]\d{7,8}(?:-\d{1,4})?(?!\d)")
+CN_LANDLINE_RE = re.compile(
+    r"(?<!\d)(?:(?:\(\+?86\)|\+86)[-\s]?[1-9]\d{1,2}|0\d{2,3})[-\s]\d{7,8}(?:-\d{1,4})?(?!\d)"
+)
 EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._%+-])")
 CN_ID_CARD_RE = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")
+
+_CN_PROVINCE_OR_MUNICIPALITY = (
+    r"(?:(?:北京|天津|上海|重庆)市|"
+    r"(?:河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|台湾)省|"
+    r"(?:内蒙古|广西壮族|广西|西藏|宁夏回族|宁夏|新疆维吾尔|新疆)(?:自治区)?|"
+    r"(?:香港|澳门)(?:特别行政区)?)"
+)
+
+CN_ADDRESS_RE = re.compile(
+    r"(?:中国)?(?:"
+    rf"{_CN_PROVINCE_OR_MUNICIPALITY}(?:[\u4e00-\u9fff]{{2,6}}(?:市|自治州|盟))?"
+    r"(?:[\u4e00-\u9fff]{1,10}(?:区|县|旗|市|镇|乡|街道|工业园区?|经济开发区|技术开发区|高新区|保税区))+"
+    r"|"
+    r"(?<![公司院厂部处室科及与和在由向至到为系于])[\u4e00-\u9fff]{2,4}市"
+    r"(?:[\u4e00-\u9fff]{1,8}(?:区|县|旗|镇|乡|街道|工业园区?|经济开发区|技术开发区|高新区|保税区))+"
+    r")"
+    r"[\u4e00-\u9fffA-Za-z0-9\-－—（）()]{1,24}(?:路|街|大道|公路|道|巷|弄|胡同)"
+    r"(?:[ \t]*\d+[ \t]*(?:号|弄)?(?:[\u4e00-\u9fffA-Za-z0-9\-－—#号幢栋座室层单元 \t]{0,18}(?:号|幢|栋|座|室|层|单元))?)?"
+)
+
+EN_ADDRESS_RE = re.compile(
+    r"\bNo\.\s*\d+[A-Za-z0-9,\s.\-]{3,80}\b"
+    r"(?:Road|Rd\.?|Street|St\.?|Avenue|Ave\.?|Highway|Boulevard|Blvd\.?|District)"
+    r"[A-Za-z0-9,\s.\-]{2,60}\b(?:China|P\.?\s*R\.?\s*C\.?)\b",
+    re.IGNORECASE,
+)
 
 CN_COMPANY_RE = re.compile(
     r"[\u4e00-\u9fffA-Za-z0-9（）()·\-]{2,36}"
     r"(?:股份有限公司|有限责任公司|控股集团有限公司|集团有限公司|研究院有限公司|汽车工业有限公司|"
     r"科技有限公司|汽车有限公司|实业有限公司|制造有限公司|材料有限公司|电子有限公司|电气有限公司|"
-    r"部件有限公司|系统有限公司|有限公司|控股集团|集团公司|汽车研究院|研究总院)"
+    r"部件有限公司|系统有限公司|检测技术有限公司|检验检测有限公司|测试技术有限公司|"
+    r"有限公司|控股集团|集团公司|汽车研究院|研究总院|检测中心|检验中心)"
 )
 _CN_COMPANY_LEADING_CLAUSE_RE = re.compile(
     r"^(?:本(?:标准|文件|规范|报告|项目|试验|检测)(?:由|系|归|属)|"
-    r"(?:起草|归口|提出|发布|委托|生产|制造|受检|供应)单位(?:为|是|系)?|"
+    r"(?:起草|归口|提出|发布|委托|生产|制造|受检|供应|试验|检测)单位(?:名称)?(?:为|是|系)?|"
     r"由|与|和|及|为|系|归|向|对)"
 )
 
 EN_COMPANY_RE = re.compile(
     r"\b(?:[A-Z][A-Za-z0-9&'().,\-]*)"
-    r"(?:[ \t]+(?:[A-Z][A-Za-z0-9&'().,\-]*|of|and|for|the)){0,12}"
-    r"[ \t]+(?:Co[ \t]*\.?[ \t]*[,，·]?[ \t]*Ltd\.?|Corporation|Incorporated|Corp\.?|Inc\.?|GmbH|Limited|Ltd\.)"
+    r"(?:[ \t]+(?:[A-Za-z][A-Za-z0-9&'().,\-]*|of|and|for|the)){0,12}"
+    r"[ \t]+(?:Co[ \t]*\.?[ \t]*[,，·]?[ \t]*Ltd\.?|GmbH(?:[ \t]+&?[ \t]*Co\.?(?:[ \t]+KG)?)?|"
+    r"Gmbh(?:[ \t]+Co\.?)?|Corporation|Incorporated|Corp\.?|Inc\.?|Limited|Ltd\.)"
 )
 _EN_COMPANY_LEADING_VERB_RE = re.compile(
     r"^(?:(?:issued|published|prepared|drafted|approved|manufactured|supplied|produced|owned)[ \t]+by|"
@@ -180,9 +210,6 @@ def compute_bundle_sha256(items: list[dict[str, Any]]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-_LAB_IDENTITY_LINE_KEYWORDS = ("试验单位名称", "实验室名称", "试验单位地址", "实验室地址", "中心地址")
-
-
 def is_whitelisted_lab_org(text: str, policy: DesensitizationPolicy) -> bool:
     if not policy.whitelisted_lab_patterns:
         return False
@@ -194,17 +221,13 @@ def find_sensitive_company_spans(
     text: str,
     policy: DesensitizationPolicy,
 ) -> list[tuple[int, int, str]]:
-    """Locate non-whitelisted Chinese and English enterprise/client names in `text`.
+    """Locate non-whitelisted Chinese and English enterprise/organization names in `text`.
 
     Shared as the single source of truth across L1 digital text redaction (PDF, DOCX,
     XLSX, TXT/MD/CSV/JSON), L2 image OCR classification, and post-redaction residual
     verification so redaction criteria and residual checks never diverge.
     """
     if not text:
-        return []
-    # Never strip the testing laboratory's own identity line
-    left_label = text.split(":", 1)[0].split("：", 1)[0]
-    if any(kw in left_label for kw in _LAB_IDENTITY_LINE_KEYWORDS):
         return []
 
     spans: list[tuple[int, int, str]] = []
@@ -308,6 +331,10 @@ def redact_direct_pii_in_text(
         parts_co.append(out[cursor:])
         out = "".join(parts_co)
 
+    for regex in (CN_ADDRESS_RE, EN_ADDRESS_RE):
+        out, n = regex.subn(rep, out)
+        hits += n
+
     words = policy.all_custom_and_partial_words
     if words:
         spans = find_custom_term_spans(out, words)
@@ -351,6 +378,8 @@ def classify_ocr_text_sensitivity(
         return True, "contact_and_address", "命中手机号码"
     if CN_LANDLINE_RE.search(cleaned):
         return True, "contact_and_address", "命中固定电话"
+    if CN_ADDRESS_RE.search(cleaned) or EN_ADDRESS_RE.search(cleaned):
+        return True, "contact_and_address", "命中详细地址"
 
     # Protect lab codes, sample numbers, standards, and testing laboratories
     if is_whitelisted_technical_token(cleaned, policy):
@@ -433,6 +462,10 @@ def scan_residual_risks(
             _add("contact_and_address", "疑似残留手机号", m.group(0), line_no)
         for m in CN_LANDLINE_RE.finditer(stripped):
             _add("contact_and_address", "疑似残留固定电话", m.group(0), line_no)
+        for m in CN_ADDRESS_RE.finditer(stripped):
+            _add("contact_and_address", "疑似残留详细地址", m.group(0), line_no)
+        for m in EN_ADDRESS_RE.finditer(stripped):
+            _add("contact_and_address", "疑似残留详细地址", m.group(0), line_no)
         for _s, _e, term in find_custom_term_spans(stripped, policy.all_custom_and_partial_words):
             _add("custom_term", f"疑似残留敏感词「{term}」", term, line_no)
         for _s, _e, org in find_sensitive_company_spans(stripped, policy):

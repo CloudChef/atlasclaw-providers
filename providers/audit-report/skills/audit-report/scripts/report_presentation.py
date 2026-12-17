@@ -642,6 +642,34 @@ def _display_basis_item(value: str, language: dict) -> str:
     return INTERNAL_EVIDENCE_ID_RE.sub("", value)
 
 
+_FILENAME_DATE_PREFIX_RE = re.compile(r"^[\s【\[（(]*\d{6,8}[\]】）)\s\-_]*")
+_FILENAME_REPORT_NO_PATTERNS = (
+    re.compile(r"^([A-Z]{2,8}\d{5,14}[A-Z0-9]{0,6})(?=$|[\s\-_#（(【\[]|[\u4e00-\u9fff])"),
+    re.compile(r"\b(GDTS[A-Z]\d{5,14}[A-Z0-9]{0,6})\b"),
+    re.compile(r"\b(RPT-\d{4}-\d{3,6}[A-Za-z]?)\b"),
+    re.compile(r"\b(JC-\d{4}-\d{5,9}[A-Za-z]?)\b"),
+    re.compile(r"\b([A-Z]{2,5}-\d{4}-\d{4,8}[A-Za-z]?)\b"),
+)
+
+
+def _infer_report_no_from_filename(file_name: str) -> str:
+    raw = str(file_name or "").strip().strip("`")
+    if not raw or raw == "report":
+        return ""
+    base = raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    cleaned = _FILENAME_DATE_PREFIX_RE.sub("", stem).strip()
+    if not cleaned:
+        return ""
+    for pattern in _FILENAME_REPORT_NO_PATTERNS:
+        match = pattern.search(cleaned)
+        if match:
+            cand = match.group(1).strip(" -_/")
+            if cand and not cand.upper().startswith(("GDTS-RD-", "GDTS-TR-")):
+                return cand
+    return ""
+
+
 def _identity_values(text: str, language: dict) -> dict[str, str]:
     """Extract the file name and report number shown inline near the report title."""
     labels = list(language["metadata_labels"])
@@ -692,9 +720,9 @@ def _clean_narrative(text: str, language: dict) -> str | None:
     if stripped.startswith("**最终处置**"):
         for old, new in language["final_disposition_replacements"].items():
             stripped = stripped.replace(old, new)
-    # Remove redundant zero-pending and internal withdrawn counts from customer conclusion prose
+    # Remove redundant internal pending/withdrawn counts from customer conclusion prose
     clean_conclusion_match = re.fullmatch(
-        r"经核实成立的问题\s*(\d+)\s*项[；;，,]\s*待复核问题\s*0\s*项(?:[、,，]\s*待复核规则\s*0\s*条)?(?:[；;，,]\s*撤回\s*\d+\s*项)?[。.]?\s*(?:仍有已确认的问题[，,]\s*总评为(不通过)|总评[：:]?\s*(不通过|通过))[。.]?",
+        r"经核实成立的问题\s*(\d+)\s*项[；;，,]\s*待复核问题\s*\d+\s*项(?:[、,，]\s*待复核规则\s*\d+\s*条)?(?:[；;，,]\s*撤回\s*\d+\s*项)?[。.]?\s*(?:仍有已确认的问题[，,]\s*总评为(不通过)|总评[：:]?\s*(不通过|通过))[。.]?",
         stripped,
     )
     if clean_conclusion_match:
@@ -703,7 +731,8 @@ def _clean_narrative(text: str, language: dict) -> str | None:
         if total_n > 0:
             return f"共发现问题 {total_n} 项，请结合问题详情按严重/主要（重点）与次要（一般）等级逐项人工核实。总评：{final_v}。"
         return f"未发现明确问题。总评：{final_v}。"
-    stripped = re.sub(r"[；;，,]\s*待复核问题\s*0\s*项(?:[、,，]\s*待复核规则\s*0\s*条)?", "", stripped)
+    stripped = re.sub(r"[；;，,]\s*待复核问题\s*\d+\s*项(?:[、,，]\s*待复核规则\s*\d+\s*条)?", "", stripped)
+    stripped = re.sub(r"[；;，,]\s*待复核规则\s*\d+\s*条", "", stripped)
     stripped = re.sub(r"[；;，,]\s*撤回\s*\d+\s*项", "", stripped)
     return stripped
 
@@ -867,9 +896,17 @@ def prepare_publication_markdown(markdown: str) -> str:
                     filename = re.match(r"\s*`([^`]+)`", value)
                     value = filename.group(1) if filename else value
                 object_metadata[key] = value
-    metadata = {**object_metadata, **inline_metadata}
+    metadata = {**inline_metadata, **object_metadata}
     if language["metadata_order"][0] in object_metadata:
         metadata[language["metadata_order"][0]] = object_metadata[language["metadata_order"][0]]
+    report_no_key = language["metadata_order"][1] if len(language["metadata_order"]) > 1 else "报告编号"
+    raw_report_no = str(metadata.get(report_no_key) or "").strip()
+    if raw_report_no in {"", "—", "-", "未提供", "无", "N/A"}:
+        inferred_no = _infer_report_no_from_filename(str(metadata.get(language["metadata_order"][0]) or ""))
+        if inferred_no:
+            metadata[report_no_key] = inferred_no
+            raw_report_no = inferred_no
+    valid_report_no = raw_report_no if raw_report_no not in {"", "—", "-", "未提供", "无", "N/A"} else ""
     while index < len(lines):
         line = lines[index]
         if appendix_index is not None and index == appendix_index:
@@ -909,6 +946,8 @@ def prepare_publication_markdown(markdown: str) -> str:
             if heading.group(1) == "##" and omitted_title:
                 index += 1
                 while index < len(lines) and not re.match(r"^#{1,2}\s+", lines[index]):
+                    if normalized_title == "流程状态" and lines[index].strip().startswith(("**总评：", "**审核结论")):
+                        break
                     index += 1
                 continue
             if (heading.group(1) == "##"
@@ -944,6 +983,8 @@ def prepare_publication_markdown(markdown: str) -> str:
                 title = f"{section_number_map[nested_prefix.group(1)]}.{nested_prefix.group(2)} {display_title}"
             else:
                 title = display_title
+                if heading.group(1) == "#" and valid_report_no and display_title == "检测报告审核报告":
+                    title = f"{valid_report_no}审核报告"
             in_audit_record = heading.group(1) == "##" and language["record_heading"] in normalized_title
             output.append(f"{heading.group(1)} {title}")
             if heading.group(1) == "#" and not identity_displayed:
