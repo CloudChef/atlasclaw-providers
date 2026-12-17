@@ -141,13 +141,13 @@ def normalize_custom_terms(custom_terms: list[str] | tuple[str, ...] | str | Non
     if not custom_terms:
         return ()
     if isinstance(custom_terms, str):
-        raw = [part.strip() for part in re.split(r"[\r\n,;，；]+", custom_terms)]
+        raw = [part.strip() for part in re.split(r"[\r\n,;，；、]+", custom_terms)]
     else:
         raw = [str(part or "").strip() for part in custom_terms]
     deduped: list[str] = []
     seen: set[str] = set()
     for term in raw:
-        if len(term) < 2:
+        if len(term) < 2 and not (len(term) == 1 and ord(term) > 127):
             continue
         cf = term.casefold()
         if cf not in seen:

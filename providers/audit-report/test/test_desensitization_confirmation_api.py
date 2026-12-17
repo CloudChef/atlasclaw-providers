@@ -1256,6 +1256,95 @@ async def test_hot_sync_sibling_reload_preserves_tasks_and_upload_never_fails_on
     assert uploaded["status"] == "pending"
 
 
+@pytest.mark.asyncio
+async def test_apply_document_redactions_fast_overlay_preserves_reused_standards_and_redacts_retained_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from docx import Document
+    import openpyxl
+
+    ctx = _context(tmp_path, admin=True)
+
+    # 1. Pre-desensitize a shared Excel standard
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "规则表"
+    ws.append(["规则编号", "核查要求"])
+    ws.append(["R01", "核对报告编号与样品编号一致性"])
+    xbuf = io.BytesIO()
+    wb.save(xbuf)
+    await _create_standard_record(ctx, "std-xlsx", "AI审核规则.xlsx", xbuf.getvalue(), material_type="audit_rules")
+    await standards_service.prepare_standard(ctx.host, "std-xlsx")
+
+    # 2. Upload report PDF where target term "K99" sits in a RETAINED field & "NEBULA" follows a non-sensitive colon
+    rep_bytes = _make_pdf_bytes([
+        "Report No.: GDTSQ260999",
+        "Part No.: PART-K99-01",
+        "Test Remark: NEBULA-CUSTOM-VALIDATION",
+    ])
+    doc_dto = await handlers.upload_document(
+        _Request(form={"file": _Upload("report-k99.pdf", rep_bytes)}), ctx,
+    )
+    doc_id = doc_dto["id"]
+
+    # Upload a DOCX attachment with "K99" next to RETAINED_LABELS ("型号规格")
+    word = Document()
+    tbl = word.add_table(rows=1, cols=2)
+    tbl.cell(0, 0).text = "型号规格\nModel type"
+    tbl.cell(0, 1).text = "JIG-K99"
+    dbuf = io.BytesIO()
+    word.save(dbuf)
+    ctx.path_params = {"document_id": doc_id}
+    att = await handlers.upload_attachment(
+        _Request(form={"file": _Upload("试验记录.docx", dbuf.getvalue())}), ctx,
+    )
+
+    await handlers.prepare_document_desensitization(
+        _Request(payload={"standard_ids": ["std-xlsx"], "attachment_ids": [att["id"]], "sync": True}), ctx,
+    )
+
+    # Spy on spreadsheet desensitization: adding unrelated report custom_terms MUST NOT re-desensitize the shared Excel standard!
+    skill = desensitization_service._load_desensitize_skill()
+    orig_des_file = skill["bundle"].desensitize_file
+    xlsx_calls = {"n": 0}
+
+    def tracked_des_file(src_p, *a, **kw):
+        if str(src_p).lower().endswith(".xlsx"):
+            xlsx_calls["n"] += 1
+        return orig_des_file(src_p, *a, **kw)
+
+    monkeypatch.setattr(skill["bundle"], "desensitize_file", tracked_des_file)
+
+    ctx.path_params = {"document_id": doc_id}
+    res = await handlers.apply_document_redactions(
+        _Request(payload={"custom_terms": ["K99", "NEBULA"], "force_reapply": True}),
+        ctx,
+    )
+    assert xlsx_calls["n"] == 0, "Shared standard without matching custom terms must not be re-desensitized"
+    std_item = next(i for i in res["items"] if i["category"] == "standard")
+    assert std_item["reused_pre_desensitized"] is True
+    assert std_item["reviewed"] is True
+    assert res["redaction_feedback"]["custom_terms"] == ["K99", "NEBULA"]
+    assert res["redaction_feedback"]["custom_term_hits"] >= 3
+
+    # Verify both PDF report and DOCX attachment physically removed "K99" and "NEBULA"
+    ctx.path_params = {"document_id": doc_id, "item_id": "report_main"}
+    dl_pdf = await handlers.download_document_desensitization_item(_Request(), ctx)
+    with pymupdf.open(stream=dl_pdf.body, filetype="pdf") as pdoc:
+        pdf_txt = "\n".join(pg.get_text() for pg in pdoc)
+    assert "K99" not in pdf_txt
+    assert "NEBULA" not in pdf_txt
+    assert "GDTSQ260999" in pdf_txt
+
+    att_item = next(i for i in res["items"] if i["category"] == "attachment")
+    ctx.path_params = {"document_id": doc_id, "item_id": att_item["item_id"]}
+    att_prev = await handlers.preview_document_desensitization_item(_Request(query={"mode": "desensitized"}), ctx)
+    att_prev_json = json.loads(att_prev.body.decode("utf-8"))
+    assert "K99" not in json.dumps(att_prev_json["blocks"], ensure_ascii=False)
+    assert any(d.get("before") == "K99" and "自定义敏感词" in str(d.get("reason")) for d in att_prev_json["diff_preview"])
+
+
+
 
 
 

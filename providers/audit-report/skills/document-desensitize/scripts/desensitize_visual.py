@@ -488,6 +488,7 @@ def detect_pdf_page_ocr_boxes(
     ocr_runner: Callable[[Any], list[dict[str, Any]]] | None = None,
     dpi: int = 150,
     image_regions: list[tuple[float, float, float, float]] | None = None,
+    raw_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Run L2 offline OCR on a scanned or image-bearing PDF page, returning normalized boxes."""
     from PIL import Image
@@ -527,6 +528,8 @@ def detect_pdf_page_ocr_boxes(
             cache_file.parent.mkdir(parents=True, exist_ok=True)
             cache_file.write_text(json.dumps(raw_items, ensure_ascii=False), encoding="utf-8")
 
+    if raw_out is not None and raw_items:
+        raw_out.extend(raw_items)
     disabled = set(disabled_box_ids or ())
     boxes: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_items):

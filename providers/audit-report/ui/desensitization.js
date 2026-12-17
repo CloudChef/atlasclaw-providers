@@ -839,6 +839,13 @@ export function createDesensitizationController(deps) {
     if (!item.excluded) {
       tools.push(`<button type="button" class="btn btn-sm" data-desens-action="replace-item">⬆ 上传替换版</button>`);
     }
+    const activeTerms = wb.manifest?.custom_terms || [];
+    if (activeTerms.length > 0) {
+      const chipsHtml = activeTerms.map(term => (
+        `<span class="desens-term-chip">${escapeHtml(term)}<button type="button" class="desens-term-chip-del" data-desens-remove-term="${escapeHtml(term)}" title="移除敏感词「${escapeHtml(term)}」">&times;</button></span>`
+      )).join('');
+      tools.push(`<div class="desens-active-terms"><span class="desens-active-terms-label">已追加敏感词：</span>${chipsHtml}<button type="button" class="action" data-desens-action="clear-terms">清空</button></div>`);
+    }
     els.desensPreviewToolbar.innerHTML = tools.join('');
 
     // Residual warnings bar
@@ -1272,8 +1279,15 @@ export function createDesensitizationController(deps) {
   async function mutateRedactions(payload) {
     if (wb.busy || !wb.documentId) return;
     wb.busy = true;
+    const isTermEdit = Boolean(payload && ('custom_terms' in payload || 'add_terms' in payload));
+    const addBtn = els.desensPreviewToolbar?.querySelector('[data-desens-action="add-terms"]');
+    if (addBtn && isTermEdit) {
+      addBtn.disabled = true;
+      addBtn.classList?.add('is-loading');
+      addBtn.textContent = '正在追加脱敏…';
+    }
     renderSignoffBar();
-    showToast('正在重新脱敏并更新预览…', 'info');
+    showToast(isTermEdit ? '正在应用自定义敏感词并刷新预览…' : '正在重新脱敏并更新预览…', 'info');
     try {
       wb.manifest = await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/redactions`, {
         method: 'POST',
@@ -1282,8 +1296,22 @@ export function createDesensitizationController(deps) {
       });
       renderWorkbench();
       await loadSelectedItemPreview();
-      showToast('已更新脱敏结果', 'success');
+      const fb = wb.manifest?.redaction_feedback;
+      if (fb && isTermEdit) {
+        const activeList = fb.custom_terms || [];
+        const hits = Number(fb.custom_term_hits || 0);
+        if (!activeList.length) {
+          showToast('已清空自定义敏感词并恢复默认脱敏预览', 'info');
+        } else if (hits > 0) {
+          showToast(`已应用自定义敏感词，共擦除 ${hits} 处匹配内容`, 'success');
+        } else {
+          showToast('已保存敏感词，当前文档与附件文字/图片OCR中未检出该词', 'info');
+        }
+      } else {
+        showToast('已更新脱敏结果', 'success');
+      }
     } catch (error) {
+      renderPreviewChrome();
       showToast(error.message, 'error');
     } finally {
       wb.busy = false;
@@ -1312,17 +1340,24 @@ export function createDesensitizationController(deps) {
 
   function openCustomTermsDialog(currentTerms, onSave) {
     const body = `
-      <label>自定义敏感词（每行或逗号分隔，将全量物理擦除）：
-        <textarea id="desensCustomTermsInput" rows="5" placeholder="例如：某主机厂简称&#10;保密车型代号&#10;项目内部名称">${escapeHtml((currentTerms || []).join('\n'))}</textarea>
+      <label>自定义敏感词（每行或逗号/顿号分隔，将跨全文、表格及嵌图物理擦除）：
+        <textarea id="desensCustomTermsInput" rows="5" placeholder="例如：某主机厂简称&#10;保密车型项目号&#10;内部项目名称">${escapeHtml((currentTerms || []).join('\n'))}</textarea>
       </label>
-      <p class="muted" style="margin:6px 0 0;">保存后将自动重新执行脱敏，请勿填入标准号、样品编号或设备编号。</p>
+      <p class="muted" style="margin:6px 0 0;">保存后将立即应用并更新预览，请勿填入标准号、样品编号或设备编号。</p>
     `;
     openManagementDialog('追加自定义敏感词', body, async () => {
       const raw = els.managementBody.querySelector('#desensCustomTermsInput')?.value || '';
-      const terms = raw.split(/[\r\n,，;；]+/).map(s => s.trim()).filter(s => s.length >= 2);
+      const parts = raw.split(/[\r\n,，;；、]+/).map(s => s.trim()).filter(Boolean);
+      const invalidShort = parts.filter(s => s.length === 1 && s.charCodeAt(0) <= 127);
+      if (invalidShort.length > 0) {
+        showToast(`单个英文字母或数字「${invalidShort[0]}」过短，请输入至少 2 个字符（或单个汉字）`, 'error');
+        return;
+      }
+      const terms = parts.filter(s => s.length >= 2 || (s.length === 1 && s.charCodeAt(0) > 127));
       closeManagementDialog();
       await onSave(terms);
     }, '应用并重新脱敏');
+    setTimeout(() => els.managementBody?.querySelector('#desensCustomTermsInput')?.focus(), 0);
   }
 
   async function submitConfirm({ acknowledgedResidualRisks = false, reusePrior = false } = {}) {
@@ -1960,6 +1995,13 @@ export function createDesensitizationController(deps) {
     );
 
     els.desensPreviewToolbar?.addEventListener('click', async e => {
+      const rmBtn = e.target.closest('[data-desens-remove-term]');
+      if (rmBtn) {
+        const target = String(rmBtn.dataset.desensRemoveTerm || '').trim().toLowerCase();
+        const nextTerms = (wb.manifest?.custom_terms || []).filter(t => String(t).trim().toLowerCase() !== target);
+        await mutateRedactions({ custom_terms: nextTerms });
+        return;
+      }
       const btn = e.target.closest('[data-desens-action]');
       if (!btn) return;
       const action = btn.dataset.desensAction;
@@ -1973,7 +2015,9 @@ export function createDesensitizationController(deps) {
       else if (action === 'mode-compare') { wb.compareMode = true; renderPreviewChrome(); await loadSelectedItemPreview(); }
       else if (action === 'toggle-ocr') { wb.showOcrBoxes = !wb.showOcrBoxes; renderPreviewChrome(); await loadSelectedItemPreview(); }
       else if (action === 'add-terms') {
-        openCustomTermsDialog(wb.manifest?.custom_terms || [], terms => mutateRedactions({ custom_terms: terms }));
+        openCustomTermsDialog(wb.manifest?.custom_terms || [], terms => mutateRedactions({ custom_terms: terms, force_reapply: true }));
+      } else if (action === 'clear-terms') {
+        await mutateRedactions({ custom_terms: [] });
       } else if (action === 'download-item' && item) {
         window.open(`${apiBase()}/documents/${encodeURIComponent(wb.documentId)}/desensitization/items/${encodeURIComponent(item.item_id)}/download`, '_blank', 'noopener');
       } else if (action === 'replace-item' && item) {

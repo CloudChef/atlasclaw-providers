@@ -29,12 +29,18 @@ from desensitize_core import (
     EMAIL_RE,
     EN_ADDRESS_RE,
     DesensitizationPolicy,
+    find_custom_term_spans,
     find_sensitive_company_spans,
     load_policy,
     normalize_custom_terms,
     scan_residual_risks,
 )
-from desensitize_visual import detect_pdf_page_ocr_boxes, normalize_bbox
+from desensitize_visual import (
+    _make_box_id,
+    _mask_preview_label,
+    detect_pdf_page_ocr_boxes,
+    normalize_bbox,
+)
 
 EXCLUDE_KEYWORDS = [
     "检测项目", "检测依据", "判定依据", "检测方法", "检测标准",
@@ -439,19 +445,61 @@ def _process_paragraph(
     return 0
 
 
-def _partial_word_ranges(text: str, extra_words: tuple[str, ...] = ()):
-    retained = [match.span(2) for match in LABEL_PATTERN.finditer(text) if not is_label(match.group(1))]
-    words = tuple(PARTIAL_REPLACE_WORDS) + tuple(extra_words)
-    if is_excluded(text) and not extra_words:
+def _compile_custom_word_pattern(word: str) -> re.Pattern[str]:
+    """Compile case-insensitive matcher for a custom term, tolerating horizontal kerning spaces between CJK chars."""
+    if len(word) >= 2 and any("\u4e00" <= ch <= "\u9fff" for ch in word):
+        pieces = [re.escape(ch) for ch in word if not ch.isspace()]
+        if len(pieces) >= 2:
+            return re.compile(r"[ \t\u3000]*".join(pieces), flags=re.IGNORECASE)
+    return re.compile(re.escape(word), flags=re.IGNORECASE)
+
+
+def _custom_word_ranges(text: str, extra_words: tuple[str, ...] = ()):
+    """Unconditionally locate user-specified custom terms anywhere in `text` (never blocked by retained labels/colons)."""
+    if not text or not extra_words:
         return
-    for word in words:
+    for word in extra_words:
         if not word:
             continue
-        if is_excluded(text) and word in PARTIAL_REPLACE_WORDS:
-            continue
-        for match in re.finditer(re.escape(word), text, flags=re.IGNORECASE):
-            if not any(start <= match.start() and match.end() <= end for start, end in retained):
-                yield match.span()
+        pat = _compile_custom_word_pattern(word)
+        for match in pat.finditer(text):
+            yield match.span()
+
+
+def _partial_word_ranges(
+    text: str,
+    extra_words: tuple[str, ...] = (),
+    *,
+    include_builtin: bool = True,
+):
+    if include_builtin and not is_excluded(text):
+        retained = [match.span(2) for match in LABEL_PATTERN.finditer(text) if not is_label(match.group(1))]
+        for word in PARTIAL_REPLACE_WORDS:
+            if not word:
+                continue
+            for match in re.finditer(re.escape(word), text, flags=re.IGNORECASE):
+                if not any(start <= match.start() and match.end() <= end for start, end in retained):
+                    yield match.span()
+    if extra_words:
+        yield from _custom_word_ranges(text, extra_words)
+
+
+def _replace_spans_desc(text: str, spans: list[tuple[int, int]], replacement: str = "N/A") -> tuple[str, list[str]]:
+    if not spans:
+        return text, []
+    desc = sorted(set(spans), reverse=True)
+    merged_desc: list[tuple[int, int]] = []
+    for s, e in desc:
+        if merged_desc and e > merged_desc[-1][0]:
+            merged_desc[-1] = (min(s, merged_desc[-1][0]), max(e, merged_desc[-1][1]))
+        else:
+            merged_desc.append((s, e))
+    new_text = text
+    frags: list[str] = []
+    for start, end in merged_desc:
+        frags.append(new_text[start:end])
+        new_text = new_text[:start] + replacement + new_text[end:]
+    return new_text, frags
 
 
 def _process_partial_paragraph(
@@ -459,24 +507,41 @@ def _process_partial_paragraph(
     extra_words: tuple[str, ...] = (),
     stats: dict | None = None,
     location: str = "正文",
+    *,
+    only_extra: bool = False,
 ) -> int:
-    text = "".join(run.text for run in paragraph.runs)
-    new_text = text
-    spans = sorted(set(_partial_word_ranges(text, extra_words)), reverse=True)
-    merged_desc: list[tuple[int, int]] = []
-    for s, e in spans:
-        if merged_desc and e > merged_desc[-1][0]:
-            merged_desc[-1] = (min(s, merged_desc[-1][0]), max(e, merged_desc[-1][1]))
-        else:
-            merged_desc.append((s, e))
-    for start, end in merged_desc:
+    run_text = "".join(run.text for run in paragraph.runs)
+    full_text = paragraph.text or run_text
+    target_text = run_text if full_text == run_text else full_text
+    custom_spans = list(_custom_word_ranges(target_text, extra_words)) if extra_words else []
+    all_spans = custom_spans if only_extra else list(_partial_word_ranges(target_text, extra_words, include_builtin=True))
+    if not all_spans:
+        return 0
+    if stats is not None and custom_spans:
+        stats["custom_term_hits"] = int(stats.get("custom_term_hits") or 0) + len(set(custom_spans))
+    new_text, frags = _replace_spans_desc(target_text, all_spans, "N/A")
+    is_custom_only = only_extra or bool(custom_spans)
+    for frag in frags:
         _append_docx_diff(
-            stats, location=location, field="主机厂/自定义敏感词",
-            before=new_text[start:end], after="N/A", reason="敏感词匹配脱敏",
+            stats,
+            location=location,
+            field="自定义敏感词" if is_custom_only else "主机厂/自定义敏感词",
+            before=frag,
+            after="N/A",
+            reason="自定义敏感词脱敏" if is_custom_only else "敏感词匹配脱敏",
         )
-        new_text = new_text[:start] + "N/A" + new_text[end:]
-    if new_text != text:
-        _set_paragraph_text(paragraph, new_text)
+    if new_text != target_text:
+        if full_text == run_text:
+            _set_paragraph_text(paragraph, new_text)
+        else:
+            # Handle text inside hyperlinks / content controls (<w:hyperlink>, <w:sdt>) where direct runs miss <w:t>
+            t_nodes = paragraph._p.xpath(".//*[local-name()='t']")
+            if t_nodes:
+                t_nodes[0].text = new_text
+                for extra_t in t_nodes[1:]:
+                    extra_t.text = ""
+            else:
+                _set_paragraph_text(paragraph, new_text)
         return 1
     return 0
 
@@ -618,7 +683,24 @@ def desensitize_docx(
             for paragraph in part.paragraphs:
                 stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words, stats, "页眉/页脚")
                 stats["redacted_paragraphs"] += _process_paragraph(paragraph, stats, pol, location="页眉/页脚")
-            for table in part.tables:
+            for table in _iter_tables(part):
+                for row in table.rows:
+                    seen_hdr_tc = set()
+                    u_hdr_cells = []
+                    for cell in row.cells:
+                        if id(cell._tc) not in seen_hdr_tc:
+                            seen_hdr_tc.add(id(cell._tc))
+                            u_hdr_cells.append(cell)
+                    for index, cell in enumerate(u_hdr_cells):
+                        prev_ret = bool(index and _matches_labels(u_hdr_cells[index - 1].text, RETAINED_LABELS))
+                        for paragraph in cell.paragraphs:
+                            if not prev_ret or extra_words:
+                                stats["redacted_partial_words"] += _process_partial_paragraph(
+                                    paragraph, extra_words, stats, "页眉/页脚表格", only_extra=prev_ret,
+                                )
+                            stats["redacted_paragraphs"] += _process_paragraph(
+                                paragraph, stats, pol, include_companies=not prev_ret, location="页眉/页脚表格",
+                            )
                 _process_table(table, stats)
 
     # Body: partial OEM / custom words first, then labels/tables.
@@ -626,11 +708,20 @@ def desensitize_docx(
         stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words, stats, "正文段落")
     for table in _iter_tables(doc):
         for row in table.rows:
-            for index, cell in enumerate(row.cells):
-                if index and _matches_labels(row.cells[index - 1].text, RETAINED_LABELS):
+            seen_body_tc = set()
+            u_body_cells = []
+            for cell in row.cells:
+                if id(cell._tc) not in seen_body_tc:
+                    seen_body_tc.add(id(cell._tc))
+                    u_body_cells.append(cell)
+            for index, cell in enumerate(u_body_cells):
+                prev_ret = bool(index and _matches_labels(u_body_cells[index - 1].text, RETAINED_LABELS))
+                if prev_ret and not extra_words:
                     continue
                 for paragraph in cell.paragraphs:
-                    stats["redacted_partial_words"] += _process_partial_paragraph(paragraph, extra_words, stats, "表格单元格")
+                    stats["redacted_partial_words"] += _process_partial_paragraph(
+                        paragraph, extra_words, stats, "表格单元格", only_extra=prev_ret,
+                    )
 
     # Only the identified value cell is cleared; adjacent fields remain intact.
     for table in _iter_tables(doc):
@@ -673,6 +764,21 @@ def desensitize_docx(
                 if attr_key.endswith("}author") or attr_key == "author":
                     node.attrib[attr_key] = ""
         stats["metadata_cleared"] = True
+
+    # Post-redaction residual risk scan across remaining DOCX paragraphs & tables
+    rem_lines: list[str] = []
+    for p in doc.paragraphs:
+        if p.text and p.text.strip():
+            rem_lines.append(p.text)
+    for tb in _iter_tables(doc):
+        for r in tb.rows:
+            seen_rem = set()
+            for c in r.cells:
+                if id(c._tc) not in seen_rem:
+                    seen_rem.add(id(c._tc))
+                    if c.text and c.text.strip():
+                        rem_lines.append(c.text)
+    stats["residual_warnings"] = scan_residual_risks("\n".join(rem_lines), pol, location="Word 文档", max_warnings=30)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
@@ -927,8 +1033,10 @@ def desensitize_pdf(
             "redacted_signatures": 0,
             "removed_signature_widgets": 0,
             "manual_redacted_boxes": 0,
+            "custom_term_hits": 0,
             "ocr_status": "disabled",
             "ocr_boxes": [],
+            "page_ocr_raw": {},
             "signature_presence": [],
             "table_pages": 0,
             "skipped_corrupt_xrefs": 0,
@@ -1315,6 +1423,9 @@ def desensitize_pdf(
                 for rx in (CN_ADDRESS_RE, EN_ADDRESS_RE, EMAIL_RE, CN_MOBILE_RE, CN_LANDLINE_RE):
                     for m in rx.finditer(joined_cell):
                         cell_spans.append(m.span())
+                if extra_words:
+                    for cs, ce in _custom_word_ranges(joined_cell, extra_words):
+                        cell_spans.append((cs, ce))
                 for ms, me in cell_spans:
                     for ls, le, ln in seg_offsets:
                         ovs = max(ms, ls)
@@ -1326,8 +1437,26 @@ def desensitize_pdf(
                 if id(line) not in retained_lines:
                     for start, end, _org in find_sensitive_company_spans(line["text"], pol):
                         rects.append(text_rect(line, start, end))
-                    for start, end in _partial_word_ranges(line["text"], extra_words):
+                    for start, end in _partial_word_ranges(line["text"], (), include_builtin=True):
                         rects.append(text_rect(line, start, end))
+                if extra_words:
+                    for start, end in _custom_word_ranges(line["text"], extra_words):
+                        rects.append(text_rect(line, start, end))
+                        stats["custom_term_hits"] += 1
+            if extra_words and len(lines) >= 2:
+                sorted_lns = sorted(lines, key=lambda x: (round(x["rect"].x0 / 20.0), x["rect"].y0))
+                for idx_l in range(len(sorted_lns) - 1):
+                    l1, l2 = sorted_lns[idx_l], sorted_lns[idx_l + 1]
+                    if abs(l2["rect"].x0 - l1["rect"].x0) <= 18.0 and -2.0 <= (l2["rect"].y0 - l1["rect"].y1) <= 16.0:
+                        t1 = l1["text"].rstrip()
+                        t2 = l2["text"].lstrip()
+                        lead_ws = len(l2["text"]) - len(t2)
+                        pair_txt = t1 + t2
+                        for ps, pe in _custom_word_ranges(pair_txt, extra_words):
+                            if ps < len(t1) < pe:
+                                rects.append(text_rect(l1, ps, len(t1)))
+                                rects.append(text_rect(l2, lead_ws, lead_ws + (pe - len(t1))))
+                                stats["custom_term_hits"] += 1
             _redact_pdf_text(page, rects, stats)
 
             for widget in list(page.widgets() or []):
@@ -1400,6 +1529,7 @@ def desensitize_pdf(
                         progress_callback(pct_ocr, f"正在执行嵌图视觉脱敏（第 {page_no}/{limit} 页）…")
                     except Exception:
                         pass
+                page_raw_ocr: list[dict[str, Any]] = []
                 ocr_boxes, ocr_st = detect_pdf_page_ocr_boxes(
                     page,
                     pol,
@@ -1408,7 +1538,14 @@ def desensitize_pdf(
                     disabled_box_ids=ocr_disabled_boxes,
                     ocr_runner=ocr_runner,
                     image_regions=body_image_regions if lines else None,
+                    raw_out=page_raw_ocr,
                 )
+                if page_raw_ocr:
+                    stats["page_ocr_raw"][str(page_no)] = page_raw_ocr
+                if extra_words and ocr_boxes:
+                    stats["custom_term_hits"] += sum(
+                        1 for ob in ocr_boxes if ob.get("enabled", True) and ob.get("category") == "custom_term"
+                    )
                 if unchecked_repeated_digests and ocr_st in {"ok", "cached"}:
                     if not ocr_boxes:
                         for dig in unchecked_repeated_digests:
@@ -1485,6 +1622,236 @@ def desensitize_pdf(
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         doc.save(str(output_path), garbage=4, deflate=True)
+        return stats
+    finally:
+        doc.close()
+
+
+def overlay_pdf_custom_redactions(
+    base_desensitized_pdf: Path,
+    output_path: Path,
+    *,
+    base_meta: dict[str, Any] | None = None,
+    custom_terms: list[str] | tuple[str, ...] | str | None = None,
+    manual_boxes: list[dict[str, Any]] | None = None,
+    page_ocr_raw: dict[str, list[dict[str, Any]]] | None = None,
+    ocr_cache_dir: Path | None = None,
+    ocr_model_dir: str | Path | None = None,
+    scan_residual: bool = True,
+) -> dict[str, Any]:
+    """Fast reversible overlay of `custom_terms` and `manual_boxes` onto an already-desensitized base PDF.
+
+    Skips LibreOffice conversion, `find_tables()`, signature border tracing, and repeated 150-DPI
+    page rendering so adding/editing custom keywords completes in ~0.1–0.3s even on 60+ page reports.
+    """
+    try:
+        import pymupdf
+    except ImportError:
+        import fitz as pymupdf  # type: ignore
+
+    import shutil as _shutil
+
+    extra_words = normalize_custom_terms(custom_terms)
+    pol = load_policy("lab-audit-report", custom_terms=extra_words)
+
+    manual_by_page: dict[int, list[list[float]]] = {}
+    for mb in manual_boxes or []:
+        if not isinstance(mb, dict) or not mb.get("enabled", True):
+            continue
+        p_no = mb.get("page")
+        nb = normalize_bbox(mb.get("bbox"))
+        if isinstance(p_no, int) and p_no >= 1 and nb is not None:
+            manual_by_page.setdefault(p_no, []).append(nb)
+
+    meta_src = dict(base_meta or {})
+    base_ocr_boxes = [dict(b) for b in (meta_src.get("ocr_boxes") or []) if isinstance(b, dict)]
+    existing_box_ids = {str(b.get("box_id") or "") for b in base_ocr_boxes}
+
+    # Fast zero-edit shortcut when user cleared all custom terms and manual boxes
+    if not extra_words and not manual_by_page:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        if base_desensitized_pdf.resolve() != output_path.resolve():
+            _shutil.copy2(base_desensitized_pdf, output_path)
+        stats = {
+            **meta_src,
+            "file": str(base_desensitized_pdf),
+            "type": "pdf",
+            "manual_redacted_boxes": 0,
+            "custom_term_hits": 0,
+            "ocr_boxes": base_ocr_boxes,
+        }
+        stats.pop("page_ocr_raw", None)
+        return stats
+
+    doc = pymupdf.open(str(base_desensitized_pdf))
+    try:
+        added_regions = 0
+        added_manual = 0
+        custom_hits = 0
+        merged_ocr_boxes = list(base_ocr_boxes)
+        flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+
+        for page_index in range(doc.page_count):
+            page_no = page_index + 1
+            page = doc[page_index]
+            pw, ph = page.rect.width, page.rect.height
+
+            if extra_words:
+                # Quick page text pre-filter before full rawdict character bbox parsing
+                quick_txt = page.get_text("text") or ""
+                has_line_cand = bool(quick_txt and any(_compile_custom_word_pattern(w).search(quick_txt) for w in extra_words))
+                # Also check joined text with newlines stripped in case a custom term wraps across lines
+                compact_txt = quick_txt.replace("\n", "").replace("\r", "") if quick_txt else ""
+                has_wrap_cand = bool(
+                    compact_txt
+                    and any(_compile_custom_word_pattern(w).search(compact_txt) for w in extra_words)
+                )
+
+                if has_line_cand or has_wrap_cand:
+                    lines = []
+                    for block in page.get_text("rawdict", flags=flags).get("blocks", []):
+                        for ln in block.get("lines", []):
+                            spans = ln.get("spans", [])
+                            chars = [ch for sp in spans for ch in sp.get("chars", [])]
+                            txt = "".join(ch["c"] for ch in chars)
+                            if txt.strip() and chars:
+                                lines.append({
+                                    "text": txt,
+                                    "rect": pymupdf.Rect(ln["bbox"]),
+                                    "chars": chars,
+                                })
+
+                    def _rect_for(line_obj, s_idx: int, e_idx: int):
+                        sub = line_obj["chars"][s_idx:e_idx]
+                        r = pymupdf.Rect(sub[0]["bbox"])
+                        for c_item in sub[1:]:
+                            r |= pymupdf.Rect(c_item["bbox"])
+                        ins = r.height * 0.18
+                        return pymupdf.Rect(r.x0, r.y0 + ins, r.x1, r.y1 - ins)
+
+                    text_rects = []
+                    for ln in lines:
+                        for s_idx, e_idx in _custom_word_ranges(ln["text"], extra_words):
+                            text_rects.append(_rect_for(ln, s_idx, e_idx))
+                            custom_hits += 1
+
+                    # Handle multi-line wrapped custom terms across vertically adjacent lines in the same column
+                    if has_wrap_cand and len(lines) >= 2:
+                        sorted_lns = sorted(lines, key=lambda x: (round(x["rect"].x0 / 20.0), x["rect"].y0))
+                        for idx_l in range(len(sorted_lns) - 1):
+                            l1, l2 = sorted_lns[idx_l], sorted_lns[idx_l + 1]
+                            if abs(l2["rect"].x0 - l1["rect"].x0) <= 18.0 and -2.0 <= (l2["rect"].y0 - l1["rect"].y1) <= 16.0:
+                                t1 = l1["text"].rstrip()
+                                t2 = l2["text"].lstrip()
+                                lead_ws = len(l2["text"]) - len(t2)
+                                pair_txt = t1 + t2
+                                for ps, pe in _custom_word_ranges(pair_txt, extra_words):
+                                    if ps < len(t1) < pe:
+                                        text_rects.append(_rect_for(l1, ps, len(t1)))
+                                        text_rects.append(_rect_for(l2, lead_ws, lead_ws + (pe - len(t1))))
+                                        custom_hits += 1
+
+                    if text_rects:
+                        for r in text_rects:
+                            page.add_redact_annot(r, fill=(0, 0, 0))
+                        page.apply_redactions(images=0, graphics=0)
+                        added_regions += len(text_rects)
+
+                # Match custom terms against cached page OCR tokens (0 ONNX / 0 pixmap render!)
+                raw_ocr_list: list[dict[str, Any]] | None = None
+                if page_ocr_raw is not None:
+                    raw_ocr_list = page_ocr_raw.get(str(page_no)) or []
+                elif not quick_txt.strip() and ocr_cache_dir is not None:
+                    # Pure scanned page without saved page_ocr_raw: check disk OCR cache
+                    new_ocr_boxes, _ = detect_pdf_page_ocr_boxes(
+                        page, pol, ocr_model_dir=ocr_model_dir, ocr_cache_dir=ocr_cache_dir,
+                    )
+                    ocr_rects = []
+                    for ob in new_ocr_boxes:
+                        bid = str(ob.get("box_id") or "")
+                        if bid not in existing_box_ids and ob.get("enabled", True):
+                            existing_box_ids.add(bid)
+                            merged_ocr_boxes.append(ob)
+                            bx0, by0, bx1, by1 = ob["bbox"]
+                            ocr_rects.append(pymupdf.Rect(bx0 * pw, by0 * ph, bx1 * pw, by1 * ph))
+                            if ob.get("category") == "custom_term":
+                                custom_hits += 1
+                    if ocr_rects:
+                        for r in ocr_rects:
+                            page.add_redact_annot(r, fill=(0, 0, 0))
+                        page.apply_redactions(images=2, graphics=0)
+                        added_regions += len(ocr_rects)
+
+                if raw_ocr_list:
+                    ocr_rects = []
+                    for idx_o, raw_it in enumerate(raw_ocr_list):
+                        o_txt = str(raw_it.get("text") or "").strip()
+                        nb = normalize_bbox(raw_it.get("bbox"))
+                        if not o_txt or nb is None:
+                            continue
+                        c_spans = find_custom_term_spans(o_txt, extra_words)
+                        if not c_spans:
+                            continue
+                        bid = _make_box_id(f"p{page_no}", idx_o, nb)
+                        if bid not in existing_box_ids:
+                            existing_box_ids.add(bid)
+                            merged_ocr_boxes.append({
+                                "box_id": bid,
+                                "page": page_no,
+                                "source": "ocr",
+                                "enabled": True,
+                                "bbox": nb,
+                                "category": "custom_term",
+                                "reason": f"命中敏感词「{c_spans[0][2]}」",
+                                "confidence": raw_it.get("confidence"),
+                                "matched_text_masked": _mask_preview_label(o_txt),
+                            })
+                        bx0, by0, bx1, by1 = nb
+                        ocr_rects.append(pymupdf.Rect(bx0 * pw, by0 * ph, bx1 * pw, by1 * ph))
+                        custom_hits += 1
+                    if ocr_rects:
+                        for r in ocr_rects:
+                            page.add_redact_annot(r, fill=(0, 0, 0))
+                        page.apply_redactions(images=2, graphics=0)
+                        added_regions += len(ocr_rects)
+
+            page_manual = manual_by_page.get(page_no)
+            if page_manual:
+                for bx0, by0, bx1, by1 in page_manual:
+                    page.add_redact_annot(pymupdf.Rect(bx0 * pw, by0 * ph, bx1 * pw, by1 * ph), fill=(0, 0, 0))
+                page.apply_redactions(images=2, graphics=2)
+                added_manual += len(page_manual)
+                added_regions += len(page_manual)
+
+        warnings_all: list[dict[str, Any]] = list(meta_src.get("residual_warnings") or [])
+        if scan_residual:
+            warnings_all = []
+            for p_idx in range(doc.page_count):
+                p_txt = doc[p_idx].get_text("text") or ""
+                if p_txt.strip():
+                    warnings_all.extend(
+                        scan_residual_risks(p_txt, pol, location=f"第 {p_idx + 1} 页", max_warnings=10)
+                    )
+                if len(warnings_all) >= 50:
+                    break
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(str(output_path), garbage=1, deflate=True)
+        base_regions = int(meta_src.get("redacted_regions") or 0)
+        stats = {
+            **meta_src,
+            "file": str(base_desensitized_pdf),
+            "type": "pdf",
+            "pages": doc.page_count,
+            "redacted_regions": base_regions + added_regions,
+            "manual_redacted_boxes": added_manual,
+            "custom_term_hits": custom_hits,
+            "ocr_boxes": merged_ocr_boxes,
+            "residual_warnings": warnings_all[:50],
+            "residual_scanned": bool(scan_residual),
+            "metadata_cleared": True,
+        }
+        stats.pop("page_ocr_raw", None)
         return stats
     finally:
         doc.close()

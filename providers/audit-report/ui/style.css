@@ -2211,3 +2211,49 @@ button.progress-doc-link,
   color: #166534;
   font-size: 12.5px;
 }
+
+.desens-active-terms {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed #e2e8f0;
+  font-size: 12px;
+}
+
+.desens-active-terms-label {
+  color: #475569;
+  font-weight: 500;
+}
+
+.desens-term-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.desens-term-chip-del {
+  border: 0;
+  background: transparent;
+  padding: 0 1px;
+  margin: 0;
+  color: #3b82f6;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.desens-term-chip-del:hover {
+  color: #dc2626;
+}
