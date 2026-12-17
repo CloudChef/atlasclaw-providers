@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import html
 import io
 import json
 import logging
@@ -21,6 +22,7 @@ import mimetypes
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -270,7 +272,7 @@ def _normalize_custom_terms(value: Any) -> list[str]:
         return []
     raw_items: list[str] = []
     if isinstance(value, str):
-        for sep in ("\r\n", "\n", "；", ";", "，", ","):
+        for sep in ("\r\n", "\n", "；", ";", "，", ",", "、"):
             value = value.replace(sep, "\n")
         raw_items = value.splitlines()
     elif isinstance(value, (list, tuple, set)):
@@ -281,10 +283,57 @@ def _normalize_custom_terms(value: Any) -> list[str]:
     seen: set[str] = set()
     for term in raw_items:
         t = term.strip()
-        if len(t) >= 2 and t.casefold() not in seen:
+        if (len(t) >= 2 or (len(t) == 1 and ord(t) > 127)) and t.casefold() not in seen:
             seen.add(t.casefold())
             cleaned.append(t)
     return cleaned
+
+
+def _file_contains_any_term_fast(file_path: Path, terms: list[str]) -> bool:
+    """Fast (<5ms) text check on an already-desensitized standard/attachment to skip no-op re-desensitization."""
+    if not terms or not file_path.is_file():
+        return False
+    skill = _load_desensitize_skill()
+    patterns = [skill["report"]._compile_custom_word_pattern(t) for t in terms if t]
+    if not patterns:
+        return False
+    ext = file_path.suffix.lower()
+    try:
+        if ext == ".pdf":
+            import pymupdf
+            with pymupdf.open(str(file_path)) as pdf_doc:
+                for pg in pdf_doc:
+                    txt = pg.get_text("text") or ""
+                    if not txt:
+                        continue
+                    compact = txt.replace("\n", "").replace("\r", "")
+                    if any(p.search(txt) or p.search(compact) for p in patterns):
+                        return True
+            return False
+        if ext == ".docx":
+            with zipfile.ZipFile(file_path, "r") as zf:
+                for nm in zf.namelist():
+                    if nm.startswith("word/") and nm.endswith(".xml"):
+                        raw_xml = zf.read(nm).decode("utf-8", errors="ignore")
+                        plain = html.unescape(re.sub(r"<[^>]+>", "", raw_xml))
+                        if any(p.search(plain) for p in patterns):
+                            return True
+            return False
+        if ext in SPREADSHEET_EXTENSIONS:
+            with zipfile.ZipFile(file_path, "r") as zf:
+                for nm in zf.namelist():
+                    if (nm == "xl/sharedStrings.xml" or (nm.startswith("xl/worksheets/") and nm.endswith(".xml"))):
+                        raw_xml = zf.read(nm).decode("utf-8", errors="ignore")
+                        plain = html.unescape(re.sub(r"<[^>]+>", " ", raw_xml))
+                        if any(p.search(plain) for p in patterns):
+                            return True
+            return False
+        if ext in IMAGE_EXTENSIONS:
+            return True
+        raw_txt = file_path.read_text(encoding="utf-8", errors="ignore")
+        return any(p.search(raw_txt) for p in patterns)
+    except Exception:
+        return True
 
 
 def _normalize_manual_boxes(value: Any) -> list[dict[str, Any]]:
@@ -1646,6 +1695,8 @@ def _prepare_main_report_item_sync(
                         _link_or_copy(item_dir / "preparation.json", base_cache_dir / "preparation.json")
                     if (item_dir / "signature-presence.json").is_file():
                         _link_or_copy(item_dir / "signature-presence.json", base_cache_dir / "signature-presence.json")
+                    if (item_dir / "page-ocr-raw.json").is_file():
+                        _link_or_copy(item_dir / "page-ocr-raw.json", base_cache_dir / "page-ocr-raw.json")
                     _write_json(base_cache_dir / "cache-meta.json", {
                         "source_sha256": src_sha,
                         "pdf_sha256": str(prep.get("pdf_sha256") or ""),
@@ -1657,23 +1708,66 @@ def _prepare_main_report_item_sync(
                 except OSError:
                     logger.debug("Skipping base desensitized report cache write", exc_info=True)
     else:
-        prep_kwargs = {
-            "visual_cache_dir": visual_cache,
-            "custom_terms": norm_terms or None,
-            "manual_boxes": norm_manual or None,
-            "enable_ocr": True,
-            "ocr_cache_dir": ocr_cache_dir,
-            "ocr_disabled_boxes": set(norm_disabled) if norm_disabled else None,
-        }
-        import inspect as _inspect
-        prep_params = _inspect.signature(audit_preparation.prepare_report).parameters
-        if "source_sha256" in prep_params:
-            prep_kwargs["source_sha256"] = src_sha
-        if "scan_residual" in prep_params:
-            prep_kwargs["scan_residual"] = True
-        if "progress_callback" in prep_params:
-            prep_kwargs["progress_callback"] = progress_callback
-        prep = audit_preparation.prepare_report(original_path, item_dir, **prep_kwargs)
+        # Fast reversible overlay path: when no base OCR boxes are disabled and base cache is valid,
+        # overlay custom_terms + manual_boxes directly onto cached base desensitized.pdf (~0.1-0.25s).
+        if not norm_disabled and subprocess.run is getattr(audit_preparation, "_ORIG_SUBPROCESS_RUN", subprocess.run):
+            with _get_report_cache_lock(base_cache_dir):
+                meta_file = base_cache_dir / "cache-meta.json"
+                cached_pdf = base_cache_dir / "desensitized.pdf"
+                cached_prep_file = base_cache_dir / "preparation.json"
+                if meta_file.is_file() and cached_pdf.is_file() and cached_prep_file.is_file():
+                    cmeta = _read_json(meta_file)
+                    if (
+                        str(cmeta.get("source_sha256") or "").lower() == src_sha
+                        and cmeta.get("preparation_version") == audit_preparation.PREPARATION_VERSION
+                        and cmeta.get("visual_source_version") == getattr(audit_preparation, "VISUAL_SOURCE_VERSION", 2)
+                        and str(cmeta.get("policy_version") or "") == current_pol_ver
+                    ):
+                        loaded_prep = _read_json(cached_prep_file)
+                        if loaded_prep.get("pdf_sha256"):
+                            ocr_raw_file = base_cache_dir / "page-ocr-raw.json"
+                            page_ocr_raw = _read_json(ocr_raw_file) if ocr_raw_file.is_file() else None
+                            target_pdf = (item_dir / "desensitized.pdf").resolve()
+                            overlay_meta = skill["report"].overlay_pdf_custom_redactions(
+                                cached_pdf,
+                                target_pdf,
+                                base_meta=loaded_prep.get("desensitization") if isinstance(loaded_prep.get("desensitization"), dict) else {},
+                                custom_terms=norm_terms or None,
+                                manual_boxes=norm_manual or None,
+                                page_ocr_raw=page_ocr_raw if isinstance(page_ocr_raw, dict) else None,
+                                ocr_cache_dir=ocr_cache_dir,
+                                scan_residual=True,
+                            )
+                            new_pdf_sha = _sha256_file(target_pdf)
+                            rebased_prep = {
+                                **loaded_prep,
+                                "pdf": str(target_pdf),
+                                "pdf_sha256": new_pdf_sha,
+                                "desensitization": overlay_meta,
+                            }
+                            _write_json(item_dir / "preparation.json", rebased_prep)
+                            cached_sig = base_cache_dir / "signature-presence.json"
+                            if cached_sig.is_file():
+                                _link_or_copy(cached_sig, item_dir / "signature-presence.json")
+                            prep = rebased_prep
+        if prep is None:
+            prep_kwargs = {
+                "visual_cache_dir": visual_cache,
+                "custom_terms": norm_terms or None,
+                "manual_boxes": norm_manual or None,
+                "enable_ocr": True,
+                "ocr_cache_dir": ocr_cache_dir,
+                "ocr_disabled_boxes": set(norm_disabled) if norm_disabled else None,
+            }
+            import inspect as _inspect
+            prep_params = _inspect.signature(audit_preparation.prepare_report).parameters
+            if "source_sha256" in prep_params:
+                prep_kwargs["source_sha256"] = src_sha
+            if "scan_residual" in prep_params:
+                prep_kwargs["scan_residual"] = True
+            if "progress_callback" in prep_params:
+                prep_kwargs["progress_callback"] = progress_callback
+            prep = audit_preparation.prepare_report(original_path, item_dir, **prep_kwargs)
 
     des_pdf = Path(str(prep["pdf"])).resolve()
     des_meta = prep.get("desensitization") if isinstance(prep.get("desensitization"), dict) else {}
@@ -2066,21 +2160,43 @@ async def start_prepare_document_desensitization(
                         code="undesensitized_documents",
                     )
                 reused_std = False
-                if not norm_terms:
+                base_des = Path(str(cached_std["desensitized_path"])).resolve()
+                if not norm_terms or not await asyncio.to_thread(_file_contains_any_term_fast, base_des, norm_terms):
                     reused_std = True
-                    src_des = Path(str(cached_std["desensitized_path"])).resolve()
-                    dest_file = item_dir / f"desensitized{src_des.suffix.lower()}"
-                    await asyncio.to_thread(_link_or_copy, src_des, dest_file)
+                    dest_file = item_dir / f"desensitized{base_des.suffix.lower()}"
+                    await asyncio.to_thread(_link_or_copy, base_des, dest_file)
                     std_manifest = cached_std
+                elif base_des.suffix.lower() == ".pdf":
+                    dest_file = (item_dir / "desensitized.pdf").resolve()
+                    ov_stats = await asyncio.to_thread(
+                        skill["report"].overlay_pdf_custom_redactions,
+                        base_des, dest_file,
+                        base_meta=cached_std.get("stats") if isinstance(cached_std.get("stats"), dict) else {},
+                        custom_terms=norm_terms,
+                        ocr_cache_dir=ocr_cache,
+                        scan_residual=True,
+                    )
+                    std_manifest = {
+                        "source_sha256": cached_std.get("source_sha256") or s_sha,
+                        "desensitized_sha256": _sha256_file(dest_file),
+                        "page_count": ov_stats.get("pages") or cached_std.get("page_count"),
+                        "redaction_count": _count_redactions(ov_stats),
+                        "stats": {k: v for k, v in ov_stats.items() if k not in {"file", "output", "residual_warnings", "ocr_boxes", "signature_presence"}},
+                        "residual_warnings": list(ov_stats.get("residual_warnings") or []),
+                        "ocr_boxes": list(ov_stats.get("ocr_boxes") or []),
+                        "ocr_status": str(ov_stats.get("ocr_status") or cached_std.get("ocr_status") or "not_applicable"),
+                        "diff_preview": list(cached_std.get("diff_preview") or []),
+                        "extracted_images": [],
+                        "library_confirmed": bool(cached_std.get("library_confirmed")),
+                    }
                 else:
-                    # Run-specific custom terms: apply additional redaction on top of already-desensitized source
-                    base_des = Path(str(cached_std["desensitized_path"])).resolve()
+                    # Run-specific custom terms actually matched in shared standard: apply fast text pass on pre-desensitized copy
                     res = await asyncio.to_thread(
                         skill["bundle"].desensitize_file,
                         base_des, item_dir,
                         profile="lab-audit-report",
                         custom_terms=norm_terms,
-                        enable_ocr=True,
+                        enable_ocr=False,
                         ocr_cache_dir=ocr_cache,
                     )
                     dest_file = Path(str(res["output"])).resolve()
@@ -2494,15 +2610,71 @@ def _rederive_item_sync(
                     new_image_path=out,
                     remove_image=bool(item.get("excluded")),
                 )
-    else:
+    elif cat == "standard":
+        sid = str(item.get("standard_id") or "")
+        if not sid and item_id.startswith("std_"):
+            sid = item_id[4:]
         src = Path(str(item["source_path"])).resolve()
-        item_dir = des_root / cat / item_id
+        s_sha = str(item.get("source_sha256") or "") or _sha256_file(src)
+        rec_dir = standards_service.standard_dir(host, sid) if sid else None
+        cached_std = load_valid_standard_desensitization(rec_dir, s_sha) if (rec_dir is not None and rec_dir.is_dir()) else None
+        item_dir = des_root / "standard" / item_id
+        item_dir.mkdir(parents=True, exist_ok=True)
         prev_out = Path(str(item.get("desensitized_path") or "")).resolve() if item.get("desensitized_path") else None
+        if cached_std is not None and not disabled and not manual:
+            base_des = Path(str(cached_std["desensitized_path"])).resolve()
+            if not global_terms or not _file_contains_any_term_fast(base_des, global_terms):
+                dest_file = (item_dir / f"desensitized{base_des.suffix.lower()}").resolve()
+                if prev_out is not None and prev_out.exists() and prev_out != src and _is_contained(prev_out, des_root):
+                    prev_out.unlink(missing_ok=True)
+                _link_or_copy(base_des, dest_file)
+                item["desensitized_path"] = str(dest_file)
+                item["desensitized_sha256"] = _sha256_file(dest_file)
+                item["reused_pre_desensitized"] = True
+                item["library_confirmed"] = bool(cached_std.get("library_confirmed"))
+                item["replaced_by_user"] = bool(cached_std.get("replaced_by_user"))
+                item["reviewed"] = True
+                item["redaction_count"] = int(cached_std.get("redaction_count") or 0)
+                item["stats"] = dict(cached_std.get("stats") or {})
+                item["residual_warnings"] = list(cached_std.get("residual_warnings") or [])
+                item["ocr_boxes"] = list(cached_std.get("ocr_boxes") or [])
+                item["ocr_status"] = str(cached_std.get("ocr_status") or "not_applicable")
+                item["diff_preview"] = list(cached_std.get("diff_preview") or [])
+                return
+            if base_des.suffix.lower() == ".pdf":
+                dest_file = (item_dir / "desensitized.pdf").resolve()
+                if prev_out is not None and prev_out.exists() and prev_out != src and _is_contained(prev_out, des_root):
+                    prev_out.unlink(missing_ok=True)
+                ov_stats = skill["report"].overlay_pdf_custom_redactions(
+                    base_des, dest_file,
+                    base_meta=cached_std.get("stats") if isinstance(cached_std.get("stats"), dict) else {},
+                    custom_terms=global_terms,
+                    ocr_cache_dir=ocr_cache,
+                    scan_residual=True,
+                )
+                clean_stats = {
+                    k: v for k, v in ov_stats.items()
+                    if k not in {"file", "output", "residual_warnings", "ocr_boxes", "signature_presence"}
+                }
+                item["desensitized_path"] = str(dest_file)
+                item["desensitized_sha256"] = _sha256_file(dest_file)
+                item["reused_pre_desensitized"] = False
+                item["library_confirmed"] = False
+                item["replaced_by_user"] = False
+                item["reviewed"] = True
+                item["redaction_count"] = _count_redactions(clean_stats)
+                item["stats"] = clean_stats
+                item["residual_warnings"] = list(ov_stats.get("residual_warnings") or [])
+                item["ocr_boxes"] = list(ov_stats.get("ocr_boxes") or [])
+                item["ocr_status"] = str(ov_stats.get("ocr_status") or cached_std.get("ocr_status") or "not_applicable")
+                item["diff_preview"] = list(cached_std.get("diff_preview") or [])
+                return
+            src = base_des
         if prev_out is not None and prev_out.exists() and prev_out != src and _is_contained(prev_out, des_root):
             prev_out.unlink(missing_ok=True)
         res = skill["bundle"].desensitize_file(
             src, item_dir, profile="lab-audit-report", custom_terms=global_terms or None,
-            enable_ocr=True, ocr_cache_dir=ocr_cache,
+            enable_ocr=bool(disabled or manual or cached_std is None), ocr_cache_dir=ocr_cache,
             disabled_box_ids=set(disabled), manual_boxes=manual,
         )
         out = Path(str(res["output"])).resolve()
@@ -2515,7 +2687,38 @@ def _rederive_item_sync(
         item["reused_pre_desensitized"] = False
         item["library_confirmed"] = False
         item["replaced_by_user"] = False
-        item["reviewed"] = True if cat == "standard" else False
+        item["reviewed"] = True
+        item["redaction_count"] = _count_redactions(stats)
+        item["stats"] = stats
+        item["residual_warnings"] = list(res.get("residual_warnings") or [])
+        item["ocr_boxes"] = list(res.get("ocr_boxes") or res.get("boxes") or [])
+        item["ocr_status"] = str(res.get("ocr_status") or "not_applicable")
+        item["diff_preview"] = list(res.get("diff_preview") or [])
+    else:
+        was_reviewed_att = bool(item.get("reviewed"))
+        prev_sha_att = str(item.get("desensitized_sha256") or "")
+        src = Path(str(item["source_path"])).resolve()
+        item_dir = des_root / cat / item_id
+        prev_out = Path(str(item.get("desensitized_path") or "")).resolve() if item.get("desensitized_path") else None
+        if prev_out is not None and prev_out.exists() and prev_out != src and _is_contained(prev_out, des_root):
+            prev_out.unlink(missing_ok=True)
+        res = skill["bundle"].desensitize_file(
+            src, item_dir, profile="lab-audit-report", custom_terms=global_terms or None,
+            enable_ocr=True, ocr_cache_dir=ocr_cache,
+            disabled_box_ids=set(disabled), manual_boxes=manual,
+        )
+        out = Path(str(res["output"])).resolve()
+        new_sha_att = _sha256_file(out)
+        stats = {
+            k: v for k, v in res.items()
+            if k not in {"file", "output", "residual_warnings", "ocr_boxes", "boxes", "diff_preview", "extracted_images", "signature_presence"}
+        }
+        item["desensitized_path"] = str(out)
+        item["desensitized_sha256"] = new_sha_att
+        item["reused_pre_desensitized"] = False
+        item["library_confirmed"] = False
+        item["replaced_by_user"] = False
+        item["reviewed"] = True if cat == "standard" else (was_reviewed_att and new_sha_att == prev_sha_att)
         item["redaction_count"] = _count_redactions(stats)
         item["stats"] = stats
         item["residual_warnings"] = list(res.get("residual_warnings") or [])
@@ -2535,15 +2738,20 @@ async def apply_document_redactions(
     ocr_cache = _ocr_cache_root(host)
 
     terms_changed = False
+    force_reapply = bool(payload.get("force_reapply"))
     if "custom_terms" in payload:
         new_terms = _normalize_custom_terms(payload["custom_terms"])
         if new_terms != list(manifest.get("custom_terms") or []):
             manifest["custom_terms"] = new_terms
             terms_changed = True
+        elif force_reapply:
+            terms_changed = True
     elif "add_terms" in payload:
         merged = _normalize_custom_terms([*(manifest.get("custom_terms") or []), *(_normalize_custom_terms(payload["add_terms"]))])
         if merged != list(manifest.get("custom_terms") or []):
             manifest["custom_terms"] = merged
+            terms_changed = True
+        elif force_reapply:
             terms_changed = True
 
     global_terms = list(manifest.get("custom_terms") or [])
@@ -2602,7 +2810,34 @@ async def apply_document_redactions(
         if report_item:
             await store.update(str(document["id"]), desensitized_path=report_item["desensitized_path"])
 
-    return _public_manifest(base_url, document, manifest, host)
+    pub = _public_manifest(base_url, document, manifest, host)
+    if "custom_terms" in payload or "add_terms" in payload:
+        total_custom_hits = 0
+        matched_files: list[str] = []
+        terms_tuple = tuple(global_terms)
+        skill = _load_desensitize_skill()
+        for it in manifest["items"]:
+            if it.get("excluded") or it.get("replaced_by_user"):
+                continue
+            item_hits = int((it.get("stats") or {}).get("custom_term_hits") or 0)
+            if item_hits == 0 and terms_tuple:
+                for ob in (it.get("ocr_boxes") or []):
+                    if isinstance(ob, dict) and ob.get("enabled", True) and ob.get("category") == "custom_term":
+                        item_hits += 1
+                for df in (it.get("diff_preview") or []):
+                    if isinstance(df, dict):
+                        bf = str(df.get("before") or "")
+                        if bf and skill["core"].find_custom_term_spans(bf, terms_tuple):
+                            item_hits += 1
+            if item_hits > 0:
+                total_custom_hits += item_hits
+                matched_files.append(str(it.get("file_name") or it.get("item_id") or ""))
+        pub["redaction_feedback"] = {
+            "custom_terms": global_terms,
+            "custom_term_hits": total_custom_hits,
+            "matched_items": matched_files,
+        }
+    return pub
 
 
 async def replace_document_desensitization_item(

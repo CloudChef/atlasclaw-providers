@@ -574,3 +574,87 @@ def test_self_review_table_detection_fast_skip_and_overredaction_guards(tmp_path
     assert "Page No.: 2 / 14" in p2_text
 
 
+def test_custom_terms_redact_inside_retained_fields_colons_kerning_wraps_and_fast_overlay(tmp_path: Path) -> None:
+    from docx import Document
+
+    source_pdf = tmp_path / "custom-src.pdf"
+    base_pdf = tmp_path / "custom-base.pdf"
+    full_pdf = tmp_path / "custom-full.pdf"
+    overlaid_pdf = tmp_path / "custom-overlay.pdf"
+    cleared_pdf = tmp_path / "custom-cleared.pdf"
+
+    with pymupdf.open() as pdf:
+        p1 = pdf.new_page()
+        # Table with RETAINED_LABELS ("型号规格", "试验阶段") whose value cells contain user custom terms
+        for x in (44, 150, 290, 410, 550):
+            p1.draw_line((x, 80), (x, 150))
+        for y in (80, 115, 150):
+            p1.draw_line((44, y), (550, y))
+        p1.insert_text((50, 102), "型号规格", fontname="china-s")
+        p1.insert_text((156, 102), "MODEL-ZX99-A")
+        p1.insert_text((296, 102), "试验阶段", fontname="china-s")
+        p1.insert_text((416, 102), "ECV-ZX99")
+        # Non-sensitive colon line + CJK kerning space ("小 米")
+        p1.insert_text((50, 180), "测试项目 Test Item: 小 米 门板低温工作试验", fontname="china-s")
+        # Multi-line wrapped custom term ("极密星舰") in same column
+        p1.insert_text((50, 215), "极密", fontname="china-s")
+        p1.insert_text((50, 230), "星舰", fontname="china-s")
+        pdf.save(source_pdf)
+
+    # 1. Full desensitize_pdf with custom_terms
+    terms = ["ZX99", "小米", "极密星舰"]
+    full_stats = desensitize_report.desensitize_pdf(source_pdf, full_pdf, tables=True, custom_terms=terms)
+    assert full_stats["custom_term_hits"] >= 4
+    with pymupdf.open(full_pdf) as fp:
+        ft = fp[0].get_text()
+    for secret in ("ZX99", "小 米", "极密", "星舰"):
+        assert secret not in ft, f"Expected {secret!r} redacted in full_pdf, got:\n{ft}"
+    assert "门板低温工作试验" in ft
+
+    # 2. Fast overlay onto base desensitized PDF (reversibility + parity)
+    base_stats = desensitize_report.desensitize_pdf(source_pdf, base_pdf, tables=True, custom_terms=None)
+    ov_stats = desensitize_report.overlay_pdf_custom_redactions(
+        base_pdf, overlaid_pdf, base_meta=base_stats, custom_terms=terms,
+    )
+    assert ov_stats["custom_term_hits"] >= 4
+    with pymupdf.open(overlaid_pdf) as op:
+        ot = op[0].get_text()
+    for secret in ("ZX99", "小 米", "极密", "星舰"):
+        assert secret not in ot, f"Expected {secret!r} redacted in overlaid_pdf, got:\n{ot}"
+    assert "门板低温工作试验" in ot
+
+    # Clearing custom_terms restores the base PDF cleanly
+    clr_stats = desensitize_report.overlay_pdf_custom_redactions(
+        base_pdf, cleared_pdf, base_meta=base_stats, custom_terms=[],
+    )
+    assert clr_stats["custom_term_hits"] == 0
+    with pymupdf.open(cleared_pdf) as cp:
+        ct = cp[0].get_text()
+    assert "ZX99" in ct and "小 米" in ct
+
+    # 3. DOCX custom_terms inside header table, RETAINED_LABELS adjacent cell, and non-sensitive colon paragraph
+    src_docx = tmp_path / "custom.docx"
+    out_docx = tmp_path / "custom-out.docx"
+    word = Document()
+    htbl = word.sections[0].header.add_table(rows=1, cols=2, width=word.sections[0].page_width)
+    htbl.cell(0, 0).text = "报告标识"
+    htbl.cell(0, 1).text = "内部项目：ZX99"
+    word.add_paragraph("试验结论：符合小米企业标准要求")
+    btbl = word.add_table(rows=1, cols=2)
+    btbl.cell(0, 0).text = "型号规格\nModel type"
+    btbl.cell(0, 1).text = "BENCH-ZX99"
+    word.save(src_docx)
+
+    d_stats = desensitize_report.desensitize_docx(src_docx, out_docx, custom_terms=["ZX99", "小米"])
+    assert d_stats.get("custom_term_hits", 0) >= 3
+    checked_doc = Document(str(out_docx))
+    all_docx_txt = "\n".join(
+        [p.text for p in checked_doc.paragraphs]
+        + [c.text for tb in checked_doc.tables for r in tb.rows for c in r.cells]
+        + [c.text for tb in checked_doc.sections[0].header.tables for r in tb.rows for c in r.cells]
+    )
+    assert "ZX99" not in all_docx_txt
+    assert "小米" not in all_docx_txt
+
+
+

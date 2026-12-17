@@ -406,6 +406,11 @@ def prepare_report(
     clean_pdf.replace(final)
     import shutil as _shutil
     desens_meta = json.loads((stage / "desensitize.json").read_text(encoding="utf-8"))
+    page_ocr_raw = desens_meta.pop("page_ocr_raw", None)
+    if isinstance(page_ocr_raw, dict):
+        (output_dir / "page-ocr-raw.json").write_text(
+            json.dumps(page_ocr_raw, ensure_ascii=False), encoding="utf-8",
+        )
     source_page_count = None
     pagination_features = {"has_automatic_numbering": None, "has_page_number_fields": None}
     if source.suffix.lower() == ".pdf":
