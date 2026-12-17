@@ -508,12 +508,27 @@ def read_json(path: Path) -> dict[str, Any]:
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Write an indented UTF-8 JSON document atomically."""
+    """Write an indented UTF-8 JSON document atomically with Windows lock retry."""
+    import time
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        last_exc: OSError | None = None
+        for attempt in range(10):
+            try:
+                os.replace(tmp, path)
+                last_exc = None
+                break
+            except OSError as exc:
+                if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32):
+                    last_exc = exc
+                    time.sleep(0.02 * (attempt + 1))
+                else:
+                    raise
+        if last_exc is not None:
+            path.write_bytes(tmp.read_bytes())
     finally:
         tmp.unlink(missing_ok=True)
 

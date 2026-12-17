@@ -10,7 +10,7 @@ export const DEFAULT_DESENS_POLICY = {
     { title: '1. 企业与机构身份', examples: '委托单位、生产单位、试验/检测单位、客户名称、受检方等' },
     { title: '2. 供应链与供应商身份', examples: '材质/材料/表面处理/一级供应商等' },
     { title: '3. 联系信息与详细地址', examples: '委托方地址、试验/实验室/中心地址、联系人、手机、座机、传真、邮箱等' },
-    { title: '4. 主机厂与保密车型/项目', examples: '车厂、OEM、车型、整车项目、项目名称、保密代号等' },
+    { title: '4. 主机厂与保密车型/项目', examples: '车厂、OEM、车型、车型项目号、整车项目、项目名称、保密代号等' },
     { title: '5. 样品/零件保密名称与描述', examples: '样品名称、规格、零件名称、被测件名称等' },
     { title: '6. 个人身份与手写签名', examples: '编制/审核/批准人姓名与手写签名、身份证号、工号等' },
     { title: '7. 图片与视觉敏感元素', examples: '机构/客户 Logo、手写签名图、扫描件/照片敏感文字与车标、EXIF 路径' },
@@ -31,6 +31,21 @@ function defaultEscapeHtml(value) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function friendlyDesensError(rawError) {
+  const s = String(rawError || '').trim();
+  if (!s) return '文档脱敏处理未完成，请点击「重新执行文档脱敏」重试。';
+  if (/WinError\s*(5|32)|拒绝访问|Permission denied/i.test(s)) {
+    return '文档脱敏写入时遇到临时文件占用冲突，请点击「重新执行文档脱敏」重试。';
+  }
+  const stripped = s
+    .replace(/[A-Za-z]:\\[^'"\r\n]+/g, '')
+    .replace(/\/(?:opt|var|tmp|home|root|Users)\/[^'"\s\r\n]+/g, '')
+    .replace(/\[(?:WinError|Errno)\s*\d+\]\s*/g, '')
+    .replace(/[:：]\s*['"]?\s*['"]?\s*$/g, '')
+    .trim();
+  return stripped.length >= 4 ? stripped : '文档脱敏处理异常，请点击「重新执行文档脱敏」重试。';
 }
 
 export function renderDesensScopeSummaryHtml(policyInfo = null, options = {}) {
@@ -608,10 +623,22 @@ export function createDesensitizationController(deps) {
         }
         els.desensPreparingPanel.hidden = true;
         els.desensWorkbenchBody.hidden = false;
-        const errMsg = data.error || '脱敏生成失败，请返回检查文档后重试。';
-        els.desensGateBanner.innerHTML = `<span class="error-line">脱敏生成失败：${escapeHtml(errMsg)}</span>`;
+        const errMsg = friendlyDesensError(data.error);
+        els.desensGateBanner.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <span class="error-line">脱敏生成失败：${escapeHtml(errMsg)}</span>
+            <button type="button" class="btn btn-sm btn-primary" data-desens-retry-prepare>重新执行文档脱敏</button>
+          </div>
+        `;
         if (els.desensItemGroups) els.desensItemGroups.innerHTML = '';
-        if (els.desensPreviewBody) els.desensPreviewBody.innerHTML = `<p class="error-line" style="padding:16px;">${escapeHtml(errMsg)}</p>`;
+        if (els.desensPreviewBody) {
+          els.desensPreviewBody.innerHTML = `
+            <div style="padding:32px 24px;text-align:center;">
+              <p class="error-line" style="margin-bottom:12px;">${escapeHtml(errMsg)}</p>
+              <button type="button" class="btn btn-primary" data-desens-retry-prepare>重新执行文档脱敏</button>
+            </div>
+          `;
+        }
         showToast(errMsg, 'error');
         return;
       }
@@ -2106,6 +2133,30 @@ export function createDesensitizationController(deps) {
         await patchItem(item.item_id, { reviewed: !item.reviewed });
       } else if (btn.dataset.desensAction === 'toggle-excluded') {
         await patchItem(item.item_id, { excluded: !item.excluded });
+      }
+    });
+
+    els.desensitizationConfirmView?.addEventListener('click', async e => {
+      const retryBtn = e.target.closest('[data-desens-retry-prepare]');
+      if (!retryBtn || !wb.documentId || retryBtn.disabled) return;
+      retryBtn.disabled = true;
+      retryBtn.classList?.add('is-loading');
+      try {
+        await api(`/documents/${encodeURIComponent(wb.documentId)}/desensitization/prepare`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force_desensitize: true }),
+        });
+        void loadDocuments?.();
+        await fetchWorkbenchState();
+      } catch (err) {
+        showToast(friendlyDesensError(err.message), 'error');
+        if (typeof openMaterialSetup === 'function') {
+          await openMaterialSetup(wb.documentId, wb.queue);
+        }
+      } finally {
+        retryBtn.disabled = false;
+        retryBtn.classList?.remove('is-loading');
       }
     });
 

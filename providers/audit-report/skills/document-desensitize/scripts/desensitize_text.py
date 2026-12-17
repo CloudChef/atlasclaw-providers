@@ -35,6 +35,14 @@ _JSON_KV_RE = re.compile(r'("([^"]{1,60})"\s*:\s*")([^"\n]*)(")')
 _XML_TAG_RE = re.compile(r"(<([A-Za-z0-9_:\-\u4e00-\u9fff]{1,60})>)([^<\n]+)(</\2>)")
 
 
+_ADDRESS_KEY_HINTS = ("地址", "address", "location", "场所", "地点")
+
+
+def _is_address_key(key: str) -> bool:
+    low = str(key or "").casefold()
+    return any(h in low for h in _ADDRESS_KEY_HINTS)
+
+
 def desensitize_text_content(
     content: str,
     *,
@@ -47,10 +55,27 @@ def desensitize_text_content(
     out_lines: list[str] = []
     redacted_lines = 0
     redacted_hits = 0
+    active_multiline_addr = False
 
     for line_no, line in enumerate(content.splitlines(), 1):
         new_line = line
         line_hits = 0
+        stripped = line.strip()
+
+        if active_multiline_addr:
+            if (
+                stripped
+                and stripped not in {"N/A", rep, "/"}
+                and ":" not in stripped
+                and "：" not in stripped
+                and "|" not in stripped
+                and not stripped.startswith(("#", "- ", "* ", "<", "{", "}"))
+            ):
+                leading_ws = line[:len(line) - len(line.lstrip())]
+                new_line = f"{leading_ws}{rep}"
+                line_hits += 1
+            else:
+                active_multiline_addr = False
 
         # 1. JSON string key:value
         def _repl_json(m: re.Match) -> str:
@@ -81,6 +106,9 @@ def desensitize_text_content(
             if _is_sensitive_key(left_clean, pol) and right.strip() not in {"", "N/A", rep, "/"}:
                 new_line = f"{left}{sep} {rep}"
                 line_hits += 1
+                active_multiline_addr = _is_address_key(left_clean)
+            else:
+                active_multiline_addr = False
 
         # 4. Direct PII (mobile, landline, email, ID card) & custom terms
         new_line, pii_hits = redact_direct_pii_in_text(new_line, pol, replacement=rep)
