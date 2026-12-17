@@ -678,7 +678,7 @@ When showing one cloud-host detail, keep the response concise and close to the C
    - Organization Information
    - Platform Information
    - IP Addresses
-   - Disks
+   - Disks (when `disk_breakdown_available` is `false` and only aggregate summary fields such as `disk_count` / `disk_capacity_gb` are returned, report the aggregate disk count and total disk capacity, and explicitly note in plain language—without mentioning internal field names—that per-disk system vs. data disk breakdown is not returned by the resource detail view)
    - Physical Host Information
    - Resource Environment
 

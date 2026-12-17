@@ -161,6 +161,10 @@ class ResourceDetailView(BaseModel):
     status: str = ""
     cpu: str = ""
     memory_gb: str = ""
+    disk_count: str = ""
+    disk_capacity_gb: str = ""
+    disk_breakdown_available: bool = False
+    disk_note: str = ""
     ip_addresses: tuple[str, ...] = ()
     sections: tuple[ResourceSectionView, ...] = ()
     disks: tuple[ResourceDiskView, ...] = ()
