@@ -85,6 +85,8 @@ RETAINED_LABELS = EXCLUDE_KEYWORDS + [
     "零件数量", "Qty", "试验标准", "Specification", "试验大纲", "Test plan", "Report No", "Report No.",
     "收样日期", "Samples received date", "Test date", "序号", "No.", "No",
     "样品编号", "Sample No.", "Sample No", "Samples' numbers", "Samples numbers",
+    "样品代码", "样件代码", "Sample code", "Samples' code", "Samples code",
+    "样品数量", "样件数量", "Sample quantity", "Quantity",
     "客户样品编号", "Client's Sample No.", "Client Sample No.",
     "试验样品类型", "Samples' type", "Samples type",
     "编号", "Number", "设备编号", "Equipment number", "设备名称", "Equipment name",
@@ -159,6 +161,54 @@ def _matches_labels(text: str, labels: list[str]) -> bool:
 def is_label(text: str) -> bool:
     """Recognize confirmed identity/contact/description and signature field labels."""
     return not is_excluded(text.split(":", 1)[0].split("：", 1)[0]) and _matches_labels(text.split(":", 1)[0].split("：", 1)[0], SENSITIVE_LABELS)
+
+
+_SENSITIVE_COL_HEADER_CN = ("供应商", "生产商", "生产厂家", "生产单位", "委托单位", "客户名称", "线体地址", "生产地址", "工厂地址")
+_SENSITIVE_COL_HEADER_EN = ("supplier", "manufacturer", "line location", "plant address", "factory address")
+_RETAINED_COL_HEADER_SUBSTR = ("供应商代号", "供应商编号", "供应商代码", "supplier number", "supplier code", "supplier no")
+
+
+def _is_sensitive_column_header(text: str) -> bool:
+    raw = str(text or "").strip()
+    if not raw or is_excluded(raw) or _matches_labels(raw, RETAINED_LABELS):
+        return False
+    low = raw.casefold()
+    if any(k in low for k in _RETAINED_COL_HEADER_SUBSTR):
+        return False
+    if is_label(raw):
+        return True
+    for ln in (x.strip() for x in raw.splitlines() if x.strip()):
+        ln_low = ln.casefold()
+        if any(ln.endswith(suf) for suf in _SENSITIVE_COL_HEADER_CN):
+            return True
+        if any(ln_low.endswith(suf) for suf in _SENSITIVE_COL_HEADER_EN):
+            return True
+    return False
+
+
+def _is_column_header_row(header_texts: list[str], next_row_first_cell: str = "") -> bool:
+    if len(header_texts) < 2:
+        return False
+    if any(not h.strip() or len(h) > 90 or h.rstrip().endswith((":", "：")) for h in header_texts):
+        return False
+    if all(_matches_labels(h, FIELD_LABELS) for h in header_texts):
+        return True
+    if len(header_texts) >= 3 and any(_is_sensitive_column_header(h) for h in header_texts):
+        # Exclude 4-column alternating key-value forms (Label | Value | Label | Value)
+        if (
+            len(header_texts) == 4
+            and _is_field_label(header_texts[0])
+            and not _is_field_label(header_texts[1])
+            and not _is_sensitive_column_header(header_texts[1])
+            and _is_field_label(header_texts[2])
+            and not _is_field_label(header_texts[3])
+            and not _is_sensitive_column_header(header_texts[3])
+        ):
+            return False
+        if next_row_first_cell and _is_field_label(next_row_first_cell):
+            return False
+        return True
+    return False
 
 
 def _is_field_label(text: str) -> bool:
@@ -430,9 +480,10 @@ def _iter_paragraphs(container):
 
 def _process_table(table, stats: dict) -> None:
     headers = table.rows[0].cells if table.rows else []
-    if len(headers) > 1 and all(_matches_labels(cell.text, FIELD_LABELS) for cell in headers):
+    next_first = table.rows[1].cells[0].text.strip() if len(table.rows) > 1 and table.rows[1].cells else ""
+    if len(headers) > 1 and _is_column_header_row([cell.text for cell in headers], next_first):
         for index, header in enumerate(headers):
-            if is_label(header.text):
+            if _is_sensitive_column_header(header.text):
                 is_sig = _matches_labels(header.text, SIGNATURE_LABELS)
                 for row in table.rows[1:]:
                     removed = _remove_images(row.cells[index]._tc) if is_sig else 0
@@ -702,9 +753,10 @@ def _page_needs_table_detection(
 ) -> bool:
     """Return True only when a page has sensitive-label or partial-word candidates that table analysis can affect."""
     words_lower = PARTIAL_REPLACE_WORDS_LOWER + extra_words_lower
+    _TABLE_MULTILINE_HINTS = ("有限公司", "股份有限", "co.,", "ltd", "供应商", "生产商", "地址", "no.", "road")
     for line in lines:
         low = line["text"].casefold()
-        if any(word in low for word in words_lower):
+        if any(word in low for word in words_lower) or any(h in low for h in _TABLE_MULTILINE_HINTS):
             return True
 
     candidates: list[tuple[str, object]] = []
@@ -989,13 +1041,15 @@ def desensitize_pdf(
                             for cell in table.rows[0].cells
                             if cell is not None and _cell_text_from_lines(pymupdf.Rect(cell), lines, cell_text_cache)
                         ] if table.rows else []
-                        if len(headers) > 1 and all(
-                            not _cell_text_from_lines(cell, lines, cell_text_cache).rstrip().endswith((":", "："))
-                            and _matches_labels(_cell_text_from_lines(cell, lines, cell_text_cache), FIELD_LABELS)
-                            for cell in headers
-                        ):
-                            for header in headers:
-                                if not is_label(_cell_text_from_lines(header, lines, cell_text_cache)):
+                        header_texts = [_cell_text_from_lines(cell, lines, cell_text_cache) for cell in headers]
+                        next_first_txt = ""
+                        if len(table.rows) > 1:
+                            first_c = next((pymupdf.Rect(c) for c in table.rows[1].cells if c is not None), None)
+                            if first_c is not None:
+                                next_first_txt = _cell_text_from_lines(first_c, lines, cell_text_cache)
+                        if _is_column_header_row(header_texts, next_first_txt):
+                            for header, h_txt in zip(headers, header_texts):
+                                if not _is_sensitive_column_header(h_txt):
                                     continue
                                 column = pymupdf.Rect(header.x0, header.y1, header.x1, table.bbox[3])
                                 for line in lines:
@@ -1145,6 +1199,98 @@ def desensitize_pdf(
                                 retained_lines.add(id(target))
                         prev_below_y1 = max(prev_below_y1, target["rect"].y1)
                         first_below = False
+
+            # Detect company names and addresses wrapped across multiple narrow lines inside one table cell.
+            # Re-join sub-cells that PyMuPDF split vertically inside a single drawn border box.
+            drawn_horiz: list[tuple[float, float, float]] = []
+            if table_cells:
+                for drawing in page.get_drawings():
+                    for item in drawing.get("items", ()):
+                        segs = []
+                        if item[0] == "l":
+                            segs = [(item[1], item[2])]
+                        elif item[0] == "re":
+                            r_box = item[1]
+                            segs = [(r_box.tl, r_box.tr), (r_box.bl, r_box.br)]
+                        for p_a, p_b in segs:
+                            if abs(p_a.y - p_b.y) < 1.5 and abs(p_b.x - p_a.x) > 12.0:
+                                drawn_horiz.append((p_a.y, min(p_a.x, p_b.x), max(p_a.x, p_b.x)))
+            handled_keys = {
+                (round(c.x0, 1), round(c.y0, 1), round(c.x1, 1), round(c.y1, 1))
+                for c in handled_cells
+            }
+            col_buckets: dict[tuple[float, float], list] = {}
+            seen_raw_ckeys: set[tuple[float, float, float, float]] = set()
+            for cell in table_cells:
+                ckey = (round(cell.x0, 1), round(cell.y0, 1), round(cell.x1, 1), round(cell.y1, 1))
+                if ckey in seen_raw_ckeys or ckey in handled_keys:
+                    continue
+                seen_raw_ckeys.add(ckey)
+                col_buckets.setdefault((round(cell.x0, 1), round(cell.x1, 1)), []).append(cell)
+            merged_cells: list = []
+            for (_cx0, _cx1), bucket in col_buckets.items():
+                bucket.sort(key=lambda c: c.y0)
+                cur = pymupdf.Rect(bucket[0])
+                for nxt in bucket[1:]:
+                    has_border_between = any(
+                        (cur.y1 - 2.5) <= hy <= (nxt.y0 + 2.5)
+                        and hx0 <= cur.x0 + 6.0
+                        and hx1 >= cur.x1 - 6.0
+                        for hy, hx0, hx1 in drawn_horiz
+                    )
+                    if not has_border_between and (nxt.y0 - cur.y1) <= 12.0:
+                        cur = pymupdf.Rect(min(cur.x0, nxt.x0), cur.y0, max(cur.x1, nxt.x1), max(cur.y1, nxt.y1))
+                    else:
+                        merged_cells.append(cur)
+                        cur = pymupdf.Rect(nxt)
+                merged_cells.append(cur)
+
+            for cell in merged_cells:
+                c_lines = [
+                    ln for ln in lines
+                    if cell.contains((ln["rect"].tl + ln["rect"].br) / 2)
+                ]
+                if len(c_lines) < 2 or any(id(ln) in retained_lines for ln in c_lines):
+                    continue
+                c_lines.sort(key=lambda ln: (round(ln["rect"].y0, 1), round(ln["rect"].x0, 1)))
+                if _is_field_label("\n".join(ln["text"].strip() for ln in c_lines)):
+                    continue
+                seg_offsets: list[tuple[int, int, dict]] = []
+                pieces: list[str] = []
+                cursor = 0
+                for ln in c_lines:
+                    piece = ln["text"]
+                    if not piece:
+                        continue
+                    # Ensure ASCII words across line breaks stay separated unless mid-word wrapped,
+                    # while keeping CJK contiguous across line wraps.
+                    if (
+                        pieces
+                        and not pieces[-1].endswith((" ", "\t", "-", "("))
+                        and pieces[-1][-1].isascii()
+                        and piece[0].isascii()
+                        and piece[0].isupper()
+                    ):
+                        pieces.append(" ")
+                        cursor += 1
+                    pieces.append(piece)
+                    seg_offsets.append((cursor, cursor + len(piece), ln))
+                    cursor += len(piece)
+                joined_cell = "".join(pieces)
+                if not joined_cell.strip():
+                    continue
+                cell_spans: list[tuple[int, int]] = [
+                    (s, e) for s, e, _org in find_sensitive_company_spans(joined_cell, pol)
+                ]
+                for rx in (CN_ADDRESS_RE, EN_ADDRESS_RE, EMAIL_RE, CN_MOBILE_RE, CN_LANDLINE_RE):
+                    for m in rx.finditer(joined_cell):
+                        cell_spans.append(m.span())
+                for ms, me in cell_spans:
+                    for ls, le, ln in seg_offsets:
+                        ovs = max(ms, ls)
+                        ove = min(me, le)
+                        if ove > ovs:
+                            rects.append(text_rect(ln, ovs - ls, ove - ls))
 
             for line in lines:
                 if id(line) not in retained_lines:

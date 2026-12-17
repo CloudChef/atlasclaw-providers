@@ -44,9 +44,10 @@ CN_ADDRESS_RE = re.compile(
 )
 
 EN_ADDRESS_RE = re.compile(
-    r"\bNo\.\s*\d+[A-Za-z0-9,\s.\-]{3,80}\b"
-    r"(?:Road|Rd\.?|Street|St\.?|Avenue|Ave\.?|Highway|Boulevard|Blvd\.?|District)"
-    r"[A-Za-z0-9,\s.\-]{2,60}\b(?:China|P\.?\s*R\.?\s*C\.?)\b",
+    r"(?<![A-Za-z0-9])(?:(?:Building|Bldg\.?|Room|Rm\.?|Floor|Unit)\s*[A-Za-z0-9#\-]+[,\s]+){0,2}"
+    r"No\.\s*\d+[A-Za-z0-9,\s.\-]{2,80}\b"
+    r"(?:Road|Rd\.?|Street|St\.?|Avenue|Ave\.?|Highway|Boulevard|Blvd\.?)"
+    r"[A-Za-z0-9,\s.\-]{2,95}\b(?:China|P\.?\s*R\.?\s*C\.?|Province|City|District|County)\b",
     re.IGNORECASE,
 )
 
@@ -64,10 +65,10 @@ _CN_COMPANY_LEADING_CLAUSE_RE = re.compile(
 )
 
 EN_COMPANY_RE = re.compile(
-    r"\b(?:[A-Z][A-Za-z0-9&'().,\-]*)"
+    r"(?<![A-Za-z0-9])(?:[A-Z][A-Za-z0-9&'().,\-]*)"
     r"(?:[ \t]+(?:[A-Za-z][A-Za-z0-9&'().,\-]*|of|and|for|the)){0,12}"
-    r"[ \t]+(?:Co[ \t]*\.?[ \t]*[,，·]?[ \t]*Ltd\.?|GmbH(?:[ \t]+&?[ \t]*Co\.?(?:[ \t]+KG)?)?|"
-    r"Gmbh(?:[ \t]+Co\.?)?|Corporation|Incorporated|Corp\.?|Inc\.?|Limited|Ltd\.)"
+    r"[ \t]+(?:Co[ \t]*\.?[ \t]*[,，·]?[ \t]*(?:Ltd|LTD)\.?|GmbH(?:[ \t]+&?[ \t]*Co\.?(?:[ \t]+KG)?)?|"
+    r"Gmbh(?:[ \t]+Co\.?)?|Corporation|Incorporated|Corp\.?|Inc\.?|Limited|Ltd\.|LTD\.?)"
 )
 _EN_COMPANY_LEADING_VERB_RE = re.compile(
     r"^(?:(?:issued|published|prepared|drafted|approved|manufactured|supplied|produced|owned)[ \t]+by|"

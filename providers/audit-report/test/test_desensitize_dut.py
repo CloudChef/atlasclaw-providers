@@ -400,11 +400,47 @@ def test_pdf_redacts_vehicle_project_number_and_multiline_wrapped_addresses(tmp_
         page.insert_text((62, 754), "Location B: Building A2, No. 208 Haishang Road, China (Shanghai) Pilot Free")
         page.insert_text((228, 764), "Trade Zone, China / 201412")
         page.insert_text((92, 790), "Report No.: GDTSQ2603799A01")
+        # Page 2: Sample list column-header table with "样品代码 / Sample code" + narrow wrapped supplier/address cell
+        p2 = pdf.new_page()
+        for x in (44, 140, 290, 410, 550):
+            p2.draw_line((x, 100), (x, 220))
+        for y in (100, 145, 220):
+            p2.draw_line((44, y), (550, y))
+        p2.insert_text((50, 118), "样品代码", fontname="china-s")
+        p2.insert_text((50, 132), "Sample code")
+        p2.insert_text((146, 118), "样品名称", fontname="china-s")
+        p2.insert_text((146, 132), "Sample Name")
+        p2.insert_text((296, 118), "零件号", fontname="china-s")
+        p2.insert_text((296, 132), "Part No.")
+        p2.insert_text((416, 118), "电镀线体地址", fontname="china-s")
+        p2.insert_text((416, 132), "Plating line location")
+        p2.insert_text((50, 175), "2#")
+        p2.insert_text((146, 170), "左行李架总成", fontname="china-s")
+        p2.insert_text((146, 185), "ROOF RACKS ASSY-LH")
+        p2.insert_text((296, 175), "6608244672B03")
+        p2.insert_text((416, 170), "湖州市长兴县开发区", fontname="china-s")
+        p2.insert_text((416, 185), "金泉路351号", fontname="china-s")
+        # Page 3: Continuation table without header row where company & address wrap across narrow lines
+        p3 = pdf.new_page()
+        for x in (44, 140, 340, 550):
+            p3.draw_line((x, 100), (x, 230))
+        for y in (100, 230):
+            p3.draw_line((44, y), (550, y))
+        p3.insert_text((50, 130), "2#,3#")
+        p3.insert_text((146, 125), "乔路铭科技股份", fontname="china-s")
+        p3.insert_text((146, 140), "有限公司", fontname="china-s")
+        p3.insert_text((146, 155), "Qiao Luming ")
+        p3.insert_text((146, 170), "Technol")
+        p3.insert_text((146, 185), "ogy Co., LTD")
+        p3.insert_text((346, 125), "No.351 ")
+        p3.insert_text((346, 140), "Jinqian Road, ")
+        p3.insert_text((346, 155), "Changxing County, ")
+        p3.insert_text((346, 170), "Huzhou City")
         pdf.save(source)
 
     desensitize_report.desensitize_pdf(source, output, tables=True)
     with pymupdf.open(output) as pdf:
-        text = pdf[0].get_text()
+        text = "\n".join(pg.get_text() for pg in pdf)
 
     for secret in (
         "乔路铭",
@@ -416,10 +452,14 @@ def test_pdf_redacts_vehicle_project_number_and_multiline_wrapped_addresses(tmp_
         "KO11",
         "Haishang Road",
         "Trade Zone, China",
+        "左行李架总成",
+        "ROOF RACKS",
     ):
         assert secret not in text, f"Expected {secret!r} to be redacted, got:\n{text}"
     assert "ECV" in text
     assert "GDTSQ2603799A01" in text
+    assert "2#" in text
+    assert "6608244672B03" in text
 
 
 def test_windows_replace_retry_and_friendly_error_sanitization(tmp_path: Path, monkeypatch) -> None:
