@@ -638,3 +638,52 @@ def test_legacy_disk_json_and_unpacked_archive_migrate_to_report_audit_table_and
         assert resp.body == pdf_bytes
 
     asyncio.run(_run())
+
+
+def test_concurrent_admin_audit_queries_coalesce_via_singleflight_and_invalidate_on_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _run() -> None:
+        admin = _make_context(tmp_path, user_id="admin", display_name="管理员", admin=True)
+        bob = _make_context(tmp_path, user_id="bob", display_name="张三", admin=False)
+
+        await handlers.upload_document(
+            _Request(form={"file": _Upload("并发测试报告.pdf", _make_pdf_bytes(["并发审计测试"]))}),
+            bob,
+        )
+
+        orig_uncached = admin_audit_service._sync_tenant_audit_state_uncached
+        call_count = 0
+
+        async def _counted_uncached(ctx):
+            nonlocal call_count
+            call_count += 1
+            await asyncio.sleep(0.03)
+            return await orig_uncached(ctx)
+
+        monkeypatch.setattr(admin_audit_service, "_sync_tenant_audit_state_uncached", _counted_uncached)
+        admin_audit_service.invalidate_tenant_audit_cache(admin.host)
+
+        ov, docs, evs = await asyncio.gather(
+            handlers.admin_audit_overview(_Request(), admin),
+            handlers.admin_list_audit_documents(_Request(), admin),
+            handlers.admin_list_audit_events(_Request(), admin),
+        )
+        assert call_count == 1, f"Expected 3 concurrent endpoints to coalesce into 1 sync call, got {call_count}"
+        assert ov["summary"]["total_documents"] == 1
+        assert docs["total"] == 1
+        assert evs["total"] >= 1
+
+        # Subsequent call within TTL hits warm cache (still 1 uncached execution)
+        ev2 = await handlers.admin_list_audit_events(_Request(), admin)
+        assert ev2["total"] == evs["total"]
+        assert call_count == 1
+
+        # Any new audit event immediately invalidates the tenant cache across users
+        await handlers.create_tag(_Request(payload={"name": "新标签"}), admin)
+        ev3 = await handlers.admin_list_audit_events(_Request(), admin)
+        assert ev3["total"] == evs["total"] + 1
+        assert call_count == 2
+
+    asyncio.run(_run())
+

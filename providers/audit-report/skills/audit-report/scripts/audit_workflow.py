@@ -14,7 +14,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from audit_index import ValidatedIndexArtifact
 from audit_project_prompts import (
@@ -184,12 +184,41 @@ def _summary_candidate_score(
     return (len(affected_rules) + len(affected_findings), len(errors))
 
 
-def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") -> str:
+def _build_rule_id_alias_map(expected_rule_ids: Iterable[str] | None) -> dict[str, str]:
+    """Build an unambiguous alias lookup (e.g. '22' -> 'R22', 'r22' -> 'R22') for expected rule IDs."""
+    if not expected_rule_ids:
+        return {}
+    canonical = [str(r).strip() for r in expected_rule_ids if isinstance(r, str) and str(r).strip()]
+    canonical_set = set(canonical)
+    candidates: dict[str, set[str]] = {}
+    for rid in canonical:
+        candidates.setdefault(rid.casefold(), set()).add(rid)
+        m = re.fullmatch(r"[Rr](\d+)", rid)
+        if m:
+            raw_digits = m.group(1)
+            stripped_digits = str(int(raw_digits))
+            for alias in (raw_digits, stripped_digits):
+                if alias not in canonical_set:
+                    candidates.setdefault(alias, set()).add(rid)
+    return {
+        alias: next(iter(targets))
+        for alias, targets in candidates.items()
+        if len(targets) == 1 and alias not in canonical_set
+    }
+
+
+def _normalize_contract_json_safe(
+    raw: str,
+    fence_name: str = "audit_contract",
+    *,
+    expected_rule_ids: Iterable[str] | None = None,
+) -> str:
     """Apply whitelist-only structural type normalization to a fenced JSON contract.
 
-    Never alters semantic verdicts, rule IDs, material statuses, or cited line ranges;
+    Never alters semantic verdicts, material statuses, or cited line ranges;
     only normalizes mechanical type typos (such as `evidence: null` on a
-    `not_applicable` material) to avoid unnecessary 200s+ LLM repair roundtrips.
+    `not_applicable` material or bare numeric `'22'` for expected `'R22'`)
+    to avoid unnecessary 200s+ LLM repair roundtrips.
     """
     if not isinstance(raw, str):
         return raw
@@ -204,6 +233,17 @@ def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") 
         return raw
     if not isinstance(parsed, dict):
         return raw
+    rule_alias_map = _build_rule_id_alias_map(expected_rule_ids)
+
+    def _canon_rid(val: Any) -> tuple[Any, bool]:
+        if not rule_alias_map or not isinstance(val, str):
+            return val, False
+        s = val.strip()
+        mapped = rule_alias_map.get(s) or rule_alias_map.get(s.casefold())
+        if mapped and mapped != val:
+            return mapped, True
+        return val, False
+
     changed = False
     if fence_name == "audit_contract":
         if parsed.get("facts") is None and "facts" in parsed:
@@ -212,6 +252,11 @@ def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") 
         for item in parsed.get("rules") if isinstance(parsed.get("rules"), list) else []:
             if not isinstance(item, dict):
                 continue
+            if "rule_id" in item:
+                new_rid, did_map = _canon_rid(item.get("rule_id"))
+                if did_map:
+                    item["rule_id"] = new_rid
+                    changed = True
             ev = item.get("evidence")
             if "evidence" not in item or ev in (None, ""):
                 item["evidence"] = []
@@ -228,8 +273,17 @@ def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") 
                 changed = True
             rids = item.get("rule_ids")
             if isinstance(rids, str) and rids.strip():
-                item["rule_ids"] = [rids.strip()]
+                rids = [rids.strip()]
+                item["rule_ids"] = rids
                 changed = True
+            if isinstance(rids, list) and rule_alias_map:
+                mapped_rids = []
+                for elem in rids:
+                    nr, dm = _canon_rid(elem)
+                    if dm:
+                        changed = True
+                    mapped_rids.append(nr)
+                item["rule_ids"] = mapped_rids
             if item.get("status") in {"not_applicable", "unreadable", "unavailable", "no_match", "no_matches", "read_failure"}:
                 if "evidence" not in item or item.get("evidence") in (None, ""):
                     item["evidence"] = []
@@ -245,8 +299,17 @@ def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") 
                 changed = True
             rids = item.get("rule_ids")
             if isinstance(rids, str) and rids.strip():
-                item["rule_ids"] = [rids.strip()]
+                rids = [rids.strip()]
+                item["rule_ids"] = rids
                 changed = True
+            if isinstance(rids, list) and rule_alias_map:
+                mapped_rids = []
+                for elem in rids:
+                    nr, dm = _canon_rid(elem)
+                    if dm:
+                        changed = True
+                    mapped_rids.append(nr)
+                item["rule_ids"] = mapped_rids
     elif fence_name == "summary_provenance":
         for section, status_key, optional_values in (
             ("rules", "outcome", {"待复核", "不适用", "REVIEW", "NA", "review", "na"}),
@@ -255,6 +318,11 @@ def _normalize_contract_json_safe(raw: str, fence_name: str = "audit_contract") 
             for item in parsed.get(section) if isinstance(parsed.get(section), list) else []:
                 if not isinstance(item, dict):
                     continue
+                if "rule_id" in item:
+                    new_rid, did_map = _canon_rid(item.get("rule_id"))
+                    if did_map:
+                        item["rule_id"] = new_rid
+                        changed = True
                 eids = item.get("evidence_ids")
                 if isinstance(eids, str) and eids.strip():
                     item["evidence_ids"] = [eids.strip()]
@@ -3167,7 +3235,7 @@ async def execute_audit(
                     if contract_only_retry:
                         raw = _splice_only_fenced_block(raw, previous_valid_markdown, "audit_contract")
                         (project_dir / name).write_bytes(raw.encode("utf-8"))
-                    raw = _normalize_contract_json_safe(raw, "audit_contract")
+                    raw = _normalize_contract_json_safe(raw, "audit_contract", expected_rule_ids=rule_ids)
                     prior_evidence.extend(evidence_rounds)
                     entry["status"] = "received"
                     try:
@@ -3887,7 +3955,7 @@ async def execute_audit(
                     if contract_only_retry:
                         raw = _splice_only_fenced_block(raw, previous_valid_group_markdown, "audit_contract")
                         (output_dir / name).write_bytes(raw.encode("utf-8"))
-                    raw = _normalize_contract_json_safe(raw, "audit_contract")
+                    raw = _normalize_contract_json_safe(raw, "audit_contract", expected_rule_ids=group["rule_ids"])
                     evidence_history.extend(evidence_rounds)
                     clean, group_contract, group_errors = stage_evidence.validate_contract(
                         raw, group["rule_ids"], material_ids,
@@ -4557,7 +4625,7 @@ async def execute_audit(
                         raw, previous_summary_raw, "summary_provenance",
                     )
                     (output_dir / name).write_bytes(raw.encode("utf-8"))
-                raw = _normalize_contract_json_safe(raw, "summary_provenance")
+                raw = _normalize_contract_json_safe(raw, "summary_provenance", expected_rule_ids=rule_ids)
                 summary_evidence_history.extend(summary_evidence)
                 summary_catalog_state.update(extend_summary_catalog(
                     summary_catalog_state, "summary", summary_evidence,
