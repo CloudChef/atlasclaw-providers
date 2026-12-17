@@ -450,7 +450,7 @@ export function createDesensitizationController(deps) {
         <div class="desens-spec-col desens-spec-retained">
           <h3>明确保留白名单（保障审核准确率）</h3>
           <ul>${retained.map(c => `<li><strong>${escapeHtml(c.title)}</strong><span>${escapeHtml(c.examples)}</span></li>`).join('')}</ul>
-          <div class="desens-spec-tip"><strong>目视兜底提示：</strong>纯图形车标、强反光潦草手写字或保密外观轮廓，请使用工作台「拖框涂黑」或对单张图片点击「排除出送审」。</div>
+          <div class="desens-spec-tip"><strong>目视兜底提示：</strong>纯图形车标、强反光潦草手写字或保密外观轮廓，请使用工作台「+ 追加敏感词」「上传替换版」或对单张图片点击「排除出本次送审」。</div>
         </div>
       </div>
     `;
@@ -589,7 +589,7 @@ export function createDesensitizationController(deps) {
     // OCR degraded notice
     if (m.summary?.ocr_models_unavailable) {
       els.desensOcrBanner.hidden = false;
-      els.desensOcrBanner.innerHTML = '⚠️ 离线 OCR 模型文件尚未部署，扫描件与照片需在右侧通过「目视核验 + 拖框涂黑」或「排除出送审」完成兜底确认。';
+      els.desensOcrBanner.innerHTML = '⚠️ 离线 OCR 模型文件尚未部署，扫描件与照片需在右侧通过「目视核验 + 上传替换版」或「排除出本次送审」完成兜底确认。';
     } else {
       els.desensOcrBanner.hidden = true;
     }
@@ -695,7 +695,7 @@ export function createDesensitizationController(deps) {
     if (wb.viewMode === 'image_wall') {
       const imgs = (wb.manifest?.items || []).filter(i => i.category === 'image');
       const hasUnrevImg = imgs.some(i => !i.excluded && !i.reviewed);
-      els.desensPreviewHeader.innerHTML = `<div><strong>文档嵌图总览（共 ${imgs.length} 张）</strong><p class="muted" style="margin:2px 0 0;">快速目视浏览文档内嵌图与图片附件；点击任一图片进入单图 OCR 框编辑与拖框涂黑，或排除非必需图片。</p></div>`;
+      els.desensPreviewHeader.innerHTML = `<div><strong>文档嵌图总览（共 ${imgs.length} 张）</strong><p class="muted" style="margin:2px 0 0;">快速目视浏览文档内嵌图与图片附件；点击任一图片查看详情，或排除非必需图片。</p></div>`;
       els.desensPreviewToolbar.innerHTML = [
         hasUnrevImg ? '<button type="button" class="btn btn-primary btn-sm" data-desens-action="bulk-confirm-images">✓ 全部完成脱敏确认</button>' : '',
         '<button type="button" class="btn btn-sm" data-desens-action="add-terms">+ 追加全局敏感词</button>',
@@ -726,7 +726,7 @@ export function createDesensitizationController(deps) {
         <span class="desens-cat-tag">${escapeHtml(catLabels[item.category] || item.category)}</span>
         ${item.reused_pre_desensitized ? '<span class="desens-reuse-tag">已脱敏</span>' : ''}
         ${item.replaced_by_user ? '<span class="desens-replace-tag">人工替换版</span>' : ''}
-        <p class="muted" style="margin:3px 0 0;">脱敏 ${item.redaction_count || 0} 处 · OCR 框 ${ocrCount} · 手动涂黑框 ${manualCount} · 疑似残留 ${warns.length} 处</p>
+        <p class="muted" style="margin:3px 0 0;">脱敏 ${item.redaction_count || 0} 处${ocrCount > 0 ? ` · OCR 框 ${ocrCount}` : ''}${manualCount > 0 ? ` · 手动涂黑框 ${manualCount}` : ''} · 疑似残留 ${warns.length} 处</p>
       </div>
     `;
 
@@ -736,11 +736,8 @@ export function createDesensitizationController(deps) {
       tools.push(`<button type="button" class="btn btn-sm${!wb.compareMode ? ' btn-primary' : ''}" data-desens-action="mode-single">脱敏结果</button>`);
       tools.push(`<button type="button" class="btn btn-sm${wb.compareMode ? ' btn-primary' : ''}" data-desens-action="mode-compare">原件/脱敏对照</button>`);
     }
-    if (isVisual && !item.excluded) {
-      tools.push(`<button type="button" class="btn btn-sm${wb.drawMode ? ' btn-warn-active' : ''}" data-desens-action="toggle-draw">${wb.drawMode ? '🖌️ 拖框涂黑中（松手即涂黑）' : '🖌️ 拖框涂黑'}</button>`);
-      if (ocrCount > 0) {
-        tools.push(`<button type="button" class="btn btn-sm${wb.showOcrBoxes ? ' is-toggled' : ''}" data-desens-action="toggle-ocr">👁 ${wb.showOcrBoxes ? '隐藏' : '显示'}OCR框 (${ocrCount})</button>`);
-      }
+    if (isVisual && !item.excluded && ocrCount > 0) {
+      tools.push(`<button type="button" class="btn btn-sm${wb.showOcrBoxes ? ' is-toggled' : ''}" data-desens-action="toggle-ocr">👁 ${wb.showOcrBoxes ? '隐藏' : '显示'}OCR框 (${ocrCount})</button>`);
     }
     tools.push(`<button type="button" class="btn btn-sm" data-desens-action="add-terms">+ 追加敏感词${(wb.manifest?.custom_terms || []).length ? ` (${wb.manifest.custom_terms.length})` : ''}</button>`);
     tools.push(`<button type="button" class="btn btn-sm" data-desens-action="download-item">⬇ 下载脱敏件</button>`);
@@ -871,9 +868,9 @@ export function createDesensitizationController(deps) {
               </div>
               <div class="desens-wall-info">
                 <strong title="${escapeHtml(img.file_name)}">${escapeHtml(img.file_name)}</strong>
-                <small>OCR遮挡 ${ocrCount} 处 · 手动框 ${(img.manual_boxes || []).length}</small>
+                <small>OCR遮挡 ${ocrCount} 处${(img.manual_boxes || []).length ? ` · 手动框 ${(img.manual_boxes || []).length}` : ''}</small>
                 <div class="desens-wall-actions">
-                  <button type="button" class="action" data-desens-item="${escapeHtml(img.item_id)}">精修涂黑</button>
+                  <button type="button" class="action" data-desens-item="${escapeHtml(img.item_id)}">查看详情</button>
                   ${!img.excluded ? `<button type="button" class="action" data-wall-review="${escapeHtml(img.item_id)}">${img.reviewed ? '已核对✓' : '标记已核对'}</button>` : ''}
                   <button type="button" class="action danger" data-wall-exclude="${escapeHtml(img.item_id)}">${img.excluded ? '恢复' : '排除'}</button>
                 </div>
@@ -944,9 +941,10 @@ export function createDesensitizationController(deps) {
       const origUrl = wb.compareMode ? itemPreviewUrl(wb.documentId, item.item_id, { mode: 'original', page: 1, sha: item.source_sha256 }) : '';
       const overlaysHtml = buildBoxesOverlayHtml(item, 1);
 
+      const desColLabel = (item.ocr_boxes || []).length > 0 ? '脱敏后送审版（可点 OCR 框撤销误遮）' : '脱敏后送审版';
       const desPane = `
         <div class="desens-visual-col">
-          ${wb.compareMode ? '<div class="desens-col-label">脱敏后送审版（可点 OCR 框撤销 / 拖框补涂黑）</div>' : ''}
+          ${wb.compareMode ? `<div class="desens-col-label">${desColLabel}</div>` : ''}
           <div class="desens-canvas-stage${wb.drawMode ? ' is-drawing' : ''}" data-redactable="1" data-page-no="1" style="${widthStyle}">
             <img src="${escapeHtml(desUrl)}" alt="${escapeHtml(item.file_name)}" draggable="false" />
             <div class="desens-box-layer">${overlaysHtml}</div>
@@ -970,10 +968,11 @@ export function createDesensitizationController(deps) {
     const totalPages = Math.max(1, Number(item.page_count) || 1);
     wb.page = Math.max(1, Math.min(totalPages, Number(wb.page) || 1));
     const warnPagesSet = new Set((item.residual_warnings || []).map(w => Number(w.page)).filter(p => p >= 1));
+    const desColLabel = (item.ocr_boxes || []).length > 0 ? '脱敏后送审版（可点 OCR 框撤销误遮）' : '脱敏后送审版';
     const compareHeaderHtml = wb.compareMode ? `
       <div class="desens-pdf-compare-head">
         <div class="desens-col-label">原始文件（仅本地对照，永不发给模型）</div>
-        <div class="desens-col-label">脱敏后送审版（可点 OCR 框撤销 / 拖框补涂黑）</div>
+        <div class="desens-col-label">${desColLabel}</div>
       </div>
     ` : '';
 
@@ -1339,7 +1338,6 @@ export function createDesensitizationController(deps) {
         <button type="button" class="btn btn-sm${wb.stdMode === 'desensitized' ? ' btn-primary' : ''}" data-std-action="mode-des">脱敏结果</button>
         <button type="button" class="btn btn-sm${wb.stdMode === 'original' ? ' btn-primary' : ''}" data-std-action="mode-orig">原件对照</button>
         ${d.can_manage ? `<button type="button" class="btn btn-sm" data-std-action="add-terms">+ 自定义敏感词${(d.custom_terms || []).length ? ` (${d.custom_terms.length})` : ''}</button>` : ''}
-        ${d.can_manage && (isPdf || isImg) ? `<button type="button" class="btn btn-sm${wb.stdDrawMode ? ' btn-warn-active' : ''}" data-std-action="toggle-draw">${wb.stdDrawMode ? '🖌️ 拖框涂黑中' : '🖌️ 拖框涂黑'}</button>` : ''}
         ${d.can_manage ? '<button type="button" class="btn btn-sm" data-std-action="replace">⬆ 上传替换版</button>' : ''}
       </div>
     `;
@@ -1840,16 +1838,6 @@ export function createDesensitizationController(deps) {
       const item = currentItem();
       if (action === 'mode-single') { wb.compareMode = false; renderPreviewChrome(); await loadSelectedItemPreview(); }
       else if (action === 'mode-compare') { wb.compareMode = true; renderPreviewChrome(); await loadSelectedItemPreview(); }
-      else if (action === 'toggle-draw') {
-        wb.drawMode = !wb.drawMode;
-        renderPreviewChrome();
-        const redactableStages = els.desensPreviewBody?.querySelectorAll('.desens-canvas-stage[data-redactable="1"]');
-        if (redactableStages?.length) {
-          for (const st of redactableStages) st.classList.toggle('is-drawing', wb.drawMode);
-        } else {
-          await loadSelectedItemPreview();
-        }
-      }
       else if (action === 'toggle-ocr') { wb.showOcrBoxes = !wb.showOcrBoxes; renderPreviewChrome(); await loadSelectedItemPreview(); }
       else if (action === 'add-terms') {
         openCustomTermsDialog(wb.manifest?.custom_terms || [], terms => mutateRedactions({ custom_terms: terms }));
@@ -2030,17 +2018,6 @@ export function createDesensitizationController(deps) {
         const act = btn.dataset.stdAction;
         if (act === 'mode-des') { wb.stdMode = 'desensitized'; await renderStandardDesensBody(); }
         else if (act === 'mode-orig') { wb.stdMode = 'original'; await renderStandardDesensBody(); }
-        else if (act === 'toggle-draw') {
-          wb.stdDrawMode = !wb.stdDrawMode;
-          btn.classList.toggle('btn-warn-active', wb.stdDrawMode);
-          btn.textContent = wb.stdDrawMode ? '🖌️ 拖框涂黑中' : '🖌️ 拖框涂黑';
-          const stages = els.standardDesensBody?.querySelectorAll('.desens-canvas-stage[data-redactable="1"]');
-          if (stages?.length) {
-            for (const st of stages) st.classList.toggle('is-drawing', wb.stdDrawMode);
-          } else {
-            await renderStandardDesensBody();
-          }
-        }
         else if (act === 'add-terms') {
           openCustomTermsDialog(wb.stdData.custom_terms || [], terms => applyStandardRedaction({ custom_terms: terms }));
         } else if (act === 'replace') {
