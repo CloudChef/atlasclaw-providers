@@ -474,7 +474,7 @@ test('desensitization scope description is rendered for 脱敏 button dialog, li
   );
   assert.match(desensSource, /data-bulk-confirm-group/);
   assert.match(desensSource, /全部完成脱敏确认/);
-  assert.doesNotMatch(desensSource, /一键标记已预脱敏标准已核对|图片视觉核验墙/);
+  assert.doesNotMatch(desensSource, /一键标记已预脱敏标准已核对|图片视觉核验墙|拖框涂黑|拖框补涂黑|精修涂黑|data-desens-action="toggle-draw"|data-std-action="toggle-draw"/);
   assert.match(css, /\.audit-page\.is-workbench\b/);
 });
 

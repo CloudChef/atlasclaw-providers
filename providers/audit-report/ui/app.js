@@ -8,7 +8,7 @@ import {
   attachPdfScrollViewer,
   scrollToPdfPage,
   isEagerPdfPage,
-} from './desensitization.js?v=12';
+} from './desensitization.js?v=13';
 import { createAdminAuditController } from './admin-audit.js?v=3';
 
 let desensCtrl = null;
