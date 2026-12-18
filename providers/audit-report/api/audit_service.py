@@ -19,6 +19,7 @@ import os
 import random
 import shutil
 import sys
+import time
 import uuid
 import weakref
 import re
@@ -227,11 +228,50 @@ def _classify_model_call_error(exc: BaseException) -> dict[str, Any]:
 
 
 def max_concurrent_document_audits() -> int:
-    """Maximum number of documents executing LLM audit pipelines concurrently."""
+    """Maximum number of documents executing LLM audit pipelines concurrently per model bucket."""
     try:
-        return max(1, int(os.environ.get("AUDIT_MAX_CONCURRENT_DOCUMENTS", "4")))
+        return max(1, int(os.environ.get("AUDIT_MAX_CONCURRENT_DOCUMENTS", "10")))
     except ValueError:
-        return 4
+        return 10
+
+
+def max_bucket_concurrent_calls() -> int:
+    """Maximum number of in-flight LLM requests allowed concurrently per model bucket."""
+    try:
+        return max(2, int(os.environ.get("AUDIT_MODEL_BUCKET_MAX_CALLS", "32")))
+    except ValueError:
+        return 32
+
+
+async def _resolve_model_bucket_key(context: Any) -> str:
+    """Derive a stable per-model-credential bucket key so users with distinct model keys never block each other."""
+    if context is None:
+        return "global"
+    explicit = str(getattr(context, "model_bucket_key", "") or "").strip()
+    if explicit:
+        return f"token:{explicit}"
+    visual_runtime = getattr(context, "visual_runtime", None)
+    resolver = getattr(visual_runtime, "_resolve_binding", None) if visual_runtime is not None else None
+    if callable(resolver):
+        try:
+            res = resolver(skill_id=AUDIT_SKILL_ID, required_capabilities={})
+            if asyncio.iscoroutine(res):
+                res = await res
+            selection = res[0] if isinstance(res, tuple) and res else res
+            token = getattr(selection, "token", None)
+            fp = str(
+                getattr(token, "credential_fingerprint", "")
+                or getattr(token, "token_id", "")
+                or ""
+            ).strip()
+            if fp:
+                return f"token:{fp}"
+        except Exception:
+            logger.debug("Model bucket binding resolution fell back to context attributes", exc_info=True)
+    tok_id = str(getattr(context, "token_id", "") or "").strip()
+    if tok_id:
+        return f"token:{tok_id}"
+    return "global"
 
 
 @dataclass
@@ -243,12 +283,52 @@ class _AuditQueueWaiter:
     cancelled: bool = False
 
 
-class _LoopAuditScheduler:
-    """Strict FIFO document-level concurrency limiter bound to one asyncio loop."""
+@dataclass
+class _CallQueueWaiter:
+    event: asyncio.Event
+    granted: bool = False
+    cancelled: bool = False
 
-    def __init__(self) -> None:
+
+class _ModelBucketScheduler:
+    """Per-model-key FIFO document & request scheduler with AIMD auto-queuing on HTTP 429/502/503."""
+
+    def __init__(self, bucket_key: str) -> None:
+        self.bucket_key = bucket_key
         self.active: int = 0
         self.waiters: list[_AuditQueueWaiter] = []
+        self.dynamic_doc_cap: int | None = None
+
+        self.active_calls: int = 0
+        self.call_waiters: list[_CallQueueWaiter] = []
+        self.dynamic_call_cap: int | None = None
+        self.cooldown_until: float = 0.0
+        self.throttle_streak: int = 0
+        self.clean_streak: int = 0
+
+    def is_throttled(self) -> bool:
+        return (
+            self.dynamic_doc_cap is not None
+            or self.dynamic_call_cap is not None
+            or time.monotonic() < self.cooldown_until
+        )
+
+    def effective_doc_limit(self) -> int:
+        base = max_concurrent_document_audits()
+        if self.dynamic_doc_cap is None:
+            return base
+        return max(1, min(base, self.dynamic_doc_cap))
+
+    def effective_call_limit(self) -> int:
+        base = max_bucket_concurrent_calls()
+        if self.dynamic_call_cap is None:
+            return base
+        return max(1, min(base, self.dynamic_call_cap))
+
+    def queue_message(self, pos: int) -> str:
+        if self.is_throttled():
+            return f"模型触发限流保护，已进入审核队列（前方还有 {pos} 份文档），将自动开始…"
+        return f"已进入审核队列（前方还有 {pos} 份文档），将自动开始…"
 
     async def _refresh_positions(self) -> None:
         snapshot = [(idx, w) for idx, w in enumerate(self.waiters, 1) if not w.cancelled and not w.granted]
@@ -260,14 +340,13 @@ class _LoopAuditScheduler:
                     waiter.store,
                     waiter.document_id,
                     4,
-                    f"已进入审核队列（前方还有 {pos} 份文档），将自动开始…",
+                    self.queue_message(pos),
                 )
             except Exception:
                 logger.debug("Queue position progress update skipped for %s", waiter.document_id, exc_info=True)
 
-    def release(self) -> None:
-        self.active = max(0, self.active - 1)
-        limit = max_concurrent_document_audits()
+    def _wake_doc_waiters(self) -> None:
+        limit = self.effective_doc_limit()
         woke_any = False
         while self.active < limit and self.waiters:
             nxt = self.waiters.pop(0)
@@ -282,6 +361,93 @@ class _LoopAuditScheduler:
                 asyncio.get_running_loop().create_task(self._refresh_positions())
             except RuntimeError:
                 pass
+
+    def release_doc(self) -> None:
+        self.active = max(0, self.active - 1)
+        self._wake_doc_waiters()
+
+    def _wake_call_waiters(self) -> None:
+        limit = self.effective_call_limit()
+        while self.active_calls < limit and self.call_waiters:
+            nxt = self.call_waiters.pop(0)
+            if nxt.cancelled:
+                continue
+            self.active_calls += 1
+            nxt.granted = True
+            nxt.event.set()
+
+    def release_call(self) -> None:
+        self.active_calls = max(0, self.active_calls - 1)
+        self._wake_call_waiters()
+
+    def record_throttle(self, retry_after_seconds: float | None, base_seconds: float) -> float:
+        """Apply shared bucket cooldown and shrink call/document concurrency when 429/502/503 occurs."""
+        self.throttle_streak += 1
+        self.clean_streak = 0
+        if isinstance(retry_after_seconds, (int, float)) and 0.0 < float(retry_after_seconds) <= 65.0:
+            cooldown = min(65.0, float(retry_after_seconds) + random.uniform(0.05, 0.35))
+        else:
+            cooldown = min(
+                30.0,
+                base_seconds * (2 ** min(self.throttle_streak - 1, 4)) + random.uniform(0.05, 0.35),
+            )
+        now = time.monotonic()
+        self.cooldown_until = max(self.cooldown_until, now + cooldown)
+
+        cur_calls = self.effective_call_limit()
+        target_calls = max(1, min(cur_calls // 2 if cur_calls > 1 else 1, max(1, self.active_calls // 2)))
+        self.dynamic_call_cap = target_calls
+
+        base_docs = max_concurrent_document_audits()
+        floor_docs = min(2, base_docs)
+        cur_docs = self.effective_doc_limit()
+        if cur_docs > floor_docs:
+            self.dynamic_doc_cap = max(floor_docs, min(cur_docs - 1, max(floor_docs, self.active - 1)))
+        if self.waiters:
+            try:
+                asyncio.get_running_loop().create_task(self._refresh_positions())
+            except RuntimeError:
+                pass
+        return cooldown
+
+    def record_success(self) -> None:
+        """Gradually restore call and document concurrency after consecutive clean responses."""
+        self.clean_streak += 1
+        if self.clean_streak >= 2 and self.throttle_streak > 0:
+            self.throttle_streak = max(0, self.throttle_streak - 1)
+        if self.dynamic_call_cap is not None and self.clean_streak % 2 == 0:
+            base_calls = max_bucket_concurrent_calls()
+            next_calls = self.dynamic_call_cap + 2
+            self.dynamic_call_cap = None if next_calls >= base_calls else next_calls
+            self._wake_call_waiters()
+        if (
+            self.dynamic_doc_cap is not None
+            and self.clean_streak % 4 == 0
+            and time.monotonic() >= self.cooldown_until
+        ):
+            base_docs = max_concurrent_document_audits()
+            next_docs = self.dynamic_doc_cap + 1
+            self.dynamic_doc_cap = None if next_docs >= base_docs else next_docs
+            self._wake_doc_waiters()
+
+
+class _LoopAuditScheduler:
+    """Per-event-loop registry of per-model-key adaptive schedulers."""
+
+    def __init__(self) -> None:
+        self.buckets: dict[str, _ModelBucketScheduler] = {}
+
+    def bucket(self, bucket_key: str = "global") -> _ModelBucketScheduler:
+        key = bucket_key or "global"
+        b = self.buckets.get(key)
+        if b is None:
+            b = _ModelBucketScheduler(key)
+            self.buckets[key] = b
+        return b
+
+    @property
+    def active(self) -> int:
+        return sum(b.active for b in self.buckets.values())
 
 
 _LOOP_AUDIT_SCHEDULERS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopAuditScheduler] = (
@@ -299,22 +465,27 @@ def _get_audit_scheduler() -> _LoopAuditScheduler:
 
 
 @asynccontextmanager
-async def _acquire_document_audit_slot(store: HostDocumentRepository, document_id: str):
-    """Acquire a document-level audit execution slot in FIFO order."""
-    sched = _get_audit_scheduler()
-    limit = max_concurrent_document_audits()
-    if sched.active < limit and not sched.waiters:
-        sched.active += 1
+async def _acquire_document_audit_slot(
+    store: HostDocumentRepository,
+    document_id: str,
+    *,
+    bucket_key: str = "global",
+):
+    """Acquire a per-model-bucket document audit execution slot in FIFO order."""
+    bucket = _get_audit_scheduler().bucket(bucket_key)
+    limit = bucket.effective_doc_limit()
+    if bucket.active < limit and not bucket.waiters:
+        bucket.active += 1
     else:
         waiter = _AuditQueueWaiter(document_id=document_id, store=store, event=asyncio.Event())
-        sched.waiters.append(waiter)
-        pos = sum(1 for w in sched.waiters if not w.cancelled)
+        bucket.waiters.append(waiter)
+        pos = sum(1 for w in bucket.waiters if not w.cancelled)
         try:
             await _progress(
                 store,
                 document_id,
                 4,
-                f"已进入审核队列（前方还有 {pos} 份文档），将自动开始…",
+                bucket.queue_message(pos),
             )
         except Exception:
             logger.debug("Initial queue progress update skipped for %s", document_id, exc_info=True)
@@ -322,23 +493,77 @@ async def _acquire_document_audit_slot(store: HostDocumentRepository, document_i
             await waiter.event.wait()
         except BaseException:
             if waiter.granted:
-                sched.release()
+                bucket.release_doc()
             else:
                 waiter.cancelled = True
                 try:
-                    sched.waiters.remove(waiter)
+                    bucket.waiters.remove(waiter)
                 except ValueError:
                     pass
-                if sched.waiters:
+                if bucket.waiters:
                     try:
-                        asyncio.get_running_loop().create_task(sched._refresh_positions())
+                        asyncio.get_running_loop().create_task(bucket._refresh_positions())
                     except RuntimeError:
                         pass
             raise
     try:
         yield
     finally:
-        sched.release()
+        bucket.release_doc()
+
+
+@asynccontextmanager
+async def _acquire_bucket_call_slot(
+    bucket_key: str,
+    *,
+    on_queued: Any = None,
+):
+    """Acquire a per-model-bucket LLM request slot, queuing automatically during 429/502 cooldown."""
+    bucket = _get_audit_scheduler().bucket(bucket_key)
+    limit = bucket.effective_call_limit()
+    queued_notified = False
+    if bucket.active_calls < limit and not bucket.call_waiters:
+        bucket.active_calls += 1
+    else:
+        waiter = _CallQueueWaiter(event=asyncio.Event())
+        bucket.call_waiters.append(waiter)
+        if callable(on_queued) and bucket.is_throttled():
+            queued_notified = True
+            try:
+                maybe = on_queued()
+                if asyncio.iscoroutine(maybe):
+                    await maybe
+            except Exception:
+                logger.debug("Throttle queue notification skipped", exc_info=True)
+        try:
+            await waiter.event.wait()
+        except BaseException:
+            if waiter.granted:
+                bucket.release_call()
+            else:
+                waiter.cancelled = True
+                try:
+                    bucket.call_waiters.remove(waiter)
+                except ValueError:
+                    pass
+            raise
+    try:
+        while True:
+            rem = bucket.cooldown_until - time.monotonic()
+            if rem <= 0:
+                break
+            if not queued_notified and callable(on_queued):
+                queued_notified = True
+                try:
+                    maybe = on_queued()
+                    if asyncio.iscoroutine(maybe):
+                        await maybe
+                except Exception:
+                    logger.debug("Cooldown queue notification skipped", exc_info=True)
+            await asyncio.sleep(rem)
+        yield bucket
+    finally:
+        bucket.release_call()
 
 
 def _delivery_generated_at(delivery: dict[str, Any]) -> str:
@@ -938,9 +1163,10 @@ async def _run_document_audit(
     *, visual_cache_dir: Path | None = None, retry_project_run_dir: Path | None = None,
     confirmation_receipt: dict[str, Any] | None = None,
 ) -> None:
-    """Acquire a FIFO document-level execution slot, then run the LLM audit pipeline."""
+    """Acquire a per-model-bucket FIFO execution slot, then run the LLM audit pipeline."""
     document_id = str(document["id"])
-    async with _acquire_document_audit_slot(store, document_id):
+    bucket_key = await _resolve_model_bucket_key(context)
+    async with _acquire_document_audit_slot(store, document_id, bucket_key=bucket_key):
         await _run_document_audit_body(
             context,
             store,
@@ -949,13 +1175,14 @@ async def _run_document_audit(
             visual_cache_dir=visual_cache_dir,
             retry_project_run_dir=retry_project_run_dir,
             confirmation_receipt=confirmation_receipt,
+            model_bucket_key=bucket_key,
         )
 
 
 async def _run_document_audit_body(
     context: Any, store: HostDocumentRepository, document: dict[str, Any], attempt_dir: Path | None = None,
     *, visual_cache_dir: Path | None = None, retry_project_run_dir: Path | None = None,
-    confirmation_receipt: dict[str, Any] | None = None,
+    confirmation_receipt: dict[str, Any] | None = None, model_bucket_key: str = "global",
 ) -> None:
     """Prepare a private snapshot, run the skill LLM workflow, and persist its PDF."""
     document_id = str(document["id"])
@@ -1117,14 +1344,38 @@ async def _run_document_audit_body(
         rate_limit_failures = 0
         max_retry_after_seconds: float | None = None
         long_quota_error_by_kind: dict[str, BaseException] = {}
+        raw_max_retries_env = os.environ.get("AUDIT_MODEL_MAX_RETRIES")
         try:
-            max_model_retries = max(0, int(os.environ.get("AUDIT_MODEL_MAX_RETRIES", "3")))
+            max_model_retries = max(0, int(raw_max_retries_env if raw_max_retries_env is not None else "3"))
         except ValueError:
             max_model_retries = 3
+        try:
+            max_throttle_retries = (
+                max_model_retries
+                if raw_max_retries_env is not None
+                else max(max_model_retries, int(os.environ.get("AUDIT_MODEL_THROTTLE_MAX_RETRIES", "6")))
+            )
+        except ValueError:
+            max_throttle_retries = max(max_model_retries, 6)
         try:
             retry_base_seconds = max(0.05, float(os.environ.get("AUDIT_MODEL_RETRY_BASE_SECONDS", "2.0")))
         except ValueError:
             retry_base_seconds = 2.0
+        last_throttle_notice_at = 0.0
+
+        async def _notify_throttle_queue() -> None:
+            nonlocal last_throttle_notice_at
+            now = time.monotonic()
+            if now - last_throttle_notice_at < 2.5:
+                return
+            last_throttle_notice_at = now
+            try:
+                await store.update(
+                    document_id,
+                    progress_text="模型接口触发限流保护，已自动排队等待恢复…",
+                )
+            except Exception:
+                logger.debug("Throttle progress text update skipped for %s", document_id, exc_info=True)
 
         async def save_model_requests() -> None:
             async with model_requests_lock:
@@ -1161,7 +1412,12 @@ async def _run_document_audit_body(
                 attempt_idx = 0
                 while True:
                     try:
-                        result = await runner(**kwargs)
+                        async with _acquire_bucket_call_slot(
+                            model_bucket_key,
+                            on_queued=_notify_throttle_queue,
+                        ) as call_bucket:
+                            result = await runner(**kwargs)
+                            call_bucket.record_success()
                         successful_model_calls += 1
                         if attempt_idx > 0:
                             request["retries"] = attempt_idx
@@ -1169,17 +1425,36 @@ async def _run_document_audit_body(
                     except Exception as call_exc:
                         info = _classify_model_call_error(call_exc)
                         ra = info.get("retry_after_seconds")
+                        up_status = info.get("upstream_status")
+                        is_backpressure_signal = bool(
+                            info["is_transient_retryable"]
+                            and (info["is_rate_limit"] or up_status in {429, 502, 503, 504})
+                        )
                         if isinstance(ra, (int, float)):
                             max_retry_after_seconds = ra if max_retry_after_seconds is None else max(max_retry_after_seconds, float(ra))
-                        if info["is_transient_retryable"] and attempt_idx < max_model_retries:
+                        retry_cap = max_throttle_retries if is_backpressure_signal else max_model_retries
+                        if info["is_transient_retryable"] and attempt_idx < retry_cap:
                             attempt_idx += 1
+                            if is_backpressure_signal:
+                                bucket = _get_audit_scheduler().bucket(model_bucket_key)
+                                delay = bucket.record_throttle(
+                                    float(ra) if isinstance(ra, (int, float)) else None,
+                                    retry_base_seconds,
+                                )
+                                await _notify_throttle_queue()
+                                logger.warning(
+                                    "Model bucket %s throttled on %s for %s (status=%s, queued retry %d/%d, cooldown=%.2fs): %s",
+                                    model_bucket_key, kind, document_id, up_status, attempt_idx, retry_cap, delay, call_exc,
+                                )
+                                # Re-entering the loop will wait cleanly on _acquire_bucket_call_slot's FIFO queue & cooldown
+                                continue
                             if isinstance(ra, (int, float)) and 0.0 < ra <= 65.0:
                                 delay = min(65.0, float(ra) + random.uniform(0.1, 0.6))
                             else:
                                 delay = min(20.0, retry_base_seconds * (2 ** (attempt_idx - 1)) + random.uniform(0.05, 0.45))
                             logger.warning(
                                 "Transient %s model error for %s (status=%s, retry %d/%d in %.2fs): %s",
-                                kind, document_id, info.get("upstream_status"), attempt_idx, max_model_retries, delay, call_exc,
+                                kind, document_id, up_status, attempt_idx, retry_cap, delay, call_exc,
                             )
                             await asyncio.sleep(delay)
                             continue

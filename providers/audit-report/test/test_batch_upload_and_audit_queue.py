@@ -184,3 +184,161 @@ def test_upload_prewarm_is_bounded_and_deduplicated(monkeypatch: pytest.MonkeyPa
         assert len(processed) == 15
 
     asyncio.run(_scenario())
+
+
+def test_default_concurrency_is_10_and_per_model_buckets_do_not_block_each_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default per-model concurrency is 10, and two users with distinct model tokens run 10+10=20 concurrently."""
+    monkeypatch.delenv("AUDIT_MAX_CONCURRENT_DOCUMENTS", raising=False)
+    assert audit_service.max_concurrent_document_audits() == 10
+
+    class FakeStore:
+        def __init__(self) -> None:
+            self.progress_calls: list[tuple[str, int | None, str | None]] = []
+
+        async def update(self, doc_id: str, **fields):
+            self.progress_calls.append((doc_id, fields.get("progress"), fields.get("progress_text")))
+
+    class FakeVisualRuntime:
+        def __init__(self, fingerprint: str) -> None:
+            self._fp = fingerprint
+
+        async def _resolve_binding(self, **_kwargs):
+            from types import SimpleNamespace
+            return SimpleNamespace(token=SimpleNamespace(credential_fingerprint=self._fp, token_id="t1")), "u"
+
+    async def _scenario() -> None:
+        from types import SimpleNamespace
+
+        ctx_alice = SimpleNamespace(visual_runtime=FakeVisualRuntime("fp-deepseek-alice"))
+        ctx_bob = SimpleNamespace(visual_runtime=FakeVisualRuntime("fp-kimi-bob"))
+        key_alice = await audit_service._resolve_model_bucket_key(ctx_alice)
+        key_bob = await audit_service._resolve_model_bucket_key(ctx_bob)
+        assert key_alice == "token:fp-deepseek-alice"
+        assert key_bob == "token:fp-kimi-bob"
+
+        store = FakeStore()
+        gate = asyncio.Event()
+        active_alice = 0
+        active_bob = 0
+
+        async def _hold(bucket_key: str, is_alice: bool, idx: int) -> None:
+            nonlocal active_alice, active_bob
+            async with audit_service._acquire_document_audit_slot(
+                store, f"{bucket_key}-{idx}", bucket_key=bucket_key,  # type: ignore[arg-type]
+            ):
+                if is_alice:
+                    active_alice += 1
+                else:
+                    active_bob += 1
+                await gate.wait()
+
+        tasks = [
+            *[asyncio.create_task(_hold(key_alice, True, i)) for i in range(10)],
+            *[asyncio.create_task(_hold(key_bob, False, i)) for i in range(10)],
+        ]
+        await asyncio.sleep(0.03)
+        # Both Alice's 10 docs and Bob's 10 docs run simultaneously with zero queuing!
+        assert active_alice == 10
+        assert active_bob == 10
+        assert audit_service._get_audit_scheduler().active == 20
+        assert store.progress_calls == []
+        gate.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(_scenario())
+
+
+def test_http_429_and_502_trigger_adaptive_bucket_queuing_and_auto_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Detecting 429/502 shrinks call & doc concurrency into FIFO queues, then recovers back to 10 on clean calls."""
+    monkeypatch.delenv("AUDIT_MAX_CONCURRENT_DOCUMENTS", raising=False)
+
+    class FakeStore:
+        def __init__(self) -> None:
+            self.progress_calls: list[tuple[str, int | None, str | None]] = []
+
+        async def update(self, doc_id: str, **fields):
+            self.progress_calls.append((doc_id, fields.get("progress"), fields.get("progress_text")))
+
+    async def _scenario() -> None:
+        store = FakeStore()
+        bucket_key = "token:flaky-kimi"
+        sched = audit_service._get_audit_scheduler()
+        bucket = sched.bucket(bucket_key)
+
+        # Simulate 4 active documents when an upstream HTTP 429/502 burst arrives
+        gates = [asyncio.Event() for _ in range(4)]
+
+        async def _doc_worker(i: int, g: asyncio.Event) -> None:
+            async with audit_service._acquire_document_audit_slot(
+                store, f"d-{i}", bucket_key=bucket_key,  # type: ignore[arg-type]
+            ):
+                await g.wait()
+
+        running_docs = [asyncio.create_task(_doc_worker(i, gates[i])) for i in range(4)]
+        await asyncio.sleep(0.02)
+        assert bucket.active == 4
+        assert bucket.effective_doc_limit() == 10
+
+        # Upstream returns HTTP 429 / 502 -> record_throttle shrinks doc limit & call limit and sets cooldown
+        cooldown = bucket.record_throttle(retry_after_seconds=0.05, base_seconds=0.05)
+        assert cooldown >= 0.05
+        assert bucket.is_throttled() is True
+        assert bucket.effective_doc_limit() < 4  # shrunk to active - 1 = 3
+        assert bucket.effective_call_limit() == 1
+
+        # A 5th document arriving during throttle automatically enters the FIFO queue with rate-limit notice!
+        fifth_entered = False
+
+        async def _fifth_doc() -> None:
+            nonlocal fifth_entered
+            async with audit_service._acquire_document_audit_slot(
+                store, "d-5", bucket_key=bucket_key,  # type: ignore[arg-type]
+            ):
+                fifth_entered = True
+
+        t5 = asyncio.create_task(_fifth_doc())
+        await asyncio.sleep(0.02)
+        assert fifth_entered is False
+        assert any(msg and "模型触发限流保护，已进入审核队列" in msg for _id, _p, msg in store.progress_calls)
+
+        # Concurrent LLM calls on the throttled bucket serialize through the FIFO call queue + cooldown
+        call_notices = 0
+
+        async def _on_queued() -> None:
+            nonlocal call_notices
+            call_notices += 1
+
+        max_inflight_calls = 0
+        inflight = 0
+
+        async def _make_call() -> None:
+            nonlocal inflight, max_inflight_calls
+            async with audit_service._acquire_bucket_call_slot(bucket_key, on_queued=_on_queued) as b:
+                inflight += 1
+                max_inflight_calls = max(max_inflight_calls, inflight)
+                await asyncio.sleep(0.01)
+                inflight -= 1
+                b.record_success()
+
+        await asyncio.gather(*[_make_call() for _ in range(3)])
+        assert max_inflight_calls == 1  # strictly serialized while dynamic_call_cap == 1
+        assert call_notices >= 1
+
+        # Additional clean successes ramp concurrency back up and wake the queued 5th document!
+        for _ in range(32):
+            bucket.record_success()
+        await asyncio.sleep(0.02)
+        assert bucket.effective_doc_limit() == 10
+        assert bucket.effective_call_limit() == 32
+        assert fifth_entered is True
+
+        for g in gates:
+            g.set()
+        await asyncio.gather(*running_docs, t5)
+
+    asyncio.run(_scenario())
+
