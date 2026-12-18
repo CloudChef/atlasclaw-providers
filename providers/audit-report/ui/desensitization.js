@@ -61,6 +61,9 @@ function formatSingleStageErrorHint(segment) {
     const cleaned = seg.replace(/^ModelBindingError\s*[:：·-]?\s*/i, '').trim();
     return cleaned || '当前未绑定可用模型，请在模型配置管理中检查模型状态与策略白名单';
   }
+  if (/HTTP\s*402|402\s+Payment\s+Required|余额.*不足|信用额度不足|可用额度不足|insufficient\s+credits|payment\s+required/i.test(seg)) {
+    return 'AI 模型账户余额或可用额度不足（HTTP 402），请联系管理员充值或切换可用模型';
+  }
   const resetMatch = seg.match(/预计约\s*[\d.]+\s*(?:小时|分钟)后(?:恢复|重置配额)/);
   if (/ModelRateLimitError|RateLimitError|ModelQuotaExceededError|model_quota|HTTP\s*429|触发上游限流|配额已达上限|配额已用尽/i.test(seg)) {
     const resetSuffix = resetMatch ? `，${resetMatch[0]}` : '';

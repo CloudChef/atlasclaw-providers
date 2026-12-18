@@ -56,12 +56,16 @@ _TRANSIENT_NET_CLASS_NAMES = frozenset({
     "ServerDisconnectedError",
     "WriteError",
 })
+_PAYMENT_REQUIRED_TEXT_RE = re.compile(
+    r"(?:\bHTTP\s*402\b|\bstatus[_\s=:]*402\b|402\s+Payment\s+Required|payment[_\s]+required|insufficient[_\s]+credits|more\s+credits|can\s+only\s+afford)",
+    re.IGNORECASE,
+)
 _RATE_LIMIT_TEXT_RE = re.compile(
     r"\b(?:ModelRateLimitError|RateLimitError|ModelQuotaExceededError|HTTP\s*429|status[_\s=:]*429|429\s+Too\s+Many\s+Requests)\b",
     re.IGNORECASE,
 )
 _QUOTA_EXHAUSTED_TEXT_RE = re.compile(
-    r"(?:insufficient_quota|quota[_\s]+exceeded|billing_hard_limit|余额不足|配额已用尽|额度不足)",
+    r"(?:insufficient_quota|quota[_\s]+exceeded|billing_hard_limit|余额不足|配额已用尽|额度不足|信用额度不足)",
     re.IGNORECASE,
 )
 
@@ -178,8 +182,17 @@ def _classify_model_call_error(exc: BaseException) -> dict[str, Any]:
                 upstream_status = node_status
 
     combined_text = " | ".join(texts)
+    is_payment_required = bool(
+        upstream_status == 402
+        or wrapper_status == 402
+        or _PAYMENT_REQUIRED_TEXT_RE.search(combined_text)
+    )
+    if is_payment_required:
+        upstream_status = 402
+
     is_rate_limit = bool(
-        upstream_status == 429
+        is_payment_required
+        or upstream_status == 429
         or wrapper_status == 429
         or any(name in _RATE_LIMIT_CLASS_NAMES for name in class_names)
         or "model_quota" in error_codes
@@ -195,7 +208,8 @@ def _classify_model_call_error(exc: BaseException) -> dict[str, Any]:
             upstream_status = 429
 
     is_long_quota_exhausted = bool(
-        is_quota_keyword
+        is_payment_required
+        or is_quota_keyword
         or (is_rate_limit and retry_after_seconds is not None and retry_after_seconds > 65.0)
     )
 
@@ -220,6 +234,7 @@ def _classify_model_call_error(exc: BaseException) -> dict[str, Any]:
     return {
         "upstream_status": upstream_status or wrapper_status,
         "retry_after_seconds": retry_after_seconds,
+        "is_payment_required": is_payment_required,
         "is_rate_limit": is_rate_limit,
         "is_long_quota_exhausted": is_long_quota_exhausted,
         "is_transient_retryable": is_transient_retryable,
@@ -1211,6 +1226,9 @@ async def _run_document_audit_body(
     """Prepare a private snapshot, run the skill LLM workflow, and persist its PDF."""
     document_id = str(document["id"])
     host = getattr(context, "host", context)
+    saw_payment_required_402 = False
+    max_retry_after_seconds: float | None = None
+    long_quota_error_by_kind: dict[str, BaseException] = {}
     try:
         if attempt_dir is None:
             attempt_dir = report_data_dir(host) / "documents" / document_id / "runs" / uuid.uuid4().hex
@@ -1366,8 +1384,6 @@ async def _run_document_audit_body(
         text_failures = 0
         visual_failures = 0
         rate_limit_failures = 0
-        max_retry_after_seconds: float | None = None
-        long_quota_error_by_kind: dict[str, BaseException] = {}
         raw_max_retries_env = os.environ.get("AUDIT_MODEL_MAX_RETRIES")
         try:
             max_model_retries = max(0, int(raw_max_retries_env if raw_max_retries_env is not None else "3"))
@@ -1417,7 +1433,7 @@ async def _run_document_audit_body(
 
         async def timed_model_call(kind: str, runner: Any, kwargs: dict[str, Any]) -> Any:
             nonlocal successful_model_calls, failed_model_calls, text_failures, visual_failures
-            nonlocal rate_limit_failures, max_retry_after_seconds
+            nonlocal rate_limit_failures, max_retry_after_seconds, saw_payment_required_402
 
             cached_quota_exc = long_quota_error_by_kind.get(kind)
             if cached_quota_exc is not None:
@@ -1487,6 +1503,8 @@ async def _run_document_audit_body(
                             visual_failures += 1
                         else:
                             text_failures += 1
+                        if info.get("is_payment_required") or up_status == 402:
+                            saw_payment_required_402 = True
                         if info["is_rate_limit"]:
                             rate_limit_failures += 1
                         if info["is_long_quota_exhausted"]:
@@ -1643,10 +1661,29 @@ async def _run_document_audit_body(
                 )},
             },
         )
-        if successful_model_calls == 0 and rate_limit_failures > 0:
+        is_delivery_incomplete = delivery.get("completion_status") == "needs_review"
+        if (successful_model_calls == 0 and rate_limit_failures > 0) or (
+            long_quota_error_by_kind and is_delivery_incomplete
+        ):
+            if saw_payment_required_402:
+                detail_msg = (
+                    "上游 AI 模型账户余额或可用额度不足（HTTP 402），本次未取得有效审核结果，请充值或联系管理员切换可用模型后重试。"
+                    if successful_model_calls == 0
+                    else "上游 AI 模型账户余额或可用额度不足（HTTP 402），审核在中途停止且未完整完成，请充值或联系管理员切换可用模型后点击重试。"
+                )
+                raise ProviderError(
+                    detail_msg,
+                    status_code=402,
+                    code="model_quota",
+                )
             reset_hint = _format_quota_reset_hint(max_retry_after_seconds)
+            detail_msg = (
+                f"上游 AI 模型服务触发限流或配额已用尽（HTTP 429）{reset_hint}，本次未取得有效审核结果，请稍后重试或联系管理员切换可用模型。"
+                if successful_model_calls == 0
+                else f"上游 AI 模型配额在中途用尽（HTTP 429）{reset_hint}，审核未完整完成，请待配额恢复或联系管理员切换可用模型后点击重试。"
+            )
             raise ProviderError(
-                f"上游 AI 模型服务触发限流或配额已用尽（HTTP 429）{reset_hint}，本次未取得有效审核结果，请稍后重试或联系管理员切换可用模型。",
+                detail_msg,
                 status_code=429,
                 code="model_quota",
             )
@@ -1762,13 +1799,28 @@ async def _run_document_audit_body(
         except Exception:
             logger.debug("Admin audit event log skipped on ProviderError", exc_info=True)
     except Exception as exc:  # noqa: BLE001 - pipeline failures become document state
-        logger.exception("Audit pipeline failed for %s", document_id)
+        err_info = _classify_model_call_error(exc)
+        if saw_payment_required_402 or err_info.get("is_payment_required") or err_info.get("upstream_status") == 402:
+            err_code = "model_quota"
+            err_msg = "上游 AI 模型账户余额或可用额度不足（HTTP 402），本次未取得有效审核结果，请充值或联系管理员切换可用模型后重试。"
+            logger.warning("Audit failed due to HTTP 402 quota/credits for %s: %s", document_id, exc)
+        elif long_quota_error_by_kind or err_info.get("is_rate_limit"):
+            err_code = "model_quota"
+            ra_val = err_info.get("retry_after_seconds")
+            ra_effective = float(ra_val) if isinstance(ra_val, (int, float)) else max_retry_after_seconds
+            reset_hint = _format_quota_reset_hint(ra_effective)
+            err_msg = f"上游 AI 模型服务触发限流或配额已用尽（HTTP 429）{reset_hint}，本次未取得有效审核结果，请稍后重试或联系管理员切换可用模型。"
+            logger.warning("Audit failed due to HTTP 429 rate limit/quota for %s: %s", document_id, exc)
+        else:
+            err_code = "run_failed"
+            err_msg = str(exc)[:500]
+            logger.exception("Audit pipeline failed for %s", document_id)
         await store.update(document_id,
             status="failed",
             progress=100,
             progress_text="审核失败",
-            error_code="run_failed",
-            error_message=str(exc)[:500],
+            error_code=err_code,
+            error_message=err_msg[:500],
         )
         try:
             import admin_audit_service
@@ -1782,8 +1834,8 @@ async def _run_document_audit_body(
                 target_name=str(document.get("file_name") or ""),
                 document_id=document_id,
                 status="failed",
-                summary=f"审核失败「{document.get('file_name')}」：{str(exc)[:120]}",
-                details={"error_code": "run_failed", "error_message": str(exc)[:300]},
+                summary=f"审核失败「{document.get('file_name')}」：{err_msg[:120]}",
+                details={"error_code": err_code, "error_message": err_msg[:300]},
                 document_snapshot=refreshed,
             )
         except Exception:

@@ -994,6 +994,13 @@ test('friendlyDesensError and formatStageErrorHint convert internal English erro
   assert.match(quotaClean, /HTTP 429/);
   assert.match(quotaClean, /预计约 66\.3 小时后恢复/);
 
+  const payment402Clean = mod.formatStageErrorHint(
+    'ModelQuotaExceededError · text_model_failed · HTTP 402（模型账户余额或可用额度不足，请充值或切换模型）'
+  );
+  assert.doesNotMatch(payment402Clean, /ModelQuotaExceededError|HTTP 429/);
+  assert.match(payment402Clean, /HTTP 402/);
+  assert.match(payment402Clean, /余额或可用额度不足/);
+
   assert.match(appSource, /formatStageErrorHint\(st\.error_hint\)/);
   assert.match(desensSource, /if \(data\.status === 'failed'\)\s*\{\s*wb\.manifest = null;/);
   assert.match(desensSource, /els\.desensPreviewHeader\.innerHTML = ''/);

@@ -387,3 +387,113 @@ def test_admin_audit_event_exposes_both_timestamp_and_created_at() -> None:
     })
     assert ev["timestamp"] == "2026-12-18T07:00:00+00:00"
     assert ev["created_at"] == "2026-12-18T07:00:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_http_402_payment_required_fails_fast_without_throttle_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    audit_service = importlib.import_module("audit_service")
+    audit_preparation = importlib.import_module("audit_preparation")
+    run_document_audit = importlib.import_module("run_document_audit")
+    handlers = importlib.import_module("handlers")
+
+    # Verify diagnostic hint preserves HTTP 402 instead of rewriting to HTTP 429
+    hint_402 = handlers._collect_stage_error_hint(
+        {
+            "diagnostics": {
+                "code": "text_model_failed",
+                "status": 502,
+                "exception_chain": ["ModelQuotaExceededError", "HTTPStatusError"],
+                "response_metadata": {"upstream_status": 402},
+            }
+        }
+    )
+    assert "HTTP 402" in hint_402
+    assert "HTTP 429" not in hint_402
+    assert "余额或可用额度不足" in hint_402
+
+    monkeypatch.setenv("AUDIT_MODEL_RETRY_BASE_SECONDS", "0.05")
+    host = SimpleNamespace(data_dir=tmp_path, shared_data_dir=tmp_path / "shared")
+    _host_db(host)
+    source = tmp_path / "source.pdf"
+    _make_single_page_pdf(source)
+    store = HostDocumentRepository(host)
+    doc = await store.create({
+        "id": "doc-http-402",
+        "user_id": "alice",
+        "file_name": "source.pdf",
+        "file_path": str(source),
+        "extension": ".pdf",
+        "size": source.stat().st_size,
+        "sha256": "",
+    })
+    prepared_pdf = tmp_path / "documents" / doc["id"] / "prepared.pdf"
+    _make_single_page_pdf(prepared_pdf)
+
+    monkeypatch.setattr(audit_preparation, "prepare_report", lambda *_a, **_kw: {"pdf": str(prepared_pdf)})
+    monkeypatch.setattr(audit_preparation, "prepare_visual_pdf", lambda *_a, **_kw: {"pdf": str(source)})
+
+    async def fake_snapshot(_host: Any, _out: Path, **_kw: Any) -> dict[str, Any]:
+        return {"material_paths": [], "rules_dir": SCRIPTS_DIR.parent / "rules"}
+
+    monkeypatch.setattr(audit_service.standards_service, "snapshot_audit_library", fake_snapshot)
+
+    upstream_text_calls = 0
+
+    async def mid_run_402_text(**_kwargs: Any) -> str:
+        nonlocal upstream_text_calls
+        upstream_text_calls += 1
+        if upstream_text_calls == 1:
+            return "index stage ok before credits ran out"
+        raise ProviderHttpRuntimeError(
+            "Provider text model operation failed: ModelQuotaExceededError",
+            status_code=502,
+            code="text_model_failed",
+            response_metadata={"upstream_status": 402},
+            exception_chain=["ModelQuotaExceededError", "HTTPStatusError"],
+        )
+
+    async def fake_mid_run_audit_prepared(_pdf: Path, _mats: Any, attempt_dir: Path, submit: Any, **_kw: Any) -> dict[str, Any]:
+        first = await submit("stage 1")
+        assert first == "index stage ok before credits ran out"
+        for _ in range(4):
+            try:
+                await submit("subsequent stage")
+            except Exception:
+                pass
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        from docx import Document
+
+        out_docx = attempt_dir / "audit-report.docx"
+        word = Document()
+        word.add_paragraph("incomplete shell")
+        word.save(out_docx)
+        (attempt_dir / "audit.md").write_text("# 审核报告\n**总评：待复核**\n", encoding="utf-8")
+        return {
+            "report_file": str(out_docx),
+            "report_docx": str(out_docx),
+            "report_format": "docx",
+            "completion_status": "needs_review",
+            "report_generated_at": "2026-12-18T12:00:00+00:00",
+        }
+
+    monkeypatch.setattr(run_document_audit, "audit_prepared", fake_mid_run_audit_prepared)
+    context = SimpleNamespace(
+        host=host,
+        model_bucket_key="openrouter-402-test",
+        run_text=mid_run_402_text,
+        run_visual=lambda **_kw: "ok",
+    )
+    await audit_service._run_document_audit(context, store, doc, tmp_path / "runs" / "attempt-402")
+
+    # 1st call succeeded, 2nd call hit 402 with 0 retries, calls 3..5 short-circuited via long_quota_error_by_kind
+    assert upstream_text_calls == 2
+    bucket = audit_service._get_audit_scheduler().bucket("token:openrouter-402-test")
+    assert bucket.throttle_streak == 0
+    assert not bucket.is_throttled()
+    updated = await store.get(doc["id"], "alice")
+    assert updated["status"] == "failed"
+    assert updated["error_code"] == "model_quota"
+    assert "HTTP 402" in updated["error_message"]
+    assert "余额或可用额度不足" in updated["error_message"]
