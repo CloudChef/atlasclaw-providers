@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
 
+from _bg_pool import run_bg_audit
 from audit_index import ValidatedIndexArtifact
 from audit_project_prompts import (
     build_cross_group_planner_prompt,
@@ -3112,7 +3113,7 @@ async def execute_audit(
                 precheck_facts_payload,
                 precheck_facts_markdown,
                 reused_idx_cnt,
-            ) = await asyncio.to_thread(_execute_local_precheck_sync)
+            ) = await run_bg_audit(_execute_local_precheck_sync)
             manifest["precheck"] = {
                 "status": "complete",
                 "duration_seconds": round(time.perf_counter() - precheck_started, 3),

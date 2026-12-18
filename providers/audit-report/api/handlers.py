@@ -29,6 +29,7 @@ if str(_API_DIR) not in sys.path:
     sys.path.insert(0, str(_API_DIR))
 
 import importlib
+import bg_executors as _bg_executors_mod
 import audit_service as _audit_service_mod
 import admin_audit_service
 import desensitization_service
@@ -82,10 +83,12 @@ def _hot_reload_sibling_if_stale(
     return reloaded
 
 
+_bg_executors_mod = _hot_reload_sibling_if_stale(_bg_executors_mod)
 _store_mod = _hot_reload_sibling_if_stale(_store_mod)
 HostDocumentRepository = _store_mod.HostDocumentRepository
 _report_page_links_mod = _hot_reload_sibling_if_stale(_report_page_links_mod)
 link_report_pages = _report_page_links_mod.link_report_pages
+standards_service = _hot_reload_sibling_if_stale(standards_service)
 _audit_service_mod = _hot_reload_sibling_if_stale(_audit_service_mod, preserve_dicts=("_TASKS",))
 admin_audit_service = _hot_reload_sibling_if_stale(admin_audit_service)
 desensitization_service = _hot_reload_sibling_if_stale(

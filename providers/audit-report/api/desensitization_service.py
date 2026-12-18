@@ -37,6 +37,7 @@ _API_DIR = Path(__file__).resolve().parent
 if str(_API_DIR) not in sys.path:
     sys.path.insert(0, str(_API_DIR))
 
+from bg_executors import run_in_bg_desens
 from errors import ProviderError
 import standards_service
 from storage import report_data_dir, resolve_owned_document_dir
@@ -1496,7 +1497,7 @@ async def backfill_standards_desensitization(
                 if force:
                     record_dir = standards_service.standard_dir(context.host, ident)
                     source_path = standards_service._contained_file(Path(str(rec.get("file_path") or "")), record_dir)
-                    manifest = await asyncio.to_thread(
+                    manifest = await run_in_bg_desens(
                         pre_desensitize_standard_sync, record_dir, source_path,
                         str(rec.get("file_name") or source_path.name),
                         ocr_cache_dir=_ocr_cache_root(context.host),
@@ -2058,7 +2059,7 @@ def schedule_document_desensitization_prewarm(host: Any, document: dict[str, Any
                     return
                 if not file_path.is_file():
                     return
-                await asyncio.to_thread(_prewarm_document_desensitization_sync, host, dict(document))
+                await run_in_bg_desens(_prewarm_document_desensitization_sync, host, dict(document))
         except Exception:
             logger.debug("Background desensitization pre-warm skipped for %s", doc_id, exc_info=True)
         finally:
@@ -2248,7 +2249,7 @@ async def start_prepare_document_desensitization(
             _PREPARE_WAITING_COUNT += 1
             ahead = max(1, _PREPARE_WAITING_COUNT)
             queue_msg = f"正在排队等待本地脱敏（前方还有 {ahead} 份文档）…"
-            await asyncio.to_thread(_save_state, "preparing", 5, queue_msg)
+            await run_in_bg_desens(_save_state, "preparing", 5, queue_msg)
             await store.update(doc_id, progress=5, progress_text=queue_msg)
             try:
                 await prep_sem.acquire()
@@ -2258,7 +2259,7 @@ async def start_prepare_document_desensitization(
             await prep_sem.acquire()
         _PREPARE_ACTIVE_COUNT += 1
         try:
-            await asyncio.to_thread(_save_state, "preparing", 10, "正在本地脱敏待审核主文档")
+            await run_in_bg_desens(_save_state, "preparing", 10, "正在本地脱敏待审核主文档")
             await store.update(doc_id, progress=10, progress_text="正在本地脱敏待审核主文档")
 
             ocr_cache = _ocr_cache_root(host)
@@ -2276,7 +2277,7 @@ async def start_prepare_document_desensitization(
                 highest_pct = bounded
                 _save_state("preparing", bounded, msg)
 
-            report_item, sig_presence = await asyncio.to_thread(
+            report_item, sig_presence = await run_in_bg_desens(
                 _prepare_main_report_item_sync,
                 doc_root, file_path, str(document.get("file_name") or file_path.name),
                 des_root / "report" / "report_main",
@@ -2290,7 +2291,7 @@ async def start_prepare_document_desensitization(
 
             # 2. Supplementary attachments (real-time full desensitization)
             if attachment_records:
-                await asyncio.to_thread(_save_state, "preparing", 76, f"正在本地脱敏 {len(attachment_records)} 份补充附件…")
+                await run_in_bg_desens(_save_state, "preparing", 76, f"正在本地脱敏 {len(attachment_records)} 份补充附件…")
                 await store.update(doc_id, progress=76, progress_text=f"正在本地脱敏补充附件（{len(attachment_records)} 份）")
             for att in attachment_records:
                 att_id = str(att["id"])
@@ -2300,7 +2301,7 @@ async def start_prepare_document_desensitization(
                 is_img = att_ext in IMAGE_EXTENSIONS
                 item_id = f"att_{att_id}"
                 item_dir = des_root / "attachment" / item_id
-                res = await asyncio.to_thread(
+                res = await run_in_bg_desens(
                     skill["bundle"].desensitize_file,
                     att_src, item_dir,
                     profile="lab-audit-report",
@@ -2351,7 +2352,7 @@ async def start_prepare_document_desensitization(
                 ))
 
             # 3. Shared Standards (zero-wait reuse < 50ms when pre-desensitized!)
-            await asyncio.to_thread(_save_state, "preparing", 86, f"正在载入 {len(standard_records)} 份共享检测标准…")
+            await run_in_bg_desens(_save_state, "preparing", 86, f"正在载入 {len(standard_records)} 份共享检测标准…")
             await store.update(doc_id, progress=86, progress_text=f"正在载入共享标准（{len(standard_records)} 份）")
             for rec in standard_records:
                 sid = str(rec["id"])
@@ -2359,12 +2360,12 @@ async def start_prepare_document_desensitization(
                 s_cat = standards_service.material_type(rec)
                 rec_dir = standards_service.standard_dir(host, sid)
                 s_src = standards_service._contained_file(Path(str(rec.get("file_path") or "")), rec_dir)
-                s_sha = str(rec.get("sha256") or "") or await asyncio.to_thread(_sha256_file, s_src)
+                s_sha = str(rec.get("sha256") or "") or await run_in_bg_desens(_sha256_file, s_src)
                 item_id = f"std_{sid}"
                 item_dir = des_root / "standard" / item_id
                 item_dir.mkdir(parents=True, exist_ok=True)
 
-                cached_std = await asyncio.to_thread(load_valid_standard_desensitization, rec_dir, s_sha)
+                cached_std = await run_in_bg_desens(load_valid_standard_desensitization, rec_dir, s_sha)
                 if cached_std is None:
                     raise ProviderError(
                         f"审核前校验未通过：共享检测标准文档「{s_name}」尚未完成脱敏，请先在「共享检测标准库」执行脱敏后再审核。",
@@ -2373,14 +2374,14 @@ async def start_prepare_document_desensitization(
                     )
                 reused_std = False
                 base_des = Path(str(cached_std["desensitized_path"])).resolve()
-                if not norm_terms or not await asyncio.to_thread(_file_contains_any_term_fast, base_des, norm_terms):
+                if not norm_terms or not await run_in_bg_desens(_file_contains_any_term_fast, base_des, norm_terms):
                     reused_std = True
                     dest_file = item_dir / f"desensitized{base_des.suffix.lower()}"
-                    await asyncio.to_thread(_link_or_copy, base_des, dest_file)
+                    await run_in_bg_desens(_link_or_copy, base_des, dest_file)
                     std_manifest = cached_std
                 elif base_des.suffix.lower() == ".pdf":
                     dest_file = (item_dir / "desensitized.pdf").resolve()
-                    ov_stats = await asyncio.to_thread(
+                    ov_stats = await run_in_bg_desens(
                         skill["report"].overlay_pdf_custom_redactions,
                         base_des, dest_file,
                         base_meta=cached_std.get("stats") if isinstance(cached_std.get("stats"), dict) else {},
@@ -2403,7 +2404,7 @@ async def start_prepare_document_desensitization(
                     }
                 else:
                     # Run-specific custom terms actually matched in shared standard: apply fast text pass on pre-desensitized copy
-                    res = await asyncio.to_thread(
+                    res = await run_in_bg_desens(
                         skill["bundle"].desensitize_file,
                         base_des, item_dir,
                         profile="lab-audit-report",
@@ -2495,9 +2496,9 @@ async def start_prepare_document_desensitization(
                 "created_at": _now(),
                 "updated_at": _now(),
             }
-            await asyncio.to_thread(_write_json, des_root / "bundle-manifest.json", manifest)
+            await run_in_bg_desens(_write_json, des_root / "bundle-manifest.json", manifest)
             if all_sig_presence:
-                await asyncio.to_thread(
+                await run_in_bg_desens(
                     (des_root / "signature-presence.json").write_text,
                     json.dumps(all_sig_presence, ensure_ascii=False, indent=2), encoding="utf-8",
                 )
@@ -2517,10 +2518,10 @@ async def start_prepare_document_desensitization(
                             if len(warm_pages) >= 4:
                                 break
                     for wp in warm_pages:
-                        await asyncio.to_thread(_render_pdf_page_preview, rpt_pdf, des_root / "preview-cache", p_key, wp, 130)
+                        await run_in_bg_desens(_render_pdf_page_preview, rpt_pdf, des_root / "preview-cache", p_key, wp, 130)
             except Exception:
                 logger.debug("Eager preview pre-render skipped", exc_info=True)
-            await asyncio.to_thread(_save_state, "awaiting_confirmation", 100, "文档脱敏已完成，等待确认脱敏文档")
+            await run_in_bg_desens(_save_state, "awaiting_confirmation", 100, "文档脱敏已完成，等待确认脱敏文档")
             await store.update(
                 doc_id,
                 status="awaiting_confirmation",
@@ -2565,7 +2566,7 @@ async def start_prepare_document_desensitization(
             logger.exception("Local desensitization preparation failed for document %s", doc_id)
             friendly_err = _friendly_desensitization_error(exc)
             try:
-                await asyncio.to_thread(_save_state, "failed", 100, "脱敏准备失败", error=friendly_err)
+                await run_in_bg_desens(_save_state, "failed", 100, "脱敏准备失败", error=friendly_err)
             except OSError:
                 logger.warning("Could not persist failed state.json for %s", doc_id, exc_info=True)
             await store.update(
@@ -3032,10 +3033,10 @@ async def apply_document_redactions(
                 if str(it.get("item_id")) in affected_ids:
                     _rederive_item_sync(host, doc_root, des_root, manifest, it, global_terms=global_terms, ocr_cache=ocr_cache)
 
-        await asyncio.to_thread(_apply_all)
+        await run_in_bg_desens(_apply_all)
         manifest["bundle_sha256"] = _recompute_bundle_sha(manifest["items"])
         manifest["updated_at"] = _now()
-        await asyncio.to_thread(_write_json, des_root / "bundle-manifest.json", manifest)
+        await run_in_bg_desens(_write_json, des_root / "bundle-manifest.json", manifest)
 
         report_item = next((i for i in manifest["items"] if i.get("category") == "report"), None)
         if report_item:

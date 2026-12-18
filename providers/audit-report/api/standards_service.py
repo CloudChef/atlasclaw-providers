@@ -32,6 +32,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from bg_executors import run_in_bg_audit, run_in_bg_desens
 from storage import has_configured_shared_data_dir, shared_data_dir
 from library_repository import LibraryRepository
 
@@ -921,7 +922,7 @@ async def prepare_standard(
         except ValueError as exc:
             raise ValueError("shared record directory escapes the library root") from exc
         source = _contained_file(source, record_dir)
-        actual_source_sha = await asyncio.to_thread(_sha256, source)
+        actual_source_sha = await run_in_bg_desens(_sha256, source)
         expected = str(record.get("sha256") or "").strip().lower()
         if expected and actual_source_sha != expected:
             raise ValueError("source SHA-256 differs from the uploaded record")
@@ -930,7 +931,7 @@ async def prepare_standard(
         desens_fields: dict[str, Any] = {}
         try:
             import desensitization_service
-            des_manifest = await asyncio.to_thread(
+            des_manifest = await run_in_bg_desens(
                 desensitization_service.pre_desensitize_standard_sync,
                 record_dir,
                 source,
@@ -970,13 +971,13 @@ async def prepare_standard(
             sys.path.insert(0, str(scripts))
         if material_type(record) == "audit_rules":
             from selected_rules import read_rule_document
-            rules = await asyncio.to_thread(read_rule_document, effective_source,
+            rules = await run_in_bg_desens(read_rule_document, effective_source,
                                             document_id=standard_id, file_name=record["file_name"],
                                             rule_sheets=record.get("rule_sheets"))
             sha = actual_source_sha
             material = {"sha256": sha, "content": json.dumps(rules, ensure_ascii=False),
                         "source_position": [item["source_position"] for item in rules]}
-            existing_plan = await asyncio.to_thread(
+            existing_plan = await run_in_bg_desens(
                 _load_valid_execution_plan, record_dir, sha, record.get("rule_sheets"),
             )
             existing_direct = {
@@ -987,7 +988,7 @@ async def prepare_standard(
             if submit_text is not None:
                 from rule_analyzer import analyze_rules_with_llm
                 plan_override = await analyze_rules_with_llm(rules, submit_text, allow_direct_ids=existing_direct)
-            await asyncio.to_thread(
+            await run_in_bg_desens(
                 _write_preprocessed_artifact, record_dir, category, sha,
                 rules=rules, rule_sheets=record.get("rule_sheets"),
                 existing_direct_ids=existing_direct, plan_override=plan_override,
@@ -995,9 +996,9 @@ async def prepare_standard(
             )
         else:
             from audit_materials import read_material
-            material = await asyncio.to_thread(read_material, effective_source)
+            material = await run_in_bg_desens(read_material, effective_source)
             material_indexed = {**material, "sha256": actual_source_sha}
-            await asyncio.to_thread(
+            await run_in_bg_desens(
                 _write_preprocessed_artifact, record_dir, category, actual_source_sha,
                 material=material_indexed, desensitized_sha256=desensitized_sha,
             )
@@ -1127,7 +1128,7 @@ async def compile_standard(host: Any, standard_id: str) -> None:
         source = _contained_file(source, record_dir)
         await update_standard(host, standard_id, desensitization_status="preparing", status=STATUS_COMPILING, error_message="")
         import desensitization_service
-        des_manifest = await asyncio.to_thread(
+        des_manifest = await run_in_bg_desens(
             desensitization_service.pre_desensitize_standard_sync,
             record_dir,
             source,
@@ -1651,8 +1652,8 @@ async def snapshot_audit_library(
 
 
 async def _snapshot_thread(function: Any, *args: Any, **kwargs: Any) -> Any:
-    """Run blocking snapshot work off-loop and join it before cancellation releases locks."""
-    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    """Run blocking snapshot work on the dedicated background audit pool."""
+    worker = asyncio.create_task(run_in_bg_audit(function, *args, **kwargs))
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
