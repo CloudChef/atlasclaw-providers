@@ -32,7 +32,7 @@ import admin_audit_service
 import desensitization_service
 from errors import ProviderError
 from report_no import extract_report_no
-from report_page_links import link_report_pages
+import report_page_links as _report_page_links_mod
 import standards_service
 from storage import report_data_dir, resolve_owned_document_dir
 from store import HostDocumentRepository
@@ -80,6 +80,8 @@ def _hot_reload_sibling_if_stale(
     return reloaded
 
 
+_report_page_links_mod = _hot_reload_sibling_if_stale(_report_page_links_mod)
+link_report_pages = _report_page_links_mod.link_report_pages
 _audit_service_mod = _hot_reload_sibling_if_stale(_audit_service_mod, preserve_dicts=("_TASKS",))
 admin_audit_service = _hot_reload_sibling_if_stale(admin_audit_service)
 desensitization_service = _hot_reload_sibling_if_stale(
