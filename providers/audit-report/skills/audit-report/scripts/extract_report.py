@@ -655,7 +655,10 @@ def _extract_pdf_unlocked(
 
         if extract_tables and len(stripped) >= 20:
             try:
-                found = page.find_tables()
+                try:
+                    found = page.find_tables(use_layout=False)
+                except TypeError:
+                    found = page.find_tables()
             except Exception:
                 found = None
             if found is not None:

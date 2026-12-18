@@ -969,6 +969,38 @@ test('custom keyword update uses blocking progress bar modal without active-term
   assert.match(css, /\.desens-busy-bar-track\b/);
 });
 
+test('friendlyDesensError and formatStageErrorHint convert internal English errors into customer-friendly Chinese', async () => {
+  const mod = await import(pathToFileURL(path.join(uiPath, 'desensitization.js')).href);
+
+  const desensMsg = mod.friendlyDesensError('Local desensitization failed; no model request was made');
+  assert.doesNotMatch(desensMsg, /Local desensitization failed/i);
+  assert.match(desensMsg, /本地文档脱敏处理异常/);
+
+  for (const raw of [
+    'ProviderHttpRuntimeError · visual_model_failed · HTTP 502',
+    'ProviderHttpRuntimeError · text_model_failed',
+    'ProviderHttpRuntimeError',
+    'ModelRateLimitError · visual_model_failed · HTTP 429（触发上游限流或配额已达上限，预计约 66.3 小时后恢复）',
+    'ModelBindingError：未绑定已开启视觉（Vision）能力的可用模型，请在模型管理中勾选 Vision 并确认策略白名单',
+  ]) {
+    const clean = mod.formatStageErrorHint(raw);
+    assert.ok(clean.length > 0);
+    assert.doesNotMatch(clean, /ProviderHttpRuntimeError|ModelRateLimitError|ModelBindingError|visual_model_failed|text_model_failed/);
+  }
+
+  const quotaClean = mod.formatStageErrorHint(
+    'ModelRateLimitError · visual_model_failed · HTTP 429（触发上游限流或配额已达上限，预计约 66.3 小时后恢复）'
+  );
+  assert.match(quotaClean, /HTTP 429/);
+  assert.match(quotaClean, /预计约 66\.3 小时后恢复/);
+
+  assert.match(appSource, /formatStageErrorHint\(st\.error_hint\)/);
+  assert.match(desensSource, /if \(data\.status === 'failed'\)\s*\{\s*wb\.manifest = null;/);
+  assert.match(desensSource, /els\.desensPreviewHeader\.innerHTML = ''/);
+  assert.match(desensSource, /els\.desensPreviewToolbar\.innerHTML = ''/);
+});
+
+
 
 
 
