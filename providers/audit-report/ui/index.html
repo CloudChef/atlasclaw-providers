@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=48" />
+  <link rel="stylesheet" href="style.css?v=49" />
 </head>
 <body>
   <main class="audit-page">
@@ -144,7 +144,7 @@
               <p id="reportAttachmentsDescription">您可以上传额外试验大纲、测试计划、原始记录、委托单等文件用于交叉验证.</p>
             </div>
             <button type="button" class="btn" id="addAttachmentButton">＋ 添加附件</button>
-            <input type="file" id="attachmentInput" accept=".pdf,.doc,.docx,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif" multiple hidden />
+            <input type="file" id="attachmentInput" accept=".pdf,.doc,.docx,.wps,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.et,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif" multiple hidden />
           </div>
           <div id="attachmentChoices" class="material-choices attachment-choices"></div>
           <div id="attachmentUploadErrors" class="upload-error-list" hidden></div>
@@ -419,10 +419,10 @@
         <h2 id="uploadTitle">上传文档</h2>
         <button type="button" class="modal-close-btn" id="closeUploadIcon" aria-label="关闭">&times;</button>
       </div>
-      <input type="file" id="fileInput" accept=".pdf,.docx" multiple hidden />
+      <input type="file" id="fileInput" accept=".pdf,.doc,.docx,.wps" multiple hidden />
       <label class="dropzone" id="dropzone">
-        <strong>拖拽 PDF 或 Word (.docx) 待审核文档到此处</strong>
-        <span>或点击选择文件（仅支持 .pdf、.docx 格式）</span>
+        <strong>拖拽 PDF、Word (.docx / .doc) 或 WPS (.wps) 待审核文档到此处</strong>
+        <span>或点击选择文件（支持 .pdf、.docx、.doc、.wps 格式）</span>
       </label>
       <ul class="upload-list" id="uploadList"></ul>
       <div class="modal-actions">
@@ -559,6 +559,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=68"></script>
+  <script type="module" src="app.js?v=69"></script>
 </body>
 </html>

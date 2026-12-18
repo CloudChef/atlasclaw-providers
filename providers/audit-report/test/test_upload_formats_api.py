@@ -90,7 +90,7 @@ def _payload(extension: str) -> bytes:
         with pymupdf.open() as pdf:
             pdf.new_page().insert_text((40, 60), "report")
             return pdf.tobytes()
-    if extension in {".doc", ".xls"}:
+    if extension in {".doc", ".wps", ".xls", ".et"}:
         return b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(32)
     if extension in {".docx", ".xlsx", ".xlsm"}:
         if extension == ".docx":
@@ -134,7 +134,7 @@ async def test_all_upload_entrances_store_each_validated_format(
             with pytest.raises(ProviderError) as err:
                 await handlers.upload_document(request, context)
             assert err.value.code == "unsupported_file"
-            assert "PDF" in str(err.value) and "DOCX" in str(err.value).upper()
+            assert "PDF" in str(err.value) and "WPS" in str(err.value).upper()
             return
         result = await handlers.upload_document(request, context)
         stored = Path((await handlers._store(context).get(result["id"], "alice"))["file_path"])

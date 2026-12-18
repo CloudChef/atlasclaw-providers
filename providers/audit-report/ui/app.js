@@ -133,8 +133,8 @@ const MESSAGES = {
     incompleteFindings: '0 条已确认问题 · {review} 条待复核',
     incompleteNoFindings: '报告已生成，部分结论未明确，请核查待复核项',
     uploadTitle: '上传文档',
-    dropzone: '拖拽 PDF 或 Word (.docx) 待审核文档到此处',
-    dropzoneHint: '或点击选择文件（仅支持 .pdf、.docx 格式）',
+    dropzone: '拖拽 PDF、Word (.docx / .doc) 或 WPS (.wps) 待审核文档到此处',
+    dropzoneHint: '或点击选择文件（支持 .pdf、.docx、.doc、.wps 格式）',
     cancel: '取消',
     confirmUpload: '开始上传',
     uploadingButton: '正在上传…',
@@ -153,7 +153,7 @@ const MESSAGES = {
     colCheck: '检查项',
     colVerdict: '判定',
     colPage: '审核 PDF 页码',
-    docxPageNotice: 'DOCX 转换后可能重新分页；这里的页码对应审核 PDF，请用脱敏 PDF 或证据截图定位。',
+    docxPageNotice: 'Word / WPS 文档转换后可能重新分页；这里的页码对应审核 PDF，请用脱敏 PDF 或证据截图定位。',
     pageValue: '第 {page} 页',
     colDetail: '问题与整改建议',
     colEvidence: '证据截图',
@@ -169,7 +169,7 @@ const MESSAGES = {
     viewStandards: '共享检测标准库',
     viewAdminAudit: '系统审计',
     uploadStandard: '上传检测标准',
-    standardHint: '支持 PDF、Word、Markdown、文本、Excel、JSON、XML 和图片格式。共享资料根据角色授权显示。',
+    standardHint: '支持 PDF、Word/WPS、Markdown、文本、Excel/WPS表格、JSON、XML 和图片格式。共享资料根据角色授权显示。',
     colStandardName: '资料文件',
     colStandardType: '资料类别',
     colStandardTags: '标签',
@@ -201,14 +201,14 @@ const MESSAGES = {
     ruleSheetsRequired: '请选择至少一个审核工作表。',
     recompile: '重新编译',
     recompileStarted: '已重新开始编译',
-    unsupportedStandard: '仅支持 .pdf、.doc、.docx、.md、.markdown、.txt、.xls、.xlsx、.xlsm、.json、.xml、.png、.jpg、.jpeg、.webp、.bmp、.tif、.tiff、.gif 文件',
+    unsupportedStandard: '仅支持 .pdf、.doc、.docx、.wps、.md、.markdown、.txt、.xls、.xlsx、.xlsm、.et、.json、.xml、.png、.jpg、.jpeg、.webp、.bmp、.tif、.tiff、.gif 文件',
     download: '下载',
     uploading: '正在上传 {name}',
     uploadFailed: '上传失败：{message}',
     auditStarted: '已开始审核',
     auditFailed: '操作失败：{message}',
     deleted: '已删除',
-    unsupported: '待审核主文档仅支持 .pdf、.docx 文件（其他格式请在资料页作为补充附件或共享标准上传）',
+    unsupported: '待审核主文档仅支持 .pdf、.docx、.doc、.wps 文件（其他格式请在资料页作为补充附件或共享标准上传）',
     grades: 'A 级 {A} · B 级 {B} · C 级 {C}',
     progress: '审核中 · {progress}%',
     failedSummary: '审核失败',
@@ -529,14 +529,14 @@ const MESSAGES = {
     ruleSheetsRequired: 'Select at least one rule worksheet.',
     recompile: 'Recompile',
     recompileStarted: 'Recompiling',
-    unsupportedStandard: 'Only .pdf, .doc, .docx, .md, .markdown, .txt, .xls, .xlsx, .xlsm, .json, .xml, .png, .jpg, .jpeg, .webp, .bmp, .tif, .tiff, and .gif files are supported',
+    unsupportedStandard: 'Only .pdf, .doc, .docx, .wps, .md, .markdown, .txt, .xls, .xlsx, .xlsm, .et, .json, .xml, .png, .jpg, .jpeg, .webp, .bmp, .tif, .tiff, and .gif files are supported',
     download: 'Download',
     uploading: 'Uploading {name}',
     uploadFailed: 'Upload failed: {message}',
     auditStarted: 'Audit started',
     auditFailed: 'Action failed: {message}',
     deleted: 'Deleted',
-    unsupported: 'Main reports only support .pdf and .docx files (upload other formats as attachments or shared standards)',
+    unsupported: 'Main reports only support .pdf, .docx, .doc, and .wps files (upload other formats as attachments or shared standards)',
     grades: 'A {A} · B {B} · C {C}',
     progress: 'Auditing · {progress}%',
     failedSummary: 'Audit failed',
@@ -682,10 +682,10 @@ const MESSAGES = {
   },
 };
 
-const SUPPORTED_REPORT_UPLOAD_EXTENSIONS = ['.pdf', '.docx'];
+const SUPPORTED_REPORT_UPLOAD_EXTENSIONS = ['.pdf', '.doc', '.docx', '.wps'];
 
 const SUPPORTED_UPLOAD_EXTENSIONS = [
-  '.pdf', '.doc', '.docx', '.md', '.markdown', '.txt', '.xls', '.xlsx', '.xlsm', '.json', '.xml',
+  '.pdf', '.doc', '.docx', '.wps', '.md', '.markdown', '.txt', '.xls', '.xlsx', '.xlsm', '.et', '.json', '.xml',
   '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif',
 ];
 
@@ -704,7 +704,9 @@ function partitionUploadFiles(fileList, allowedExtensions = SUPPORTED_UPLOAD_EXT
 function fileBadge(filename) {
   const extension = (String(filename || '').match(/\.[^.]+$/)?.[0] || '.pdf').toLowerCase();
   const label = extension.slice(1).toUpperCase();
-  const type = extension === '.docx' ? 'docx' : (extension === '.pdf' ? 'pdf' : (['.xls', '.xlsx', '.xlsm'].includes(extension) ? 'excel' : ''));
+  const type = ['.docx', '.doc'].includes(extension)
+    ? 'docx'
+    : (extension === '.wps' ? 'wps' : (extension === '.pdf' ? 'pdf' : (['.xls', '.xlsx', '.xlsm', '.et'].includes(extension) ? 'excel' : '')));
   return `<span class="file-badge ${type}">${escapeHtml(label)}</span>`;
 }
 
@@ -1813,7 +1815,7 @@ function openTagUpdateDialog() {
   if (ids.length === 1) {
     selectedStandard = state.standards.find(item => String(item.id) === String(ids[0]));
   }
-  const isExcel = selectedStandard && ['.xlsx', '.xlsm'].includes(String(selectedStandard.extension || '').toLowerCase());
+  const isExcel = selectedStandard && ['.xls', '.xlsx', '.xlsm', '.et'].includes(String(selectedStandard.extension || '').toLowerCase());
   const originalSheets = (selectedStandard?.rule_sheets || []).map(String);
   const initialType = selectedStandard?.material_type || '';
   const showSheets = Boolean(isExcel && initialType === 'audit_rules');
@@ -2710,7 +2712,7 @@ function evidenceUrl(documentId, image) {
 
 function renderResults(payload, auditPdfUrl = '') {
   const incomplete = payload.completion_status === 'needs_review';
-  const docxPageNotice = String(payload.file_name || '').toLowerCase().endsWith('.docx')
+  const docxPageNotice = ['.docx', '.doc', '.wps'].some(ext => String(payload.file_name || '').toLowerCase().endsWith(ext))
     ? `<p class="muted">${escapeHtml(t('docxPageNotice'))}</p>` : '';
   const counts = payload.counts || {};
   const findings = [...(payload.findings || []), ...(payload.review_findings || [])];

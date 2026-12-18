@@ -41,7 +41,12 @@ from errors import ProviderError
 import standards_service
 from storage import report_data_dir, resolve_owned_document_dir
 from store import HostDocumentRepository
-from upload_types import SUPPORTED_SUFFIXES, validate_upload
+from upload_types import (
+    REPORT_DOCUMENT_SUFFIXES,
+    SUPPORTED_SUFFIXES,
+    WORD_DOCUMENT_SUFFIXES,
+    validate_upload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +163,7 @@ def _friendly_desensitization_error(exc: BaseException | str) -> str:
     else:
         raw = str(exc or "")
         if "A readable PDF or DOCX report is required" in raw:
-            return "待审核主文档仅支持 PDF (.pdf) 或 Word (.docx) 格式（其他参考资料请在资料页作为补充附件或共享标准上传）。"
+            return "待审核主文档仅支持 PDF (.pdf)、Word (.docx / .doc) 或 WPS (.wps) 格式（其他参考资料请在资料页作为补充附件或共享标准上传）。"
         win_err = getattr(exc, "winerror", None)
         if (
             isinstance(exc, PermissionError)
@@ -498,6 +503,41 @@ def _render_pdf_page_preview(
         return png_bytes, headers
 
 
+def _resolve_converted_preview_source(
+    desensitized_path: Path,
+    original_path: Path | None,
+    *,
+    kind: str,
+) -> tuple[Path | None, tempfile.TemporaryDirectory[str] | None]:
+    """Return an OOXML `.docx` or `.xlsx` counterpart for legacy `.doc`/`.wps`/`.xls`/`.et` preview."""
+    if original_path is None or not original_path.is_file():
+        return None, None
+    ext = original_path.suffix.lower()
+    if kind == "docx":
+        if ext == ".docx" and zipfile.is_zipfile(original_path):
+            return original_path, None
+        sibling = desensitized_path.parent / "converted_source.docx"
+        if sibling.is_file() and zipfile.is_zipfile(sibling):
+            return sibling, None
+        scripts = _skill_scripts_dir()
+        if str(scripts) not in sys.path:
+            sys.path.insert(0, str(scripts))
+        from extract_report import ensure_docx_file
+        tmp = tempfile.TemporaryDirectory(prefix="preview-docx-")
+        return ensure_docx_file(original_path, Path(tmp.name)), tmp
+    if ext in {".xlsx", ".xlsm"} and zipfile.is_zipfile(original_path):
+        return original_path, None
+    sibling_x = desensitized_path.parent / "converted_source.xlsx"
+    if sibling_x.is_file() and zipfile.is_zipfile(sibling_x):
+        return sibling_x, None
+    scripts = _skill_scripts_dir()
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    from extract_report import ensure_xlsx_file
+    tmp = tempfile.TemporaryDirectory(prefix="preview-xlsx-")
+    return ensure_xlsx_file(original_path, Path(tmp.name)), tmp
+
+
 def _build_spreadsheet_preview(
     desensitized_path: Path,
     original_path: Path | None,
@@ -509,33 +549,43 @@ def _build_spreadsheet_preview(
 ) -> dict[str, Any]:
     import openpyxl
 
-    target = original_path if (mode == "original" and original_path and original_path.is_file()) else desensitized_path
-    if not target.is_file():
-        raise ProviderError("Spreadsheet file not found.", status_code=404, code="file_not_found")
-    wb = openpyxl.load_workbook(str(target), read_only=True, data_only=True)
-    sheets_out: list[dict[str, Any]] = []
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
-        for ws in wb.worksheets[:12]:
-            rows_out: list[list[str]] = []
-            total_rows = ws.max_row or 0
-            for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols, values_only=True), 1):
-                cells = ["" if v is None else str(v)[:200] for v in row]
-                if any(c.strip() for c in cells) or r_idx <= 5:
-                    rows_out.append(cells)
-            sheets_out.append({
-                "name": ws.title,
-                "total_rows": total_rows,
-                "truncated": total_rows > max_rows,
-                "rows": rows_out,
-            })
+        resolved_orig = None
+        if mode == "original" and original_path and original_path.is_file():
+            resolved_orig, tmp_dir = _resolve_converted_preview_source(
+                desensitized_path, original_path, kind="xlsx",
+            )
+        target = resolved_orig if (mode == "original" and resolved_orig and resolved_orig.is_file()) else desensitized_path
+        if not target.is_file():
+            raise ProviderError("Spreadsheet file not found.", status_code=404, code="file_not_found")
+        wb = openpyxl.load_workbook(str(target), read_only=True, data_only=True)
+        sheets_out: list[dict[str, Any]] = []
+        try:
+            for ws in wb.worksheets[:12]:
+                rows_out: list[list[str]] = []
+                total_rows = ws.max_row or 0
+                for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols, values_only=True), 1):
+                    cells = ["" if v is None else str(v)[:200] for v in row]
+                    if any(c.strip() for c in cells) or r_idx <= 5:
+                        rows_out.append(cells)
+                sheets_out.append({
+                    "name": ws.title,
+                    "total_rows": total_rows,
+                    "truncated": total_rows > max_rows,
+                    "rows": rows_out,
+                })
+        finally:
+            wb.close()
+        return {
+            "preview_type": "spreadsheet",
+            "mode": mode,
+            "sheets": sheets_out,
+            "diff_preview": list(diff_preview or [])[:100],
+        }
     finally:
-        wb.close()
-    return {
-        "preview_type": "spreadsheet",
-        "mode": mode,
-        "sheets": sheets_out,
-        "diff_preview": list(diff_preview or [])[:100],
-    }
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
 
 
 def _build_text_preview(
@@ -684,15 +734,28 @@ def _build_docx_preview(
     import docx
 
     has_orig = bool(original_path and original_path.is_file())
-    target = original_path if (mode == "original" and has_orig) else desensitized_path
-    if not target.is_file():
-        raise ProviderError("DOCX file not found.", status_code=404, code="file_not_found")
-    document = docx.Document(str(target))
-    orig_doc = (
-        docx.Document(str(original_path))
-        if (mode != "original" and has_orig and original_path.resolve() != target.resolve())
-        else None
-    )
+    resolved_orig: Path | None = None
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if has_orig:
+        try:
+            resolved_orig, tmp_dir = _resolve_converted_preview_source(
+                desensitized_path, original_path, kind="docx",
+            )
+        except Exception:
+            resolved_orig = None
+    try:
+        target = resolved_orig if (mode == "original" and resolved_orig and resolved_orig.is_file()) else desensitized_path
+        if not target.is_file():
+            raise ProviderError("DOCX file not found.", status_code=404, code="file_not_found")
+        document = docx.Document(str(target))
+        orig_doc = (
+            docx.Document(str(resolved_orig))
+            if (mode != "original" and resolved_orig is not None and resolved_orig.is_file() and resolved_orig.resolve() != target.resolve())
+            else None
+        )
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
     w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
     headers_out: list[dict[str, Any]] = []
@@ -1181,21 +1244,43 @@ async def replace_standard_desensitized_file(
     standards_service._require_operation(context, "library.manage")
     standard = await standards_service.require_standard_access(context, standard_id)
     record_dir = standards_service.standard_dir(context.host, standard_id)
-    expected_ext = str(standard.get("extension") or Path(str(standard.get("file_name") or "")).suffix).lower()
+    raw_ext = str(standard.get("extension") or Path(str(standard.get("file_name") or "")).suffix).lower()
+    canonical_ext = ".docx" if raw_ext in {".doc", ".wps"} else (".xlsx" if raw_ext in {".xls", ".et"} else raw_ext)
+    allowed_exts = {e for e in (raw_ext, canonical_ext) if e}
     uploaded_ext = Path(uploaded_name or "").suffix.lower()
-    if expected_ext and uploaded_ext != expected_ext:
+    if allowed_exts and uploaded_ext not in allowed_exts:
+        expected_label = " / ".join(sorted(allowed_exts))
         raise ProviderError(
-            f"替换文件格式须与原标准一致（期望 {expected_ext}，实际 {uploaded_ext or '无后缀'}）。",
+            f"替换文件格式须与原标准一致（期望 {expected_label}，实际 {uploaded_ext or '无后缀'}）。",
             status_code=422, code="extension_mismatch",
         )
     des_dir = standard_desensitized_dir(record_dir)
     des_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = des_dir / f".replace-{uuid.uuid4().hex}{uploaded_ext}"
+    final_ext = canonical_ext or uploaded_ext
     try:
         await asyncio.to_thread(tmp_path.write_bytes, file_bytes)
         await asyncio.to_thread(validate_upload, tmp_path, uploaded_name or f"desensitized{uploaded_ext}")
-        dest_path = des_dir / f"desensitized{uploaded_ext}"
-        await asyncio.to_thread(_replace_file_with_retry, tmp_path, dest_path)
+        dest_path = des_dir / f"desensitized{final_ext}"
+        if uploaded_ext in {".doc", ".wps"}:
+            scripts = _skill_scripts_dir()
+            if str(scripts) not in sys.path:
+                sys.path.insert(0, str(scripts))
+            from extract_report import ensure_docx_file
+            conv = await asyncio.to_thread(ensure_docx_file, tmp_path, des_dir / ".replace-conv")
+            await asyncio.to_thread(_replace_file_with_retry, conv, dest_path)
+            shutil.rmtree(des_dir / ".replace-conv", ignore_errors=True)
+        elif uploaded_ext in {".xls", ".et"}:
+            scripts = _skill_scripts_dir()
+            if str(scripts) not in sys.path:
+                sys.path.insert(0, str(scripts))
+            from extract_report import ensure_xlsx_file
+            conv = await asyncio.to_thread(ensure_xlsx_file, tmp_path, des_dir / ".replace-conv")
+            await asyncio.to_thread(_replace_file_with_retry, conv, dest_path)
+            shutil.rmtree(des_dir / ".replace-conv", ignore_errors=True)
+        else:
+            await asyncio.to_thread(_replace_file_with_retry, tmp_path, dest_path)
+        uploaded_ext = final_ext
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -1873,7 +1958,7 @@ def _prewarm_document_desensitization_sync(host: Any, document: dict[str, Any]) 
     """Background upload/setup pre-warm: convert DOCX->PDF and populate base desensitized-report-cache."""
     doc_id = str(document.get("id") or "").strip()
     file_path = Path(str(document.get("file_path") or ""))
-    if not doc_id or not file_path.is_file() or file_path.suffix.lower() not in {".pdf", ".docx"}:
+    if not doc_id or not file_path.is_file() or file_path.suffix.lower() not in REPORT_DOCUMENT_SUFFIXES:
         return False
     doc_root = _doc_dir(host, doc_id, document).resolve()
     ocr_cache = _ocr_cache_root(host)
@@ -1911,7 +1996,7 @@ def schedule_document_desensitization_prewarm(host: Any, document: dict[str, Any
     if str(document.get("status") or "pending") in {"running", "preparing"}:
         return None
     file_path = Path(str(document.get("file_path") or ""))
-    if not file_path.is_file() or file_path.suffix.lower() not in {".pdf", ".docx"}:
+    if not file_path.is_file() or file_path.suffix.lower() not in REPORT_DOCUMENT_SUFFIXES:
         return None
     try:
         loop = asyncio.get_running_loop()
@@ -3814,7 +3899,7 @@ async def try_reuse_confirmed_desensitization_and_start_audit(
         prior_prep = _read_json(prior_prep_dir / "preparation.json") if str(prior_prep_dir) else {}
         prior_replaced = bool((prior_report_item or {}).get("replaced_by_user"))
         needs_layout_upgrade = (
-            file_path.suffix.lower() == ".docx"
+            file_path.suffix.lower() in WORD_DOCUMENT_SUFFIXES
             and not prior_replaced
             and bool(prior_prep)
             and int(prior_prep.get("preparation_version") or 0) < audit_preparation.PREPARATION_VERSION

@@ -24,6 +24,16 @@ from desensitize_visual import desensitize_image
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".json", ".xml", ".csv"}
 SPREADSHEET_EXTENSIONS = {".xlsx", ".xlsm"}
+LEGACY_WORD_EXTENSIONS = {".doc", ".wps"}
+LEGACY_SPREADSHEET_EXTENSIONS = {".xls", ".et"}
+
+
+def _load_office_converter():
+    audit_scripts = Path(__file__).resolve().parents[2] / "audit-report" / "scripts"
+    if str(audit_scripts) not in sys.path:
+        sys.path.insert(0, str(audit_scripts))
+    from extract_report import ensure_docx_file, ensure_xlsx_file
+    return ensure_docx_file, ensure_xlsx_file
 
 
 def desensitize_file(
@@ -82,6 +92,27 @@ def desensitize_file(
         stats["desensitized_sha256"] = sha256_file(out_file)
         stats["output"] = str(out_file)
         stats.setdefault("residual_warnings", [])
+    elif ext in LEGACY_WORD_EXTENSIONS:
+        ensure_docx_file, _ = _load_office_converter()
+        conv_stage = out_dir / ".converted-source"
+        converted_docx = ensure_docx_file(src, conv_stage)
+        saved_converted = out_dir / "converted_source.docx"
+        if converted_docx.resolve() != saved_converted.resolve():
+            shutil.copy2(converted_docx, saved_converted)
+        shutil.rmtree(conv_stage, ignore_errors=True)
+        out_file = out_dir / "desensitized.docx"
+        stats = desensitize_docx(
+            saved_converted,
+            out_file,
+            custom_terms=pol.custom_terms,
+            clear_metadata=True,
+        )
+        stats["source_sha256"] = sha256_file(src)
+        stats["desensitized_sha256"] = sha256_file(out_file)
+        stats["output"] = str(out_file)
+        stats["converted_from"] = ext
+        stats["converted_source"] = str(saved_converted)
+        stats.setdefault("residual_warnings", [])
     elif ext in SPREADSHEET_EXTENSIONS:
         stats = desensitize_spreadsheet(
             src,
@@ -93,6 +124,30 @@ def desensitize_file(
             image_output_dir=out_dir / "images",
             ocr_runner=ocr_runner,
         )
+    elif ext in LEGACY_SPREADSHEET_EXTENSIONS:
+        _, ensure_xlsx_file = _load_office_converter()
+        conv_stage = out_dir / ".converted-source"
+        converted_xlsx = ensure_xlsx_file(src, conv_stage)
+        saved_converted = out_dir / "converted_source.xlsx"
+        if converted_xlsx.resolve() != saved_converted.resolve():
+            shutil.copy2(converted_xlsx, saved_converted)
+        shutil.rmtree(conv_stage, ignore_errors=True)
+        out_file = out_dir / "desensitized.xlsx"
+        stats = desensitize_spreadsheet(
+            saved_converted,
+            out_file,
+            policy=pol,
+            enable_ocr_images=enable_ocr,
+            ocr_model_dir=ocr_model_dir,
+            ocr_cache_dir=cache_path,
+            image_output_dir=out_dir / "images",
+            ocr_runner=ocr_runner,
+        )
+        stats["source_sha256"] = sha256_file(src)
+        stats["desensitized_sha256"] = sha256_file(out_file)
+        stats["output"] = str(out_file)
+        stats["converted_from"] = ext
+        stats["converted_source"] = str(saved_converted)
     elif ext in TEXT_EXTENSIONS:
         stats = desensitize_text_file(src, out_file, policy=pol)
     elif ext in IMAGE_EXTENSIONS:

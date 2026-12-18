@@ -6,9 +6,15 @@ import zipfile
 from pathlib import Path
 
 SUPPORTED_SUFFIXES = frozenset({
-    ".pdf", ".doc", ".docx", ".md", ".markdown", ".txt", ".xls", ".xlsx", ".xlsm",
+    ".pdf", ".doc", ".docx", ".wps", ".md", ".markdown", ".txt", ".xls", ".xlsx", ".xlsm", ".et",
     ".json", ".xml", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif",
 })
+
+REPORT_DOCUMENT_SUFFIXES = frozenset({".pdf", ".docx", ".doc", ".wps"})
+WORD_DOCUMENT_SUFFIXES = frozenset({".docx", ".doc", ".wps"})
+LEGACY_WORD_SUFFIXES = frozenset({".doc", ".wps"})
+SPREADSHEET_DOCUMENT_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xls", ".et"})
+LEGACY_SPREADSHEET_SUFFIXES = frozenset({".xls", ".et"})
 
 
 def validate_upload(path: Path, filename: str) -> str:
