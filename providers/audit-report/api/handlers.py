@@ -1783,7 +1783,21 @@ def _format_diagnostic_hint(
             if m_status:
                 http_status = m_status.group(1)
 
-    if is_rate_limit:
+    is_payment_required = bool(
+        upstream_status == "402"
+        or http_status == "402"
+        or (
+            combined_raw
+            and re.search(
+                r"(?:\bHTTP\s*402\b|\bstatus[_\s=:]*402\b|402\s+Payment\s+Required|payment[_\s]+required|insufficient[_\s]+credits|more\s+credits)",
+                combined_raw,
+                re.IGNORECASE,
+            )
+        )
+    )
+    if is_payment_required:
+        http_status = "402"
+    elif is_rate_limit:
         http_status = "429"
     elif upstream_status:
         http_status = upstream_status
@@ -1805,6 +1819,8 @@ def _format_diagnostic_hint(
         return f"{head}（模型输出中断或上游异常）"
     if err_code in {"text_model_empty", "visual_model_empty"}:
         return f"{head}（模型返回空内容）"
+    if is_payment_required or http_status == "402":
+        return f"{head}（模型账户余额或可用额度不足，请充值或切换模型）"
     if is_rate_limit or err_type in _RATE_LIMIT_DIAG_NAMES or http_status == "429":
         suffix = f"，{retry_after_hint}" if retry_after_hint else ""
         return f"{head}（触发上游限流或配额已达上限{suffix}）"
