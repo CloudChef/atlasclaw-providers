@@ -37,8 +37,8 @@ def _get_visual_cache_lock(cache_dir: Path) -> threading.Lock:
             _VISUAL_CACHE_LOCKS[key] = lock
         return lock
 
-PREPARATION_VERSION = 16
-VISUAL_SOURCE_VERSION = 2
+PREPARATION_VERSION = 17
+VISUAL_SOURCE_VERSION = 3
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 CONVERTIBLE_WORD_SUFFIXES = frozenset({".docx", ".doc", ".wps"})
 SUPPORTED_REPORT_SUFFIXES = frozenset({".pdf", ".docx", ".doc", ".wps"})

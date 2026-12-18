@@ -788,6 +788,165 @@ def desensitize_docx(
     return stats
 
 
+def _coalesce_interleaved_lines(raw_lines: list[dict[str, Any]], pymupdf: Any) -> list[dict[str, Any]]:
+    """Merge co-baseline horizontal text runs split by CJK font fallback while preserving column gaps.
+
+    When a Word/WPS document lacks an explicit East Asian font declaration, PDF exporters (e.g.
+    LibreOffice on Windows) may emit Common Han characters in one CJK font run and Simplified-only
+    Han characters in a second CJK font run at the missing x-positions on the same visual line.
+    MuPDF's rawdict reports those non-monotonic x runs as separate `line` entries. Coalescing
+    lines that share a horizontal baseline and either interleave horizontally or abut tightly
+    (`gap <= 0.25 * line_height`, without colliding character midpoints) restores true reading order
+    without merging distinct table columns.
+    """
+    if len(raw_lines) < 2:
+        return raw_lines
+
+    n = len(raw_lines)
+    parent = list(range(n))
+
+    def _find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def _can_merge(a: dict[str, Any], b: dict[str, Any]) -> bool:
+        if not a.get("horizontal", True) or not b.get("horizontal", True):
+            return False
+        ra, rb = a["rect"], b["rect"]
+        ha, hb = ra.height, rb.height
+        min_h = min(ha, hb)
+        if min_h <= 0 or max(ha, hb) > min_h * 1.65:
+            return False
+        ym_a = 0.5 * (ra.y0 + ra.y1)
+        ym_b = 0.5 * (rb.y0 + rb.y1)
+        if abs(ym_a - ym_b) > min_h * 0.36:
+            return False
+        v_ov = min(ra.y1, rb.y1) - max(ra.y0, rb.y0)
+        if v_ov < min_h * 0.5:
+            return False
+
+        # Check horizontal relationship: interleaved x-extents OR tight single-word abutment
+        x_gap = max(ra.x0, rb.x0) - min(ra.x1, rb.x1)
+        if x_gap > min_h * 0.24:
+            return False
+
+        # Guard against faux-bold duplicate shadow text (identical glyphs drawn at nearly identical x)
+        a_mids = [0.5 * (c["bbox"][0] + c["bbox"][2]) for c in a["chars"] if not str(c.get("c", "")).isspace()]
+        b_mids = [0.5 * (c["bbox"][0] + c["bbox"][2]) for c in b["chars"] if not str(c.get("c", "")).isspace()]
+        if a_mids and b_mids:
+            tol = max(1.2, min_h * 0.14)
+            collisions = sum(1 for bm in b_mids if any(abs(bm - am) < tol for am in a_mids))
+            if collisions > 0 and collisions >= min(len(a_mids), len(b_mids)) * 0.5:
+                return False
+        return True
+
+    # Sort indices by vertical band so we only compare lines near the same y
+    order = sorted(range(n), key=lambda idx: (round(0.5 * (raw_lines[idx]["rect"].y0 + raw_lines[idx]["rect"].y1), 1), raw_lines[idx]["rect"].x0))
+    for pos, i in enumerate(order):
+        ym_i = 0.5 * (raw_lines[i]["rect"].y0 + raw_lines[i]["rect"].y1)
+        hi = raw_lines[i]["rect"].height
+        for j in order[pos + 1:]:
+            ym_j = 0.5 * (raw_lines[j]["rect"].y0 + raw_lines[j]["rect"].y1)
+            if ym_j - ym_i > max(hi, raw_lines[j]["rect"].height) * 0.5:
+                break
+            ri, rj = _find(i), _find(j)
+            if ri != rj and _can_merge(raw_lines[i], raw_lines[j]):
+                parent[rj] = ri
+
+    groups: dict[int, list[int]] = {}
+    for idx in range(n):
+        groups.setdefault(_find(idx), []).append(idx)
+    if len(groups) == n:
+        return raw_lines
+
+    merged_out: list[dict[str, Any]] = []
+    seen_roots: set[int] = set()
+    for idx in range(n):
+        root = _find(idx)
+        if root in seen_roots:
+            continue
+        seen_roots.add(root)
+        members = groups[root]
+        if len(members) == 1:
+            merged_out.append(raw_lines[idx])
+            continue
+        all_chars: list[dict[str, Any]] = []
+        for m_idx in members:
+            all_chars.extend(raw_lines[m_idx]["chars"])
+        all_chars.sort(key=lambda ch: (round(0.5 * (ch["bbox"][0] + ch["bbox"][2]), 2), ch["bbox"][0]))
+        rect = pymupdf.Rect(all_chars[0]["bbox"])
+        for ch in all_chars[1:]:
+            rect |= pymupdf.Rect(ch["bbox"])
+        max_h = max(raw_lines[m_idx]["rect"].height for m_idx in members)
+        split_gap = max(3.5, max_h * 0.35)
+        span_texts: list[str] = []
+        span_items: list[tuple[str, Any]] = []
+        cur_chars: list[dict[str, Any]] = []
+        for ch in all_chars:
+            if cur_chars and (ch["bbox"][0] - cur_chars[-1]["bbox"][2]) > split_gap:
+                seg_txt = "".join(c["c"] for c in cur_chars).strip()
+                if seg_txt:
+                    s_rect = pymupdf.Rect(cur_chars[0]["bbox"])
+                    for c_it in cur_chars[1:]:
+                        s_rect |= pymupdf.Rect(c_it["bbox"])
+                    span_texts.append(seg_txt)
+                    span_items.append((seg_txt, s_rect))
+                cur_chars = [ch]
+            else:
+                cur_chars.append(ch)
+        if cur_chars:
+            seg_txt = "".join(c["c"] for c in cur_chars).strip()
+            if seg_txt:
+                s_rect = pymupdf.Rect(cur_chars[0]["bbox"])
+                for c_it in cur_chars[1:]:
+                    s_rect |= pymupdf.Rect(c_it["bbox"])
+                span_texts.append(seg_txt)
+                span_items.append((seg_txt, s_rect))
+        merged_out.append({
+            "text": "".join(ch["c"] for ch in all_chars),
+            "rect": rect,
+            "chars": all_chars,
+            "span_texts": span_texts,
+            "span_items": span_items,
+            "horizontal": True,
+        })
+    return merged_out
+
+
+def _extract_page_rawdict_lines(page: Any, pymupdf: Any, flags: int) -> list[dict[str, Any]]:
+    raw_lines: list[dict[str, Any]] = []
+    for block in page.get_text("rawdict", flags=flags).get("blocks", []):
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+            chars = [char for span in spans for char in span.get("chars", [])]
+            text = "".join(char["c"] for char in chars)
+            if text.strip() and chars:
+                span_texts = []
+                span_items = []
+                for span in spans:
+                    s_txt = "".join(char["c"] for char in span.get("chars", [])).strip()
+                    span_texts.append(s_txt)
+                    if s_txt and span.get("bbox"):
+                        span_items.append((s_txt, pymupdf.Rect(span["bbox"])))
+                ldir = line.get("dir") or (1.0, 0.0)
+                is_horiz = (
+                    int(line.get("wmode") or 0) == 0
+                    and abs(float(ldir[0]) - 1.0) < 0.1
+                    and abs(float(ldir[1])) < 0.1
+                )
+                raw_lines.append({
+                    "text": text,
+                    "rect": pymupdf.Rect(line["bbox"]),
+                    "chars": chars,
+                    "span_texts": span_texts,
+                    "span_items": span_items,
+                    "horizontal": is_horiz,
+                })
+    return _coalesce_interleaved_lines(raw_lines, pymupdf)
+
+
 def _redact_pdf_text(page, rects: list, stats: dict) -> None:
     if not rects:
         return
@@ -1162,27 +1321,7 @@ def _desensitize_pdf_unlocked(
             rects = []
 
             flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
-            lines = []
-            for block in page.get_text("rawdict", flags=flags).get("blocks", []):
-                for line in block.get("lines", []):
-                    spans = line.get("spans", [])
-                    chars = [char for span in spans for char in span.get("chars", [])]
-                    text = "".join(char["c"] for char in chars)
-                    if text.strip():
-                        span_texts = []
-                        span_items = []
-                        for span in spans:
-                            s_txt = "".join(char["c"] for char in span.get("chars", [])).strip()
-                            span_texts.append(s_txt)
-                            if s_txt and span.get("bbox"):
-                                span_items.append((s_txt, pymupdf.Rect(span["bbox"])))
-                        lines.append({
-                            "text": text,
-                            "rect": pymupdf.Rect(line["bbox"]),
-                            "chars": chars,
-                            "span_texts": span_texts,
-                            "span_items": span_items,
-                        })
+            lines = _extract_page_rawdict_lines(page, pymupdf, flags)
             labeled_sig_regions = _signature_regions_with_labels(page, lines, pymupdf) if any(
                 _matches_labels(line["text"].split(":", 1)[0].split("：", 1)[0], SIGNATURE_LABELS) for line in lines
             ) else []
@@ -1768,28 +1907,19 @@ def _overlay_pdf_custom_redactions_unlocked(
 
             if extra_words:
                 # Quick page text pre-filter before full rawdict character bbox parsing
+                # (check required character presence too so font-fallback interleaved runs are never skipped)
                 quick_txt = page.get_text("text") or ""
-                has_line_cand = bool(quick_txt and any(_compile_custom_word_pattern(w).search(quick_txt) for w in extra_words))
-                # Also check joined text with newlines stripped in case a custom term wraps across lines
-                compact_txt = quick_txt.replace("\n", "").replace("\r", "") if quick_txt else ""
-                has_wrap_cand = bool(
-                    compact_txt
-                    and any(_compile_custom_word_pattern(w).search(compact_txt) for w in extra_words)
+                quick_low = quick_txt.casefold()
+                has_char_cand = bool(
+                    quick_low
+                    and any(
+                        all(ch in quick_low for ch in set(w.casefold()) if not ch.isspace())
+                        for w in extra_words
+                    )
                 )
 
-                if has_line_cand or has_wrap_cand:
-                    lines = []
-                    for block in page.get_text("rawdict", flags=flags).get("blocks", []):
-                        for ln in block.get("lines", []):
-                            spans = ln.get("spans", [])
-                            chars = [ch for sp in spans for ch in sp.get("chars", [])]
-                            txt = "".join(ch["c"] for ch in chars)
-                            if txt.strip() and chars:
-                                lines.append({
-                                    "text": txt,
-                                    "rect": pymupdf.Rect(ln["bbox"]),
-                                    "chars": chars,
-                                })
+                if has_char_cand:
+                    lines = _extract_page_rawdict_lines(page, pymupdf, flags)
 
                     def _rect_for(line_obj, s_idx: int, e_idx: int):
                         sub = line_obj["chars"][s_idx:e_idx]
@@ -1806,7 +1936,7 @@ def _overlay_pdf_custom_redactions_unlocked(
                             custom_hits += 1
 
                     # Handle multi-line wrapped custom terms across vertically adjacent lines in the same column
-                    if has_wrap_cand and len(lines) >= 2:
+                    if len(lines) >= 2:
                         sorted_lns = sorted(lines, key=lambda x: (round(x["rect"].x0 / 20.0), x["rect"].y0))
                         for idx_l in range(len(sorted_lns) - 1):
                             l1, l2 = sorted_lns[idx_l], sorted_lns[idx_l + 1]

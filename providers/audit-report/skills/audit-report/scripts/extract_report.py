@@ -369,6 +369,23 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
     def _run_soffice(src_input: Path) -> tuple[Path | None, str]:
         profile = tempfile.mkdtemp(prefix="lo-profile-")
         try:
+            # Configure temporary LibreOffice profile to default CJK runs to Simplified Chinese (zh-CN)
+            # so runs lacking explicit East Asian font tags do not split Common vs Simplified Han glyphs
+            # across PMingLiU (zh-TW) and SimSun (zh-CN) in the exported PDF text stream on Windows.
+            user_cfg_dir = Path(profile) / "user"
+            user_cfg_dir.mkdir(parents=True, exist_ok=True)
+            (user_cfg_dir / "registrymodifications.xcu").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<oor:items xmlns:oor="http://openoffice.org/2001/registry" '
+                'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+                'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+                '<item oor:path="/org.openoffice.Office.Linguistic/General">'
+                '<prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop></item>'
+                '<item oor:path="/org.openoffice.Setup/L10N">'
+                '<prop oor:name="ooLocale" oor:op="fuse"><value>zh-CN</value></prop></item>'
+                '</oor:items>',
+                encoding="utf-8",
+            )
             cmd = [
                 exe,
                 f"-env:UserInstallation={Path(profile).as_uri()}",
@@ -395,8 +412,8 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
                 "OMP_NUM_THREADS": "1",
             }
             try:
-                proc = subprocess.run(cmd, check=False, capture_output=True, env=env, timeout=180)
-            except (OSError, subprocess.TimeoutExpired) as exc:
+                proc = subprocess.run(cmd, check=False, capture_output=True, env=env)
+            except OSError as exc:
                 return None, f"LibreOffice conversion failed: {exc}"
             if proc.returncode != 0 or not produced.exists():
                 detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")[:300]
