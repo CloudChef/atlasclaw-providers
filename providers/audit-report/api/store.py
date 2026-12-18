@@ -107,6 +107,27 @@ class HostDocumentRepository:
         return await self._all("attachments", {"document_id": {"eq": document_id}},
                                order_by=[("created_at", "asc"), ("id", "asc")])
 
+    async def list_attachments_for_documents(
+        self, document_ids: list[str], user_id: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Batch-load attachments for a page of documents in a single SQL IN query."""
+        if not self._matches_user(user_id) or not document_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(str(x) for x in document_ids if str(x).strip()))
+        if not unique_ids:
+            return {}
+        rows = await self._all(
+            "attachments",
+            {"document_id": {"in": unique_ids}},
+            order_by=[("created_at", "asc"), ("id", "asc")],
+        )
+        grouped: dict[str, list[dict[str, Any]]] = {did: [] for did in unique_ids}
+        for row in rows:
+            did = str(row.get("document_id") or "")
+            if did in grouped:
+                grouped[did].append(row)
+        return grouped
+
     async def get_attachment(self, document_id: str, attachment_id: str, user_id: str) -> dict[str, Any] | None:
         if not self._matches_user(user_id):
             return None

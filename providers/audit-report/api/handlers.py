@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import html
 import json
@@ -13,6 +14,7 @@ import mimetypes
 import re
 import shutil
 import sys
+import threading
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -35,7 +37,7 @@ from report_no import extract_report_no
 import report_page_links as _report_page_links_mod
 import standards_service
 from storage import report_data_dir, resolve_owned_document_dir
-from store import HostDocumentRepository
+import store as _store_mod
 
 
 def _hot_reload_sibling_if_stale(
@@ -80,6 +82,8 @@ def _hot_reload_sibling_if_stale(
     return reloaded
 
 
+_store_mod = _hot_reload_sibling_if_stale(_store_mod)
+HostDocumentRepository = _store_mod.HostDocumentRepository
 _report_page_links_mod = _hot_reload_sibling_if_stale(_report_page_links_mod)
 link_report_pages = _report_page_links_mod.link_report_pages
 _audit_service_mod = _hot_reload_sibling_if_stale(_audit_service_mod, preserve_dicts=("_TASKS",))
@@ -264,7 +268,11 @@ def _snapshot_manifest(context: Any, document: dict[str, Any]) -> dict[str, Any]
 
 
 async def _audit_attachment_dto(
-    context: Any, document: dict[str, Any], snapshot: dict[str, Any] | None,
+    context: Any,
+    document: dict[str, Any],
+    snapshot: dict[str, Any] | None,
+    *,
+    prefetched_records: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
     """Return only supplementary attachments used by this audit or selected while pending."""
     if str(document.get("status") or "pending") in {"running", "completed", "failed"}:
@@ -280,7 +288,13 @@ async def _audit_attachment_dto(
             result.append({"id": attachment_id, "file_name": str(item.get("filename") or "")})
         return result
 
-    records = await _store(context).list_attachments(str(document["id"]), _user_id(context))
+    if document.get("material_configured") and not document.get("attachment_ids"):
+        return []
+    records = (
+        prefetched_records
+        if prefetched_records is not None
+        else await _store(context).list_attachments(str(document["id"]), _user_id(context))
+    )
     records_by_id = {str(item["id"]): item for item in records}
     if document.get("material_configured"):
         selected_ids = [str(ident) for ident in document.get("attachment_ids", [])]
@@ -418,17 +432,47 @@ def _owned_file_exists(context: Any, path_value: str, *, owned_dir: Path | None 
         return False
 
 
+_LIST_DTO_EXECUTOR: ThreadPoolExecutor = globals().get("_LIST_DTO_EXECUTOR") or ThreadPoolExecutor(
+    max_workers=6,
+    thread_name_prefix="audit-list-dto",
+)
+_DISK_DTO_CACHE: dict[tuple[Any, ...], dict[str, Any]] = globals().get("_DISK_DTO_CACHE") or {}
+_DISK_DTO_CACHE_LOCK = threading.Lock()
+
+
 def _collect_document_disk_dto_sync(context: Any, document: dict[str, Any]) -> dict[str, Any]:
-    owned_dir = resolve_owned_document_dir(context.host, document) if getattr(context, "host", None) is not None else None
+    doc_status = str(document.get("status") or "pending")
     report_path = str(document.get("report_path") or "")
     desensitized_path = str(document.get("desensitized_path") or "")
+    cache_key: tuple[Any, ...] | None = None
+    if doc_status in {"completed", "failed"} and getattr(context, "host", None) is not None:
+        data_root_str = str(getattr(context.host, "data_dir", "") or "")
+        cache_key = (
+            data_root_str,
+            str(document.get("id") or ""),
+            doc_status,
+            str(document.get("updated_at") or ""),
+            report_path,
+            desensitized_path,
+            str(document.get("snapshot_attempt_id") or ""),
+        )
+        with _DISK_DTO_CACHE_LOCK:
+            cached = _DISK_DTO_CACHE.get(cache_key)
+        if cached is not None:
+            # Verify primary files have not been manually deleted from disk
+            rep_ok = (not cached["report_available"]) or Path(report_path).is_file()
+            des_ok = (not cached["desensitized_available"]) or Path(desensitized_path).is_file()
+            if rep_ok and des_ok:
+                return cached
+
+    owned_dir = resolve_owned_document_dir(context.host, document) if getattr(context, "host", None) is not None else None
     report_available = _owned_file_exists(context, report_path, owned_dir=owned_dir)
     desensitized_available = _owned_file_exists(context, desensitized_path, owned_dir=owned_dir)
     report_format = (str(document.get("report_format") or "") or Path(report_path).suffix.lstrip(".").lower()) if report_available else ""
     snapshot = _snapshot_manifest(context, document)
     completion_status = None
     verification = None
-    if document.get("status") == "completed" and report_path:
+    if doc_status == "completed" and report_path:
         verification_path = str(Path(report_path).parent / "verification.json")
         if _owned_file_exists(context, verification_path, owned_dir=owned_dir):
             try:
@@ -461,7 +505,7 @@ def _collect_document_disk_dto_sync(context: Any, document: dict[str, Any]) -> d
         and _owned_file_exists(context, str(Path(report_path).parent / "audit-main-raw.md"), owned_dir=owned_dir)
         and _owned_file_exists(context, str(document.get("desensitized_path") or ""), owned_dir=owned_dir)
     )
-    return {
+    dto = {
         "report_available": report_available,
         "desensitized_available": desensitized_available,
         "report_format": report_format,
@@ -471,11 +515,31 @@ def _collect_document_disk_dto_sync(context: Any, document: dict[str, Any]) -> d
         "desens_meta": desens_meta,
         "can_regenerate_word": can_regenerate_word,
     }
+    if cache_key is not None:
+        with _DISK_DTO_CACHE_LOCK:
+            if len(_DISK_DTO_CACHE) >= 1024:
+                _DISK_DTO_CACHE.clear()
+            _DISK_DTO_CACHE[cache_key] = dto
+    return dto
 
 
-async def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]:
+def _collect_batch_disk_dtos_sync(context: Any, documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_collect_document_disk_dto_sync(context, doc) for doc in documents]
+
+
+async def _document_response(
+    context: Any,
+    document: dict[str, Any],
+    *,
+    precomputed_disk_dto: dict[str, Any] | None = None,
+    prefetched_attachments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     base = f"{_provider_base(context)}/documents/{document['id']}"
-    disk_dto = await asyncio.to_thread(_collect_document_disk_dto_sync, context, document)
+    disk_dto = (
+        precomputed_disk_dto
+        if precomputed_disk_dto is not None
+        else await asyncio.get_running_loop().run_in_executor(_LIST_DTO_EXECUTOR, _collect_document_disk_dto_sync, context, document)
+    )
     report_available = disk_dto["report_available"]
     desensitized_available = disk_dto["desensitized_available"]
     report_format = disk_dto["report_format"]
@@ -515,7 +579,9 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
         "confirmed_at": desens_meta["confirmed_at"],
         "confirmed_included_count": desens_meta["confirmed_included_count"],
         "has_confirmation_receipt": desens_meta["has_confirmation_receipt"],
-        "audit_attachments": await _audit_attachment_dto(context, document, snapshot),
+        "audit_attachments": await _audit_attachment_dto(
+            context, document, snapshot, prefetched_records=prefetched_attachments,
+        ),
         "actions": _actions({
             **document,
             "has_confirmation_receipt": desens_meta["has_confirmation_receipt"],
@@ -586,7 +652,35 @@ async def list_documents(request: Any, context: Any) -> dict[str, Any]:
     for index, document in enumerate(items):
         if document.get("status") in {"running", "preparing"}:
             items[index] = await reconcile_document(store, document)
-    dto_items = list(await asyncio.gather(*(_document_response(context, document) for document in items)))
+    need_att_doc_ids = [
+        str(doc["id"])
+        for doc in items
+        if str(doc.get("status") or "pending") not in {"running", "completed", "failed"}
+        and not (doc.get("material_configured") and not doc.get("attachment_ids"))
+    ]
+    batch_atts_fn = getattr(store, "list_attachments_for_documents", None)
+    attachments_by_doc: dict[str, list[dict[str, Any]]] | None = None
+    if need_att_doc_ids and callable(batch_atts_fn):
+        attachments_by_doc = await batch_atts_fn(need_att_doc_ids, _user_id(context))
+    disk_dtos = (
+        await asyncio.get_running_loop().run_in_executor(_LIST_DTO_EXECUTOR, _collect_batch_disk_dtos_sync, context, items)
+        if items else []
+    )
+    dto_items = list(
+        await asyncio.gather(*(
+            _document_response(
+                context,
+                document,
+                precomputed_disk_dto=disk_dtos[idx],
+                prefetched_attachments=(
+                    attachments_by_doc.get(str(document["id"]), [])
+                    if attachments_by_doc is not None and str(document["id"]) in attachments_by_doc
+                    else None
+                ),
+            )
+            for idx, document in enumerate(items)
+        ))
+    )
     return {
         "items": dto_items,
         "total": result["total"],
@@ -1400,14 +1494,13 @@ async def download_report(request: Any, context: Any) -> Response:
                                  audit_pdf=_owned_file_exists(context, document.get("desensitized_path")),
                                  captures=delivery.get("findings"),
                                  attachments=attachments, final_id=final_id, final_matches=final_matches, error=error)
-        if embedded:
-            # Keep the report inert. A user-activated link opens the authenticated PDF
-            # as a top-level document, where the browser's PDF viewer can run.
-            headers["Content-Security-Policy"] = (
-                "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
-                "img-src data: blob:; style-src 'unsafe-inline'; font-src data:; "
-                "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
-            )
+    # Always allow user-activated popups (e.g., opening desensitized#page=N in a new tab)
+    # while keeping scripts/forms/network completely disabled inside the sandboxed HTML report.
+    headers["Content-Security-Policy"] = (
+        "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
+        "img-src data: blob:; style-src 'unsafe-inline'; font-src data:; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+    )
     data = _replace_html_title(data, _report_preview_title(document, stored_path))
     filename = quote(_report_download_filename(document, stored_path, path), safe="")
     headers["Content-Disposition"] = f"inline; filename*=utf-8''{filename}"
@@ -3813,13 +3906,12 @@ async def admin_preview_audit_report(request: Any, context: Any) -> Response:
     headers = {
         "X-Content-Type-Options": "nosniff",
         "Content-Disposition": f"inline; filename*=utf-8''{quote(file_name, safe='')}",
-    }
-    if embedded:
-        headers["Content-Security-Policy"] = (
+        "Content-Security-Policy": (
             "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
             "img-src data: blob:; style-src 'unsafe-inline'; font-src data:; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
-        )
+        ),
+    }
     return Response(content=data, media_type="text/html; charset=utf-8", headers=headers)
 
 
