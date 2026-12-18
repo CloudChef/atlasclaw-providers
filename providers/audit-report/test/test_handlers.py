@@ -1868,3 +1868,117 @@ async def test_results_retry_repairs_db_summary_when_verification_json_is_alread
 
     assert (await store.get("doc", "alice"))["findings_total"] == 1
     assert (await store.get("doc", "alice"))["grade_summary"] == {"B": 1, "A": 0, "C": 0}
+
+
+def test_link_report_pages_opens_pdf_links_in_new_tab_when_not_embedded() -> None:
+    from report_page_links import link_report_pages
+
+    raw_html = (
+        '<h3 class="finding">F-R09-0001 [B] 检测日期年份与报告其他日期明显矛盾（R09）</h3>'
+        '<table class="finding-overview-table"><tbody>'
+        "<tr><td>F-R09-0001</td><td>R09</td><td>第 5 页</td><td>日期冲突</td></tr>"
+        "</tbody></table>"
+    ).encode("utf-8")
+    verification = {"findings": [{"id": "F-R09-0001", "page": "第 5 页"}]}
+    captures = [{"id": "F-R09-0001", "images": [{"page": "6", "annotation_verified": True}]}]
+    attachments = [{"id": "att-1", "file_name": "定稿报告.pdf"}]
+    final_matches = {"F-R09-0001": {"status": "matched", "pages": ["7"]}}
+
+    linked = link_report_pages(
+        raw_html,
+        verification,
+        audit_pdf=True,
+        attachments=attachments,
+        final_id="att-1",
+        final_matches=final_matches,
+        embedded=False,
+        captures=captures,
+    ).decode("utf-8")
+
+    assert '<a href="desensitized#page=5" target="_blank" rel="noopener noreferrer">审核 PDF 第 5 页</a>' in linked
+    assert '<a href="desensitized#page=6" target="_blank" rel="noopener noreferrer">证据第 6 页</a>' in linked
+    assert (
+        '<a href="attachments/att-1?preview=1#page=7" target="_blank" rel="noopener noreferrer">定稿 PDF 第 7 页</a>'
+        in linked
+    )
+    # Picker self-link stays in the same tab when viewing standalone HTML (embedded=False)
+    assert '<a href="?preview=html&amp;final_pdf=att-1">定稿报告.pdf</a>' in linked
+
+
+def test_progress_payload_suppresses_stale_workflow_provenance_warning_when_complete_and_computes_queue_wait(
+    tmp_path: Path,
+) -> None:
+    doc_id = "doc-progress-clean"
+    attempt_id = "att-clean"
+    doc_dir = tmp_path / "documents" / doc_id
+    run_dir = doc_dir / "runs" / attempt_id
+    (run_dir / "library").mkdir(parents=True)
+    (run_dir / "library" / "audit-library-snapshot.json").write_text(
+        json.dumps({"materials": [], "audit_started_at": "2026-12-18T06:44:05+00:00"}),
+        encoding="utf-8",
+    )
+    (run_dir / "workflow.json").write_text(
+        json.dumps({
+            "status": "complete",
+            "page_count": 7,
+            "warnings": ["summary_provenance_pending"],
+            "summary": {"status": "needs_review", "mode": "local_deterministic_summary"},
+            "projects": [],
+            "requests": [],
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "model-requests.json").write_text(
+        json.dumps({
+            "requests": [
+                {
+                    "stage": "visual",
+                    "status": "received",
+                    "started_at": "2026-12-18T07:05:18+00:00",
+                    "completed_at": "2026-12-18T07:06:49+00:00",
+                },
+                {
+                    "stage": "project-review:6.1",
+                    "status": "received",
+                    "started_at": "2026-12-18T07:06:52+00:00",
+                    "completed_at": "2026-12-18T07:36:45+00:00",
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "delivery.json").write_text(
+        json.dumps({"report_generated_at": "2026-12-18T07:37:21+00:00", "findings": []}),
+        encoding="utf-8",
+    )
+    (run_dir / "completion.json").write_text(
+        json.dumps({"completion_status": "complete", "warnings": []}),
+        encoding="utf-8",
+    )
+    context = SimpleNamespace(user_id="alice", tenant_id="default", host=SimpleNamespace(data_dir=tmp_path))
+    doc = {
+        "id": doc_id,
+        "user_id": "alice",
+        "file_name": "report.pdf",
+        "status": "completed",
+        "progress": 100,
+        "pages": 7,
+        "snapshot_attempt_id": attempt_id,
+        "created_at": "2026-12-18T06:40:00+00:00",
+        "updated_at": "2026-12-18T07:37:23+00:00",
+        "report_generated_at": "2026-12-18T07:37:21+00:00",
+    }
+
+    payload = handlers._build_document_progress_payload(context, doc)
+    assert payload["warnings"] == []
+    assert payload["queue_wait_seconds"] == 1273.0
+    assert payload["elapsed_seconds"] == 3196.0
+
+    # When completion.json marks needs_review with explicit warnings, warnings remain surfaced
+    (run_dir / "completion.json").write_text(
+        json.dumps({"completion_status": "needs_review", "warnings": ["delivery_evidence_incomplete"]}),
+        encoding="utf-8",
+    )
+    payload_review = handlers._build_document_progress_payload(context, doc)
+    assert "delivery_evidence_incomplete" in payload_review["warnings"]
+

@@ -1042,6 +1042,10 @@ test('hydratePdfPageRow retries transient preview timeouts and app.js throttles 
   assert.match(appSource, /visibilitychange/);
   assert.match(css, /\.desens-canvas-stage\.is-unloaded::after\b/);
   assert.match(css, /\.desens-page-retry-overlay\b/);
+  assert.doesNotMatch(desensSource, /新窗口PDF/);
+  assert.doesNotMatch(desensSource, /新窗口打开完整脱敏 PDF/);
+  assert.match(appSource, /progressQueueWait:\s*'排队等待'/);
+  assert.match(appSource, /payload\.queue_wait_seconds/);
 });
 
 

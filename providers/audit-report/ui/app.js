@@ -10,7 +10,7 @@ import {
   isEagerPdfPage,
   renderDocxSheetHtml,
   formatStageErrorHint,
-} from './desensitization.js?v=21';
+} from './desensitization.js?v=22';
 import { createAdminAuditController } from './admin-audit.js?v=6';
 
 let desensCtrl = null;
@@ -68,6 +68,8 @@ const MESSAGES = {
     progressOpenResult: '查看审核结果',
     progressElapsed: '已耗时',
     progressTotalTime: '总耗时',
+    progressQueueWait: '排队等待',
+    progressQueueWaitHint: '多文档并发提交时，在审核队列中等待空闲并发槽位的时间。',
     progressPages: '页数',
     progressCalls: 'AI 审核次数',
     progressModelTime: 'AI 审核耗时',
@@ -400,6 +402,8 @@ const MESSAGES = {
     progressOpenResult: 'View results',
     progressElapsed: 'Elapsed',
     progressTotalTime: 'Duration',
+    progressQueueWait: 'Queue wait',
+    progressQueueWaitHint: 'Time spent waiting in the batch concurrency queue before execution started.',
     progressPages: 'Pages',
     progressCalls: 'Text model calls',
     progressModelTime: 'Model time',
@@ -3113,6 +3117,9 @@ function renderProgressPayload(payload) {
     const duration = payload.model_elapsed_seconds == null
       ? t('progressModelTimeUnknown') : formatDurationHuman(payload.model_elapsed_seconds);
     stats.push(`<span class="progress-stat-pill" title="${escapeHtml(t('progressModelTimeHint'))}">${escapeHtml(label)}：<strong>${escapeHtml(duration)}</strong></span>`);
+  }
+  if (payload.queue_wait_seconds != null && Number(payload.queue_wait_seconds) >= 10) {
+    stats.push(`<span class="progress-stat-pill" title="${escapeHtml(t('progressQueueWaitHint'))}">${escapeHtml(t('progressQueueWait'))}：<strong>${escapeHtml(formatDurationHuman(Number(payload.queue_wait_seconds)))}</strong></span>`);
   }
   if (elapsedVal != null) {
     stats.push(`<span class="progress-stat-pill">${escapeHtml(elapsedLabel)}：<strong data-progress-elapsed>${escapeHtml(formatDurationHuman(elapsedVal))}</strong></span>`);

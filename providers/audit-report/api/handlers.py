@@ -1820,6 +1820,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     precheck_file_data = _safe_read_owned_json(context, run_dir / "precheck-facts.json") if run_dir else None
     delivery_data = _safe_read_owned_json(context, run_dir / "delivery.json") if run_dir else None
     completion_data = _safe_read_owned_json(context, run_dir / "completion.json") if run_dir else None
+    slot_data = _safe_read_owned_json(context, run_dir / "slot-acquired.json") if run_dir else None
     telemetry = _read_audit_telemetry(context, run_dir)
 
     updated = _parse_iso_dt(document.get("updated_at"))
@@ -1854,6 +1855,28 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
     model_seconds = None if regenerating else _model_elapsed_seconds(
         model_requests, started, ended, running=doc_status == "running",
     )
+    queue_wait_seconds: float | None = None
+    if not regenerating and started is not None and ended is not None:
+        exec_started = _parse_iso_dt((slot_data or {}).get("execution_started_at"))
+        if exec_started is None and model_requests:
+            mr_starts = [
+                dt for dt in (_parse_iso_dt(item.get("started_at")) for item in model_requests)
+                if dt is not None and dt >= started
+            ]
+            if mr_starts:
+                exec_started = min(mr_starts)
+        if exec_started is not None and started < exec_started <= ended:
+            wait_sec = round((exec_started - started).total_seconds(), 1)
+            if wait_sec >= 5.0:
+                queue_wait_seconds = wait_sec
+        elif (
+            exec_started is None
+            and doc_status == "running"
+            and "已进入审核队列" in str(document.get("progress_text") or "")
+        ):
+            wait_sec = round(max(0.0, (ended - started).total_seconds()), 1)
+            if wait_sec >= 5.0:
+                queue_wait_seconds = wait_sec
 
     # Group workflow request timings by stage prefix
     req_by_stage: dict[str, list[dict[str, Any]]] = {}
@@ -2401,7 +2424,15 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
                 llm_summary[k] = telemetry[k]
 
     raw_warnings: list[str] = []
-    for src in ((completion_data or {}).get("warnings"), wf.get("warnings")):
+    completion_is_complete = (
+        isinstance(completion_data, dict) and completion_data.get("completion_status") == "complete"
+    )
+    warning_sources = (
+        (completion_data.get("warnings"),)
+        if completion_is_complete
+        else ((completion_data or {}).get("warnings"), wf.get("warnings"))
+    )
+    for src in warning_sources:
         if isinstance(src, list):
             for w in src:
                 text = str(w or "").strip()
@@ -2419,6 +2450,7 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         "updated_at": document.get("updated_at"),
         "report_generated_at": document.get("report_generated_at"),
         "elapsed_seconds": elapsed_seconds,
+        "queue_wait_seconds": queue_wait_seconds,
         "model_elapsed_seconds": model_seconds,
         "model_elapsed_scope": ("all" if isinstance(recorded_calls, list) else "text") if model_seconds is not None else None,
         "has_run_data": run_dir is not None,

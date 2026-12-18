@@ -65,8 +65,9 @@ def link_report_pages(data: bytes, verification: dict, *, audit_pdf: bool, attac
                     if number:
                         pages[number] = "对照" if key == "comparison_images" else "证据"
     matches = final_matches or {}
-    target = ' target="_blank" rel="noopener noreferrer"' if embedded else ""
-    picker = _final_pdf_picker(attachments, final_id, target) if attachments is not None else ""
+    picker_target = ' target="_blank" rel="noopener noreferrer"' if embedded else ""
+    pdf_target = ' target="_blank" rel="noopener noreferrer"'
+    picker = _final_pdf_picker(attachments, final_id, picker_target) if attachments is not None else ""
     if error:
         picker += f'<p role="alert">{html.escape(error)}</p>'
     picker_inserted = False
@@ -78,20 +79,20 @@ def link_report_pages(data: bytes, verification: dict, *, audit_pdf: bool, attac
         raw = str(audit_pages[fid] or "").strip()
         page = _page_number(raw)
         if page and audit_pdf:
-            result.append(f'<a href="desensitized#page={page}"{target}>审核 PDF 第 {page} 页</a>')
+            result.append(f'<a href="desensitized#page={page}"{pdf_target}>审核 PDF 第 {page} 页</a>')
         elif raw:
             result.append(f'审核 PDF {html.escape(raw)}')
         if audit_pdf:
             for number, label in evidence_pages.get(fid, {}).items():
                 if number != page:
-                    result.append(f'<a href="desensitized#page={number}"{target}>{label}第 {number} 页</a>')
+                    result.append(f'<a href="desensitized#page={number}"{pdf_target}>{label}第 {number} 页</a>')
         match = matches.get(fid) or {}
         if final_id and match.get("status") == "matched":
             for value in match.get("pages") or [match.get("page")]:
                 final_page = _page_number(value)
                 if final_page:
                     path = f'attachments/{quote(final_id, safe="")}?preview=1#page={final_page}'
-                    result.append(f'<a href="{path}"{target}>定稿 PDF 第 {final_page} 页</a>')
+                    result.append(f'<a href="{path}"{pdf_target}>定稿 PDF 第 {final_page} 页</a>')
         elif final_id and not error:
             result.append("定稿 PDF 有多个可能位置" if match.get("status") == "ambiguous" else "定稿 PDF 未定位")
         return " · ".join(result)
