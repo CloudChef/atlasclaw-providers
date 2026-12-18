@@ -731,6 +731,20 @@ export function createDesensitizationController(deps) {
       const data = await api(`/documents/${encodeURIComponent(docId)}/desensitization`);
       if (wb.documentId !== docId || els.desensitizationConfirmView.hidden) return;
       els.desensDocName.textContent = data.file_name || els.desensDocName.textContent || '';
+      if (data.status === 'running') {
+        showToast('该文档已完成脱敏确认并正在执行 AI 审核', 'info');
+        const nextId = wb.queue.shift();
+        if (nextId) {
+          void loadDocuments();
+          await openMaterialSetup(nextId, wb.queue);
+        } else {
+          els.desensitizationConfirmView.hidden = true;
+          els.page.classList.remove('is-workbench');
+          switchView('audit');
+          void loadDocuments();
+        }
+        return;
+      }
       if (data.status === 'preparing') {
         if (els.desensDownloadZip) {
           els.desensDownloadZip.hidden = true;

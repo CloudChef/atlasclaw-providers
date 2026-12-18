@@ -936,12 +936,22 @@ async def start_confirmed_document_audit(
     if active is not None and not active[1].done():
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
 
-    reserved = (
-        await store.reserve_audit(doc_id, user_id)
-        if allow_from_non_awaiting
-        else await store.reserve_confirmed_audit(doc_id, user_id)
-    )
+    reservation = asyncio.current_task()
+    if reservation is not None:
+        _TASKS[key] = (doc_id, reservation)
+    try:
+        reserved = (
+            await store.reserve_audit(doc_id, user_id)
+            if allow_from_non_awaiting
+            else await store.reserve_confirmed_audit(doc_id, user_id)
+        )
+    except BaseException:
+        if _TASKS.get(key) == (doc_id, reservation):
+            _TASKS.pop(key, None)
+        raise
     if not reserved:
+        if _TASKS.get(key) == (doc_id, reservation):
+            _TASKS.pop(key, None)
         raise ProviderError("当前文档状态已变更，请刷新后重试。", status_code=409, code="audit_already_running")
 
     try:
@@ -967,6 +977,8 @@ async def start_confirmed_document_audit(
             grade_summary={},
         )
     except BaseException:
+        if _TASKS.get(key) == (doc_id, reservation):
+            _TASKS.pop(key, None)
         if allow_from_non_awaiting:
             fallback_status = previous_status if previous_status in {"pending", "completed", "failed", "awaiting_confirmation"} else "completed"
             await store.update(doc_id, status=fallback_status)
@@ -1026,8 +1038,18 @@ async def start_report_regeneration(
         raise ProviderError("The prepared report is unavailable for local delivery.",
                             status_code=409, code="report_not_regenerable")
 
-    reserved = await store.reserve_audit(document["id"], str(document.get("user_id") or ""))
+    reservation = asyncio.current_task()
+    if reservation is not None:
+        _TASKS[key] = (str(document["id"]), reservation)
+    try:
+        reserved = await store.reserve_audit(document["id"], str(document.get("user_id") or ""))
+    except BaseException:
+        if _TASKS.get(key) == (str(document["id"]), reservation):
+            _TASKS.pop(key, None)
+        raise
     if not reserved:
+        if _TASKS.get(key) == (str(document["id"]), reservation):
+            _TASKS.pop(key, None)
         raise ProviderError("An audit is already running for this document.", status_code=409, code="audit_already_running")
 
     new_attempt = source_attempt.parent / uuid.uuid4().hex

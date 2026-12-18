@@ -10,7 +10,7 @@ import {
   isEagerPdfPage,
   renderDocxSheetHtml,
   formatStageErrorHint,
-} from './desensitization.js?v=22';
+} from './desensitization.js?v=23';
 import { createAdminAuditController } from './admin-audit.js?v=6';
 
 let desensCtrl = null;
@@ -54,6 +54,7 @@ const MESSAGES = {
     viewReceiptHint: '点击查看全部脱敏后的送审材料',
     emptyTitle: '还没有文档',
     emptyBody: '点击上方工具栏中的“上传文档”开始审核。',
+    documentsLoading: '正在加载文档列表…',
     count: '共 {count} 份文档',
     startAudit: '开始审核',
     viewProgress: '查看进度',
@@ -388,6 +389,7 @@ const MESSAGES = {
     viewReceiptHint: 'Click to view all desensitized materials',
     emptyTitle: 'No documents yet',
     emptyBody: 'Use “Upload” in the toolbar above to start an audit.',
+    documentsLoading: 'Loading documents…',
     count: '{count} document(s)',
     startAudit: 'Start audit',
     viewProgress: 'View progress',
@@ -795,6 +797,7 @@ const state = {
   currentMaterialsRequestVersion: 0,
   resultRequestVersion: 0,
   resultsRequestedFor: '',
+  initialLoading: true,
   started: false,
 };
 
@@ -1069,10 +1072,17 @@ function filteredItems() {
 
 function renderTable() {
   const items = filteredItems();
-  els.rows.innerHTML = items.map(renderDocumentRow).join('');
-  els.emptyState.hidden = items.length > 0;
-  els.table.hidden = items.length === 0;
-  els.count.textContent = t('count', { count: state.documentTotal });
+  if (state.initialLoading === true && items.length === 0) {
+    els.rows.innerHTML = `<tr><td colspan="6" style="padding:36px 16px;text-align:center;" class="muted"><span class="loading-inline">${escapeHtml(t('documentsLoading'))}</span></td></tr>`;
+    els.emptyState.hidden = true;
+    els.table.hidden = false;
+    els.count.textContent = t('documentsLoading');
+  } else {
+    els.rows.innerHTML = items.map(renderDocumentRow).join('');
+    els.emptyState.hidden = items.length > 0;
+    els.table.hidden = items.length === 0;
+    els.count.textContent = t('count', { count: state.documentTotal });
+  }
   els.documentPage.textContent = t('pageOf', { page: state.documentPage, pages: Math.max(1, Math.ceil(state.documentTotal / state.documentPageSize)) });
   els.documentPrevious.disabled = state.documentPage <= 1;
   els.documentNext.disabled = state.documentPage * state.documentPageSize >= state.documentTotal;
@@ -1096,6 +1106,7 @@ async function loadDocuments() {
   try {
     const page = await fetchDocumentPage(state.documentPage, state.documentPageSize);
     if (requestVersion !== state.documentRequestVersion) return;
+    state.initialLoading = false;
     state.items = page.items;
     for (const item of state.items) state.uploadedDocuments[String(item.id)] = item;
     state.documentTotal = page.total;
@@ -1138,6 +1149,10 @@ async function loadDocuments() {
       }
     }
   } catch (error) {
+    if (state.initialLoading === true) {
+      state.initialLoading = false;
+      renderTable();
+    }
     showToast(error.message, 'error');
   }
 }

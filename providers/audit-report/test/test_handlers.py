@@ -1982,3 +1982,144 @@ def test_progress_payload_suppresses_stale_workflow_provenance_warning_when_comp
     payload_review = handlers._build_document_progress_payload(context, doc)
     assert "delivery_evidence_incomplete" in payload_review["warnings"]
 
+
+@pytest.mark.asyncio
+async def test_download_report_standalone_sets_allow_popups_csp_for_new_tab_pdf_links(tmp_path: Path) -> None:
+    report_docx = tmp_path / "documents" / "doc-csp" / "runs" / "att-1" / "audit-report.docx"
+    report_html = report_docx.parent / "audit-report.html"
+    desensitized = tmp_path / "documents" / "doc-csp" / "prepared" / "desensitized.pdf"
+    report_docx.parent.mkdir(parents=True)
+    desensitized.parent.mkdir(parents=True)
+    report_docx.write_bytes(b"PK\x03\x04")
+    report_html.write_text(
+        '<html><body><h3 class="finding">F-R04-0001 [B] 样品编号不一致（R04）</h3></body></html>',
+        encoding="utf-8",
+    )
+    (report_docx.parent / "verification.json").write_text(
+        json.dumps({"findings": [{"id": "F-R04-0001", "page": "第 5 页"}]}),
+        encoding="utf-8",
+    )
+    desensitized.write_bytes(b"%PDF-1.4")
+    store = DocumentStore(tmp_path)
+    await store.create({
+        "id": "doc-csp",
+        "user_id": "alice",
+        "file_name": "GDTSQ2602143A01C.docx",
+        "file_path": str(tmp_path / "source.docx"),
+        "extension": ".docx",
+        "sha256": "",
+        "status": "completed",
+        "report_path": str(report_docx),
+        "report_name": "audit-report.docx",
+        "desensitized_path": str(desensitized),
+        "desensitized_name": "desensitized.pdf",
+    })
+    context = SimpleNamespace(
+        user_id="alice",
+        path_params={"document_id": "doc-csp"},
+        host=SimpleNamespace(data_dir=tmp_path),
+    )
+
+    resp = await handlers.download_report(SimpleNamespace(query_params={"preview": "html"}), context)
+    csp = resp.headers.get("Content-Security-Policy") or ""
+    assert "allow-popups" in csp
+    assert "allow-popups-to-escape-sandbox" in csp
+    assert b'target="_blank" rel="noopener noreferrer"' in resp.body
+
+
+@pytest.mark.asyncio
+async def test_start_confirmed_audit_holds_active_task_during_setup_and_confirm_is_idempotent_when_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import audit_service
+    import desensitization_service
+
+    store = DocumentStore(tmp_path)
+    doc_dir = tmp_path / "documents" / "doc-race"
+    attempt_id = "att-race"
+    attempt_dir = doc_dir / "runs" / attempt_id
+    des_dir = attempt_dir / "desensitization"
+    des_dir.mkdir(parents=True)
+    des_pdf = des_dir / "desensitized.pdf"
+    des_pdf.write_bytes(b"%PDF-1.4")
+    receipt_payload = {
+        "confirmation_id": "conf-123",
+        "document_id": "doc-race",
+        "attempt_id": attempt_id,
+        "bundle_sha256": "sha123",
+        "report_desensitized_path": str(des_pdf),
+    }
+    (des_dir / "bundle-manifest.json").write_text(
+        json.dumps({"attempt_id": attempt_id, "bundle_sha256": "sha123", "items": [{"item_id": "r1"}]}),
+        encoding="utf-8",
+    )
+    (des_dir / "confirmation-receipt.json").write_text(
+        json.dumps(receipt_payload),
+        encoding="utf-8",
+    )
+
+    doc = await store.create({
+        "id": "doc-race",
+        "user_id": "alice",
+        "file_name": "门板总成.pdf",
+        "file_path": str(des_pdf),
+        "extension": ".pdf",
+        "sha256": "",
+        "status": "awaiting_confirmation",
+        "snapshot_attempt_id": attempt_id,
+    })
+
+    # Intercept set_material_selection to simulate another tab polling reconcile_document mid-transition!
+    orig_set_mat = store.set_material_selection
+    mid_reconciled_status: list[str] = []
+
+    async def slow_set_mat(doc_id: str, user_id: str, stds: list[str], atts: list[str], **kw):
+        live_row = await store.get(doc_id, user_id)
+        assert live_row is not None and live_row["status"] == "running"
+        reconciled = await audit_service.reconcile_document(store, live_row)
+        mid_reconciled_status.append(str(reconciled["status"]))
+        return await orig_set_mat(doc_id, user_id, stds, atts, **kw)
+
+    monkeypatch.setattr(store, "set_material_selection", slow_set_mat)
+    audit_gate = asyncio.Event()
+
+    async def fake_run_audit(*_a, **_kw):
+        await audit_gate.wait()
+
+    monkeypatch.setattr(audit_service, "_run_document_audit", fake_run_audit)
+    context = SimpleNamespace(user_id="alice", host=SimpleNamespace(data_dir=tmp_path))
+
+    await audit_service.start_confirmed_document_audit(
+        context,
+        store,
+        doc,
+        attempt_dir=attempt_dir,
+        attempt_id=attempt_id,
+        standard_ids=[],
+        attachment_ids=[],
+        confirmation_receipt=receipt_payload,
+    )
+    # Concurrent reconcile_document MUST see the task as active and NOT fail_interrupted it!
+    assert mid_reconciled_status == ["running"]
+
+    # Second tab calling confirm_document_desensitization while status == 'running' returns idempotently
+    running_doc = await store.get("doc-race", "alice")
+    assert running_doc is not None and running_doc["status"] == "running"
+    monkeypatch.setattr(
+        desensitization_service,
+        "_attempt_desens_dir",
+        lambda _h, _did, _aid, _d=None: des_dir,
+    )
+    dup_resp = await desensitization_service.confirm_document_desensitization(
+        context,
+        store,
+        running_doc,
+        {"attempt_id": attempt_id, "bundle_sha256": "sha123", "acknowledged_declaration": True},
+    )
+    assert dup_resp["confirmation_id"] == "conf-123"
+    assert dup_resp["already_running"] is True
+
+    audit_gate.set()
+    await asyncio.sleep(0.02)
+
+

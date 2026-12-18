@@ -3073,43 +3073,52 @@ async def execute_audit(
         precheck_facts_payload: dict[str, Any] = {}
         precheck_facts_markdown = ""
         try:
-            from audit_operators import run_active_operators
-            from rule_analyzer import analyze_rules_heuristic_baseline
+            def _execute_local_precheck_sync() -> tuple[dict[str, Any], dict[str, Any], str, int]:
+                from audit_operators import run_active_operators
+                from rule_analyzer import analyze_rules_heuristic_baseline
 
-            plan_candidate = (Path(rules_dir) / "selected" / "execution_plan.json") if rules_dir else None
-            if plan_candidate is not None and plan_candidate.is_file():
-                active_execution_plan = json.loads(plan_candidate.read_text(encoding="utf-8"))
-            else:
-                active_execution_plan = analyze_rules_heuristic_baseline(list(active_rules.rules.values()))
-            std_indices: dict[str, dict[str, Any]] = {}
-            led_indices: dict[str, dict[str, Any]] = {}
-            for mat in llm_materials:
-                idx_path_str = mat.get("preprocessed_index")
-                if isinstance(idx_path_str, str) and Path(idx_path_str).is_file():
-                    try:
-                        loaded_idx = json.loads(Path(idx_path_str).read_text(encoding="utf-8"))
-                        if loaded_idx.get("kind") == "standard":
-                            std_indices[mat["reference_id"]] = loaded_idx
-                        elif loaded_idx.get("kind") == "ledger":
-                            led_indices[mat["reference_id"]] = loaded_idx
-                    except Exception:
-                        pass
-            precheck_facts_payload, precheck_facts_markdown = run_active_operators(
-                report_text,
-                page_count,
-                llm_materials,
-                active_operators=active_execution_plan.get("active_operators") or None,
-                standard_indices=std_indices or None,
-                ledger_indices=led_indices or None,
-            )
-            _save_json(output_dir / "precheck-facts.json", precheck_facts_payload)
-            (output_dir / "precheck-facts.md").write_text(precheck_facts_markdown, encoding="utf-8")
+                plan_candidate = (Path(rules_dir) / "selected" / "execution_plan.json") if rules_dir else None
+                if plan_candidate is not None and plan_candidate.is_file():
+                    exec_plan = json.loads(plan_candidate.read_text(encoding="utf-8"))
+                else:
+                    exec_plan = analyze_rules_heuristic_baseline(list(active_rules.rules.values()))
+                std_indices: dict[str, dict[str, Any]] = {}
+                led_indices: dict[str, dict[str, Any]] = {}
+                for mat in llm_materials:
+                    idx_path_str = mat.get("preprocessed_index")
+                    if isinstance(idx_path_str, str) and Path(idx_path_str).is_file():
+                        try:
+                            loaded_idx = json.loads(Path(idx_path_str).read_text(encoding="utf-8"))
+                            if loaded_idx.get("kind") == "standard":
+                                std_indices[mat["reference_id"]] = loaded_idx
+                            elif loaded_idx.get("kind") == "ledger":
+                                led_indices[mat["reference_id"]] = loaded_idx
+                        except Exception:
+                            pass
+                facts_payload, facts_md = run_active_operators(
+                    report_text,
+                    page_count,
+                    llm_materials,
+                    active_operators=exec_plan.get("active_operators") or None,
+                    standard_indices=std_indices or None,
+                    ledger_indices=led_indices or None,
+                )
+                _save_json(output_dir / "precheck-facts.json", facts_payload)
+                (output_dir / "precheck-facts.md").write_text(facts_md, encoding="utf-8")
+                return exec_plan, facts_payload, facts_md, len(std_indices) + len(led_indices)
+
+            (
+                active_execution_plan,
+                precheck_facts_payload,
+                precheck_facts_markdown,
+                reused_idx_cnt,
+            ) = await asyncio.to_thread(_execute_local_precheck_sync)
             manifest["precheck"] = {
                 "status": "complete",
                 "duration_seconds": round(time.perf_counter() - precheck_started, 3),
                 "active_operators": list((precheck_facts_payload.get("operators") or {}).keys()),
                 "execution_plan_summary": active_execution_plan.get("summary", {}),
-                "reused_preprocessed_indices": len(std_indices) + len(led_indices),
+                "reused_preprocessed_indices": reused_idx_cnt,
             }
         except Exception as _precheck_exc:
             manifest["precheck"] = {"status": "skipped", "error": type(_precheck_exc).__name__}

@@ -2203,16 +2203,24 @@ async def start_prepare_document_desensitization(
         attachment_records.append(att)
 
     previous_status = str(document.get("status") or "pending")
-    reserved = await store.reserve_desensitization(doc_id, user_id)
-    if not reserved:
-        raise ProviderError("当前文档正在脱敏准备或审核中，请稍候。", status_code=409, code="audit_already_running")
+    reservation = asyncio.current_task()
+    if reservation is not None:
+        _PREPARE_TASKS[key] = (doc_id, reservation)
+    try:
+        reserved = await store.reserve_desensitization(doc_id, user_id)
+        if not reserved:
+            raise ProviderError("当前文档正在脱敏准备或审核中，请稍候。", status_code=409, code="audit_already_running")
 
-    # Persist selected materials on the document record
-    await store.set_material_selection(doc_id, user_id, standard_ids, attachment_ids, reserved=True)
-    attempt_id = uuid.uuid4().hex
-    des_root = _attempt_desens_dir(host, doc_id, attempt_id, document)
-    await asyncio.to_thread(des_root.mkdir, parents=True, exist_ok=True)
-    await store.update(doc_id, snapshot_attempt_id=attempt_id)
+        # Persist selected materials on the document record
+        await store.set_material_selection(doc_id, user_id, standard_ids, attachment_ids, reserved=True)
+        attempt_id = uuid.uuid4().hex
+        des_root = _attempt_desens_dir(host, doc_id, attempt_id, document)
+        await asyncio.to_thread(des_root.mkdir, parents=True, exist_ok=True)
+        await store.update(doc_id, snapshot_attempt_id=attempt_id)
+    except BaseException:
+        if _PREPARE_TASKS.get(key) == (doc_id, reservation):
+            _PREPARE_TASKS.pop(key, None)
+        raise
 
     norm_terms = _normalize_custom_terms(custom_terms)
     state_path = des_root / "state.json"
@@ -2579,7 +2587,11 @@ async def start_prepare_document_desensitization(
                 _PREPARE_TASKS.pop(key, None)
 
     if sync:
-        manifest = await _run_prepare()
+        try:
+            manifest = await _run_prepare()
+        finally:
+            if _PREPARE_TASKS.get(key) == (doc_id, reservation):
+                _PREPARE_TASKS.pop(key, None)
         return {"attempt_id": attempt_id, "status": "awaiting_confirmation", "bundle_sha256": manifest["bundle_sha256"]}
 
     task = asyncio.create_task(_run_prepare())
@@ -3384,13 +3396,45 @@ async def confirm_document_desensitization(
     host = context.host
     doc_id = str(document["id"])
     user_id = _user_id(context)
-    if document.get("status") != "awaiting_confirmation":
-        raise ProviderError("当前文档不在「待脱敏确认」状态，无法签发确认。", status_code=409, code="invalid_state")
+    doc_status = str(document.get("status") or "pending")
+    req_attempt = str(payload.get("attempt_id") or "").strip()
+
+    # Multi-tab / double-click idempotency: if another tab already confirmed this attempt and launched AI audit,
+    # return the persisted confirmation receipt cleanly instead of failing with a 409 state error.
+    if doc_status == "running":
+        try:
+            running_des_root, running_manifest = _load_active_manifest(host, document)
+            existing_receipt_path = running_des_root / "confirmation-receipt.json"
+            if existing_receipt_path.is_file() and (
+                not req_attempt or req_attempt == str(running_manifest.get("attempt_id") or "")
+            ):
+                existing_receipt = await asyncio.to_thread(_read_json, existing_receipt_path)
+                if isinstance(existing_receipt, dict) and existing_receipt.get("confirmation_id"):
+                    return {**existing_receipt, "already_running": True}
+        except ProviderError:
+            pass
+        raise ProviderError("该文档已完成脱敏确认并正在执行 AI 审核中，无需重复确认。", status_code=409, code="audit_already_running")
+
+    allow_from_non_awaiting = False
+    if doc_status != "awaiting_confirmation":
+        if doc_status in {"pending", "completed", "failed"}:
+            try:
+                cand_des_root, cand_manifest = _load_active_manifest(host, document)
+                cand_state = _read_json(cand_des_root / "state.json") if (cand_des_root / "state.json").is_file() else {}
+                if (
+                    str(cand_state.get("status") or "") == "awaiting_confirmation"
+                    and (not req_attempt or req_attempt == str(cand_manifest.get("attempt_id") or ""))
+                ):
+                    allow_from_non_awaiting = True
+            except ProviderError:
+                pass
+        if not allow_from_non_awaiting:
+            raise ProviderError("当前文档不在「待脱敏确认」状态，无法签发确认。", status_code=409, code="invalid_state")
+
     if payload.get("acknowledged_declaration") is not True:
         raise ProviderError("请先勾选《脱敏数据规范》核对确认声明。", status_code=422, code="declaration_required")
 
     des_root, manifest = _load_active_manifest(host, document)
-    req_attempt = str(payload.get("attempt_id") or "").strip()
     if req_attempt and req_attempt != str(manifest.get("attempt_id") or ""):
         raise ProviderError("脱敏会话已变更，请刷新确认台后重试。", status_code=409, code="attempt_mismatch")
 
@@ -3570,6 +3614,7 @@ async def confirm_document_desensitization(
         standard_ids=selected_std_ids,
         attachment_ids=selected_att_ids,
         confirmation_receipt=receipt,
+        allow_from_non_awaiting=allow_from_non_awaiting,
     )
     return receipt
 
