@@ -419,10 +419,10 @@
         <h2 id="uploadTitle">上传文档</h2>
         <button type="button" class="modal-close-btn" id="closeUploadIcon" aria-label="关闭">&times;</button>
       </div>
-      <input type="file" id="fileInput" accept=".pdf,.doc,.docx,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif" multiple hidden />
+      <input type="file" id="fileInput" accept=".pdf,.docx" multiple hidden />
       <label class="dropzone" id="dropzone">
-        <strong>拖拽支持的文件到此处</strong>
-        <span>或点击选择文件</span>
+        <strong>拖拽 PDF 或 Word (.docx) 待审核文档到此处</strong>
+        <span>或点击选择文件（仅支持 .pdf、.docx 格式）</span>
       </label>
       <ul class="upload-list" id="uploadList"></ul>
       <div class="modal-actions">
@@ -559,6 +559,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=67"></script>
+  <script type="module" src="app.js?v=68"></script>
 </body>
 </html>

@@ -130,6 +130,12 @@ async def test_all_upload_entrances_store_each_validated_format(
     request = Request(Upload(filename, payload))
 
     if entrance == "report":
+        if extension not in handlers.REPORT_ALLOWED_EXTENSIONS:
+            with pytest.raises(ProviderError) as err:
+                await handlers.upload_document(request, context)
+            assert err.value.code == "unsupported_file"
+            assert "PDF" in str(err.value) and "DOCX" in str(err.value).upper()
+            return
         result = await handlers.upload_document(request, context)
         stored = Path((await handlers._store(context).get(result["id"], "alice"))["file_path"])
     elif entrance == "standard":
@@ -168,7 +174,8 @@ async def test_executable_payload_is_rejected_without_record_or_file(
         })
         context.path_params = {"document_id": document["id"]}
 
-    request = Request(Upload("payload.txt", b"MZ\x90\x00malware"))
+    bad_name = "payload.pdf" if entrance == "report" else "payload.txt"
+    request = Request(Upload(bad_name, b"MZ\x90\x00malware"))
     endpoint = {
         "report": handlers.upload_document,
         "standard": handlers.upload_standard,

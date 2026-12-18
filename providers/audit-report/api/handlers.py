@@ -95,6 +95,8 @@ from audit_service import (  # noqa: E402
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 _LOCATE_PAGES_TIMEOUT_SECONDS = 120.0
 ALLOWED_EXTENSIONS = frozenset(standards_service.SUPPORTED_SUFFIXES)
+REPORT_ALLOWED_EXTENSIONS = frozenset({".pdf", ".docx"})
+REPORT_UNSUPPORTED_MESSAGE = "待审核主文档仅支持 PDF (.pdf) 或 Word (.docx) 格式（其他参考资料请在资料页作为补充附件或共享标准上传）。"
 STATUS_VALUES = frozenset({"pending", "preparing", "awaiting_confirmation", "running", "completed", "failed"})
 CONTENT_TYPES = {
     ".pdf": "application/pdf",
@@ -454,7 +456,11 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
         "audit_rule_counts": audit_rule_counts,
         "grade_summary": document.get("grade_summary") or {},
         "error_code": document.get("error_code") or "",
-        "error_message": document.get("error_message") or "",
+        "error_message": (
+            REPORT_UNSUPPORTED_MESSAGE
+            if "A readable PDF or DOCX report is required" in str(document.get("error_message") or "")
+            else (document.get("error_message") or "")
+        ),
         "report_available": report_available,
         "desensitized_available": desensitized_available,
         "report_format": report_format,
@@ -557,6 +563,12 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
     if upload is None or not hasattr(upload, "read"):
         raise ProviderError("A report file is required.", status_code=422, code="file_required")
     file_name = str(getattr(upload, "filename", "") or "report.pdf")
+    if Path(file_name).suffix.lower() not in REPORT_ALLOWED_EXTENSIONS:
+        raise ProviderError(
+            REPORT_UNSUPPORTED_MESSAGE,
+            status_code=422,
+            code="unsupported_file",
+        )
     document_id = uuid.uuid4().hex
     document_dir = _document_dir(context, document_id)
     document_dir.mkdir(parents=True, exist_ok=True)
