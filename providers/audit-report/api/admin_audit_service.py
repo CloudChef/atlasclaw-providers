@@ -541,9 +541,11 @@ def _db_row_to_event(row: dict[str, Any]) -> dict[str, Any]:
     payload_obj = _parse_json_obj(row.get("payload"))
     cat = str(row.get("category") or "")
     act = str(row.get("action") or "")
+    ts = str(row.get("created_at") or payload_obj.get("timestamp") or payload_obj.get("created_at") or "")
     return {
         "event_id": str(row.get("id") or ""),
-        "timestamp": str(row.get("created_at") or ""),
+        "timestamp": ts,
+        "created_at": ts,
         "actor_id": str(row.get("actor_id") or ""),
         "actor_name": str(row.get("actor_name") or ""),
         "client_ip": str(row.get("client_ip") or ""),
@@ -597,6 +599,7 @@ async def record_event(
 
         event_id = uuid.uuid4().hex
         now_iso = _now()
+        payload_body["timestamp"] = now_iso
         doc_id_val = str(document_id or (target_id if target_type == "document" else ""))[:128]
         row = await db.create(
             AUDIT_RESOURCE,

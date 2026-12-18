@@ -304,3 +304,86 @@ async def test_long_quota_429_skips_retries_and_marks_document_failed_with_model
     assert updated["error_code"] == "model_quota"
     assert "429" in updated["error_message"]
     assert "66.3 小时" in updated["error_message"]
+
+
+def test_render_pdf_page_preview_serves_cached_page_without_acquiring_pymupdf_lock(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    desensitization_service = importlib.import_module("desensitization_service")
+    pdf_path = tmp_path / "sample.pdf"
+    _make_single_page_pdf(pdf_path)
+    cache_dir = tmp_path / "preview-cache"
+
+    # First render populates both PNG and JSON sidecar metadata
+    png1, headers1 = desensitization_service._render_pdf_page_preview(pdf_path, cache_dir, "report_main_abc", 1, 130)
+    assert png1.startswith(b"\x89PNG")
+    assert headers1["X-Page-Count"] == "1"
+
+    # Now hold _PYMUPDF_LOCK in a separate thread to simulate concurrent report delivery / rasterization
+    lock = desensitization_service._PYMUPDF_LOCK
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock() -> None:
+        with lock:
+            acquired.set()
+            release.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_lock, daemon=True)
+    holder.start()
+    assert acquired.wait(timeout=2.0)
+    try:
+        t0 = time.perf_counter()
+        png2, headers2 = desensitization_service._render_pdf_page_preview(pdf_path, cache_dir, "report_main_abc", 1, 130)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert png2 == png1
+        assert headers2["X-Page-Count"] == "1"
+        assert elapsed_ms < 250.0
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
+
+
+def test_sanitize_materials_for_model_masks_customer_oem_and_custom_terms() -> None:
+    run_document_audit = importlib.import_module("run_document_audit")
+
+    materials = [
+        {
+            "filename": "【20250313】GDTSQ2401215C01-常州星宇-环境报告 -正式.pdf",
+            "source_position": [{"document": "【20250313】GDTSQ2401215C01-常州星宇-环境报告 -正式.pdf"}],
+            "embedded_images": [{"filename": "GDTSQ2611290-延电-上汽-PP02-附图.png"}],
+        },
+        {
+            "filename": "Q-JLY J7111172B-2025-汽车内饰覆膜工艺产品技术要求.pdf",
+        },
+        {
+            "filename": "0-检测标准实时更新表202609.xlsx",
+        },
+    ]
+    cleaned = run_document_audit._sanitize_materials_for_model(materials, custom_terms=["PP02"])
+    assert "常州星宇" not in cleaned[0]["filename"]
+    assert "GDTSQ2401215C01" in cleaned[0]["filename"]
+    assert cleaned[0]["filename"].endswith(".pdf")
+    assert "常州星宇" not in cleaned[0]["source_position"][0]["document"]
+    emb_name = cleaned[0]["embedded_images"][0]["filename"]
+    for secret in ("延电", "上汽", "PP02"):
+        assert secret not in emb_name
+    assert emb_name.endswith(".png")
+    assert cleaned[1]["filename"] == "Q-JLY J7111172B-2025-汽车内饰覆膜工艺产品技术要求.pdf"
+    assert cleaned[2]["filename"] == "0-检测标准实时更新表202609.xlsx"
+
+
+def test_admin_audit_event_exposes_both_timestamp_and_created_at() -> None:
+    import json
+    admin_audit_service = importlib.import_module("admin_audit_service")
+
+    ev = admin_audit_service._db_row_to_event({
+        "id": "ev1",
+        "created_at": "",
+        "payload": json.dumps({"timestamp": "2026-12-18T07:00:00+00:00", "details": {"k": 1}}),
+        "category": "audit",
+        "action": "audit.start",
+    })
+    assert ev["timestamp"] == "2026-12-18T07:00:00+00:00"
+    assert ev["created_at"] == "2026-12-18T07:00:00+00:00"

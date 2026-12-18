@@ -10,7 +10,7 @@ import {
   isEagerPdfPage,
   renderDocxSheetHtml,
   formatStageErrorHint,
-} from './desensitization.js?v=20';
+} from './desensitization.js?v=21';
 import { createAdminAuditController } from './admin-audit.js?v=6';
 
 let desensCtrl = null;
@@ -1128,7 +1128,9 @@ async function loadDocuments() {
       const resultModalOpen = Boolean(els.resultModal && !els.resultModal.hidden && state.currentResultId);
       if (auditVisible || resultModalOpen) {
         const progressModalOpen = Boolean(els.progressModal && !els.progressModal.hidden && state.currentProgressId);
-        state.pollTimer = window.setTimeout(loadDocuments, progressModalOpen ? 12000 : 4000);
+        const tabHidden = Boolean(globalThis.document?.hidden);
+        const pollMs = tabHidden ? 25000 : (progressModalOpen ? 12000 : 4000);
+        state.pollTimer = window.setTimeout(loadDocuments, pollMs);
       }
     }
   } catch (error) {
@@ -4333,6 +4335,13 @@ function start() {
     els.reportPreview.addEventListener('error', hidePreviewLoading);
   }
   bindEvents();
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && state.started && state.items.some(item => item.status === 'running' || item.status === 'preparing')) {
+        loadDocuments();
+      }
+    });
+  }
   applyLocale();
   switchView('audit');
   loadDocuments();

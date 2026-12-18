@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 from datetime import datetime, timezone
 from string import Template
@@ -50,15 +51,17 @@ def _run_capture_command(
     from capture_evidence import capture_evidence_in_process
 
     try:
-        rect_obj = pymupdf.Rect(*highlight_rect) if highlight_rect is not None else None
-        message = capture_evidence_in_process(
-            open_doc,
-            page_number=page_number,
-            out_path=out_path,
-            search=search,
-            highlight_rect=rect_obj,
-            full=full,
-        )
+        with _PYMUPDF_LOCK:
+            rect_obj = pymupdf.Rect(*highlight_rect) if highlight_rect is not None else None
+            message = capture_evidence_in_process(
+                open_doc,
+                page_number=page_number,
+                out_path=out_path,
+                search=search,
+                highlight_rect=rect_obj,
+                full=full,
+            )
+        time.sleep(0)
         return subprocess.CompletedProcess(command, 0, stdout=message + "\n", stderr="")
     except Exception as exc:  # noqa: BLE001 - mirror CLI error exit code/stderr
         return subprocess.CompletedProcess(command, 1, stdout="", stderr=str(exc) + "\n")
@@ -1104,11 +1107,10 @@ def _requires_comparison(block: str, finding_id: str, *, selected_rules: bool) -
 
 def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path,
                    *, selected_rules: bool = False, retry_run_dir: Path | None = None) -> dict[str, Any]:
-    with _PYMUPDF_LOCK:
-        return _deliver_report_unlocked(
-            markdown_path, desensitized_pdf, output_path,
-            selected_rules=selected_rules, retry_run_dir=retry_run_dir,
-        )
+    return _deliver_report_unlocked(
+        markdown_path, desensitized_pdf, output_path,
+        selected_rules=selected_rules, retry_run_dir=retry_run_dir,
+    )
 
 
 def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path,
@@ -1271,46 +1273,48 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
                 capture_errors.append(f"脱敏 PDF 不存在：{source_pdf.name}")
             else:
                 try:
-                    if shared_source_doc is None:
-                        shared_source_doc = pymupdf.open(source_pdf)
-                    source_doc = shared_source_doc
-                    page_count = source_doc.page_count
-                    if measured_rows or page_table_refs:
-                        from capture_evidence import _labeled_row_hits, sample_measurement_row
+                    with _PYMUPDF_LOCK:
+                        if shared_source_doc is None:
+                            shared_source_doc = pymupdf.open(source_pdf)
+                        source_doc = shared_source_doc
+                        page_count = source_doc.page_count
+                        if measured_rows or page_table_refs:
+                            from capture_evidence import _labeled_row_hits, sample_measurement_row
 
-                        comparison_regions_present = True
-                        citations = [(p, label, values, None) for p, label, values in measured_rows] or page_table_refs
-                        for cited_page, clause, values, identifiers in citations:
-                            areas = []
-                            if 1 <= cited_page <= page_count:
-                                pdf_page = source_doc[cited_page - 1]
-                                if identifiers:
-                                    area = _identifier_range_area(block, pdf_page, identifiers)
-                                    areas = [area] if area else _caption_range_areas(pdf_page, identifiers, clause)
-                                elif measured_rows:
-                                    hits = _labeled_row_hits(pdf_page, [(clause, values)], cited_measurements=True)
-                                    areas = [_normalized_pdf_rect(pdf_page, hit) for hit in hits]
-                                else:
-                                    rect = sample_measurement_row(pdf_page, values, clause)
-                                    if rect is not None:
-                                        areas = [_normalized_pdf_rect(pdf_page, rect)]
-                            comparison_regions.extend((cited_page, area) for area in (areas or [None]))
-                        comparison_regions_valid = all(area is not None for _, area in comparison_regions)
-                    elif is_r32:
-                        comparison_regions_present, comparison_regions, comparison_regions_valid = (
-                            _comparison_evidence_areas(block, source_doc)
+                            comparison_regions_present = True
+                            citations = [(p, label, values, None) for p, label, values in measured_rows] or page_table_refs
+                            for cited_page, clause, values, identifiers in citations:
+                                areas = []
+                                if 1 <= cited_page <= page_count:
+                                    pdf_page = source_doc[cited_page - 1]
+                                    if identifiers:
+                                        area = _identifier_range_area(block, pdf_page, identifiers)
+                                        areas = [area] if area else _caption_range_areas(pdf_page, identifiers, clause)
+                                    elif measured_rows:
+                                        hits = _labeled_row_hits(pdf_page, [(clause, values)], cited_measurements=True)
+                                        areas = [_normalized_pdf_rect(pdf_page, hit) for hit in hits]
+                                    else:
+                                        rect = sample_measurement_row(pdf_page, values, clause)
+                                        if rect is not None:
+                                            areas = [_normalized_pdf_rect(pdf_page, rect)]
+                                comparison_regions.extend((cited_page, area) for area in (areas or [None]))
+                            comparison_regions_valid = all(area is not None for _, area in comparison_regions)
+                        elif is_r32:
+                            comparison_regions_present, comparison_regions, comparison_regions_valid = (
+                                _comparison_evidence_areas(block, source_doc)
+                            )
+                        needed_pages = {
+                            number for first, last in page_intervals
+                            for number in range(max(first, 1), min(last, page_count) + 1)
+                        }
+                        needed_pages.update(
+                            number for number, _area in comparison_regions
+                            if number is not None and 1 <= number <= page_count
                         )
-                    needed_pages = {
-                        number for first, last in page_intervals
-                        for number in range(max(first, 1), min(last, page_count) + 1)
-                    }
-                    needed_pages.update(
-                        number for number, _area in comparison_regions
-                        if number is not None and 1 <= number <= page_count
-                    )
-                    page_bounds = {
-                        number: tuple(source_doc[number - 1].rect) for number in needed_pages
-                    }
+                        page_bounds = {
+                            number: tuple(source_doc[number - 1].rect) for number in needed_pages
+                        }
+                    time.sleep(0)
                     seen_pages: set[int] = set()
                     for first, last in page_intervals:
                         if last < first:
@@ -1558,7 +1562,8 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
             markdown = markdown[:heading.start()] + block + markdown[end:]
     finally:
         if shared_source_doc is not None:
-            shared_source_doc.close()
+            with _PYMUPDF_LOCK:
+                shared_source_doc.close()
     findings.reverse()
     if skipped_withdrawn_ids:
         withdrawn_ref_pattern = "|".join(re.escape(fid) for fid in sorted(skipped_withdrawn_ids))
@@ -1619,12 +1624,14 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
             errors.append(f"DOCX 渲染失败：{exc}")
     elif not is_docx and html_success:
         try:
-            _render_pdf(html_path, pdf_temp)
-            _subset_and_validate_pdf(pdf_temp)
-            rendered = pymupdf.open(pdf_temp)
-            if rendered.page_count < 1:
-                raise RuntimeError("PDF 没有页面")
-            rendered.close()
+            with _PYMUPDF_LOCK:
+                _render_pdf(html_path, pdf_temp)
+                _subset_and_validate_pdf(pdf_temp)
+                rendered = pymupdf.open(pdf_temp)
+                if rendered.page_count < 1:
+                    rendered.close()
+                    raise RuntimeError("PDF 没有页面")
+                rendered.close()
             pdf_temp.replace(requested_path)
             pdf_success = True
         except Exception as exc:

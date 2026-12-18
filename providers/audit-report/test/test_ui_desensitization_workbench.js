@@ -1000,6 +1000,50 @@ test('friendlyDesensError and formatStageErrorHint convert internal English erro
   assert.match(desensSource, /els\.desensPreviewToolbar\.innerHTML = ''/);
 });
 
+test('hydratePdfPageRow retries transient preview timeouts and app.js throttles hidden background tab polling', async () => {
+  const mod = await import(pathToFileURL(path.join(uiPath, 'desensitization.js')).href);
+  const listeners = {};
+  const stageClasses = new Set(['desens-canvas-stage', 'is-unloaded']);
+  const stage = {
+    classList: {
+      remove: c => stageClasses.delete(c),
+      add: c => stageClasses.add(c),
+      has: c => stageClasses.has(c),
+    },
+    querySelector: () => null,
+  };
+  const img = {
+    src: '/preview?page=1',
+    complete: false,
+    naturalWidth: 0,
+    getAttribute: k => (k === 'src' ? '/preview?page=1' : ''),
+    addEventListener(ev, fn) {
+      listeners[ev] = fn;
+    },
+    closest: () => stage,
+  };
+  const row = { querySelectorAll: sel => (sel === 'img' ? [img] : []) };
+  mod.hydratePdfPageRow(row);
+  assert.equal(typeof listeners.error, 'function');
+  assert.equal(typeof listeners.load, 'function');
+
+  // Trigger transient error: stage remains in loading skeleton and schedules automatic retry
+  listeners.error();
+  assert.equal(img._pdfRetryCount, 1);
+  assert.equal(stageClasses.has('is-unloaded'), true);
+  if (img._pdfRetryTimer) clearTimeout(img._pdfRetryTimer);
+
+  // Subsequent successful load clears retry state and .is-unloaded
+  listeners.load();
+  assert.equal(img._pdfRetryCount, 0);
+  assert.equal(stageClasses.has('is-unloaded'), false);
+
+  assert.match(appSource, /document\?\.hidden/);
+  assert.match(appSource, /visibilitychange/);
+  assert.match(css, /\.desens-canvas-stage\.is-unloaded::after\b/);
+  assert.match(css, /\.desens-page-retry-overlay\b/);
+});
+
 
 
 

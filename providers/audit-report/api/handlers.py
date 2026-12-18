@@ -416,8 +416,7 @@ def _owned_file_exists(context: Any, path_value: str, *, owned_dir: Path | None 
         return False
 
 
-async def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]:
-    base = f"{_provider_base(context)}/documents/{document['id']}"
+def _collect_document_disk_dto_sync(context: Any, document: dict[str, Any]) -> dict[str, Any]:
     owned_dir = resolve_owned_document_dir(context.host, document) if getattr(context, "host", None) is not None else None
     report_path = str(document.get("report_path") or "")
     desensitized_path = str(document.get("desensitized_path") or "")
@@ -454,6 +453,34 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
         "confirmed_included_count": 0,
         "has_confirmation_receipt": False,
     }
+    can_regenerate_word = bool(
+        report_path and Path(report_path).suffix.lower() in {".pdf", ".docx"}
+        and _owned_file_exists(context, str(Path(report_path).parent / "audit-raw.md"), owned_dir=owned_dir)
+        and _owned_file_exists(context, str(Path(report_path).parent / "audit-main-raw.md"), owned_dir=owned_dir)
+        and _owned_file_exists(context, str(document.get("desensitized_path") or ""), owned_dir=owned_dir)
+    )
+    return {
+        "report_available": report_available,
+        "desensitized_available": desensitized_available,
+        "report_format": report_format,
+        "snapshot": snapshot,
+        "completion_status": completion_status,
+        "audit_rule_counts": audit_rule_counts,
+        "desens_meta": desens_meta,
+        "can_regenerate_word": can_regenerate_word,
+    }
+
+
+async def _document_response(context: Any, document: dict[str, Any]) -> dict[str, Any]:
+    base = f"{_provider_base(context)}/documents/{document['id']}"
+    disk_dto = await asyncio.to_thread(_collect_document_disk_dto_sync, context, document)
+    report_available = disk_dto["report_available"]
+    desensitized_available = disk_dto["desensitized_available"]
+    report_format = disk_dto["report_format"]
+    snapshot = disk_dto["snapshot"]
+    completion_status = disk_dto["completion_status"]
+    audit_rule_counts = disk_dto["audit_rule_counts"]
+    desens_meta = disk_dto["desens_meta"]
     response = {
         "id": document["id"],
         "file_name": document["file_name"],
@@ -490,10 +517,7 @@ async def _document_response(context: Any, document: dict[str, Any]) -> dict[str
         "actions": _actions({
             **document,
             "has_confirmation_receipt": desens_meta["has_confirmation_receipt"],
-            "can_regenerate_word": bool(report_path and Path(report_path).suffix.lower() in {".pdf", ".docx"}
-                and _owned_file_exists(context, str(Path(report_path).parent / "audit-raw.md"), owned_dir=owned_dir)
-                and _owned_file_exists(context, str(Path(report_path).parent / "audit-main-raw.md"), owned_dir=owned_dir)
-                and _owned_file_exists(context, str(document.get("desensitized_path") or ""), owned_dir=owned_dir)),
+            "can_regenerate_word": disk_dto["can_regenerate_word"],
             "has_frozen_snapshot": bool(snapshot),
         }),
         "urls": {
@@ -560,8 +584,9 @@ async def list_documents(request: Any, context: Any) -> dict[str, Any]:
     for index, document in enumerate(items):
         if document.get("status") in {"running", "preparing"}:
             items[index] = await reconcile_document(store, document)
+    dto_items = list(await asyncio.gather(*(_document_response(context, document) for document in items)))
     return {
-        "items": [await _document_response(context, document) for document in items],
+        "items": dto_items,
         "total": result["total"],
         "page": result["page"],
         "page_size": result["page_size"],
