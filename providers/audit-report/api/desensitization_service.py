@@ -157,6 +157,8 @@ def _friendly_desensitization_error(exc: BaseException | str) -> str:
         msg = str(exc)
     else:
         raw = str(exc or "")
+        if "A readable PDF or DOCX report is required" in raw:
+            return "待审核主文档仅支持 PDF (.pdf) 或 Word (.docx) 格式（其他参考资料请在资料页作为补充附件或共享标准上传）。"
         win_err = getattr(exc, "winerror", None)
         if (
             isinstance(exc, PermissionError)

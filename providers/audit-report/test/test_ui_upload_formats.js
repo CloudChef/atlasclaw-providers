@@ -22,30 +22,36 @@ function extractFunction(name) {
   assert.fail(`${name} must have a complete function body`);
 }
 
-test('all upload inputs advertise the same document whitelist', () => {
+test('report upload advertises PDF/DOCX whitelist while standards and attachments advertise full whitelist', () => {
   const acceptValues = [...htmlSource.matchAll(/<input[^>]+type="file"[^>]+accept="([^"]+)"/g)]
     .map(match => match[1]);
-  const expected = '.pdf,.doc,.docx,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif';
+  const expectedFull = '.pdf,.doc,.docx,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif';
+  const expectedReport = '.pdf,.docx';
   assert.equal(acceptValues.length, 2);
-  assert.deepEqual(acceptValues, [expected, expected]);
+  assert.deepEqual(acceptValues, [expectedFull, expectedReport]);
+  const reportExtensions = new Function(`${appSource.match(/const SUPPORTED_REPORT_UPLOAD_EXTENSIONS = \[[\s\S]*?\];/)[0]} return SUPPORTED_REPORT_UPLOAD_EXTENSIONS;`)();
+  assert.equal(reportExtensions.join(','), expectedReport);
   const extensions = new Function(`${appSource.match(/const SUPPORTED_UPLOAD_EXTENSIONS = \[[\s\S]*?\];/)[0]} return SUPPORTED_UPLOAD_EXTENSIONS;`)();
-  assert.equal(extensions.join(','), expected);
+  assert.equal(extensions.join(','), expectedFull);
   assert.match(extractFunction('openStandardUploadDialog'), /id="standardUploadFiles" accept="\$\{SUPPORTED_UPLOAD_EXTENSIONS.join\(','\)\}" multiple/);
 });
 
-test('all upload paths share a case-insensitive suffix check', () => {
-  assert.match(appSource, /hasSupportedUploadExtension\(file\.name\)/);
-  assert.equal((appSource.match(/= partitionUploadFiles\(fileList\)/g) || []).length, 3);
+test('all upload paths share a case-insensitive suffix check and main report rejects non-PDF/DOCX at upload time', () => {
+  assert.match(appSource, /hasSupportedUploadExtension\(file\.name, allowedExtensions\)/);
+  assert.equal((appSource.match(/= partitionUploadFiles\(fileList(?:, [^)]+)?\)/g) || []).length, 3);
   const extensions = [
     '.pdf', '.doc', '.docx', '.md', '.markdown', '.txt', '.xls', '.xlsx', '.xlsm', '.json', '.xml',
     '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif',
   ];
+  const reportExtensions = ['.pdf', '.docx'];
   const helper = new Function('SUPPORTED_UPLOAD_EXTENSIONS', `return (${extractFunction('hasSupportedUploadExtension')});`)(extensions);
-  for (const extension of ['.pdf', '.doc', '.docx', '.md', '.markdown', '.txt', '.xls', '.xlsx', '.xlsm', '.json', '.xml', '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif']) {
+  for (const extension of extensions) {
     assert.equal(helper(`REPORT${extension.toUpperCase()}`), true, extension);
+    assert.equal(helper(`REPORT${extension.toUpperCase()}`, reportExtensions), reportExtensions.includes(extension), extension);
   }
   for (const filename of ['report.exe', 'report.bin', 'report.pdf.exe', 'report.js']) {
     assert.equal(helper(filename), false, filename);
+    assert.equal(helper(filename, reportExtensions), false, filename);
   }
 });
 

@@ -133,8 +133,8 @@ const MESSAGES = {
     incompleteFindings: '0 条已确认问题 · {review} 条待复核',
     incompleteNoFindings: '报告已生成，部分结论未明确，请核查待复核项',
     uploadTitle: '上传文档',
-    dropzone: '拖拽支持的文件到此处',
-    dropzoneHint: '或点击选择文件',
+    dropzone: '拖拽 PDF 或 Word (.docx) 待审核文档到此处',
+    dropzoneHint: '或点击选择文件（仅支持 .pdf、.docx 格式）',
     cancel: '取消',
     confirmUpload: '开始上传',
     uploadingButton: '正在上传…',
@@ -208,7 +208,7 @@ const MESSAGES = {
     auditStarted: '已开始审核',
     auditFailed: '操作失败：{message}',
     deleted: '已删除',
-    unsupported: '仅支持 .pdf、.doc、.docx、.md、.markdown、.txt、.xls、.xlsx、.xlsm、.json、.xml、.png、.jpg、.jpeg、.webp、.bmp、.tif、.tiff、.gif 文件',
+    unsupported: '待审核主文档仅支持 .pdf、.docx 文件（其他格式请在资料页作为补充附件或共享标准上传）',
     grades: 'A 级 {A} · B 级 {B} · C 级 {C}',
     progress: '审核中 · {progress}%',
     failedSummary: '审核失败',
@@ -465,8 +465,8 @@ const MESSAGES = {
     incompleteFindings: '0 confirmed findings · {review} to review',
     incompleteNoFindings: 'Report generated; some conclusions are unclear. Review the pending items.',
     uploadTitle: 'Upload documents',
-    dropzone: 'Drop supported documents here',
-    dropzoneHint: 'or click to choose files',
+    dropzone: 'Drop PDF or Word (.docx) reports here',
+    dropzoneHint: 'or click to choose files (.pdf, .docx only)',
     cancel: 'Cancel',
     confirmUpload: 'Upload',
     close: 'Close',
@@ -536,7 +536,7 @@ const MESSAGES = {
     auditStarted: 'Audit started',
     auditFailed: 'Action failed: {message}',
     deleted: 'Deleted',
-    unsupported: 'Only .pdf, .doc, .docx, .md, .markdown, .txt, .xls, .xlsx, .xlsm, .json, .xml, .png, .jpg, .jpeg, .webp, .bmp, .tif, .tiff, and .gif files are supported',
+    unsupported: 'Main reports only support .pdf and .docx files (upload other formats as attachments or shared standards)',
     grades: 'A {A} · B {B} · C {C}',
     progress: 'Auditing · {progress}%',
     failedSummary: 'Audit failed',
@@ -682,20 +682,22 @@ const MESSAGES = {
   },
 };
 
+const SUPPORTED_REPORT_UPLOAD_EXTENSIONS = ['.pdf', '.docx'];
+
 const SUPPORTED_UPLOAD_EXTENSIONS = [
   '.pdf', '.doc', '.docx', '.md', '.markdown', '.txt', '.xls', '.xlsx', '.xlsm', '.json', '.xml',
   '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif',
 ];
 
-function hasSupportedUploadExtension(filename) {
+function hasSupportedUploadExtension(filename, allowedExtensions = SUPPORTED_UPLOAD_EXTENSIONS) {
   const name = String(filename || '').toLowerCase();
-  return SUPPORTED_UPLOAD_EXTENSIONS.some(extension => name.endsWith(extension));
+  return allowedExtensions.some(extension => name.endsWith(extension));
 }
 
-function partitionUploadFiles(fileList) {
+function partitionUploadFiles(fileList, allowedExtensions = SUPPORTED_UPLOAD_EXTENSIONS) {
   const accepted = [];
   const rejected = [];
-  for (const file of Array.from(fileList || [])) (hasSupportedUploadExtension(file.name) ? accepted : rejected).push(file);
+  for (const file of Array.from(fileList || [])) (hasSupportedUploadExtension(file.name, allowedExtensions) ? accepted : rejected).push(file);
   return { accepted, rejected };
 }
 
@@ -2361,7 +2363,7 @@ async function uploadReportAttachments(fileList) {
     els.addAttachmentButton.classList?.add('is-loading');
     if (typeof t === 'function') els.addAttachmentButton.textContent = t('uploadingButton');
   }
-  const failed = rejected.map(file => ({ file, error: t('unsupported'), retryable: false }));
+  const failed = rejected.map(file => ({ file, error: t('unsupportedStandard'), retryable: false }));
   const previousFailures = draft.failedAttachmentUploads.filter(item => !files.includes(item.file) && !rejected.includes(item.file));
   try {
     for (const file of files) {
@@ -3467,9 +3469,13 @@ function renderUploadList() {
 }
 
 function addFiles(fileList) {
-  const { accepted, rejected } = partitionUploadFiles(fileList);
+  const reportExts = typeof SUPPORTED_REPORT_UPLOAD_EXTENSIONS !== 'undefined' ? SUPPORTED_REPORT_UPLOAD_EXTENSIONS : undefined;
+  const { accepted, rejected } = partitionUploadFiles(fileList, reportExts);
   state.pendingFiles.push(...accepted);
   state.uploadValidationFailures.push(...rejected.map(file => ({ file, error: t('unsupported') })));
+  if (rejected.length && typeof showToast === 'function') {
+    showToast(t('unsupported'), 'error');
+  }
   renderUploadList();
 }
 
