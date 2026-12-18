@@ -157,7 +157,7 @@ def load_rule_set(
         pending = [
             path.name for path in inbox.iterdir()
             if path.is_file()
-            and path.suffix.lower() in {".md", ".txt", ".docx", ".pdf"}
+            and path.suffix.lower() in {".md", ".txt", ".docx", ".doc", ".wps", ".pdf", ".xlsx", ".xlsm", ".xls", ".et"}
             and path.stem.lower() != "readme"
         ]
         if pending:
@@ -463,7 +463,16 @@ def build_markdown(
     findings = finding_list(results)
     rows = [
         ("文件名", str(document.get("file_name") or "")),
-        ("文件类型", "PDF" if str(document.get("extension") or "").lower() == ".pdf" else "Word（.docx）"),
+        (
+            "文件类型",
+            "PDF"
+            if str(document.get("extension") or "").lower() == ".pdf"
+            else (
+                "WPS（.wps）"
+                if str(document.get("extension") or "").lower() == ".wps"
+                else f"Word（{str(document.get('extension') or '.docx').lower()}）"
+            ),
+        ),
         ("文件大小", _size_label(int(document.get("size") or 0))),
         ("SHA-256", str(manifest.get("sha256") or "")[:16] or "N/A"),
         ("报告页数", f"{int(manifest.get('page_count') or document.get('pages') or 0)} 页"),

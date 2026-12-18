@@ -245,6 +245,7 @@ select {
 }
 
 .file-badge.docx { background: #2563eb; }
+.file-badge.wps { background: #0284c7; }
 .file-badge.md { background: #475569; }
 .file-badge.excel { background: #15803d; }
 

@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -95,12 +96,21 @@ from audit_service import (  # noqa: E402
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 _LOCATE_PAGES_TIMEOUT_SECONDS = 120.0
 ALLOWED_EXTENSIONS = frozenset(standards_service.SUPPORTED_SUFFIXES)
-REPORT_ALLOWED_EXTENSIONS = frozenset({".pdf", ".docx"})
-REPORT_UNSUPPORTED_MESSAGE = "待审核主文档仅支持 PDF (.pdf) 或 Word (.docx) 格式（其他参考资料请在资料页作为补充附件或共享标准上传）。"
+REPORT_ALLOWED_EXTENSIONS = frozenset({".pdf", ".docx", ".doc", ".wps"})
+REPORT_UNSUPPORTED_MESSAGE = (
+    "待审核主文档仅支持 PDF (.pdf)、Word (.docx / .doc) 或 WPS (.wps) 格式"
+    "（其他参考资料请在资料页作为补充附件或共享标准上传）。"
+)
 STATUS_VALUES = frozenset({"pending", "preparing", "awaiting_confirmation", "running", "completed", "failed"})
 CONTENT_TYPES = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".wps": "application/vnd.ms-works",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+    ".xls": "application/vnd.ms-excel",
+    ".et": "application/vnd.ms-excel",
 }
 
 
@@ -322,7 +332,9 @@ def _probe_document(path: Path, extension: str) -> dict[str, Any]:
             return {"pages": pages, "text": text}
         except Exception:  # noqa: BLE001 - probe is best effort
             return {"pages": None, "text": ""}
-    if extension != ".docx":
+    if extension not in {".docx", ".doc", ".wps"}:
+        return {"pages": None, "text": ""}
+    if extension in {".doc", ".wps"} and not zipfile.is_zipfile(path):
         return {"pages": None, "text": ""}
     try:
         import docx
@@ -1344,7 +1356,7 @@ async def download_report(request: Any, context: Any) -> Response:
         final_id = ""
         final_matches = {}
         error = ""
-        if str(document.get("file_name") or "").lower().endswith(".docx"):
+        if Path(str(document.get("file_name") or "")).suffix.lower() in {".docx", ".doc", ".wps"}:
             attachments = await store.list_attachments(document["id"], _user_id(context))
             final_id = str(params.get("final_pdf") or "")
             if final_id:

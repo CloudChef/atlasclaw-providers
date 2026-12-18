@@ -22,11 +22,11 @@ function extractFunction(name) {
   assert.fail(`${name} must have a complete function body`);
 }
 
-test('report upload advertises PDF/DOCX whitelist while standards and attachments advertise full whitelist', () => {
+test('report upload advertises PDF/DOC/DOCX/WPS whitelist while standards and attachments advertise full whitelist', () => {
   const acceptValues = [...htmlSource.matchAll(/<input[^>]+type="file"[^>]+accept="([^"]+)"/g)]
     .map(match => match[1]);
-  const expectedFull = '.pdf,.doc,.docx,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif';
-  const expectedReport = '.pdf,.docx';
+  const expectedFull = '.pdf,.doc,.docx,.wps,.md,.markdown,.txt,.xls,.xlsx,.xlsm,.et,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif';
+  const expectedReport = '.pdf,.doc,.docx,.wps';
   assert.equal(acceptValues.length, 2);
   assert.deepEqual(acceptValues, [expectedFull, expectedReport]);
   const reportExtensions = new Function(`${appSource.match(/const SUPPORTED_REPORT_UPLOAD_EXTENSIONS = \[[\s\S]*?\];/)[0]} return SUPPORTED_REPORT_UPLOAD_EXTENSIONS;`)();
@@ -36,14 +36,14 @@ test('report upload advertises PDF/DOCX whitelist while standards and attachment
   assert.match(extractFunction('openStandardUploadDialog'), /id="standardUploadFiles" accept="\$\{SUPPORTED_UPLOAD_EXTENSIONS.join\(','\)\}" multiple/);
 });
 
-test('all upload paths share a case-insensitive suffix check and main report rejects non-PDF/DOCX at upload time', () => {
+test('all upload paths share a case-insensitive suffix check and main report accepts PDF/DOC/DOCX/WPS at upload time', () => {
   assert.match(appSource, /hasSupportedUploadExtension\(file\.name, allowedExtensions\)/);
   assert.equal((appSource.match(/= partitionUploadFiles\(fileList(?:, [^)]+)?\)/g) || []).length, 3);
   const extensions = [
-    '.pdf', '.doc', '.docx', '.md', '.markdown', '.txt', '.xls', '.xlsx', '.xlsm', '.json', '.xml',
+    '.pdf', '.doc', '.docx', '.wps', '.md', '.markdown', '.txt', '.xls', '.xlsx', '.xlsm', '.et', '.json', '.xml',
     '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif',
   ];
-  const reportExtensions = ['.pdf', '.docx'];
+  const reportExtensions = ['.pdf', '.doc', '.docx', '.wps'];
   const helper = new Function('SUPPORTED_UPLOAD_EXTENSIONS', `return (${extractFunction('hasSupportedUploadExtension')});`)(extensions);
   for (const extension of extensions) {
     assert.equal(helper(`REPORT${extension.toUpperCase()}`), true, extension);
@@ -74,4 +74,9 @@ test('report rows retain extension badges while shared library filenames are pla
   assert.match(appSource, /class="standard-download" href=/);
   assert.match(appSource, /escapeHtml\(standard\.file_name\)/);
   assert.doesNotMatch(appSource, /fileBadge\(standard\.extension/);
+  const badgeHelper = new Function('escapeHtml', `return (${extractFunction('fileBadge')});`)(s => String(s));
+  assert.match(badgeHelper('sample.doc'), /file-badge docx.*>DOC</);
+  assert.match(badgeHelper('sample.wps'), /file-badge wps.*>WPS</);
+  assert.match(badgeHelper('rules.et'), /file-badge excel.*>ET</);
+  assert.match(badgeHelper('ledger.xls'), /file-badge excel.*>XLS</);
 });

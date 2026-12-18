@@ -1950,6 +1950,14 @@ def main() -> int:
     suffix = input_path.suffix.lower()
     if suffix == ".docx":
         stats = desensitize_docx(input_path, output_path, custom_terms=args.custom_terms)
+    elif suffix in {".doc", ".wps"}:
+        audit_scripts = Path(__file__).resolve().parents[2] / "audit-report" / "scripts"
+        if str(audit_scripts) not in sys.path:
+            sys.path.insert(0, str(audit_scripts))
+        from extract_report import ensure_docx_file
+        with tempfile.TemporaryDirectory(prefix="desens-legacy-word-") as tmp_dir:
+            converted_docx = ensure_docx_file(input_path, Path(tmp_dir))
+            stats = desensitize_docx(converted_docx, output_path, custom_terms=args.custom_terms)
     elif suffix == ".pdf":
         opts: dict[str, Any] = {}
         if args.options_json:

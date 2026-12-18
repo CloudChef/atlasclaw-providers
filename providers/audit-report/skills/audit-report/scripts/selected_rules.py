@@ -7,6 +7,7 @@ import json
 import hashlib
 import re
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -327,28 +328,42 @@ def _sheet_drawing_fingerprint(sheet: Any) -> str:
 def list_rule_sheets(path: Path) -> list[dict[str, Any]]:
     """List real Excel worksheet choices without parsing or selecting their contents."""
     path = Path(path)
-    if path.suffix.lower() not in {".xlsx", ".xlsm"}:
+    suffix = path.suffix.lower()
+    if suffix not in {".xlsx", ".xlsm", ".xls", ".et"}:
         return []
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
-        from openpyxl import load_workbook
-    except ImportError as exc:
-        raise RuntimeError("openpyxl is required to inspect Excel rule documents") from exc
-    workbook = load_workbook(path, read_only=True, data_only=True)
-    try:
-        result = []
-        for sheet in workbook.worksheets:
-            rows = [list(row) for row in sheet.iter_rows(values_only=True)]
-            try:
-                rules = _tabular_rules(rows, document_id="", file_name=path.name,
-                                       position_prefix=sheet.title, source_sheet_name=sheet.title)
-                error = ""
-            except ValueError as exc:
-                rules, error = [], str(exc)
-            result.append({"name": sheet.title, "rule_count": len(rules),
-                           "recognizable": bool(rules), "error": error})
-        return result
+        effective_path = path
+        if suffix in {".xls", ".et"}:
+            scripts = Path(__file__).resolve().parent
+            if str(scripts) not in sys.path:
+                sys.path.insert(0, str(scripts))
+            from extract_report import ensure_xlsx_file
+            temp_dir = tempfile.TemporaryDirectory(prefix="rule-sheets-xls-")
+            effective_path = ensure_xlsx_file(path, Path(temp_dir.name))
+        try:
+            from openpyxl import load_workbook
+        except ImportError as exc:
+            raise RuntimeError("openpyxl is required to inspect Excel rule documents") from exc
+        workbook = load_workbook(effective_path, read_only=True, data_only=True)
+        try:
+            result = []
+            for sheet in workbook.worksheets:
+                rows = [list(row) for row in sheet.iter_rows(values_only=True)]
+                try:
+                    rules = _tabular_rules(rows, document_id="", file_name=path.name,
+                                           position_prefix=sheet.title, source_sheet_name=sheet.title)
+                    error = ""
+                except ValueError as exc:
+                    rules, error = [], str(exc)
+                result.append({"name": sheet.title, "rule_count": len(rules),
+                               "recognizable": bool(rules), "error": error})
+            return result
+        finally:
+            workbook.close()
     finally:
-        workbook.close()
+        if temp_dir is not None:
+            temp_dir.cleanup()
 
 
 def read_rule_document(
@@ -366,6 +381,14 @@ def read_rule_document(
     suffix = path.suffix.lower()
     if suffix in {".xlsx", ".xlsm"}:
         rules = _read_excel(path, document_id, file_name, rule_sheets)
+    elif suffix in {".xls", ".et"}:
+        scripts = Path(__file__).resolve().parent
+        if str(scripts) not in sys.path:
+            sys.path.insert(0, str(scripts))
+        from extract_report import ensure_xlsx_file
+        with tempfile.TemporaryDirectory(prefix="rule-read-xls-") as tmp_dir:
+            converted_xlsx = ensure_xlsx_file(path, Path(tmp_dir))
+            rules = _read_excel(converted_xlsx, document_id, file_name, rule_sheets)
     elif suffix == ".json":
         rules = _parse_json(path.read_text(encoding="utf-8-sig"), document_id=document_id, file_name=file_name)
     elif suffix in {".md", ".markdown", ".txt", ".csv"}:
@@ -373,7 +396,7 @@ def read_rule_document(
         rules = _parse_markdown_table(content, document_id=document_id, file_name=file_name)
         if not rules:
             rules = _parse_numbered_text(content, document_id=document_id, file_name=file_name)
-    elif suffix in {".pdf", ".docx"}:
+    elif suffix in {".pdf", ".docx", ".doc", ".wps"}:
         scripts = Path(__file__).resolve().parent
         if str(scripts) not in sys.path:
             sys.path.insert(0, str(scripts))

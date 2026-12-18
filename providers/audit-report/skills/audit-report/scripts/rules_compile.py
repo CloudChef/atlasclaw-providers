@@ -34,9 +34,9 @@ from datetime import datetime
 from pathlib import Path
 
 from _rules import PACK_NAME_RE, RULES_DIR, RULE_ID_RE
-from extract_report import extract_docx, extract_pdf
+from extract_report import ensure_docx_file, ensure_xlsx_file, extract_docx, extract_pdf
 
-SUPPORTED_INPUTS = {".md", ".txt", ".docx", ".pdf", ".xlsx", ".xlsm"}
+SUPPORTED_INPUTS = {".md", ".txt", ".docx", ".doc", ".wps", ".pdf", ".xlsx", ".xlsm", ".xls", ".et"}
 
 ID_ALIASES = {"规则id", "规则编号", "规则号", "id", "编号"}
 MODULE_ALIASES = {"模块", "类别", "分类", "规则模块"}
@@ -309,8 +309,15 @@ def read_source_text(path: Path, workdir: Path, sheet: str | None = None) -> str
         return path.read_text(encoding="utf-8", errors="replace")
     if suffix in {".xlsx", ".xlsm"}:
         return _read_excel_text(path, sheet)
+    if suffix in {".xls", ".et"}:
+        converted_xlsx = ensure_xlsx_file(path, workdir)
+        return _read_excel_text(converted_xlsx, sheet)
     if suffix == ".docx":
         extract_docx(path, workdir, render=False, convert=False)
+        return (workdir / "document.md").read_text(encoding="utf-8")
+    if suffix in {".doc", ".wps"}:
+        converted_docx = ensure_docx_file(path, workdir)
+        extract_docx(converted_docx, workdir, render=False, convert=False)
         return (workdir / "document.md").read_text(encoding="utf-8")
     if suffix == ".pdf":
         extract_pdf(path, workdir, render=False, extract_tables=True)

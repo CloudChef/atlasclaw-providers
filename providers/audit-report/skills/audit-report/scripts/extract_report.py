@@ -143,6 +143,112 @@ def find_soffice() -> str | None:
     return None
 
 
+def is_ooxml_package(path: Path, prefix: str) -> bool:
+    """Return True when `path` is an OOXML ZIP containing entries under `prefix` (e.g. `word/` or `xl/`)."""
+    if not path.is_file() or not zipfile.is_zipfile(path):
+        return False
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+        if prefix == "word/":
+            return "word/document.xml" in names
+        if prefix == "xl/":
+            return "xl/workbook.xml" in names or any(name.startswith("xl/worksheets/") for name in names)
+        return any(name.startswith(prefix) for name in names)
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def detect_encrypted_office_hint(path: Path) -> str | None:
+    """Detect password-protected OLE2 / OOXML / WPS Cloud DRM containers for friendly error reporting."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(262144)
+    except OSError:
+        return None
+    if not head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return None
+    markers = (
+        b"EncryptedPackage",
+        b"E\x00n\x00c\x00r\x00y\x00p\x00t\x00e\x00d\x00P\x00a\x00c\x00k\x00a\x00g\x00e",
+        b"EncryptionInfo",
+        b"E\x00n\x00c\x00r\x00y\x00p\x00t\x00i\x00o\x00n\x00I\x00n\x00f\x00o",
+        b"VelvetSweatshop",
+        b"Kingsoft_DRM",
+        b"K\x00i\x00n\x00g\x00s\x00o\x00f\x00t\x00_\x00D\x00R\x00M",
+        b"WpsCloud",
+        b"DRMEncrypted",
+    )
+    if any(m in head for m in markers):
+        return (
+            f"无法解析文档「{path.name}」：文件受密码或 WPS 权限加密保护，"
+            "请在 Word 或 WPS 中另存为未加密的 .docx / .xlsx / .pdf 后重新上传。"
+        )
+    return None
+
+
+def _convert_xls_to_xlsx_fallback(source: Path, destination: Path) -> tuple[Path | None, str]:
+    """Convert BIFF `.xls` / OLE2 `.et` spreadsheet to `.xlsx` via `xlrd` + `openpyxl` when Calc is absent."""
+    try:
+        import xlrd  # type: ignore
+        from openpyxl import Workbook
+    except ImportError as exc:
+        return None, f"xlrd/openpyxl unavailable: {exc}"
+    try:
+        book = xlrd.open_workbook(str(source), formatting_info=False)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"xlrd open failed: {exc}"
+    wb = Workbook()
+    default_ws = wb.active
+    created_any = False
+    for idx in range(book.nsheets):
+        sh = book.sheet_by_index(idx)
+        title = (sh.name or f"Sheet{idx + 1}")[:31]
+        if not created_any and default_ws is not None:
+            ws = default_ws
+            ws.title = title
+            created_any = True
+        else:
+            ws = wb.create_sheet(title=title)
+            created_any = True
+        for r_idx in range(sh.nrows):
+            row_vals: list[Any] = []
+            for c_idx in range(sh.ncols):
+                cell = sh.cell(r_idx, c_idx)
+                ctype = cell.ctype
+                val = cell.value
+                if ctype == xlrd.XL_CELL_EMPTY:
+                    row_vals.append(None)
+                elif ctype == xlrd.XL_CELL_DATE:
+                    try:
+                        dt_val = xlrd.xldate_as_datetime(val, book.datemode)
+                        row_vals.append(dt_val)
+                    except Exception:  # noqa: BLE001
+                        row_vals.append(val)
+                elif ctype == xlrd.XL_CELL_BOOLEAN:
+                    row_vals.append(bool(val))
+                elif ctype == xlrd.XL_CELL_NUMBER and isinstance(val, float) and val.is_integer():
+                    row_vals.append(int(val))
+                else:
+                    row_vals.append(val)
+            ws.append(row_vals)
+        for rlo, rhi, clo, chi in getattr(sh, "merged_cells", []) or []:
+            if rhi - rlo > 1 or chi - clo > 1:
+                try:
+                    ws.merge_cells(
+                        start_row=rlo + 1,
+                        start_column=clo + 1,
+                        end_row=rhi,
+                        end_column=chi,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(destination))
+    wb.close()
+    return (destination, "") if destination.is_file() else (None, "xlrd conversion produced no output")
+
+
 def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
     """Normalize floating body/nested tables (`<w:tblpPr>`) to inline tables for LibreOffice.
 
@@ -157,7 +263,12 @@ def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
         and drawing textboxes untouched) lets LibreOffice split multi-page tables cleanly before the
         page footer while streaming media entries in 64 KB chunks.
     """
-    if path.suffix.lower() != ".docx" or not path.is_file() or not zipfile.is_zipfile(path):
+    ext = path.suffix.lower()
+    if ext in {".xls", ".et"} and is_ooxml_package(path, "xl/"):
+        staged_xlsx = stage_dir / f"{path.stem}.xlsx"
+        shutil.copy2(path, staged_xlsx)
+        return staged_xlsx
+    if ext not in {".docx", ".doc", ".wps"} or not is_ooxml_package(path, "word/"):
         return path
     try:
         from lxml import etree as _etree
@@ -169,6 +280,10 @@ def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
                 return path
             doc_bytes = zin.read("word/document.xml")
             if b"tblpPr" not in doc_bytes:
+                if ext != ".docx":
+                    staged_copy = stage_dir / f"{path.stem}.docx"
+                    shutil.copy2(path, staged_copy)
+                    return staged_copy
                 return path
             doc_xml = _etree.fromstring(doc_bytes, parser)
             del doc_bytes
@@ -182,6 +297,10 @@ def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
                     parent.remove(tp)
                     removed += 1
             if removed == 0:
+                if ext != ".docx":
+                    staged_copy = stage_dir / f"{path.stem}.docx"
+                    shutil.copy2(path, staged_copy)
+                    return staged_copy
                 return path
             new_doc = _etree.tostring(doc_xml, encoding="UTF-8", xml_declaration=True, standalone=True)
             del doc_xml
@@ -202,7 +321,7 @@ def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
                             s_xml, encoding="UTF-8", xml_declaration=True, standalone=True
                         )
 
-            staged_docx = stage_dir / path.name
+            staged_docx = stage_dir / f"{path.stem}.docx"
             with zipfile.ZipFile(staged_docx, "w") as zout:
                 for m in zin.infolist():
                     if m.filename == "word/document.xml":
@@ -214,51 +333,199 @@ def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
                             shutil.copyfileobj(src_f, dst_f, length=65536)
             return staged_docx
     except Exception:
+        if ext != ".docx":
+            try:
+                staged_copy = stage_dir / f"{path.stem}.docx"
+                shutil.copy2(path, staged_copy)
+                return staged_copy
+            except OSError:
+                pass
         return path
 
 
 def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, str]:
-    """Convert with LibreOffice. Returns (output, note)."""
+    """Convert with LibreOffice (plus OOXML fast-path and xlrd fallback). Returns (output, note)."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    target_base = target.split(":")[0].lower()
+    suffix = "." + target_base
+    output = outdir / (path.stem + suffix)
+
+    # Fast-path when `.doc`/`.wps` or `.xls`/`.et` already holds an OOXML `.docx`/`.xlsx` container.
+    if target_base == "docx" and is_ooxml_package(path, "word/"):
+        if path.resolve() != output.resolve():
+            shutil.copy2(path, output)
+        return output, ""
+    if target_base == "xlsx" and is_ooxml_package(path, "xl/"):
+        if path.resolve() != output.resolve():
+            shutil.copy2(path, output)
+        return output, ""
+
     exe = find_soffice()
     if not exe:
+        if target_base == "xlsx" and path.suffix.lower() in {".xls", ".et"}:
+            return _convert_xls_to_xlsx_fallback(path, output)
         return None, "LibreOffice (soffice) not found; conversion skipped"
-    profile = tempfile.mkdtemp(prefix="lo-profile-")
+
+    def _run_soffice(src_input: Path) -> tuple[Path | None, str]:
+        profile = tempfile.mkdtemp(prefix="lo-profile-")
+        try:
+            cmd = [
+                exe,
+                f"-env:UserInstallation={Path(profile).as_uri()}",
+                "--headless",
+                "--norestore",
+                "--nolockcheck",
+                "--nofirststartwizard",
+                "--convert-to",
+                target,
+                "--outdir",
+                str(outdir),
+                str(src_input),
+            ]
+            produced = outdir / (src_input.stem + suffix)
+            if produced.exists():
+                produced.unlink()
+            if output.exists() and output != produced:
+                output.unlink()
+            env = {
+                **os.environ,
+                "SAL_DISABLE_OPENCL": "1",
+                "SAL_DISABLE_SKIA": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "OMP_NUM_THREADS": "1",
+            }
+            try:
+                proc = subprocess.run(cmd, check=False, capture_output=True, env=env, timeout=180)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return None, f"LibreOffice conversion failed: {exc}"
+            if proc.returncode != 0 or not produced.exists():
+                detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")[:300]
+                return None, f"LibreOffice conversion failed: {detail}"
+            if produced.resolve() != output.resolve():
+                produced.replace(output)
+            return output, ""
+        finally:
+            shutil.rmtree(profile, ignore_errors=True)
+
     stage_dir = tempfile.mkdtemp(prefix="lo-stage-")
     try:
         effective_input = _prepare_docx_for_libreoffice(path, Path(stage_dir))
-        cmd = [
-            exe,
-            f"-env:UserInstallation={Path(profile).as_uri()}",
-            "--headless",
-            "--norestore",
-            "--nolockcheck",
-            "--nofirststartwizard",
-            "--convert-to",
-            target,
-            "--outdir",
-            str(outdir),
-            str(effective_input),
-        ]
-        suffix = "." + target.split(":")[0]
-        output = outdir / (path.stem + suffix)
-        if output.exists():
-            output.unlink()
-        env = {
-            **os.environ,
-            "SAL_DISABLE_OPENCL": "1",
-            "SAL_DISABLE_SKIA": "1",
-        }
+        converted, note = _run_soffice(effective_input)
+        if converted is not None:
+            return converted, note
+
+        # Retry OLE2 `.wps` / `.et` once with `.doc` / `.xls` extension in case a minimal
+        # LibreOffice installation lacks explicit `.wps`/`.et` suffix registration.
+        ext = path.suffix.lower()
         try:
-            proc = subprocess.run(cmd, check=False, capture_output=True, env=env)
-        except OSError as exc:
-            return None, f"LibreOffice conversion failed: {exc}"
-        if proc.returncode != 0 or not output.exists():
-            detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")[:300]
-            return None, f"LibreOffice conversion failed: {detail}"
-        return output, ""
+            with path.open("rb") as fh:
+                is_ole2 = fh.read(8) == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        except OSError:
+            is_ole2 = False
+        if is_ole2 and ext in {".wps", ".et"}:
+            alias_ext = ".doc" if ext == ".wps" else ".xls"
+            alias_input = Path(stage_dir) / f"{path.stem}{alias_ext}"
+            shutil.copy2(path, alias_input)
+            converted, alias_note = _run_soffice(alias_input)
+            if converted is not None:
+                return converted, alias_note
+            note = alias_note or note
+
+        # Fallback for `.xls`/`.et` -> `.xlsx` when LibreOffice Calc module is not installed.
+        if target_base == "xlsx" and ext in {".xls", ".et"}:
+            fb_out, fb_note = _convert_xls_to_xlsx_fallback(path, output)
+            if fb_out is not None:
+                return fb_out, fb_note
+            note = f"{note}; {fb_note}"
+
+        return None, note
     finally:
-        shutil.rmtree(profile, ignore_errors=True)
         shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _convert_word_to_docx_with_com(source: Path, target: Path) -> Path | None:
+    """Fallback conversion to `.docx` via local Microsoft Word COM on Windows when LibreOffice is absent."""
+    try:
+        import win32com.client  # type: ignore
+    except ImportError:
+        return None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    word = win32com.client.DispatchEx("Word.Application")
+    word.Visible = False
+    word.DisplayAlerts = 0
+    document = None
+    try:
+        document = word.Documents.Open(
+            FileName=str(source),
+            ConfirmConversions=False,
+            ReadOnly=True,
+            AddToRecentFiles=False,
+            Visible=False,
+        )
+        document.SaveAs2(str(target), FileFormat=16)  # wdFormatXMLDocument (.docx)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if document is not None:
+            try:
+                document.Close(False)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            word.Quit()
+        except Exception:  # noqa: BLE001
+            pass
+    return target if target.is_file() else None
+
+
+def ensure_docx_file(path: Path, outdir: Path) -> Path:
+    """Return a readable `.docx` file for `.docx` / `.doc` / `.wps` inputs, converting if needed."""
+    path = Path(path).resolve()
+    if is_ooxml_package(path, "word/"):
+        if path.suffix.lower() == ".docx":
+            return path
+        outdir.mkdir(parents=True, exist_ok=True)
+        staged = outdir / f"{path.stem}.docx"
+        if staged.resolve() != path:
+            shutil.copy2(path, staged)
+        return staged
+    enc_hint = detect_encrypted_office_hint(path)
+    if enc_hint:
+        raise ValueError(enc_hint)
+    converted, note = convert_office(path, outdir, "docx")
+    if converted is not None and is_ooxml_package(converted, "word/"):
+        return converted
+    com_target = outdir / f"{path.stem}.docx"
+    com_out = _convert_word_to_docx_with_com(path, com_target)
+    if com_out is not None and is_ooxml_package(com_out, "word/"):
+        return com_out
+    raise ValueError(
+        f"无法解析文档「{path.name}」（可能受密码或 WPS 权限加密保护，或文件格式已损坏），"
+        f"请在 Word/WPS 中另存为未加密的 .docx 或 .pdf 后重新上传。({note})"
+    )
+
+
+def ensure_xlsx_file(path: Path, outdir: Path) -> Path:
+    """Return a readable `.xlsx`/`.xlsm` file for `.xlsx`/`.xlsm`/`.xls`/`.et` inputs, converting if needed."""
+    path = Path(path).resolve()
+    if is_ooxml_package(path, "xl/"):
+        if path.suffix.lower() in {".xlsx", ".xlsm"}:
+            return path
+        outdir.mkdir(parents=True, exist_ok=True)
+        staged = outdir / f"{path.stem}.xlsx"
+        if staged.resolve() != path:
+            shutil.copy2(path, staged)
+        return staged
+    enc_hint = detect_encrypted_office_hint(path)
+    if enc_hint:
+        raise ValueError(enc_hint)
+    converted, note = convert_office(path, outdir, "xlsx")
+    if converted is not None and is_ooxml_package(converted, "xl/"):
+        return converted
+    raise ValueError(
+        f"无法解析表格「{path.name}」（可能受密码或 WPS 权限加密保护，或文件格式已损坏），"
+        f"请在 Excel/WPS 中另存为未加密的 .xlsx 后重新上传。({note})"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -695,20 +962,21 @@ def process_file(
 ) -> dict[str, Any]:
     if not path.exists():
         raise SystemExit(f"File not found: {path}")
-    if path.suffix.lower() not in {".pdf", ".docx", ".doc"}:
-        raise SystemExit(f"Unsupported file type: {path.suffix} (expected .pdf/.docx/.doc)")
+    if path.suffix.lower() not in {".pdf", ".docx", ".doc", ".wps"}:
+        raise SystemExit(f"Unsupported file type: {path.suffix} (expected .pdf/.docx/.doc/.wps)")
 
     file_out = choose_output_dir(out_root, path)
     file_out.mkdir(parents=True, exist_ok=True)
     reset_generated(file_out)
 
-    if path.suffix.lower() == ".doc":
-        converted, note = convert_office(path, file_out, "docx")
-        if converted is None:
+    if path.suffix.lower() in {".doc", ".wps"}:
+        try:
+            converted = ensure_docx_file(path, file_out)
+        except ValueError as exc:
             raise SystemExit(
-                f"Legacy .doc must be converted to .docx first. {note}\n"
+                f"Legacy {path.suffix} must be converted to .docx first. {exc}\n"
                 f"Try: soffice --headless --convert-to docx \"{path}\""
-            )
+            ) from exc
         manifest = extract_docx(
             converted, file_out, dpi=dpi, render=render, max_pages=max_pages, convert=convert
         )

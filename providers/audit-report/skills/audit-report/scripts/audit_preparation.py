@@ -40,6 +40,8 @@ def _get_visual_cache_lock(cache_dir: Path) -> threading.Lock:
 PREPARATION_VERSION = 16
 VISUAL_SOURCE_VERSION = 2
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+CONVERTIBLE_WORD_SUFFIXES = frozenset({".docx", ".doc", ".wps"})
+SUPPORTED_REPORT_SUFFIXES = frozenset({".pdf", ".docx", ".doc", ".wps"})
 _CACHED_UNAVAILABLE_SUPPLEMENT_REASONS = frozenset({
     "TimeoutExpired",
     "hidden_default_style",
@@ -120,7 +122,7 @@ def prepare_visual_pdf(
         }
 
     source = Path(source).resolve()
-    if source.suffix.lower() not in {".pdf", ".docx"} or not source.is_file():
+    if source.suffix.lower() not in SUPPORTED_REPORT_SUFFIXES or not source.is_file():
         raise ValueError("A readable PDF or DOCX report is required for visual review")
     source_sha = str(source_sha256 or "").strip().lower() or file_digest(source)
     if source.suffix.lower() == ".pdf":
@@ -159,12 +161,23 @@ def prepare_visual_pdf(
         work_dir = output_dir / f".visual-tmp-{uuid.uuid4().hex}"
         work_dir.mkdir(parents=True, exist_ok=True)
         try:
-            from extract_report import convert_office
+            from extract_report import convert_office, detect_encrypted_office_hint
+            enc_hint = detect_encrypted_office_hint(source)
+            if enc_hint:
+                raise ValueError(enc_hint)
             candidate = work_dir / "visual-source.pdf"
             converted, _note = convert_office(source, work_dir, "pdf")
             if converted is None:
-                _convert_docx_with_word(source, candidate)
-                conversion_renderer = "Microsoft Word"
+                try:
+                    _convert_docx_with_word(source, candidate)
+                    conversion_renderer = "Microsoft Word"
+                except Exception as word_exc:
+                    if source.suffix.lower() in {".doc", ".wps"}:
+                        raise ValueError(
+                            f"无法解析文档「{source.name}」（可能受密码或 WPS 权限加密保护，或文件格式已损坏），"
+                            "请在 Word/WPS 中另存为未加密的 .docx 或 .pdf 后重新上传。"
+                        ) from word_exc
+                    raise
             else:
                 converted.replace(candidate)
                 conversion_renderer = "LibreOffice"
@@ -287,7 +300,7 @@ def prepare_report(
     pagination without running LibreOffice or Word twice.
     """
     source, output_dir = Path(source).resolve(), Path(output_dir).resolve()
-    if source.suffix.lower() not in {".pdf", ".docx"} or not source.is_file():
+    if source.suffix.lower() not in SUPPORTED_REPORT_SUFFIXES or not source.is_file():
         raise ValueError("A readable PDF or DOCX report is required")
     output_dir.mkdir(parents=True, exist_ok=True)
     original_sha = str(source_sha256 or "").strip().lower() or file_digest(source)
@@ -298,7 +311,7 @@ def prepare_report(
     if record_path.is_file() and not has_custom_overrides:
         record = json.loads(record_path.read_text(encoding="utf-8"))
         prepared = Path(record.get("pdf", ""))
-        docx_aligned = source.suffix.lower() != ".docx" or record.get("single_pass_pdf_redaction") is True
+        docx_aligned = source.suffix.lower() not in CONVERTIBLE_WORD_SUFFIXES or record.get("single_pass_pdf_redaction") is True
         if (record.get("preparation_version") == PREPARATION_VERSION
                 and docx_aligned
                 and record.get("source_sha256") == original_sha and prepared.is_file()
@@ -326,11 +339,12 @@ def prepare_report(
         if str(scripts) not in sys.path:
             sys.path.insert(0, str(scripts))
         import desensitize_report as _dr
-        if source.suffix.lower() == ".docx":
+        if source.suffix.lower() in CONVERTIBLE_WORD_SUFFIXES:
             convert_dir = Path(visual_cache_dir).resolve() if visual_cache_dir is not None else (stage / "converted")
             if progress_callback is not None:
                 try:
-                    progress_callback(14, "正在转换 Word 文档版式…")
+                    label = "WPS" if source.suffix.lower() == ".wps" else "Word"
+                    progress_callback(14, f"正在转换 {label} 文档版式…")
                 except Exception:
                     pass
             visual_info = prepare_visual_pdf(source, convert_dir, source_sha256=original_sha)
@@ -434,7 +448,8 @@ def prepare_report(
             raise RuntimeError("Local desensitization failed; no model request was made")
         pdf = sanitized
     else:
-        sanitized = stage / ("desensitized" + source.suffix.lower())
+        sanitized_ext = ".docx" if source.suffix.lower() in CONVERTIBLE_WORD_SUFFIXES else source.suffix.lower()
+        sanitized = stage / ("desensitized" + sanitized_ext)
         command = [sys.executable, str(scripts / "desensitize_report.py"), str(source),
                    "--out", str(sanitized), "--report", str(desensitize_report_path)]
         if source.suffix.lower() == ".pdf":
@@ -442,7 +457,7 @@ def prepare_report(
         result = subprocess.run(command, capture_output=True)
         if result.returncode or not sanitized.is_file():
             raise RuntimeError("Local desensitization failed; no model request was made")
-        if sanitized.suffix == ".docx":
+        if sanitized.suffix in CONVERTIBLE_WORD_SUFFIXES:
             from extract_report import convert_office
             pdf, _note = convert_office(sanitized, stage, "pdf")
             if pdf is None:

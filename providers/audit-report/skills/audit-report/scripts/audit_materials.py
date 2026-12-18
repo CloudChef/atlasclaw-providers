@@ -279,7 +279,7 @@ def _read_document(path: Path, output_dir: Path | None) -> tuple[str, list[dict[
     if suffix in (".txt", ".md", ".markdown", ".csv", ".json"):
         content = path.read_text(encoding="utf-8-sig")
         return content, [{"line": index} for index, _ in enumerate(content.splitlines(), start=1)]
-    if suffix not in (".pdf", ".docx"):
+    if suffix not in (".pdf", ".docx", ".doc", ".wps"):
         raise ValueError(f"unsupported material type: {suffix or '(no extension)'}")
 
     extractor = _extractor()
@@ -296,7 +296,8 @@ def _read_document(path: Path, output_dir: Path | None) -> tuple[str, list[dict[
             pages = metadata.get("pages", [])
             positions = [{"page": page["page"]} for page in pages]
         else:
-            extractor.extract_docx(path, outdir, render=False, convert=False)
+            effective_docx = extractor.ensure_docx_file(path, outdir) if suffix in (".doc", ".wps") else path
+            extractor.extract_docx(effective_docx, outdir, render=False, convert=False)
             content = (outdir / "lines.md").read_text(encoding="utf-8")
             positions = [{"document": "DOCX paragraphs and tables; P### paragraphs and T##-R## rows"}]
         return content, positions
@@ -348,11 +349,20 @@ def read_material(
                     record.pop("extension", None)
                     embedded_images.append(record)
         else:
-            if source.suffix.lower() in (".xlsx", ".xlsm"):
-                content, positions, excel_header_kind, embedded_images = _read_excel(
-                    source, out_path,
-                    set(normalized_sheets) if normalized_sheets is not None else None,
-                )
+            if source.suffix.lower() in (".xlsx", ".xlsm", ".xls", ".et"):
+                if source.suffix.lower() in (".xls", ".et"):
+                    extractor = _extractor()
+                    with tempfile.TemporaryDirectory(prefix="audit-xls-") as tmp_xls_dir:
+                        converted_xlsx = extractor.ensure_xlsx_file(source, Path(tmp_xls_dir))
+                        content, positions, excel_header_kind, embedded_images = _read_excel(
+                            converted_xlsx, out_path,
+                            set(normalized_sheets) if normalized_sheets is not None else None,
+                        )
+                else:
+                    content, positions, excel_header_kind, embedded_images = _read_excel(
+                        source, out_path,
+                        set(normalized_sheets) if normalized_sheets is not None else None,
+                    )
             else:
                 content, positions = _read_document(source, out_path)
                 excel_header_kind = "supplement"
@@ -387,7 +397,7 @@ def read_material(
     except Exception as exc:
         raise ValueError(f"Failed to read material {source.name}: {exc}") from exc
     kind = classify_material(source.name)
-    if kind == "supplement" and source.suffix.lower() in (".xlsx", ".xlsm"):
+    if kind == "supplement" and source.suffix.lower() in (".xlsx", ".xlsm", ".xls", ".et"):
         kind = excel_header_kind
     return {
         "filename": source.name,
