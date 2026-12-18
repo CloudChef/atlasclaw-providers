@@ -1799,6 +1799,97 @@ def _verify_desensitization_confirmation_gate(
             raise RuntimeError(f"Desensitization confirmation gate rejected unconfirmed material: {resolved_mat.name}")
 
 
+_DESENS_CORE_CACHE: Any = None
+_FILENAME_SENSITIVE_SHORTHANDS = (
+    "常州星宇", "星宇车灯", "星宇股份", "星宇",
+    "延锋伟世通", "延锋彼欧", "延锋安道拓", "延锋", "延电",
+    "上汽", "一汽", "广汽", "北汽", "吉利", "长安", "长城", "东风",
+    "理想", "华为", "大众", "宝马", "奔驰", "奥迪", "丰田", "本田", "日产", "福特", "通用",
+)
+
+
+def _load_desensitize_core_module() -> Any:
+    global _DESENS_CORE_CACHE
+    if _DESENS_CORE_CACHE is not None:
+        return _DESENS_CORE_CACHE
+    import importlib.util
+
+    core_path = Path(__file__).resolve().parents[2] / "document-desensitize" / "scripts" / "desensitize_core.py"
+    if not core_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_audit_desensitize_core_fn", core_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    _DESENS_CORE_CACHE = mod
+    return mod
+
+
+def _sanitize_material_filename_for_model(raw_name: str, core_mod: Any, policy: Any) -> str:
+    text = str(raw_name or "").strip()
+    if not text or core_mod is None or policy is None:
+        return text
+    p = Path(text)
+    suffix = p.suffix
+    stem = text[:-len(suffix)] if (suffix and text.endswith(suffix)) else text
+    if not stem:
+        return text
+    clean_stem, _ = core_mod.redact_direct_pii_in_text(stem, policy, replacement="[已脱敏]")
+    return f"{clean_stem}{suffix}"
+
+
+def _sanitize_materials_for_model(
+    materials: list[dict[str, Any]],
+    custom_terms: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Scrub customer/OEM/supplier names from reference material display filenames before LLM prompts."""
+    if not materials:
+        return materials
+    core_mod = _load_desensitize_core_module()
+    if core_mod is None:
+        return materials
+    extra_terms = [*_FILENAME_SENSITIVE_SHORTHANDS]
+    if isinstance(custom_terms, (list, tuple)):
+        extra_terms.extend(str(t) for t in custom_terms if str(t or "").strip())
+    policy = core_mod.load_policy("lab-audit-report", custom_terms=extra_terms)
+
+    sanitized_list: list[dict[str, Any]] = []
+    for item in materials:
+        if not isinstance(item, dict):
+            sanitized_list.append(item)
+            continue
+        updated = dict(item)
+        if isinstance(updated.get("filename"), str) and updated["filename"]:
+            updated["filename"] = _sanitize_material_filename_for_model(updated["filename"], core_mod, policy)
+        if isinstance(updated.get("source_position"), list):
+            new_pos = []
+            for pos in updated["source_position"]:
+                if isinstance(pos, dict) and isinstance(pos.get("document"), str):
+                    new_pos.append({
+                        **pos,
+                        "document": _sanitize_material_filename_for_model(pos["document"], core_mod, policy),
+                    })
+                else:
+                    new_pos.append(pos)
+            updated["source_position"] = new_pos
+        if isinstance(updated.get("embedded_images"), list):
+            new_imgs = []
+            for img in updated["embedded_images"]:
+                if isinstance(img, dict):
+                    img_copy = dict(img)
+                    for k in ("filename", "document", "source_filename", "document_name"):
+                        if isinstance(img_copy.get(k), str) and img_copy[k]:
+                            img_copy[k] = _sanitize_material_filename_for_model(img_copy[k], core_mod, policy)
+                    new_imgs.append(img_copy)
+                else:
+                    new_imgs.append(img)
+            updated["embedded_images"] = new_imgs
+        sanitized_list.append(updated)
+    return sanitized_list
+
+
 def _signature_presence_markdown(records: list[dict[str, Any]]) -> str:
     """Format zero-PII local signature-presence facts for R01/R02 checks after signature redaction."""
     lines = [
@@ -1943,6 +2034,10 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             materials.append(_failed_material_record(filename, exc, digest))
 
     materials = _apply_material_manifest(materials, material_manifest)
+    materials = _sanitize_materials_for_model(
+        materials,
+        (confirmation_receipt or {}).get("custom_terms") if isinstance(confirmation_receipt, dict) else None,
+    )
     for item in materials:
         if item.get("read_error"):
             filename = str(item.get("filename") or "unknown material")

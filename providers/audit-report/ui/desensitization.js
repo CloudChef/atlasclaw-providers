@@ -261,28 +261,92 @@ export function computeVisiblePdfPage(scrollContainer, rowElements = null) {
   return bestPage;
 }
 
+function bindPdfPreviewImageResilience(img, baseSrcHint = '') {
+  if (!img || typeof img.addEventListener !== 'function' || img._pdfLoadBound) return;
+  img._pdfLoadBound = true;
+  if (baseSrcHint) img._pdfBaseSrc = baseSrcHint;
+
+  const getStage = () => (typeof img.closest === 'function' ? img.closest('.desens-canvas-stage') : null);
+  const clearRetryUi = stage => {
+    if (img._pdfRetryTimer) {
+      clearTimeout(img._pdfRetryTimer);
+      img._pdfRetryTimer = null;
+    }
+    if (stage && typeof stage.querySelector === 'function') {
+      const overlay = stage.querySelector('.desens-page-retry-overlay');
+      if (overlay && typeof overlay.remove === 'function') overlay.remove();
+    }
+  };
+
+  img.addEventListener('load', () => {
+    const stage = getStage();
+    clearRetryUi(stage);
+    img._pdfRetryCount = 0;
+    if (stage && stage.classList) {
+      stage.classList.remove('is-unloaded');
+      stage.classList.remove?.('is-load-failed');
+    }
+  });
+
+  img.addEventListener('error', () => {
+    const stage = getStage();
+    const base = img._pdfBaseSrc || (typeof img.getAttribute === 'function' ? img.getAttribute('src') : '') || img.src || '';
+    if (!img._pdfBaseSrc && base) img._pdfBaseSrc = base;
+    const attempt = (Number(img._pdfRetryCount) || 0) + 1;
+    img._pdfRetryCount = attempt;
+    if (base && attempt <= 3) {
+      const delayMs = 1200 * attempt;
+      if (img._pdfRetryTimer) clearTimeout(img._pdfRetryTimer);
+      img._pdfRetryTimer = setTimeout(() => {
+        const sep = base.includes('?') ? '&' : '?';
+        img.src = `${base}${sep}_retry=${attempt}_${Date.now()}`;
+      }, delayMs);
+      return;
+    }
+    if (stage && stage.classList) {
+      stage.classList.remove('is-unloaded');
+      stage.classList.add?.('is-load-failed');
+    }
+    if (stage && typeof stage.appendChild === 'function' && globalThis.document?.createElement) {
+      clearRetryUi(stage);
+      const box = globalThis.document.createElement('div');
+      box.className = 'desens-page-retry-overlay';
+      const btn = globalThis.document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-sm desens-page-retry-btn';
+      btn.textContent = '页面预览加载超时，点击重试';
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        clearRetryUi(stage);
+        img._pdfRetryCount = 0;
+        stage.classList?.remove?.('is-load-failed');
+        stage.classList?.add?.('is-unloaded');
+        if (base) {
+          const sep = base.includes('?') ? '&' : '?';
+          img.src = `${base}${sep}_retry=manual_${Date.now()}`;
+        }
+      });
+      box.appendChild(btn);
+      stage.appendChild(box);
+    }
+  });
+}
+
 export function hydratePdfPageRow(rowEl) {
   if (!rowEl || typeof rowEl.querySelectorAll !== 'function') return;
-  const markStageLoaded = img => {
-    const stage = typeof img.closest === 'function' ? img.closest('.desens-canvas-stage') : null;
-    if (stage && stage.classList) stage.classList.remove('is-unloaded');
-  };
   for (const img of rowEl.querySelectorAll('img')) {
     const lazySrc = typeof img.getAttribute === 'function' ? img.getAttribute('data-lazy-src') : '';
     if (lazySrc) {
-      if (typeof img.addEventListener === 'function') {
-        img.addEventListener('load', () => markStageLoaded(img), { once: true });
-        img.addEventListener('error', () => markStageLoaded(img), { once: true });
-      }
+      bindPdfPreviewImageResilience(img, lazySrc);
       img.src = lazySrc;
       img.removeAttribute('data-lazy-src');
       img.classList?.remove('is-lazy');
     } else if (img.complete && Number(img.naturalWidth || 0) > 0) {
-      markStageLoaded(img);
-    } else if (typeof img.addEventListener === 'function' && !img._pdfLoadBound) {
-      img._pdfLoadBound = true;
-      img.addEventListener('load', () => markStageLoaded(img), { once: true });
-      img.addEventListener('error', () => markStageLoaded(img), { once: true });
+      const stage = typeof img.closest === 'function' ? img.closest('.desens-canvas-stage') : null;
+      if (stage && stage.classList) stage.classList.remove('is-unloaded');
+    } else {
+      const curSrc = (typeof img.getAttribute === 'function' ? img.getAttribute('src') : '') || img.src || '';
+      bindPdfPreviewImageResilience(img, curSrc);
     }
   }
 }
@@ -1114,8 +1178,8 @@ export function createDesensitizationController(deps) {
       const desPane = `
         <div class="desens-visual-col">
           ${wb.compareMode ? `<div class="desens-col-label">${desColLabel}</div>` : ''}
-          <div class="desens-canvas-stage${wb.drawMode ? ' is-drawing' : ''}" data-redactable="1" data-page-no="1" style="${widthStyle}">
-            <img src="${escapeHtml(desUrl)}" alt="${escapeHtml(item.file_name)}" draggable="false" />
+          <div class="desens-canvas-stage is-unloaded${wb.drawMode ? ' is-drawing' : ''}" data-redactable="1" data-page-no="1" style="${widthStyle}">
+            <img class="desens-pdf-page-img" src="${escapeHtml(desUrl)}" alt="${escapeHtml(item.file_name)}" draggable="false" />
             <div class="desens-box-layer">${overlaysHtml}</div>
             <div class="desens-drag-rect" hidden></div>
           </div>
@@ -1124,13 +1188,14 @@ export function createDesensitizationController(deps) {
       const origPane = wb.compareMode ? `
         <div class="desens-visual-col">
           <div class="desens-col-label">原始文件（仅本地对照，永不发给模型）</div>
-          <div class="desens-canvas-stage" style="${widthStyle}">
-            <img src="${escapeHtml(origUrl)}" alt="原件" draggable="false" />
+          <div class="desens-canvas-stage is-unloaded" style="${widthStyle}">
+            <img class="desens-pdf-page-img" src="${escapeHtml(origUrl)}" alt="原件" draggable="false" />
           </div>
         </div>
       ` : '';
 
       els.desensPreviewBody.innerHTML = `<div class="desens-visual-grid${wb.compareMode ? ' is-compare' : ''}">${origPane}${desPane}</div>`;
+      hydratePdfPageRow(els.desensPreviewBody);
       return;
     }
 

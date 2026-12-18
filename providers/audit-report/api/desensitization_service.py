@@ -467,18 +467,34 @@ def _render_pdf_page_preview(
     page: int = 1,
     dpi: int = 130,
 ) -> tuple[bytes, dict[str, str]]:
+    import io
+    from PIL import Image
     import pymupdf
 
     if not pdf_path.is_file():
         raise ProviderError("PDF preview file not found.", status_code=404, code="file_not_found")
     dpi = max(72, min(int(dpi or 130), 220))
     cache_dir.mkdir(parents=True, exist_ok=True)
+    req_page = max(1, int(page or 1))
+    fast_png = cache_dir / f"{cache_key}_p{req_page}_d{dpi}.png"
+    fast_meta = cache_dir / f"{cache_key}_p{req_page}_d{dpi}.json"
+    if fast_png.is_file() and fast_meta.is_file():
+        try:
+            cached_headers = json.loads(fast_meta.read_text(encoding="utf-8"))
+            if isinstance(cached_headers, dict) and cached_headers.get("X-Page-Count"):
+                return fast_png.read_bytes(), {str(k): str(v) for k, v in cached_headers.items()}
+        except (OSError, ValueError):
+            pass
+
+    raw_samples: bytes | None = None
+    pix_w = 0
+    pix_h = 0
     with _PYMUPDF_LOCK:
         with pymupdf.open(str(pdf_path)) as doc:
             page_count = int(doc.page_count)
             if page_count < 1:
                 raise ProviderError("PDF has no pages.", status_code=422, code="invalid_pdf")
-            page_idx = max(1, min(int(page or 1), page_count)) - 1
+            page_idx = max(1, min(req_page, page_count)) - 1
             p = doc[page_idx]
             rect = p.rect
             headers = {
@@ -490,22 +506,39 @@ def _render_pdf_page_preview(
                 "X-Content-Type-Options": "nosniff",
             }
             cache_file = cache_dir / f"{cache_key}_p{page_idx + 1}_d{dpi}.png"
+            meta_file = cache_dir / f"{cache_key}_p{page_idx + 1}_d{dpi}.json"
             if cache_file.is_file():
-                return cache_file.read_bytes(), headers
-            pix = p.get_pixmap(dpi=dpi, alpha=False)
-            png_bytes = pix.tobytes("png")
+                cached_bytes = cache_file.read_bytes()
+            else:
+                cached_bytes = None
+                pix = p.get_pixmap(dpi=dpi, alpha=False)
+                pix_w, pix_h = pix.width, pix.height
+                raw_samples = bytes(pix.samples)
+
+    if cached_bytes is not None:
         try:
-            tmp = cache_file.with_name(f".{cache_file.name}.{uuid.uuid4().hex}.tmp")
-            tmp.write_bytes(png_bytes)
-            _replace_file_with_retry(tmp, cache_file, retries=6, fallback_copy=False)
+            if not meta_file.is_file():
+                meta_file.write_text(json.dumps(headers, ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
-        return png_bytes, headers
+        return cached_bytes, headers
+
+    buf = io.BytesIO()
+    Image.frombytes("RGB", (pix_w, pix_h), raw_samples or b"").save(buf, format="PNG", compress_level=3)
+    png_bytes = buf.getvalue()
+    tmp = cache_file.with_name(f".{cache_file.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(png_bytes)
+        _replace_file_with_retry(tmp, cache_file, retries=6, fallback_copy=False)
+        meta_file.write_text(json.dumps(headers, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return png_bytes, headers
 
 
 def _resolve_converted_preview_source(
@@ -2460,14 +2493,25 @@ async def start_prepare_document_desensitization(
                     (des_root / "signature-presence.json").write_text,
                     json.dumps(all_sig_presence, ensure_ascii=False, indent=2), encoding="utf-8",
                 )
-            # Pre-render Page 1 preview PNG so the confirmation workbench displays instantly with zero blank flash
+            # Pre-render eager pages (Page 1, Page 2, and first residual-warning pages) so confirmation workbench opens lock-free
             try:
                 rpt_pdf = Path(str(report_item.get("desensitized_path") or "")).resolve()
                 if rpt_pdf.suffix.lower() == ".pdf" and rpt_pdf.is_file():
-                    p1_key = f"report_main_{str(report_item.get('desensitized_sha256') or '')[:10]}_desensitized"
-                    await asyncio.to_thread(_render_pdf_page_preview, rpt_pdf, des_root / "preview-cache", p1_key, 1, 130)
+                    p_key = f"report_main_{str(report_item.get('desensitized_sha256') or '')[:10]}_desensitized"
+                    rpt_pages = int(report_item.get("page_count") or 1)
+                    warm_pages: list[int] = [1]
+                    if rpt_pages >= 2:
+                        warm_pages.append(2)
+                    for w_item in (report_item.get("residual_warnings") or []):
+                        wp = int(w_item.get("page") or 0) if isinstance(w_item, dict) else 0
+                        if 1 <= wp <= rpt_pages and wp not in warm_pages:
+                            warm_pages.append(wp)
+                            if len(warm_pages) >= 4:
+                                break
+                    for wp in warm_pages:
+                        await asyncio.to_thread(_render_pdf_page_preview, rpt_pdf, des_root / "preview-cache", p_key, wp, 130)
             except Exception:
-                logger.debug("Page 1 preview pre-render skipped", exc_info=True)
+                logger.debug("Eager preview pre-render skipped", exc_info=True)
             await asyncio.to_thread(_save_state, "awaiting_confirmation", 100, "文档脱敏已完成，等待确认脱敏文档")
             await store.update(
                 doc_id,
@@ -2524,7 +2568,9 @@ async def start_prepare_document_desensitization(
                 error_code="desensitization_prepare_failed",
                 error_message=friendly_err,
             )
-            raise
+            if sync:
+                raise
+            return {}
         finally:
             _PREPARE_ACTIVE_COUNT = max(0, _PREPARE_ACTIVE_COUNT - 1)
             prep_sem.release()
@@ -3662,11 +3708,34 @@ def verify_confirmation_id_for_audit(
     return matched
 
 
+_DESENS_META_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
 def load_document_desensitization_meta(host: Any, document: dict[str, Any]) -> dict[str, Any]:
-    """Lightweight summary fields attached to document list/detail DTOs."""
-    receipt = sanitize_receipt_for_client(load_document_receipt(host, document))
+    """Lightweight summary fields attached to document list/detail DTOs (with mtime-keyed cache)."""
+    doc_id = str(document.get("id") or "")
     status = str(document.get("status") or "pending")
     error_code = str(document.get("error_code") or "")
+    snap_aid = str(document.get("snapshot_attempt_id") or "")
+    cache_key: tuple[Any, ...] | None = None
+    if host is not None and doc_id:
+        try:
+            d_dir = _doc_dir(host, doc_id, document)
+            hist_p = d_dir / "desensitization-confirmations.jsonl"
+            hist_m = hist_p.stat().st_mtime_ns if hist_p.is_file() else 0
+            rcpt_m = 0
+            if snap_aid and Path(snap_aid).name == snap_aid:
+                rp = d_dir / "runs" / snap_aid / "desensitization" / "confirmation-receipt.json"
+                if rp.is_file():
+                    rcpt_m = rp.stat().st_mtime_ns
+            cache_key = (str(d_dir), doc_id, status, error_code, snap_aid, str(document.get("updated_at") or ""), hist_m, rcpt_m)
+            cached = _DESENS_META_CACHE.get(cache_key)
+            if cached is not None:
+                return dict(cached)
+        except OSError:
+            cache_key = None
+
+    receipt = sanitize_receipt_for_client(load_document_receipt(host, document))
     if status == "preparing":
         d_status = "preparing"
     elif status == "awaiting_confirmation":
@@ -3677,15 +3746,20 @@ def load_document_desensitization_meta(host: Any, document: dict[str, Any]) -> d
         d_status = "confirmed"
     else:
         d_status = ""
-    return {
+    result = {
         "desensitization_status": d_status,
-        "pending_attempt_id": str(document.get("snapshot_attempt_id") or "") if status in {"preparing", "awaiting_confirmation"} else "",
+        "pending_attempt_id": snap_aid if status in {"preparing", "awaiting_confirmation"} else "",
         "confirmed_bundle_sha256": str((receipt or {}).get("bundle_sha256") or ""),
         "confirmed_by": str((receipt or {}).get("confirmed_by") or ""),
         "confirmed_at": str((receipt or {}).get("confirmed_at") or ""),
         "confirmed_included_count": int((receipt or {}).get("included_count") or 0),
         "has_confirmation_receipt": receipt is not None,
     }
+    if cache_key is not None:
+        if len(_DESENS_META_CACHE) >= 2048:
+            _DESENS_META_CACHE.pop(next(iter(_DESENS_META_CACHE)), None)
+        _DESENS_META_CACHE[cache_key] = dict(result)
+    return result
 
 
 def _find_confirmed_receipt_and_manifest(

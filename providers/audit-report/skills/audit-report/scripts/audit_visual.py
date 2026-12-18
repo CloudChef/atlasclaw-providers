@@ -6,18 +6,21 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import io
 import json
 import os
 import re
 import shutil
 import sys
 import threading
+import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from collections import Counter
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
+from PIL import Image
 import pymupdf
 
 _PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
@@ -468,22 +471,42 @@ def _validate_response(raw: Any, pages: list[int], context_pages: list[int]) -> 
     return raw
 
 
-def _render_pages(pdf_path: Path, page_numbers: list[int], dpi: int = RENDER_DPI) -> list[dict[str, Any]]:
-    """Render selected one-based PDF pages as separate PNG payloads."""
-    images = []
+def _read_pdf_page_count(pdf_path: Path) -> int:
+    """Read PDF page count in a worker thread under `_PYMUPDF_LOCK`."""
     with _PYMUPDF_LOCK:
         with pymupdf.open(pdf_path) as pdf:
-            for page_number in page_numbers:
+            return int(pdf.page_count)
+
+
+def _render_pages(pdf_path: Path, page_numbers: list[int], dpi: int = RENDER_DPI) -> list[dict[str, Any]]:
+    """Render selected one-based PDF pages as separate PNG payloads without monopolizing `_PYMUPDF_LOCK`."""
+    raw_rasters: list[tuple[int, int, int, bytes]] = []
+    with _PYMUPDF_LOCK:
+        pdf = pymupdf.open(pdf_path)
+    try:
+        for idx, page_number in enumerate(page_numbers):
+            with _PYMUPDF_LOCK:
                 if page_number < 1 or page_number > pdf.page_count:
                     raise ValueError(f"Requested image page is outside the PDF: {page_number}")
                 page = pdf[page_number - 1]
-                data = page.get_pixmap(dpi=dpi, alpha=False).tobytes("png")
-                images.append({
-                    "data": data,
-                    "media_type": "image/png",
-                    "identifier": f"page-{page_number}",
-                    "page": page_number,
-                })
+                pix = page.get_pixmap(dpi=dpi, alpha=False)
+                raw_rasters.append((page_number, pix.width, pix.height, bytes(pix.samples)))
+            if idx + 1 < len(page_numbers):
+                time.sleep(0)
+    finally:
+        with _PYMUPDF_LOCK:
+            pdf.close()
+
+    images: list[dict[str, Any]] = []
+    for page_number, width, height, samples in raw_rasters:
+        buf = io.BytesIO()
+        Image.frombytes("RGB", (width, height), samples).save(buf, format="PNG", compress_level=3)
+        images.append({
+            "data": buf.getvalue(),
+            "media_type": "image/png",
+            "identifier": f"page-{page_number}",
+            "page": page_number,
+        })
     return images
 
 
@@ -970,9 +993,7 @@ async def _inspect_report_impl(
         ) from exc
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
-        with _PYMUPDF_LOCK:
-            with pymupdf.open(pdf_path) as pdf:
-                page_count = pdf.page_count
+        page_count = await asyncio.to_thread(_read_pdf_page_count, pdf_path)
     except Exception as exc:
         raise _VisualPreparationError("visual_pdf_invalid", "Visual report PDF could not be opened") from exc
     if page_count < 1:
