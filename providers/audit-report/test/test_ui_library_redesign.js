@@ -678,3 +678,54 @@ test('library upload calls the actual registered multipart route', async () => {
   assert.deepEqual(requests, [{ url: `/${registered.path}`, method: registered.method, category: 'audit_rules' }]);
   assert.equal(shown[0].success, true);
 });
+
+test('loadMaterialPage self-heals empty draftId after transient material-draft failure', async () => {
+  let refreshed = 0;
+  const setupState = {
+    setupDocumentId: 'doc-1',
+    materialDrafts: { 'doc-1': { draftId: '' } },
+    materialLoadError: '加载共享资料失败：Failed to fetch',
+  };
+  const loadPage = asyncHelper('loadMaterialPage', {
+    state: setupState,
+    materialDraft: () => setupState.materialDrafts[setupState.setupDocumentId],
+    refreshMaterialDraft: async () => {
+      refreshed += 1;
+      setupState.materialLoadError = '';
+      setupState.materialDrafts['doc-1'] = { draftId: 'draft-recovered' };
+    },
+  });
+  await loadPage(1);
+  assert.equal(refreshed, 1);
+  assert.equal(setupState.materialDrafts['doc-1'].draftId, 'draft-recovered');
+  assert.equal(setupState.materialLoadError, '');
+});
+
+test('retryReportUpload automatically reloads failed material setup once upload succeeds', async () => {
+  const retryFile = { name: 'report-9.pdf' };
+  let reopenedSetup = null;
+  const setupState = {
+    setupDocumentId: 'doc-1',
+    setupQueue: ['doc-2'],
+    materialLoadError: '加载共享资料失败：Failed to fetch',
+    materialDrafts: { 'doc-1': { draftId: '' } },
+    retryingReportUpload: false,
+    pendingFiles: [],
+    reportUploadResults: [{ file: retryFile, success: false, error: 'Failed to fetch' }],
+    uploadedDocuments: Object.create(null),
+  };
+  class FakeFormData { append(key, value) { this[key] = value; } }
+  const retry = asyncHelper('retryReportUpload', {
+    state: setupState,
+    FormData: FakeFormData,
+    t: (key, values = {}) => `${key}:${values.name || ''}`,
+    showToast() {},
+    closeManagementDialog() {},
+    api: async (_url, options) => ({ id: 'doc-9', file_name: options.body.file.name }),
+    loadDocuments: async () => {},
+    renderReportUploadResults() {},
+    openMaterialSetup: async (docId, queue) => { reopenedSetup = { docId, queue: [...queue] }; },
+  });
+  await retry(0);
+  assert.deepEqual(reopenedSetup, { docId: 'doc-1', queue: ['doc-2', 'doc-9'] });
+});

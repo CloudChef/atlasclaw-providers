@@ -12,10 +12,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
+import threading
 from pathlib import Path
 from typing import Any, Sequence
 
 import batch_audit
+
+_PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
 logger = logging.getLogger(__name__)
 
@@ -46,21 +50,22 @@ def render_evidence(
     evidence_dir = doc_dir / "evidence"
     evidence_dir.mkdir(parents=True, exist_ok=True)
     images: dict[str, str] = {}
-    with pymupdf.open(source) as pdf:
-        for item in findings:
-            page_no = _first_page(item)
-            if page_no is None or not 1 <= page_no <= pdf.page_count:
-                continue
-            page = pdf[page_no - 1]
-            name = f"F-{len(images) + 1:02d}_{item.rule.rule_id}.png"
-            output = evidence_dir / name
-            try:
-                captured = _capture_page(page, item, output, pymupdf)
-            except Exception as exc:  # noqa: BLE001 - evidence must not fail an audit
-                logger.warning("Evidence capture failed for %s: %s", item.rule.rule_id, exc)
-                continue
-            if captured:
-                images[item.rule.rule_id] = f"evidence/{name}"
+    with _PYMUPDF_LOCK:
+        with pymupdf.open(source) as pdf:
+            for item in findings:
+                page_no = _first_page(item)
+                if page_no is None or not 1 <= page_no <= pdf.page_count:
+                    continue
+                page = pdf[page_no - 1]
+                name = f"F-{len(images) + 1:02d}_{item.rule.rule_id}.png"
+                output = evidence_dir / name
+                try:
+                    captured = _capture_page(page, item, output, pymupdf)
+                except Exception as exc:  # noqa: BLE001 - evidence must not fail an audit
+                    logger.warning("Evidence capture failed for %s: %s", item.rule.rule_id, exc)
+                    continue
+                if captured:
+                    images[item.rule.rule_id] = f"evidence/{name}"
     return images
 
 

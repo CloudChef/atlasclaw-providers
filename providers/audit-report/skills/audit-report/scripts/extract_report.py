@@ -292,6 +292,35 @@ def extract_pdf(
     page_dir_name: str = "pages",
     lines_filename: str = "lines.md",
 ) -> dict[str, Any]:
+    import sys as _sys
+    import threading as _threading
+    lock: _threading.RLock = _sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", _threading.RLock())
+    with lock:
+        return _extract_pdf_unlocked(
+            path,
+            outdir,
+            dpi=dpi,
+            render=render,
+            max_pages=max_pages,
+            extract_tables=extract_tables,
+            text_filename=text_filename,
+            page_dir_name=page_dir_name,
+            lines_filename=lines_filename,
+        )
+
+
+def _extract_pdf_unlocked(
+    path: Path,
+    outdir: Path,
+    *,
+    dpi: int = 150,
+    render: bool = True,
+    max_pages: int | None = None,
+    extract_tables: bool = True,
+    text_filename: str = "document.md",
+    page_dir_name: str = "pages",
+    lines_filename: str = "lines.md",
+) -> dict[str, Any]:
     pymupdf = load_pymupdf()
     doc = pymupdf.open(str(path))
     page_dir = outdir / page_dir_name

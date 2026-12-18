@@ -6,7 +6,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import unicodedata
 from collections import Counter
 from pathlib import Path
@@ -14,6 +16,8 @@ from zipfile import ZIP_STORED, ZipFile
 
 import pymupdf
 from lxml import etree
+
+_PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
 SUPPLEMENT_FILENAME = "docx-table-supplement.txt"
 SUPPLEMENT_MAX_BYTES = 65536
@@ -144,6 +148,11 @@ def has_floating_tables(source: Path) -> bool:
 
 def write_table_supplement(sanitized: Path, audit_pdf: Path, output_dir: Path) -> dict:
     """Write a hashed local supplement only for missing cells confirmed by an independent render."""
+    with _PYMUPDF_LOCK:
+        return _write_table_supplement_unlocked(sanitized, audit_pdf, output_dir)
+
+
+def _write_table_supplement_unlocked(sanitized: Path, audit_pdf: Path, output_dir: Path) -> dict:
     from extract_report import find_soffice
 
     try:

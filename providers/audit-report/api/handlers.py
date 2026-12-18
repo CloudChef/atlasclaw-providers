@@ -84,7 +84,7 @@ admin_audit_service = _hot_reload_sibling_if_stale(admin_audit_service)
 desensitization_service = _hot_reload_sibling_if_stale(
     desensitization_service,
     preserve_dicts=("_PREPARE_TASKS",),
-    preserve_sets=("_BACKFILL_TASKS", "_PREWARM_TASKS"),
+    preserve_sets=("_BACKFILL_TASKS", "_PREWARM_TASKS", "_PREWARM_INFLIGHT_DOCS"),
 )
 
 from audit_service import (  # noqa: E402

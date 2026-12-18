@@ -11,15 +11,24 @@ from __future__ import annotations
 import hashlib
 import json
 import statistics
+import sys
+import threading
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 
+_PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
+
 
 def scan_pdf(pdf_path: str | Path) -> dict[str, Any]:
     """Return per-image facts, page placements, exact duplicate groups and ratio outliers."""
+    with _PYMUPDF_LOCK:
+        return _scan_pdf_unlocked(pdf_path)
+
+
+def _scan_pdf_unlocked(pdf_path: str | Path) -> dict[str, Any]:
     pdf_path = Path(pdf_path)
     with pymupdf.open(pdf_path) as document:
         page_count = document.page_count

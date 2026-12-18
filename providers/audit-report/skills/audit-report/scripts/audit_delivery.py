@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 from datetime import datetime, timezone
 from string import Template
@@ -20,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import pymupdf
+
+_PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -769,6 +772,11 @@ def _locate_quoted_parts(views: list[set[str]], parts: list[str], anchors: list[
 
 def locate_finding_pages(markdown: str, pdf_path: Path) -> dict[str, Any]:
     """Find uniquely quoted physical pages in the PDF chosen by the report owner."""
+    with _PYMUPDF_LOCK:
+        return _locate_finding_pages_unlocked(markdown, pdf_path)
+
+
+def _locate_finding_pages_unlocked(markdown: str, pdf_path: Path) -> dict[str, Any]:
     headings = list(FINDING_RE.finditer(markdown.split("# 附录：分项目审核原文", 1)[0]))
     with pymupdf.open(pdf_path) as pdf:
         if not pdf.is_pdf or pdf.needs_pass:
@@ -1096,6 +1104,15 @@ def _requires_comparison(block: str, finding_id: str, *, selected_rules: bool) -
 
 def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path,
                    *, selected_rules: bool = False, retry_run_dir: Path | None = None) -> dict[str, Any]:
+    with _PYMUPDF_LOCK:
+        return _deliver_report_unlocked(
+            markdown_path, desensitized_pdf, output_path,
+            selected_rules=selected_rules, retry_run_dir=retry_run_dir,
+        )
+
+
+def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path,
+                             *, selected_rules: bool = False, retry_run_dir: Path | None = None) -> dict[str, Any]:
     """Generate screenshots, publication-safe HTML, and PDF or editable DOCX locally.
 
     Args:

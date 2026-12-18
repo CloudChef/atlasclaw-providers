@@ -18,8 +18,11 @@ import argparse
 import json
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable
+
+_PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
 from desensitize_core import (
     CN_ADDRESS_RE,
@@ -999,6 +1002,47 @@ def desensitize_pdf(
     scan_residual: bool = False,
     progress_callback: Callable[[int, str], None] | None = None,
 ) -> dict:
+    with _PYMUPDF_LOCK:
+        return _desensitize_pdf_unlocked(
+            input_path,
+            output_path,
+            max_pages=max_pages,
+            tables=tables,
+            clear_metadata=clear_metadata,
+            custom_terms=custom_terms,
+            manual_boxes=manual_boxes,
+            enable_ocr=enable_ocr,
+            ocr_model_dir=ocr_model_dir,
+            ocr_cache_dir=ocr_cache_dir,
+            ocr_disabled_boxes=ocr_disabled_boxes,
+            ocr_runner=ocr_runner,
+            policy=policy,
+            scan_residual=scan_residual,
+            progress_callback=progress_callback,
+        )
+
+
+desensitize_pdf._is_default_desensitize_pdf = True  # type: ignore[attr-defined]
+
+
+def _desensitize_pdf_unlocked(
+    input_path: Path,
+    output_path: Path,
+    max_pages: int | None = None,
+    tables: bool = False,
+    clear_metadata: bool = False,
+    *,
+    custom_terms: list[str] | tuple[str, ...] | str | None = None,
+    manual_boxes: list[dict[str, Any]] | None = None,
+    enable_ocr: bool = False,
+    ocr_model_dir: str | Path | None = None,
+    ocr_cache_dir: Path | None = None,
+    ocr_disabled_boxes: set[str] | None = None,
+    ocr_runner: Callable[[Any], list[dict[str, Any]]] | None = None,
+    policy: DesensitizationPolicy | None = None,
+    scan_residual: bool = False,
+    progress_callback: Callable[[int, str], None] | None = None,
+) -> dict:
     try:
         import pymupdf
     except ImportError:
@@ -1639,6 +1683,32 @@ def overlay_pdf_custom_redactions(
     ocr_model_dir: str | Path | None = None,
     scan_residual: bool = True,
 ) -> dict[str, Any]:
+    with _PYMUPDF_LOCK:
+        return _overlay_pdf_custom_redactions_unlocked(
+            base_desensitized_pdf,
+            output_path,
+            base_meta=base_meta,
+            custom_terms=custom_terms,
+            manual_boxes=manual_boxes,
+            page_ocr_raw=page_ocr_raw,
+            ocr_cache_dir=ocr_cache_dir,
+            ocr_model_dir=ocr_model_dir,
+            scan_residual=scan_residual,
+        )
+
+
+def _overlay_pdf_custom_redactions_unlocked(
+    base_desensitized_pdf: Path,
+    output_path: Path,
+    *,
+    base_meta: dict[str, Any] | None = None,
+    custom_terms: list[str] | tuple[str, ...] | str | None = None,
+    manual_boxes: list[dict[str, Any]] | None = None,
+    page_ocr_raw: dict[str, list[dict[str, Any]]] | None = None,
+    ocr_cache_dir: Path | None = None,
+    ocr_model_dir: str | Path | None = None,
+    scan_residual: bool = True,
+) -> dict[str, Any]:
     """Fast reversible overlay of `custom_terms` and `manual_boxes` onto an already-desensitized base PDF.
 
     Skips LibreOffice conversion, `find_tables()`, signature border tracing, and repeated 150-DPI
@@ -1869,6 +1939,8 @@ def main() -> int:
     parser.add_argument("--custom-terms", default="", help="Comma/newline separated extra sensitive terms")
     parser.add_argument("--ocr", action="store_true", help="Enable offline L2 OCR visual redaction on scanned/image PDF pages")
     parser.add_argument("--scan-residual", action="store_true", help="Run post-redaction residual risk scan")
+    parser.add_argument("--options-json", help="JSON file with structured desensitize_pdf options")
+    parser.add_argument("--progress-stdout", action="store_true", help="Emit tab-delimited PROGRESS lines to stdout")
     args = parser.parse_args()
 
     input_path = Path(args.input)
@@ -1879,23 +1951,40 @@ def main() -> int:
     if suffix == ".docx":
         stats = desensitize_docx(input_path, output_path, custom_terms=args.custom_terms)
     elif suffix == ".pdf":
+        opts: dict[str, Any] = {}
+        if args.options_json:
+            opts = json.loads(Path(args.options_json).read_text(encoding="utf-8"))
+        progress_cb: Callable[[int, str], None] | None = None
+        if args.progress_stdout:
+            def _emit_progress(pct: int, msg: str) -> None:
+                clean_msg = str(msg or "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+                print(f"__ATLAS_PROGRESS__\t{int(pct)}\t{clean_msg}", flush=True)
+            progress_cb = _emit_progress
+        ocr_cache_raw = opts.get("ocr_cache_dir")
+        disabled_raw = opts.get("ocr_disabled_boxes")
         stats = desensitize_pdf(
             input_path,
             output_path,
-            args.max_pages,
-            args.tables,
-            clear_metadata=True,
-            custom_terms=args.custom_terms,
-            enable_ocr=args.ocr,
-            scan_residual=args.scan_residual,
+            opts.get("max_pages", args.max_pages),
+            bool(opts.get("tables", args.tables)),
+            clear_metadata=bool(opts.get("clear_metadata", True)),
+            custom_terms=opts.get("custom_terms", args.custom_terms),
+            manual_boxes=opts.get("manual_boxes"),
+            enable_ocr=bool(opts.get("enable_ocr", args.ocr)),
+            ocr_model_dir=opts.get("ocr_model_dir"),
+            ocr_cache_dir=Path(ocr_cache_raw) if ocr_cache_raw else None,
+            ocr_disabled_boxes=set(disabled_raw) if isinstance(disabled_raw, list) else None,
+            scan_residual=bool(opts.get("scan_residual", args.scan_residual)),
+            progress_callback=progress_cb,
         )
     else:
         raise SystemExit("Only .docx and .pdf are supported; use desensitize_bundle.py for all formats.")
 
     if args.report:
         Path(args.report).write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[OK] {output_path}")
-    print(json.dumps(stats, ensure_ascii=False))
+    if not args.progress_stdout:
+        print(f"[OK] {output_path}")
+        print(json.dumps(stats, ensure_ascii=False))
     return 0
 
 

@@ -26,7 +26,9 @@ import logging
 import mimetypes
 import re
 import shutil
+import sys
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
@@ -35,6 +37,8 @@ from pathlib import Path
 from typing import Any
 
 import pymupdf
+
+_PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
 from errors import ProviderError
 import desensitization_service
@@ -1859,10 +1863,11 @@ async def preview_admin_desensitized_item(
     def _render_sync() -> tuple[str, Any, dict[str, str]]:
         raw_bytes, raw_name, ext, diff_preview = _read_item_bytes_from_resolved_sync(host, entry, resolved, item_id)
         if ext == ".pdf":
-            with pymupdf.open(stream=raw_bytes, filetype="pdf") as pdf_doc:
-                total = max(1, len(pdf_doc))
-                clamped = max(1, min(int(page or 1), total))
-                png_bytes = pdf_doc[clamped - 1].get_pixmap(dpi=dpi).tobytes("png")
+            with _PYMUPDF_LOCK:
+                with pymupdf.open(stream=raw_bytes, filetype="pdf") as pdf_doc:
+                    total = max(1, len(pdf_doc))
+                    clamped = max(1, min(int(page or 1), total))
+                    png_bytes = pdf_doc[clamped - 1].get_pixmap(dpi=dpi).tobytes("png")
             return "binary", png_bytes, {
                 "Content-Type": "image/png",
                 "X-Page-Count": str(total),
