@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,9 +53,40 @@ SPREADSHEET_EXTENSIONS = frozenset({".xlsx", ".xlsm"})
 _PREPARE_TASKS: dict[tuple[str, str], tuple[str, asyncio.Task]] = globals().get("_PREPARE_TASKS") or {}
 _BACKFILL_TASKS: set[asyncio.Task] = globals().get("_BACKFILL_TASKS") or set()
 _PREWARM_TASKS: set[asyncio.Task] = globals().get("_PREWARM_TASKS") or set()
+_PREWARM_INFLIGHT_DOCS: set[str] = globals().get("_PREWARM_INFLIGHT_DOCS") or set()
 _LOADED_MTIME_NS = Path(__file__).stat().st_mtime_ns if Path(__file__).is_file() else 0
+_PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 _REPORT_CACHE_LOCKS_GUARD = threading.Lock()
 _REPORT_CACHE_LOCKS: dict[str, threading.Lock] = {}
+_LOOP_PREWARM_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+_LOOP_PREPARE_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]] = weakref.WeakKeyDictionary()
+_PREPARE_WAITING_COUNT = 0
+_PREPARE_ACTIVE_COUNT = 0
+
+
+def _get_prewarm_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _LOOP_PREWARM_SEMS.get(loop)
+    if sem is None:
+        limit = max(1, int(os.environ.get("ATLASCLAW_PREWARM_CONCURRENCY", "1")))
+        sem = asyncio.Semaphore(limit)
+        _LOOP_PREWARM_SEMS[loop] = sem
+    return sem
+
+
+def _max_desens_prepare_concurrency() -> int:
+    return max(1, int(os.environ.get("ATLASCLAW_DESENS_MAX_CONCURRENCY", "3")))
+
+
+def _get_prepare_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limit = _max_desens_prepare_concurrency()
+    cached = _LOOP_PREPARE_SEMS.get(loop)
+    if cached is None or cached[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _LOOP_PREPARE_SEMS[loop] = (limit, sem)
+        return sem
+    return cached[1]
 
 
 def _get_report_cache_lock(cache_dir: Path) -> threading.Lock:
@@ -301,14 +333,15 @@ def _file_contains_any_term_fast(file_path: Path, terms: list[str]) -> bool:
     try:
         if ext == ".pdf":
             import pymupdf
-            with pymupdf.open(str(file_path)) as pdf_doc:
-                for pg in pdf_doc:
-                    txt = pg.get_text("text") or ""
-                    if not txt:
-                        continue
-                    compact = txt.replace("\n", "").replace("\r", "")
-                    if any(p.search(txt) or p.search(compact) for p in patterns):
-                        return True
+            with _PYMUPDF_LOCK:
+                with pymupdf.open(str(file_path)) as pdf_doc:
+                    for pg in pdf_doc:
+                        txt = pg.get_text("text") or ""
+                        if not txt:
+                            continue
+                        compact = txt.replace("\n", "").replace("\r", "")
+                        if any(p.search(txt) or p.search(compact) for p in patterns):
+                            return True
             return False
         if ext == ".docx":
             with zipfile.ZipFile(file_path, "r") as zf:
@@ -428,26 +461,27 @@ def _render_pdf_page_preview(
         raise ProviderError("PDF preview file not found.", status_code=404, code="file_not_found")
     dpi = max(72, min(int(dpi or 130), 220))
     cache_dir.mkdir(parents=True, exist_ok=True)
-    with pymupdf.open(str(pdf_path)) as doc:
-        page_count = int(doc.page_count)
-        if page_count < 1:
-            raise ProviderError("PDF has no pages.", status_code=422, code="invalid_pdf")
-        page_idx = max(1, min(int(page or 1), page_count)) - 1
-        p = doc[page_idx]
-        rect = p.rect
-        headers = {
-            "X-Page-Count": str(page_count),
-            "X-Page-Number": str(page_idx + 1),
-            "X-Page-Width": str(round(float(rect.width), 2)),
-            "X-Page-Height": str(round(float(rect.height), 2)),
-            "Cache-Control": "private, max-age=300",
-            "X-Content-Type-Options": "nosniff",
-        }
-        cache_file = cache_dir / f"{cache_key}_p{page_idx + 1}_d{dpi}.png"
-        if cache_file.is_file():
-            return cache_file.read_bytes(), headers
-        pix = p.get_pixmap(dpi=dpi, alpha=False)
-        png_bytes = pix.tobytes("png")
+    with _PYMUPDF_LOCK:
+        with pymupdf.open(str(pdf_path)) as doc:
+            page_count = int(doc.page_count)
+            if page_count < 1:
+                raise ProviderError("PDF has no pages.", status_code=422, code="invalid_pdf")
+            page_idx = max(1, min(int(page or 1), page_count)) - 1
+            p = doc[page_idx]
+            rect = p.rect
+            headers = {
+                "X-Page-Count": str(page_count),
+                "X-Page-Number": str(page_idx + 1),
+                "X-Page-Width": str(round(float(rect.width), 2)),
+                "X-Page-Height": str(round(float(rect.height), 2)),
+                "Cache-Control": "private, max-age=300",
+                "X-Content-Type-Options": "nosniff",
+            }
+            cache_file = cache_dir / f"{cache_key}_p{page_idx + 1}_d{dpi}.png"
+            if cache_file.is_file():
+                return cache_file.read_bytes(), headers
+            pix = p.get_pixmap(dpi=dpi, alpha=False)
+            png_bytes = pix.tobytes("png")
         try:
             tmp = cache_file.with_name(f".{cache_file.name}.{uuid.uuid4().hex}.tmp")
             tmp.write_bytes(png_bytes)
@@ -857,8 +891,9 @@ def pre_desensitize_standard_sync(
     if page_count is None and out_file.suffix.lower() == ".pdf":
         try:
             import pymupdf
-            with pymupdf.open(str(out_file)) as pdf_doc:
-                page_count = int(pdf_doc.page_count)
+            with _PYMUPDF_LOCK:
+                with pymupdf.open(str(out_file)) as pdf_doc:
+                    page_count = int(pdf_doc.page_count)
         except Exception:
             page_count = None
     des_status = "pending_review" if warnings else "ready"
@@ -1173,8 +1208,9 @@ async def replace_standard_desensitized_file(
     if uploaded_ext == ".pdf":
         try:
             import pymupdf
-            with pymupdf.open(str(dest_path)) as doc:
-                page_count = int(doc.page_count)
+            with _PYMUPDF_LOCK:
+                with pymupdf.open(str(dest_path)) as doc:
+                    page_count = int(doc.page_count)
         except Exception:
             page_count = None
     manifest: dict[str, Any] = {
@@ -1389,14 +1425,15 @@ def _scan_file_residual_warnings_sync(path: Path, custom_terms: list[str] | None
     if ext == ".pdf":
         import pymupdf
         warnings: list[dict[str, Any]] = []
-        with pymupdf.open(str(path)) as doc:
-            for p_idx, page in enumerate(doc, 1):
-                txt = page.get_text("text") or ""
-                for w in skill["core"].scan_residual_risks(txt, pol, location=f"第 {p_idx} 页", max_warnings=10):
-                    w["page"] = p_idx
-                    warnings.append(w)
-                if len(warnings) >= 50:
-                    break
+        with _PYMUPDF_LOCK:
+            with pymupdf.open(str(path)) as doc:
+                for p_idx, page in enumerate(doc, 1):
+                    txt = page.get_text("text") or ""
+                    for w in skill["core"].scan_residual_risks(txt, pol, location=f"第 {p_idx} 页", max_warnings=10):
+                        w["page"] = p_idx
+                        warnings.append(w)
+                    if len(warnings) >= 50:
+                        break
         return warnings[:50]
     if ext == ".docx":
         import docx
@@ -1854,10 +1891,20 @@ def _prewarm_document_desensitization_sync(host: Any, document: dict[str, Any]) 
 
 
 def schedule_document_desensitization_prewarm(host: Any, document: dict[str, Any]) -> asyncio.Task | None:
-    """Fire-and-forget background pre-warm on upload or material-setup entry (0 LLM calls)."""
+    """Bounded background pre-warm on upload or material-setup entry (0 LLM calls).
+
+    Serializes background pre-warming (default concurrency=1) and yields whenever a user-triggered
+    desensitization task is active so batch-uploading 30+ documents never saturates CPU/RAM or
+    contends with foreground requests.
+    """
     if host is None or not isinstance(document, dict):
         return None
     if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("ATLASCLAW_ENABLE_TEST_PREWARM") != "1":
+        return None
+    if os.environ.get("ATLASCLAW_DISABLE_PREWARM") == "1":
+        return None
+    doc_id = str(document.get("id") or "").strip()
+    if not doc_id or doc_id in _PREWARM_INFLIGHT_DOCS:
         return None
     if str(document.get("status") or "pending") in {"running", "preparing"}:
         return None
@@ -1869,11 +1916,28 @@ def schedule_document_desensitization_prewarm(host: Any, document: dict[str, Any
     except RuntimeError:
         return None
 
+    _PREWARM_INFLIGHT_DOCS.add(doc_id)
+    sem = _get_prewarm_semaphore()
+
     async def _runner() -> None:
         try:
-            await asyncio.to_thread(_prewarm_document_desensitization_sync, host, dict(document))
+            async with sem:
+                # Yield priority while any foreground user desensitization is actively running
+                wait_loops = 0
+                while _PREPARE_ACTIVE_COUNT > 0 and wait_loops < 120:
+                    if any(d_id == doc_id and not t.done() for d_id, t in _PREPARE_TASKS.values()):
+                        return
+                    await asyncio.sleep(0.5)
+                    wait_loops += 1
+                if any(d_id == doc_id and not t.done() for d_id, t in _PREPARE_TASKS.values()):
+                    return
+                if not file_path.is_file():
+                    return
+                await asyncio.to_thread(_prewarm_document_desensitization_sync, host, dict(document))
         except Exception:
-            logger.debug("Background desensitization pre-warm skipped for %s", document.get("id"), exc_info=True)
+            logger.debug("Background desensitization pre-warm skipped for %s", doc_id, exc_info=True)
+        finally:
+            _PREWARM_INFLIGHT_DOCS.discard(doc_id)
 
     task = loop.create_task(_runner())
     _PREWARM_TASKS.add(task)
@@ -2045,6 +2109,21 @@ async def start_prepare_document_desensitization(
             logger.debug("Ignored transient state.json write contention during preparing for %s", doc_id, exc_info=True)
 
     async def _run_prepare() -> dict[str, Any]:
+        global _PREPARE_WAITING_COUNT, _PREPARE_ACTIVE_COUNT
+        prep_sem = _get_prepare_semaphore()
+        if prep_sem.locked():
+            _PREPARE_WAITING_COUNT += 1
+            ahead = max(1, _PREPARE_WAITING_COUNT)
+            queue_msg = f"正在排队等待本地脱敏（前方还有 {ahead} 份文档）…"
+            await asyncio.to_thread(_save_state, "preparing", 5, queue_msg)
+            await store.update(doc_id, progress=5, progress_text=queue_msg)
+            try:
+                await prep_sem.acquire()
+            finally:
+                _PREPARE_WAITING_COUNT = max(0, _PREPARE_WAITING_COUNT - 1)
+        else:
+            await prep_sem.acquire()
+        _PREPARE_ACTIVE_COUNT += 1
         try:
             await asyncio.to_thread(_save_state, "preparing", 10, "正在本地脱敏待审核主文档")
             await store.update(doc_id, progress=10, progress_text="正在本地脱敏待审核主文档")
@@ -2355,6 +2434,8 @@ async def start_prepare_document_desensitization(
             )
             raise
         finally:
+            _PREPARE_ACTIVE_COUNT = max(0, _PREPARE_ACTIVE_COUNT - 1)
+            prep_sem.release()
             active = _PREPARE_TASKS.get(key)
             if active is not None and active[1] is asyncio.current_task():
                 _PREPARE_TASKS.pop(key, None)
@@ -2884,8 +2965,9 @@ async def replace_document_desensitization_item(
     if uploaded_ext == ".pdf":
         try:
             import pymupdf
-            with pymupdf.open(str(dest_path)) as doc:
-                item["page_count"] = int(doc.page_count)
+            with _PYMUPDF_LOCK:
+                with pymupdf.open(str(dest_path)) as doc:
+                    item["page_count"] = int(doc.page_count)
         except Exception:
             pass
     # If replaced item is an embedded image, sync back into parent Excel workbook

@@ -9,13 +9,17 @@ then delegates business judgment to skill LLM calls and publishes an editable Wo
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import hashlib
 import html
 import json
 import logging
+import os
 import shutil
 import sys
 import uuid
+import weakref
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +42,121 @@ _LOADED_MTIME_NS = Path(__file__).stat().st_mtime_ns if Path(__file__).is_file()
 
 BATCH_ATTEMPTS = 3
 AUDIT_SKILL_ID = "audit-report:audit-report"
+
+
+def max_concurrent_document_audits() -> int:
+    """Maximum number of documents executing LLM audit pipelines concurrently."""
+    try:
+        return max(1, int(os.environ.get("AUDIT_MAX_CONCURRENT_DOCUMENTS", "4")))
+    except ValueError:
+        return 4
+
+
+@dataclass
+class _AuditQueueWaiter:
+    document_id: str
+    store: Any
+    event: asyncio.Event
+    granted: bool = False
+    cancelled: bool = False
+
+
+class _LoopAuditScheduler:
+    """Strict FIFO document-level concurrency limiter bound to one asyncio loop."""
+
+    def __init__(self) -> None:
+        self.active: int = 0
+        self.waiters: list[_AuditQueueWaiter] = []
+
+    async def _refresh_positions(self) -> None:
+        snapshot = [(idx, w) for idx, w in enumerate(self.waiters, 1) if not w.cancelled and not w.granted]
+        for pos, waiter in snapshot:
+            if waiter.cancelled or waiter.granted:
+                continue
+            try:
+                await _progress(
+                    waiter.store,
+                    waiter.document_id,
+                    4,
+                    f"已进入审核队列（前方还有 {pos} 份文档），将自动开始…",
+                )
+            except Exception:
+                logger.debug("Queue position progress update skipped for %s", waiter.document_id, exc_info=True)
+
+    def release(self) -> None:
+        self.active = max(0, self.active - 1)
+        limit = max_concurrent_document_audits()
+        woke_any = False
+        while self.active < limit and self.waiters:
+            nxt = self.waiters.pop(0)
+            if nxt.cancelled:
+                continue
+            self.active += 1
+            nxt.granted = True
+            nxt.event.set()
+            woke_any = True
+        if woke_any and self.waiters:
+            try:
+                asyncio.get_running_loop().create_task(self._refresh_positions())
+            except RuntimeError:
+                pass
+
+
+_LOOP_AUDIT_SCHEDULERS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopAuditScheduler] = (
+    globals().get("_LOOP_AUDIT_SCHEDULERS") or weakref.WeakKeyDictionary()
+)
+
+
+def _get_audit_scheduler() -> _LoopAuditScheduler:
+    loop = asyncio.get_running_loop()
+    sched = _LOOP_AUDIT_SCHEDULERS.get(loop)
+    if sched is None:
+        sched = _LoopAuditScheduler()
+        _LOOP_AUDIT_SCHEDULERS[loop] = sched
+    return sched
+
+
+@asynccontextmanager
+async def _acquire_document_audit_slot(store: HostDocumentRepository, document_id: str):
+    """Acquire a document-level audit execution slot in FIFO order."""
+    sched = _get_audit_scheduler()
+    limit = max_concurrent_document_audits()
+    if sched.active < limit and not sched.waiters:
+        sched.active += 1
+    else:
+        waiter = _AuditQueueWaiter(document_id=document_id, store=store, event=asyncio.Event())
+        sched.waiters.append(waiter)
+        pos = sum(1 for w in sched.waiters if not w.cancelled)
+        try:
+            await _progress(
+                store,
+                document_id,
+                4,
+                f"已进入审核队列（前方还有 {pos} 份文档），将自动开始…",
+            )
+        except Exception:
+            logger.debug("Initial queue progress update skipped for %s", document_id, exc_info=True)
+        try:
+            await waiter.event.wait()
+        except BaseException:
+            if waiter.granted:
+                sched.release()
+            else:
+                waiter.cancelled = True
+                try:
+                    sched.waiters.remove(waiter)
+                except ValueError:
+                    pass
+                if sched.waiters:
+                    try:
+                        asyncio.get_running_loop().create_task(sched._refresh_positions())
+                    except RuntimeError:
+                        pass
+            raise
+    try:
+        yield
+    finally:
+        sched.release()
 
 
 def _delivery_generated_at(delivery: dict[str, Any]) -> str:
@@ -633,6 +752,25 @@ async def reconcile_document(store: HostDocumentRepository, document: dict[str, 
 
 
 async def _run_document_audit(
+    context: Any, store: HostDocumentRepository, document: dict[str, Any], attempt_dir: Path | None = None,
+    *, visual_cache_dir: Path | None = None, retry_project_run_dir: Path | None = None,
+    confirmation_receipt: dict[str, Any] | None = None,
+) -> None:
+    """Acquire a FIFO document-level execution slot, then run the LLM audit pipeline."""
+    document_id = str(document["id"])
+    async with _acquire_document_audit_slot(store, document_id):
+        await _run_document_audit_body(
+            context,
+            store,
+            document,
+            attempt_dir,
+            visual_cache_dir=visual_cache_dir,
+            retry_project_run_dir=retry_project_run_dir,
+            confirmation_receipt=confirmation_receipt,
+        )
+
+
+async def _run_document_audit_body(
     context: Any, store: HostDocumentRepository, document: dict[str, Any], attempt_dir: Path | None = None,
     *, visual_cache_dir: Path | None = None, retry_project_run_dir: Path | None = None,
     confirmation_receipt: dict[str, Any] | None = None,

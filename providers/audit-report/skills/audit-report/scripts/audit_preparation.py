@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -21,6 +22,8 @@ from xml.etree import ElementTree as ET
 import pymupdf
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+_PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 _VISUAL_CACHE_LOCKS_GUARD = threading.Lock()
 _VISUAL_CACHE_LOCKS: dict[str, threading.Lock] = {}
 
@@ -76,10 +79,11 @@ def _read_valid_pdf_pages(pdf: Path) -> int | None:
     if not pdf.is_file():
         return None
     try:
-        with pymupdf.open(pdf) as document:
-            if document.needs_pass or document.page_count < 1:
-                return None
-            return int(document.page_count)
+        with _PYMUPDF_LOCK:
+            with pymupdf.open(pdf) as document:
+                if document.needs_pass or document.page_count < 1:
+                    return None
+                return int(document.page_count)
     except Exception:  # noqa: BLE001
         return None
 
@@ -336,32 +340,94 @@ def prepare_report(
         else:
             redaction_input = source
         sanitized = stage / "desensitized.pdf"
+        resolved_ocr_cache = Path(ocr_cache_dir).resolve() if ocr_cache_dir else (output_dir / ".ocr-cache")
+        use_isolated_subproc = (
+            subprocess.Popen is _ORIG_SUBPROCESS_POPEN
+            and getattr(_dr.desensitize_pdf, "_is_default_desensitize_pdf", False)
+            and os.environ.get("ATLASCLAW_INPROCESS_DESENSITIZE") != "1"
+        )
         try:
-            desens_kwargs: dict = {
-                "tables": True,
-                "clear_metadata": True,
-                "custom_terms": custom_terms,
-                "manual_boxes": manual_boxes,
-                "enable_ocr": enable_ocr,
-                "ocr_model_dir": ocr_model_dir,
-                "ocr_cache_dir": Path(ocr_cache_dir).resolve() if ocr_cache_dir else (output_dir / ".ocr-cache"),
-                "ocr_disabled_boxes": ocr_disabled_boxes,
-                "scan_residual": scan_residual,
-            }
-            import inspect as _inspect
-            if "progress_callback" in _inspect.signature(_dr.desensitize_pdf).parameters:
-                desens_kwargs["progress_callback"] = progress_callback
-            summary = _dr.desensitize_pdf(
-                redaction_input,
-                sanitized,
-                **desens_kwargs,
-            )
+            if use_isolated_subproc:
+                norm_terms_opt = (
+                    list(custom_terms)
+                    if isinstance(custom_terms, (list, tuple, set))
+                    else custom_terms
+                )
+                options_payload = {
+                    "tables": True,
+                    "clear_metadata": True,
+                    "custom_terms": norm_terms_opt,
+                    "manual_boxes": list(manual_boxes) if manual_boxes else None,
+                    "enable_ocr": bool(enable_ocr),
+                    "ocr_model_dir": str(ocr_model_dir) if ocr_model_dir else None,
+                    "ocr_cache_dir": str(resolved_ocr_cache),
+                    "ocr_disabled_boxes": sorted(ocr_disabled_boxes) if ocr_disabled_boxes else None,
+                    "scan_residual": bool(scan_residual),
+                }
+                options_path = stage / "desensitize-options.json"
+                options_path.write_text(json.dumps(options_payload, ensure_ascii=False), encoding="utf-8")
+                sub_cmd = [
+                    sys.executable,
+                    str(scripts / "desensitize_report.py"),
+                    str(redaction_input),
+                    "--out", str(sanitized),
+                    "--report", str(desensitize_report_path),
+                    "--options-json", str(options_path),
+                    "--progress-stdout",
+                ]
+                sub_env = {**os.environ, "PYTHONUTF8": "1"}
+                proc = subprocess.Popen(
+                    sub_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=sub_env,
+                )
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if line.startswith("__ATLAS_PROGRESS__\t") and progress_callback is not None:
+                        parts = line.split("\t", 2)
+                        if len(parts) == 3:
+                            try:
+                                progress_callback(int(parts[1]), parts[2])
+                            except Exception:
+                                pass
+                stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+                rc = proc.wait()
+                if rc != 0 or not sanitized.is_file() or not desensitize_report_path.is_file():
+                    raise RuntimeError(
+                        f"Isolated desensitize_report subprocess exited with code {rc}: {stderr_out[-400:]}"
+                    )
+                summary = json.loads(desensitize_report_path.read_text(encoding="utf-8"))
+            else:
+                desens_kwargs: dict = {
+                    "tables": True,
+                    "clear_metadata": True,
+                    "custom_terms": custom_terms,
+                    "manual_boxes": manual_boxes,
+                    "enable_ocr": enable_ocr,
+                    "ocr_model_dir": ocr_model_dir,
+                    "ocr_cache_dir": resolved_ocr_cache,
+                    "ocr_disabled_boxes": ocr_disabled_boxes,
+                    "scan_residual": scan_residual,
+                }
+                import inspect as _inspect
+                if "progress_callback" in _inspect.signature(_dr.desensitize_pdf).parameters:
+                    desens_kwargs["progress_callback"] = progress_callback
+                summary = _dr.desensitize_pdf(
+                    redaction_input,
+                    sanitized,
+                    **desens_kwargs,
+                )
+                desensitize_report_path.write_text(
+                    json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
+                )
             metadata_already_cleared = bool(summary.get("metadata_cleared"))
             if isinstance(summary.get("pages"), int) and int(summary["pages"]) >= 1:
                 known_prepared_pages = int(summary["pages"])
-            desensitize_report_path.write_text(
-                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
-            )
         except Exception as exc:
             raise RuntimeError("Local desensitization failed; no model request was made") from exc
         if not sanitized.is_file():
@@ -391,17 +457,18 @@ def prepare_report(
         pages = known_prepared_pages
         clean_pdf = pdf
     else:
-        with pymupdf.open(pdf) as document:
-            if document.needs_pass or document.page_count < 1:
-                raise ValueError("Prepared PDF is empty or encrypted")
-            pages = document.page_count
-            if not metadata_already_cleared:
-                document.set_metadata({})
-                document.del_xml_metadata()
-                clean_pdf = stage / "metadata-cleared.pdf"
-                document.save(clean_pdf, garbage=4, deflate=True)
-            else:
-                clean_pdf = pdf
+        with _PYMUPDF_LOCK:
+            with pymupdf.open(pdf) as document:
+                if document.needs_pass or document.page_count < 1:
+                    raise ValueError("Prepared PDF is empty or encrypted")
+                pages = document.page_count
+                if not metadata_already_cleared:
+                    document.set_metadata({})
+                    document.del_xml_metadata()
+                    clean_pdf = stage / "metadata-cleared.pdf"
+                    document.save(clean_pdf, garbage=4, deflate=True)
+                else:
+                    clean_pdf = pdf
     final = output_dir / "desensitized.pdf"
     clean_pdf.replace(final)
     import shutil as _shutil
@@ -416,8 +483,9 @@ def prepare_report(
     if source.suffix.lower() == ".pdf":
         source_page_count = known_prepared_pages
         if source_page_count is None:
-            with pymupdf.open(source) as source_document:
-                source_page_count = source_document.page_count
+            with _PYMUPDF_LOCK:
+                with pymupdf.open(source) as source_document:
+                    source_page_count = source_document.page_count
     else:
         pagination_features = _docx_pagination_features(source)
     pagination_matches_source = source_page_count == pages if source_page_count is not None else False
@@ -461,20 +529,21 @@ def prepare_report(
 def report_text(pdf_path: str | Path) -> tuple[str, int]:
     """Read every PDF page in layout order, falling back per page if text differs."""
     pdf_path = Path(pdf_path).resolve()
-    with pymupdf.open(pdf_path) as pdf:
-        native_pages = [page.get_text() for page in pdf]
-        page_count = pdf.page_count
-        layout_text: str | None = None
-        if subprocess.run is _ORIG_SUBPROCESS_RUN:
-            try:
-                from pymupdf import __main__ as _pymupdf_cli
-                buf = io.BytesIO()
-                flags = pymupdf.TEXT_PRESERVE_LIGATURES | pymupdf.TEXT_PRESERVE_WHITESPACE
-                for page in pdf:
-                    _pymupdf_cli.page_layout(page, buf, 2, 0, False, False, flags=flags)
-                layout_text = buf.getvalue().decode("utf-8")
-            except Exception:
-                layout_text = None
+    with _PYMUPDF_LOCK:
+        with pymupdf.open(pdf_path) as pdf:
+            native_pages = [page.get_text() for page in pdf]
+            page_count = pdf.page_count
+            layout_text: str | None = None
+            if subprocess.run is _ORIG_SUBPROCESS_RUN:
+                try:
+                    from pymupdf import __main__ as _pymupdf_cli
+                    buf = io.BytesIO()
+                    flags = pymupdf.TEXT_PRESERVE_LIGATURES | pymupdf.TEXT_PRESERVE_WHITESPACE
+                    for page in pdf:
+                        _pymupdf_cli.page_layout(page, buf, 2, 0, False, False, flags=flags)
+                    layout_text = buf.getvalue().decode("utf-8")
+                except Exception:
+                    layout_text = None
 
     if layout_text is None:
         with tempfile.TemporaryDirectory(prefix="audit-layout-text-") as temp_dir:

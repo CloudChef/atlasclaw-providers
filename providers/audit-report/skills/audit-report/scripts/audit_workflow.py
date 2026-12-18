@@ -3415,9 +3415,9 @@ async def execute_audit(
                 await _emit(on_progress, "projects", completed, len(projects), f"项目 {project['id']} 技术处理结束")
 
         try:
-            max_concurrency = max(1, int(os.environ.get("AUDIT_MAX_CONCURRENCY", "12")))
+            max_concurrency = max(1, int(os.environ.get("AUDIT_MAX_CONCURRENCY", "8")))
         except ValueError:
-            max_concurrency = 12
+            max_concurrency = 8
         stage_semaphore = asyncio.Semaphore(max_concurrency)
 
         async def _run_project_bounded(i: int, project: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:

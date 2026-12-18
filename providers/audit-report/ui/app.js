@@ -851,10 +851,27 @@ function showToast(message, level = 'info') {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(`${apiBase()}${path}`, {
-    credentials: 'same-origin',
-    ...options,
-  });
+  const maxRetries = options.retry === false ? 0 : 2;
+  let response = null;
+  let lastFetchError = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const { retry: _ignoredRetry, ...fetchOpts } = options;
+      response = await fetch(`${apiBase()}${path}`, {
+        credentials: 'same-origin',
+        ...fetchOpts,
+      });
+      if (![502, 503, 504].includes(response.status) || attempt >= maxRetries) {
+        lastFetchError = null;
+        break;
+      }
+    } catch (fetchErr) {
+      lastFetchError = fetchErr;
+      if (attempt >= maxRetries) throw fetchErr;
+    }
+    await new Promise(resolve => window.setTimeout(resolve, 800 * (attempt + 1)));
+  }
+  if (lastFetchError) throw lastFetchError;
   let payload = null;
   try { payload = await response.json(); } catch (_) { payload = null; }
   if (!response.ok) {
@@ -2099,7 +2116,10 @@ function renderMaterialSetup() {
   const invalidActionsHtml = invalidTotal > 0 && typeof buildInvalidSetupActions === 'function'
     ? buildInvalidSetupActions(invalidTotal)
     : '';
-  if (state.materialLoadError) setMaterialError(state.materialLoadError);
+  if (state.materialLoadError) {
+    const retryLoadHtml = '<button type="button" class="btn btn-sm btn-primary" data-setup-retry-load>重新加载共享资料</button>';
+    setMaterialError(state.materialLoadError, false, retryLoadHtml);
+  }
   else if (invalidTotal > 0) setMaterialError(t('invalidMaterials', { count: invalidTotal }), true, invalidActionsHtml);
   else if (undesCount > 0) setMaterialError(t('undesensitizedMaterialsBlocked', { names: undesNames.slice(0, 4).join('、') || `${undesCount} 份资料` }), true, undesActionsHtml);
   else if (selectedUnavailable) setMaterialError(t('unavailableMaterials'), true);
@@ -2155,6 +2175,12 @@ async function loadMaterialPage(page = 1) {
   const documentId = state.setupDocumentId;
   const draft = materialDraft();
   if (!draft) return;
+  if (!draft.draftId) {
+    if (typeof refreshMaterialDraft === 'function') {
+      await refreshMaterialDraft();
+    }
+    return;
+  }
   const requestVersion = ++state.materialRequestVersion;
   state.materialPageLoading = true;
   renderMaterialSetup();
@@ -2165,6 +2191,7 @@ async function loadMaterialPage(page = 1) {
   try {
     const payload = await api(`/documents/${encodeURIComponent(documentId)}/material-draft/standards?${params}`);
     if (!isCurrentPageRequest(requestVersion, state.materialRequestVersion, documentId, state.setupDocumentId)) return;
+    if (state.materialLoadError) state.materialLoadError = '';
     state.materialPages[documentId] = payload;
     updateDraftCounts(draft, payload);
   } finally {
@@ -2177,8 +2204,24 @@ async function loadMaterialPage(page = 1) {
 
 async function refreshMaterialDraft() {
   const documentId = state.setupDocumentId;
-  const payload = await api(`/documents/${encodeURIComponent(documentId)}/material-draft`, { method: 'POST' });
+  const needMeta = !Array.isArray(state.tags) || (!state.tags.length && (!state.operations || !Object.keys(state.operations).length));
+  let payload;
+  if (needMeta) {
+    const [draftRes, tagsRes, accessRes] = await Promise.all([
+      api(`/documents/${encodeURIComponent(documentId)}/material-draft`, { method: 'POST' }),
+      api('/tags').catch(() => ({ items: state.tags || [] })),
+      api('/library/access').catch(() => ({ operations: state.operations || {} })),
+    ]);
+    payload = draftRes;
+    if (state.setupDocumentId === documentId) {
+      state.tags = tagsRes?.items || state.tags || [];
+      state.operations = accessRes?.operations || state.operations || {};
+    }
+  } else {
+    payload = await api(`/documents/${encodeURIComponent(documentId)}/material-draft`, { method: 'POST' });
+  }
   if (state.setupDocumentId !== documentId) return null;
+  state.materialLoadError = '';
   state.materialDrafts[documentId] = createMaterialDraft(payload);
   const draft = state.materialDrafts[documentId];
   await loadAllAttachments();
@@ -3530,6 +3573,9 @@ async function retryReportUpload(index) {
       state.setupQueue.push(created.id);
       state.reportUploadResults[resultIndex] = { file: failed.file, success: true };
       await loadDocuments();
+      if ((state.materialLoadError || (state.materialDrafts?.[state.setupDocumentId] && !state.materialDrafts[state.setupDocumentId].draftId)) && typeof openMaterialSetup === 'function') {
+        await openMaterialSetup(state.setupDocumentId, state.setupQueue);
+      }
     } catch (error) {
       state.reportUploadResults[resultIndex] = { ...failed, error: error.message };
     }
@@ -3849,6 +3895,12 @@ function bindEvents() {
     }
   });
   els.materialError?.addEventListener('click', event => {
+    if (event.target.closest('[data-setup-retry-load]')) {
+      if (state.setupDocumentId) {
+        void openMaterialSetup(state.setupDocumentId, state.setupQueue || []);
+      }
+      return;
+    }
     if (event.target.closest('[data-setup-prune-invalid]')) {
       void pruneInvalidSelections({ andProceed: false });
       return;

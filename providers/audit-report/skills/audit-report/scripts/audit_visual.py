@@ -10,6 +10,8 @@ import json
 import os
 import re
 import shutil
+import sys
+import threading
 import uuid
 from contextlib import ExitStack, contextmanager
 from collections import Counter
@@ -17,6 +19,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
 import pymupdf
+
+_PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
 VisualSubmit = Callable[[str, list[dict[str, Any]]], Awaitable[str]]
 Progress = Callable[[dict[str, Any]], Awaitable[None]]
@@ -467,18 +471,19 @@ def _validate_response(raw: Any, pages: list[int], context_pages: list[int]) -> 
 def _render_pages(pdf_path: Path, page_numbers: list[int], dpi: int = RENDER_DPI) -> list[dict[str, Any]]:
     """Render selected one-based PDF pages as separate PNG payloads."""
     images = []
-    with pymupdf.open(pdf_path) as pdf:
-        for page_number in page_numbers:
-            if page_number < 1 or page_number > pdf.page_count:
-                raise ValueError(f"Requested image page is outside the PDF: {page_number}")
-            page = pdf[page_number - 1]
-            data = page.get_pixmap(dpi=dpi, alpha=False).tobytes("png")
-            images.append({
-                "data": data,
-                "media_type": "image/png",
-                "identifier": f"page-{page_number}",
-                "page": page_number,
-            })
+    with _PYMUPDF_LOCK:
+        with pymupdf.open(pdf_path) as pdf:
+            for page_number in page_numbers:
+                if page_number < 1 or page_number > pdf.page_count:
+                    raise ValueError(f"Requested image page is outside the PDF: {page_number}")
+                page = pdf[page_number - 1]
+                data = page.get_pixmap(dpi=dpi, alpha=False).tobytes("png")
+                images.append({
+                    "data": data,
+                    "media_type": "image/png",
+                    "identifier": f"page-{page_number}",
+                    "page": page_number,
+                })
     return images
 
 
@@ -965,8 +970,9 @@ async def _inspect_report_impl(
         ) from exc
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
-        with pymupdf.open(pdf_path) as pdf:
-            page_count = pdf.page_count
+        with _PYMUPDF_LOCK:
+            with pymupdf.open(pdf_path) as pdf:
+                page_count = pdf.page_count
     except Exception as exc:
         raise _VisualPreparationError("visual_pdf_invalid", "Visual report PDF could not be opened") from exc
     if page_count < 1:
@@ -1008,7 +1014,8 @@ async def _inspect_report_impl(
         "errors": [],
     }
     manifest_path = output_dir / "visual.json"
-    semaphore = asyncio.Semaphore(16)
+    visual_max_concurrency = max(1, int(os.environ.get("AUDIT_VISUAL_MAX_CONCURRENCY", "8")))
+    semaphore = asyncio.Semaphore(visual_max_concurrency)
     completed = 0
     _save_json(manifest_path, manifest)
 
