@@ -964,6 +964,16 @@ async def _run_document_audit_body(
         if attempt_dir is None:
             attempt_dir = report_data_dir(host) / "documents" / document_id / "runs" / uuid.uuid4().hex
         await asyncio.to_thread(attempt_dir.mkdir, parents=True, exist_ok=True)
+        slot_marker = attempt_dir / "slot-acquired.json"
+        if not slot_marker.exists():
+            try:
+                await asyncio.to_thread(
+                    standards_service.write_json,
+                    slot_marker,
+                    {"execution_started_at": datetime.now(timezone.utc).isoformat()},
+                )
+            except OSError:
+                logger.debug("Slot timestamp marker write skipped for %s", document_id, exc_info=True)
         doc_dir = report_data_dir(host).resolve() / "documents" / document_id
         skill_dir = _skill_dir()
         scripts_dir = skill_dir / "scripts"

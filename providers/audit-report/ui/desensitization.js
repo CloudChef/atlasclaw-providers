@@ -1953,7 +1953,6 @@ export function createDesensitizationController(deps) {
               : `<span class="muted">${escapeHtml(i.file_name)}</span>`;
             const actions = i.excluded ? '<span class="muted">未送审</span>' : [
               iid ? `<button type="button" class="action receipt-preview-btn${isSelected ? ' is-active' : ''}" data-receipt-preview="${escapeHtml(iid)}">${isSelected ? '收起预览' : '在线查看'}</button>` : '',
-              i.category === 'report' ? `<a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitized`)}" target="_blank" rel="noopener">新窗口PDF ↗</a>` : '',
               dlUrl ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
             ].filter(Boolean).join(' · ');
             return `
@@ -2008,7 +2007,6 @@ export function createDesensitizationController(deps) {
       }
       if (wb.receiptSelectedId !== iid) return;
       const headRight = [
-        item.category === 'report' ? `<a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitized`)}" target="_blank" rel="noopener">新窗口打开完整脱敏 PDF ↗</a>` : '',
         `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">⬇ 下载该脱敏件</a>`,
         `<button type="button" class="action" data-receipt-close-preview>关闭预览</button>`,
       ].filter(Boolean).join(' · ');
