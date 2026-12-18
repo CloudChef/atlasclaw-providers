@@ -9,7 +9,8 @@ import {
   scrollToPdfPage,
   isEagerPdfPage,
   renderDocxSheetHtml,
-} from './desensitization.js?v=19';
+  formatStageErrorHint,
+} from './desensitization.js?v=20';
 import { createAdminAuditController } from './admin-audit.js?v=6';
 
 let desensCtrl = null;
@@ -3133,7 +3134,8 @@ function renderProgressPayload(payload) {
 
   let alerts = '';
   if (payload.error_message) {
-    alerts += `<div class="progress-alert progress-alert-error"><strong>${escapeHtml(formatProgressErrorTitle(payload.error_code))}：</strong>${escapeHtml(payload.error_message)}</div>`;
+    const cleanErrMsg = formatStageErrorHint(payload.error_message) || payload.error_message;
+    alerts += `<div class="progress-alert progress-alert-error"><strong>${escapeHtml(formatProgressErrorTitle(payload.error_code))}：</strong>${escapeHtml(cleanErrMsg)}</div>`;
   }
   const incompleteProjects = Array.isArray(payload.incomplete_projects) ? payload.incomplete_projects : [];
   const friendlyWarnings = formatProgressWarnings(payload.warnings, incompleteProjects);
@@ -3258,7 +3260,7 @@ function renderProgressPayload(payload) {
             <div>
               <div class="progress-stage-name">${escapeHtml(stageLabel)}</div>
               ${stageDetail ? `<div class="progress-stage-detail">${escapeHtml(stageDetail)}</div>` : ''}
-              ${st.error_hint ? `<div class="progress-stage-error">${escapeHtml(st.error_hint)}</div>` : ''}
+              ${st.error_hint ? `<div class="progress-stage-error">${escapeHtml(formatStageErrorHint(st.error_hint))}</div>` : ''}
             </div>
           </div>
           <div class="progress-stage-meta">

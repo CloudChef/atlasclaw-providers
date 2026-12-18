@@ -37,7 +37,7 @@ def _get_visual_cache_lock(cache_dir: Path) -> threading.Lock:
             _VISUAL_CACHE_LOCKS[key] = lock
         return lock
 
-PREPARATION_VERSION = 17
+PREPARATION_VERSION = 18
 VISUAL_SOURCE_VERSION = 3
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 CONVERTIBLE_WORD_SUFFIXES = frozenset({".docx", ".doc", ".wps"})
@@ -389,7 +389,13 @@ def prepare_report(
                     "--options-json", str(options_path),
                     "--progress-stdout",
                 ]
-                sub_env = {**os.environ, "PYTHONUTF8": "1"}
+                sub_env = {
+                    **os.environ,
+                    "PYTHONUTF8": "1",
+                    "OPENBLAS_NUM_THREADS": "1",
+                    "OMP_NUM_THREADS": "1",
+                    "MKL_NUM_THREADS": "1",
+                }
                 proc = subprocess.Popen(
                     sub_cmd,
                     stdout=subprocess.PIPE,
@@ -442,6 +448,10 @@ def prepare_report(
             metadata_already_cleared = bool(summary.get("metadata_cleared"))
             if isinstance(summary.get("pages"), int) and int(summary["pages"]) >= 1:
                 known_prepared_pages = int(summary["pages"])
+        except ValueError as exc:
+            if any("\u4e00" <= ch <= "\u9fff" for ch in str(exc)):
+                raise
+            raise RuntimeError("Local desensitization failed; no model request was made") from exc
         except Exception as exc:
             raise RuntimeError("Local desensitization failed; no model request was made") from exc
         if not sanitized.is_file():

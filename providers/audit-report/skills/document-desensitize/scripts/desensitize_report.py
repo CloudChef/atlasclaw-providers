@@ -947,6 +947,14 @@ def _extract_page_rawdict_lines(page: Any, pymupdf: Any, flags: int) -> list[dic
     return _coalesce_interleaved_lines(raw_lines, pymupdf)
 
 
+def _find_page_tables(page: Any) -> Any:
+    """Run deterministic vector/line table detection without pymupdf_layout ONNX BoxRFDGNN."""
+    try:
+        return page.find_tables(use_layout=False)
+    except TypeError:
+        return page.find_tables()
+
+
 def _redact_pdf_text(page, rects: list, stats: dict) -> None:
     if not rects:
         return
@@ -1348,7 +1356,7 @@ def _desensitize_pdf_unlocked(
             cell_text_cache: dict = {}
             if tables and _page_needs_table_detection(lines, has_technical_header, technical_hints, extra_words_lower):
                 try:
-                    found = page.find_tables()
+                    found = _find_page_tables(page)
                 except Exception:
                     found = None
                 if found is not None and found.tables:

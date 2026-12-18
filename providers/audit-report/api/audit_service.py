@@ -16,6 +16,7 @@ import html
 import json
 import logging
 import os
+import random
 import shutil
 import sys
 import uuid
@@ -42,6 +43,187 @@ _LOADED_MTIME_NS = Path(__file__).stat().st_mtime_ns if Path(__file__).is_file()
 
 BATCH_ATTEMPTS = 3
 AUDIT_SKILL_ID = "audit-report:audit-report"
+_RATE_LIMIT_CLASS_NAMES = frozenset({"ModelRateLimitError", "RateLimitError", "ModelQuotaExceededError"})
+_TRANSIENT_NET_CLASS_NAMES = frozenset({
+    "APIConnectionError",
+    "ConnectError",
+    "ConnectTimeout",
+    "PoolTimeout",
+    "ReadError",
+    "RemoteProtocolError",
+    "ServerDisconnectedError",
+    "WriteError",
+})
+_RATE_LIMIT_TEXT_RE = re.compile(
+    r"\b(?:ModelRateLimitError|RateLimitError|ModelQuotaExceededError|HTTP\s*429|status[_\s=:]*429|429\s+Too\s+Many\s+Requests)\b",
+    re.IGNORECASE,
+)
+_QUOTA_EXHAUSTED_TEXT_RE = re.compile(
+    r"(?:insufficient_quota|quota[_\s]+exceeded|billing_hard_limit|余额不足|配额已用尽|额度不足)",
+    re.IGNORECASE,
+)
+
+
+def _parse_retry_after_seconds(raw_value: Any) -> float | None:
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = float(raw_value)
+        return val if val >= 0.0 else None
+    text = str(raw_value).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+        return val if val >= 0.0 else None
+    except ValueError:
+        return None
+
+
+def _format_quota_reset_hint(retry_after_seconds: float | None) -> str:
+    if retry_after_seconds is None or retry_after_seconds <= 65.0:
+        return ""
+    if retry_after_seconds >= 3600.0:
+        hours = round(retry_after_seconds / 3600.0, 1)
+        hours_txt = f"{int(hours)}" if hours == int(hours) else f"{hours:.1f}"
+        return f"（上游返回预计约 {hours_txt} 小时后重置配额）"
+    mins = max(1, int(round(retry_after_seconds / 60.0)))
+    return f"（上游返回预计约 {mins} 分钟后恢复）"
+
+
+def _classify_model_call_error(exc: BaseException) -> dict[str, Any]:
+    """Inspect wrapped bridge exceptions to distinguish transient 429/5xx from long quota exhaustion."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen and len(chain) < 10:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+
+    class_names: list[str] = []
+    error_codes: list[str] = []
+    texts: list[str] = []
+    upstream_status: int | None = None
+    wrapper_status: int | None = None
+    retry_after_seconds: float | None = None
+
+    def _absorb_metadata(meta: Any) -> None:
+        nonlocal upstream_status, retry_after_seconds
+        if not isinstance(meta, dict):
+            return
+        raw_up = meta.get("upstream_status")
+        if upstream_status is None and isinstance(raw_up, (int, str)):
+            try:
+                parsed = int(raw_up)
+                if 100 <= parsed <= 599:
+                    upstream_status = parsed
+            except ValueError:
+                pass
+        if retry_after_seconds is None:
+            for key in ("retry-after", "Retry-After", "retry_after"):
+                parsed_ra = _parse_retry_after_seconds(meta.get(key))
+                if parsed_ra is not None:
+                    retry_after_seconds = parsed_ra
+                    break
+
+    for node in chain:
+        cls_name = type(node).__name__
+        if cls_name not in class_names:
+            class_names.append(cls_name)
+        code = str(getattr(node, "code", "") or "").strip()
+        if code and code not in error_codes:
+            error_codes.append(code)
+        texts.append(str(node))
+
+        _absorb_metadata(getattr(node, "response_metadata", None))
+        for chain_item in getattr(node, "exception_chain", None) or ():
+            if isinstance(chain_item, str) and chain_item and chain_item not in class_names:
+                class_names.append(chain_item)
+
+        diag = getattr(node, "diagnostics", None)
+        if isinstance(diag, dict):
+            _absorb_metadata(diag.get("response_metadata"))
+            for chain_item in diag.get("exception_chain") or ():
+                if isinstance(chain_item, str) and chain_item and chain_item not in class_names:
+                    class_names.append(chain_item)
+            for cause in diag.get("causes") or ():
+                if isinstance(cause, dict):
+                    c_type = str(cause.get("type") or "").strip()
+                    if c_type and c_type not in class_names:
+                        class_names.append(c_type)
+                    _absorb_metadata(cause.get("response_metadata"))
+
+        resp = getattr(node, "response", None)
+        if resp is not None:
+            resp_code = getattr(resp, "status_code", None)
+            if upstream_status is None and isinstance(resp_code, int) and 100 <= resp_code <= 599:
+                upstream_status = resp_code
+            headers = getattr(resp, "headers", None)
+            if retry_after_seconds is None and hasattr(headers, "get"):
+                for key in ("retry-after", "Retry-After"):
+                    parsed_ra = _parse_retry_after_seconds(headers.get(key))
+                    if parsed_ra is not None:
+                        retry_after_seconds = parsed_ra
+                        break
+
+        node_status = getattr(node, "status_code", None)
+        if isinstance(node_status, int) and 100 <= node_status <= 599:
+            if cls_name in {"ProviderHttpRuntimeError", "ProviderError"}:
+                if wrapper_status is None:
+                    wrapper_status = node_status
+            elif upstream_status is None:
+                upstream_status = node_status
+
+    combined_text = " | ".join(texts)
+    is_rate_limit = bool(
+        upstream_status == 429
+        or wrapper_status == 429
+        or any(name in _RATE_LIMIT_CLASS_NAMES for name in class_names)
+        or "model_quota" in error_codes
+        or _RATE_LIMIT_TEXT_RE.search(combined_text)
+    )
+    if is_rate_limit and upstream_status is None:
+        upstream_status = 429
+
+    is_quota_keyword = bool(_QUOTA_EXHAUSTED_TEXT_RE.search(combined_text))
+    if is_quota_keyword:
+        is_rate_limit = True
+        if upstream_status is None:
+            upstream_status = 429
+
+    is_long_quota_exhausted = bool(
+        is_quota_keyword
+        or (is_rate_limit and retry_after_seconds is not None and retry_after_seconds > 65.0)
+    )
+
+    non_retryable_code = any(
+        tok in code
+        for code in error_codes
+        for tok in ("unavailable", "not_configured", "authz", "invalid", "missing", "incomplete", "empty")
+    )
+    has_binding_error = "ModelBindingError" in class_names
+    is_client_permanent = upstream_status in {400, 401, 403, 404, 422}
+    has_transient_net = any(name in _TRANSIENT_NET_CLASS_NAMES for name in class_names)
+    has_upstream_5xx = upstream_status in {408, 500, 502, 503, 504}
+
+    is_transient_retryable = bool(
+        not isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt))
+        and not non_retryable_code
+        and not has_binding_error
+        and not is_client_permanent
+        and not is_long_quota_exhausted
+        and (is_rate_limit or has_upstream_5xx or has_transient_net)
+    )
+    return {
+        "upstream_status": upstream_status or wrapper_status,
+        "retry_after_seconds": retry_after_seconds,
+        "is_rate_limit": is_rate_limit,
+        "is_long_quota_exhausted": is_long_quota_exhausted,
+        "is_transient_retryable": is_transient_retryable,
+        "class_names": class_names,
+        "error_codes": error_codes,
+    }
 
 
 def max_concurrent_document_audits() -> int:
@@ -916,8 +1098,23 @@ async def _run_document_audit_body(
         rules_dir = Path(snapshot["rules_dir"])
         await _progress(store, document_id, 15, f"资料快照完成，共 {len(material_paths)} 份参考资料")
 
-        model_requests: list[dict[str, str]] = []
+        model_requests: list[dict[str, Any]] = []
         model_requests_lock = asyncio.Lock()
+        successful_model_calls = 0
+        failed_model_calls = 0
+        text_failures = 0
+        visual_failures = 0
+        rate_limit_failures = 0
+        max_retry_after_seconds: float | None = None
+        long_quota_error_by_kind: dict[str, BaseException] = {}
+        try:
+            max_model_retries = max(0, int(os.environ.get("AUDIT_MODEL_MAX_RETRIES", "3")))
+        except ValueError:
+            max_model_retries = 3
+        try:
+            retry_base_seconds = max(0.05, float(os.environ.get("AUDIT_MODEL_RETRY_BASE_SECONDS", "2.0")))
+        except ValueError:
+            retry_base_seconds = 2.0
 
         async def save_model_requests() -> None:
             async with model_requests_lock:
@@ -934,11 +1131,60 @@ async def _run_document_audit_body(
                     logger.warning("Could not persist audit model request timing", exc_info=True)
 
         async def timed_model_call(kind: str, runner: Any, kwargs: dict[str, Any]) -> Any:
-            request = {"kind": kind, "started_at": datetime.now(timezone.utc).isoformat()}
+            nonlocal successful_model_calls, failed_model_calls, text_failures, visual_failures
+            nonlocal rate_limit_failures, max_retry_after_seconds
+
+            cached_quota_exc = long_quota_error_by_kind.get(kind)
+            if cached_quota_exc is not None:
+                failed_model_calls += 1
+                rate_limit_failures += 1
+                if kind == "visual":
+                    visual_failures += 1
+                else:
+                    text_failures += 1
+                raise cached_quota_exc
+
+            request: dict[str, Any] = {"kind": kind, "started_at": datetime.now(timezone.utc).isoformat()}
             model_requests.append(request)
             try:
                 await save_model_requests()
-                return await runner(**kwargs)
+                attempt_idx = 0
+                while True:
+                    try:
+                        result = await runner(**kwargs)
+                        successful_model_calls += 1
+                        if attempt_idx > 0:
+                            request["retries"] = attempt_idx
+                        return result
+                    except Exception as call_exc:
+                        info = _classify_model_call_error(call_exc)
+                        ra = info.get("retry_after_seconds")
+                        if isinstance(ra, (int, float)):
+                            max_retry_after_seconds = ra if max_retry_after_seconds is None else max(max_retry_after_seconds, float(ra))
+                        if info["is_transient_retryable"] and attempt_idx < max_model_retries:
+                            attempt_idx += 1
+                            if isinstance(ra, (int, float)) and 0.0 < ra <= 65.0:
+                                delay = min(65.0, float(ra) + random.uniform(0.1, 0.6))
+                            else:
+                                delay = min(20.0, retry_base_seconds * (2 ** (attempt_idx - 1)) + random.uniform(0.05, 0.45))
+                            logger.warning(
+                                "Transient %s model error for %s (status=%s, retry %d/%d in %.2fs): %s",
+                                kind, document_id, info.get("upstream_status"), attempt_idx, max_model_retries, delay, call_exc,
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+                        failed_model_calls += 1
+                        if kind == "visual":
+                            visual_failures += 1
+                        else:
+                            text_failures += 1
+                        if info["is_rate_limit"]:
+                            rate_limit_failures += 1
+                        if info["is_long_quota_exhausted"]:
+                            long_quota_error_by_kind[kind] = call_exc
+                        request["retries"] = attempt_idx
+                        request["error_status"] = info.get("upstream_status")
+                        raise
             finally:
                 request["completed_at"] = datetime.now(timezone.utc).isoformat()
                 await save_model_requests()
@@ -1088,6 +1334,20 @@ async def _run_document_audit_body(
                 )},
             },
         )
+        if successful_model_calls == 0 and rate_limit_failures > 0:
+            reset_hint = _format_quota_reset_hint(max_retry_after_seconds)
+            raise ProviderError(
+                f"上游 AI 模型服务触发限流或配额已用尽（HTTP 429）{reset_hint}，本次未取得有效审核结果，请稍后重试或联系管理员切换可用模型。",
+                status_code=429,
+                code="model_quota",
+            )
+        if successful_model_calls == 0 and failed_model_calls > 0:
+            fail_code = "vision_model_failed" if (text_failures == 0 and visual_failures > 0) else "text_model_failed"
+            raise ProviderError(
+                "AI 模型服务调用全部失败，未取得有效审核结果，请检查模型配置或上游服务状态后重试。",
+                status_code=502,
+                code=fail_code,
+            )
         report_path = Path(str(delivery.get("report_file") or delivery.get("report_docx") or "")).resolve()
         published_markdown_path = attempt_dir / "audit.md"
         raw_path = published_markdown_path if published_markdown_path.is_file() else attempt_dir / "audit-raw.md"

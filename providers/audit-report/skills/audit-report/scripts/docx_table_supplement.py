@@ -108,7 +108,11 @@ def _visible_table_rows(page: pymupdf.Page) -> set[tuple[frozenset[str], ...]]:
             if page.rect.contains(box) and not any(r.intersects(box) for r in later):
                 glyphs.append((center, chr(code)))
     textpage = page.get_textpage()
-    for table in page.find_tables().tables:
+    try:
+        found_tables = page.find_tables(use_layout=False)
+    except TypeError:
+        found_tables = page.find_tables()
+    for table in found_tables.tables:
         for row in table.rows:
             rects = [pymupdf.Rect(c) for c in row.cells if c]
             # Some renderers add nested border rectangles inside real cells.

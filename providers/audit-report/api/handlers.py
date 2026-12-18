@@ -1531,17 +1531,37 @@ def _normalize_stage_status(raw: Any, default: str = "pending") -> str:
 
 _SAFE_DIAG_TYPES = (
     "ModelBindingError",
+    "ModelRateLimitError",
+    "ModelQuotaExceededError",
+    "RateLimitError",
     "ProviderHttpRuntimeError",
     "APITimeoutError",
     "ReadTimeout",
     "TimeoutError",
     "ConnectError",
-    "RateLimitError",
     "RuntimeError",
 )
 _SAFE_DIAG_CODE_RE = re.compile(r"\bcode=([a-z][a-z0-9_]{1,63})\b")
 _SAFE_DIAG_STATUS_RE = re.compile(r"\bhttp_status=(\d{3})\b")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,63}$")
+_RATE_LIMIT_DIAG_NAMES = frozenset({"ModelRateLimitError", "RateLimitError", "ModelQuotaExceededError"})
+
+
+def _format_retry_after_human(raw_val: Any) -> str:
+    if raw_val is None or isinstance(raw_val, bool):
+        return ""
+    try:
+        secs = float(str(raw_val).strip())
+    except ValueError:
+        return ""
+    if secs <= 65.0:
+        return ""
+    if secs >= 3600.0:
+        hours = round(secs / 3600.0, 1)
+        hours_txt = f"{int(hours)}" if hours == int(hours) else f"{hours:.1f}"
+        return f"预计约 {hours_txt} 小时后恢复"
+    mins = max(1, int(round(secs / 60.0)))
+    return f"预计约 {mins} 分钟后恢复"
 
 
 def _format_diagnostic_hint(
@@ -1550,12 +1570,49 @@ def _format_diagnostic_hint(
     error_type: str = "",
     error_code: str = "",
     raw_error: str = "",
+    internal_error: str = "",
     is_visual: bool = False,
 ) -> str:
     """Turn structured stage diagnostics into a short, path-free user hint."""
     err_type = str(error_type or "").strip()
     err_code = str(error_code or "").strip()
     http_status = ""
+    upstream_status = ""
+    retry_after_hint = ""
+    is_rate_limit = False
+
+    def _inspect_meta(meta: Any) -> None:
+        nonlocal upstream_status, retry_after_hint, is_rate_limit
+        if not isinstance(meta, dict):
+            return
+        raw_up = meta.get("upstream_status")
+        if not upstream_status and isinstance(raw_up, (int, str)):
+            try:
+                up_int = int(raw_up)
+                if 100 <= up_int <= 599:
+                    upstream_status = str(up_int)
+                    if up_int == 429:
+                        is_rate_limit = True
+            except ValueError:
+                pass
+        if not retry_after_hint:
+            for key in ("retry-after", "Retry-After", "retry_after"):
+                hint_txt = _format_retry_after_human(meta.get(key))
+                if hint_txt:
+                    retry_after_hint = hint_txt
+                    break
+
+    def _inspect_chain(chain: Any) -> None:
+        nonlocal err_type, is_rate_limit
+        if not isinstance(chain, list):
+            return
+        for entry in chain:
+            name = str(entry or "").strip()
+            if name in _RATE_LIMIT_DIAG_NAMES:
+                is_rate_limit = True
+                if not err_type or err_type == "ProviderHttpRuntimeError":
+                    err_type = name
+
     if isinstance(diag, dict):
         if not err_type:
             err_type = str(diag.get("type") or "").strip()
@@ -1564,24 +1621,50 @@ def _format_diagnostic_hint(
         raw_status = diag.get("http_status") or diag.get("status")
         if isinstance(raw_status, int) and 100 <= raw_status <= 599:
             http_status = str(raw_status)
+        _inspect_meta(diag.get("response_metadata"))
+        _inspect_chain(diag.get("exception_chain"))
         causes = diag.get("causes")
-        if not err_type and isinstance(causes, list) and causes and isinstance(causes[0], dict):
-            err_type = str(causes[0].get("type") or "").strip()
-    if raw_error:
-        text = str(raw_error)
+        if isinstance(causes, list):
+            for c_obj in causes:
+                if not isinstance(c_obj, dict):
+                    continue
+                c_type = str(c_obj.get("type") or "").strip()
+                if not err_type and c_type:
+                    err_type = c_type
+                if c_type in _RATE_LIMIT_DIAG_NAMES:
+                    is_rate_limit = True
+                    if err_type == "ProviderHttpRuntimeError" or not err_type:
+                        err_type = c_type
+                _inspect_meta(c_obj.get("response_metadata"))
+                _inspect_chain(c_obj.get("exception_chain"))
+
+    combined_raw = " ".join(part for part in (str(raw_error or ""), str(internal_error or "")) if part)
+    if combined_raw:
+        for rl_name in ("ModelRateLimitError", "ModelQuotaExceededError", "RateLimitError"):
+            if rl_name in combined_raw:
+                is_rate_limit = True
+                if not err_type or err_type == "ProviderHttpRuntimeError":
+                    err_type = rl_name
+                break
         if not err_type:
             for candidate in _SAFE_DIAG_TYPES:
-                if candidate in text:
+                if candidate in combined_raw:
                     err_type = candidate
                     break
         if not err_code:
-            m_code = _SAFE_DIAG_CODE_RE.search(text)
+            m_code = _SAFE_DIAG_CODE_RE.search(combined_raw)
             if m_code:
                 err_code = m_code.group(1)
         if not http_status:
-            m_status = _SAFE_DIAG_STATUS_RE.search(text)
+            m_status = _SAFE_DIAG_STATUS_RE.search(combined_raw)
             if m_status:
                 http_status = m_status.group(1)
+
+    if is_rate_limit:
+        http_status = "429"
+    elif upstream_status:
+        http_status = upstream_status
+
     if err_type and not _SAFE_IDENT_RE.fullmatch(err_type):
         err_type = ""
     if err_code and not _SAFE_IDENT_RE.fullmatch(err_code):
@@ -1599,8 +1682,9 @@ def _format_diagnostic_hint(
         return f"{head}（模型输出中断或上游异常）"
     if err_code in {"text_model_empty", "visual_model_empty"}:
         return f"{head}（模型返回空内容）"
-    if err_type == "RateLimitError" or http_status == "429":
-        return f"{head}（触发上游限流）"
+    if is_rate_limit or err_type in _RATE_LIMIT_DIAG_NAMES or http_status == "429":
+        suffix = f"，{retry_after_hint}" if retry_after_hint else ""
+        return f"{head}（触发上游限流或配额已达上限{suffix}）"
     return head
 
 
@@ -1618,6 +1702,7 @@ def _collect_stage_error_hint(*items: Any, is_visual: bool = False) -> str:
                 error_type=str(item.get("error_type") or ""),
                 error_code=str(item.get("error_code") or ""),
                 raw_error=str(item.get("error") or ""),
+                internal_error=str(item.get("internal_error") or ""),
                 is_visual=is_visual,
             )
             if hint and hint not in hints:
@@ -1631,6 +1716,7 @@ def _collect_stage_error_hint(*items: Any, is_visual: bool = False) -> str:
                             error_type=str(sub.get("error_type") or "") if isinstance(sub, dict) else "",
                             error_code=str(sub.get("error_code") or "") if isinstance(sub, dict) else "",
                             raw_error=sub if isinstance(sub, str) else str(sub.get("error") or "") if isinstance(sub, dict) else "",
+                            internal_error=str(sub.get("internal_error") or "") if isinstance(sub, dict) else "",
                             is_visual=is_visual,
                         )
                         if sub_hint and sub_hint not in hints:
@@ -2050,10 +2136,17 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             raw_st = "running"
         if raw_st == "failed" and pid:
             internal_error = str(proj.get("internal_error") or "")
-            if "ModelQuotaExceededError" in internal_error:
+            proj_diag = proj.get("diagnostics") if isinstance(proj.get("diagnostics"), dict) else {}
+            diag_blob = f"{internal_error} {proj.get('error') or ''} {json.dumps(proj_diag, ensure_ascii=False)}"
+            if any(tok in diag_blob for tok in (
+                "ModelQuotaExceededError", "ModelRateLimitError", "RateLimitError",
+                "\"upstream_status\": 429", "http_status=429", "HTTP 429", "insufficient_quota",
+            )):
                 reason = "model_quota"
             elif "Evidence request correction exhausted" in internal_error or "evidence protocol" in internal_error:
                 reason = "evidence_protocol"
+            elif any(tok in diag_blob for tok in ("TimeoutError", "ReadTimeout", "APITimeoutError", "timed out")):
+                reason = "timeout"
             elif proj.get("failure_kind") == "cancelled":
                 reason = "cancelled"
             else:

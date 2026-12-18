@@ -33,11 +33,17 @@ function defaultEscapeHtml(value) {
     .replace(/"/g, '&quot;');
 }
 
-function friendlyDesensError(rawError) {
+export function friendlyDesensError(rawError) {
   const s = String(rawError || '').trim();
   if (!s) return '文档脱敏处理未完成，请点击「重新执行文档脱敏」重试。';
+  if (/Local desensitization failed|Isolated desensitize_report subprocess exited/i.test(s)) {
+    return '本地文档脱敏处理异常（未向外部大模型发送任何数据），请点击「重新执行文档脱敏」重试。';
+  }
   if (/WinError\s*(5|32)|拒绝访问|Permission denied/i.test(s)) {
     return '文档脱敏写入时遇到临时文件占用冲突，请点击「重新执行文档脱敏」重试。';
+  }
+  if (/readable PDF,\s*DOCX,\s*DOC,\s*or\s*WPS|readable PDF or DOCX/i.test(s)) {
+    return '待审核主文档格式不受支持或文件无法读取，请上传可读的 PDF、Word (.docx/.doc) 或 WPS (.wps) 文档。';
   }
   const stripped = s
     .replace(/[A-Za-z]:\\[^'"\r\n]+/g, '')
@@ -46,6 +52,67 @@ function friendlyDesensError(rawError) {
     .replace(/[:：]\s*['"]?\s*['"]?\s*$/g, '')
     .trim();
   return stripped.length >= 4 ? stripped : '文档脱敏处理异常，请点击「重新执行文档脱敏」重试。';
+}
+
+function formatSingleStageErrorHint(segment) {
+  const seg = String(segment || '').trim();
+  if (!seg) return '';
+  if (/ModelBindingError|vision_model_not_configured/i.test(seg)) {
+    const cleaned = seg.replace(/^ModelBindingError\s*[:：·-]?\s*/i, '').trim();
+    return cleaned || '当前未绑定可用模型，请在模型配置管理中检查模型状态与策略白名单';
+  }
+  const resetMatch = seg.match(/预计约\s*[\d.]+\s*(?:小时|分钟)后(?:恢复|重置配额)/);
+  if (/ModelRateLimitError|RateLimitError|ModelQuotaExceededError|model_quota|HTTP\s*429|触发上游限流|配额已达上限|配额已用尽/i.test(seg)) {
+    const resetSuffix = resetMatch ? `，${resetMatch[0]}` : '';
+    return `AI 模型服务触发限流或配额已达上限（HTTP 429${resetSuffix}），请稍后重试或联系管理员切换可用模型`;
+  }
+  const isVisual = /visual/i.test(seg);
+  if (/TimeoutError|ReadTimeout|APITimeoutError|visual_model_timeout|text_model_timeout|模型响应超时/i.test(seg)) {
+    return isVisual ? '图像识别模型响应超时，请稍后重试' : 'AI 模型服务响应超时，请稍后重试';
+  }
+  if (/visual_model_incomplete|text_model_incomplete|模型输出中断/i.test(seg)) {
+    return isVisual
+      ? '图像识别输出未完整返回（长度受限或连接中断），建议重试'
+      : 'AI 模型输出未完整返回（长度受限或连接中断），建议重试';
+  }
+  if (/visual_model_empty|text_model_empty|模型返回空内容/i.test(seg)) {
+    return isVisual ? '图像识别服务返回空结果，请稍后重试' : 'AI 模型服务返回空结果，请稍后重试';
+  }
+  if (/visual_model_unavailable|text_model_unavailable|provider_model_unavailable/i.test(seg)) {
+    return isVisual
+      ? '当前未配置可用的视觉识别模型，请联系管理员检查模型配置'
+      : '当前未配置可用的 AI 文本模型，请联系管理员检查模型配置';
+  }
+  if (/ConnectError|APIConnectionError|RemoteProtocolError/i.test(seg)) {
+    return '无法连接上游 AI 模型服务，请检查网络或模型服务地址后重试';
+  }
+  if (/visual_model_failed/i.test(seg)) {
+    return '图像识别模型调用异常（上游服务暂不可用或请求受限），请稍后重试或检查模型状态';
+  }
+  if (/text_model_failed/i.test(seg)) {
+    return 'AI 文本模型调用异常（上游服务暂不可用或请求受限），请稍后重试或检查模型状态';
+  }
+  if (/ProviderHttpRuntimeError|RuntimeError/i.test(seg)) {
+    const parenMatch = seg.match(/[（(]([^）)]*[\u4e00-\u9fff][^）)]*)[）)]/);
+    if (parenMatch && parenMatch[1]) {
+      return `AI 模型服务调用异常（${parenMatch[1].trim()}），请稍后重试`;
+    }
+    return 'AI 模型服务调用异常，请稍后重试或检查模型服务状态';
+  }
+  return seg;
+}
+
+export function formatStageErrorHint(rawHint) {
+  const text = String(rawHint || '').trim();
+  if (!text) return '';
+  const out = [];
+  for (const part of text.split(/[；;]+/)) {
+    const formatted = formatSingleStageErrorHint(part);
+    if (formatted && !out.includes(formatted)) {
+      out.push(formatted);
+    }
+  }
+  return out.join('；');
 }
 
 export function renderDesensScopeSummaryHtml(policyInfo = null, options = {}) {
@@ -620,6 +687,7 @@ export function createDesensitizationController(deps) {
         return;
       }
       if (data.status === 'failed') {
+        wb.manifest = null;
         if (els.desensDownloadZip) {
           els.desensDownloadZip.hidden = true;
           els.desensDownloadZip.disabled = true;
@@ -634,6 +702,11 @@ export function createDesensitizationController(deps) {
           </div>
         `;
         if (els.desensItemGroups) els.desensItemGroups.innerHTML = '';
+        if (els.desensPreviewHeader) els.desensPreviewHeader.innerHTML = '';
+        if (els.desensPreviewToolbar) els.desensPreviewToolbar.innerHTML = '';
+        if (els.desensWarningsBar) els.desensWarningsBar.hidden = true;
+        if (els.desensPreviewPager) els.desensPreviewPager.hidden = true;
+        if (els.desensItemFooter) els.desensItemFooter.innerHTML = '';
         if (els.desensPreviewBody) {
           els.desensPreviewBody.innerHTML = `
             <div style="padding:32px 24px;text-align:center;">
@@ -642,6 +715,7 @@ export function createDesensitizationController(deps) {
             </div>
           `;
         }
+        renderSignoffBar();
         showToast(errMsg, 'error');
         return;
       }
