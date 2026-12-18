@@ -177,3 +177,43 @@ def test_desensitize_bundle_preview_and_rules_for_xls_and_et(tmp_path: Path, ext
 
     compiled_txt = rules_compile.read_source_text(legacy_sheet, tmp_path / f"comp_{ext.lstrip('.')}")
     assert "R01" in compiled_txt and "R02" in compiled_txt
+
+
+def test_desensitize_pdf_coalesces_interleaved_cjk_font_fallback_runs(tmp_path: Path) -> None:
+    """PDFs where Windows font fallback split Simplified/Common Han glyphs into interleaved runs still redact cleanly."""
+    import desensitize_report as dr
+
+    split_pdf = tmp_path / "split_cjk.pdf"
+    with pymupdf.open() as pdf:
+        pg = pdf.new_page()
+        # Simulate exact Windows LibreOffice mixed-font emission order:
+        # Run 1 (Common Han): '委托' [90..112], '位名' [123..145], '：吉利汽' [156..200], '究院有限公司' [222..288]
+        pg.insert_text((90, 85), "委托", fontname="china-ss", fontsize=11)
+        pg.insert_text((123, 85), "位名", fontname="china-ss", fontsize=11)
+        pg.insert_text((156, 85), "：吉利汽", fontname="china-ss", fontsize=11)
+        pg.insert_text((222, 85), "究院有限公司", fontname="china-ss", fontsize=11)
+        # Run 2 (Simplified-only Han emitted later at slightly shifted y): '单' [112], '称' [145], '车研' [200]
+        pg.insert_text((112, 85.4), "单", fontname="china-s", fontsize=11)
+        pg.insert_text((145, 85.4), "称", fontname="china-s", fontsize=11)
+        pg.insert_text((200, 85.4), "车研", fontname="china-s", fontsize=11)
+        # Second line with custom keyword '星宇车灯' also split across two runs (6 chars=66pt -> x=156; 2 chars=22pt -> x=178)
+        pg.insert_text((90, 115), "备注：常州星", fontname="china-ss", fontsize=11)
+        pg.insert_text((178, 115), "灯项目", fontname="china-ss", fontsize=11)
+        pg.insert_text((156, 115.3), "宇车", fontname="china-s", fontsize=11)
+        pdf.save(str(split_pdf))
+
+    out_pdf = tmp_path / "redacted_split.pdf"
+    dr.desensitize_pdf(split_pdf, out_pdf, tables=True, clear_metadata=True)
+    with pymupdf.open(out_pdf) as res_doc:
+        txt = res_doc[0].get_text("text", sort=True)
+    assert "吉利" not in txt
+    assert "星" in txt  # not yet custom-redacted
+
+    # Now test overlay_pdf_custom_redactions (+ 追加敏感词) on the interleaved custom term '星宇车灯'
+    overlaid_pdf = tmp_path / "overlaid_split.pdf"
+    ov_stats = dr.overlay_pdf_custom_redactions(out_pdf, overlaid_pdf, custom_terms=["星宇车灯"])
+    assert ov_stats["custom_term_hits"] >= 1
+    with pymupdf.open(overlaid_pdf) as ov_doc:
+        ov_txt = ov_doc[0].get_text("text", sort=True)
+    assert "星" not in ov_txt and "宇" not in ov_txt
+
