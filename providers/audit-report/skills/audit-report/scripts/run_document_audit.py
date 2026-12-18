@@ -27,6 +27,7 @@ from urllib.parse import quote, unquote
 import httpx
 from dotenv import dotenv_values
 
+from _bg_pool import run_bg_audit
 from audit_preparation import file_digest, prepare_report, prepare_visual_pdf, report_text
 from review_reason import ensure_specific_review_reason, normalize_review_detail_reasons
 from rule_tables import find_rule_tables, split_cells
@@ -1087,7 +1088,7 @@ async def render_saved_report(
     markdown_path.write_text(normalized, encoding="utf-8")
     output_docx = output_dir / "audit-report.docx"
     try:
-        result = await asyncio.to_thread(
+        result = await run_bg_audit(
             deliver_report, markdown_path, source_pdf, output_docx,
             selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
         )
@@ -1137,7 +1138,7 @@ async def render_saved_report(
         fallback_source = markdown_path
     warnings = list(dict.fromkeys(_display_warning(item) for item in warnings))
     if evidence_problems or docx_missing or publication_fallback:
-        preview_path = await asyncio.to_thread(_render_report_docx_fallback, fallback_source, output_docx)
+        preview_path = await run_bg_audit(_render_report_docx_fallback, fallback_source, output_docx)
         if preview_path is None:
             warnings.append(_display_warning("html_preview_unavailable"))
         result.update({"report_file": str(output_docx), "report_docx": str(output_docx),
@@ -1932,7 +1933,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                          require_confirmation: bool = False,
                          signature_presence: list[dict[str, Any]] | None = None) -> dict:
     """Submit supplied content to an LLM and deliver an editable report with preview."""
-    await asyncio.to_thread(
+    await run_bg_audit(
         _verify_desensitization_confirmation_gate,
         pdf_path,
         visual_pdf,
@@ -1993,7 +1994,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             **({"retry_run_dir": retry_project_run_dir} if retry_project_run_dir else {}),
         ))
     try:
-        text, count = await asyncio.to_thread(report_text, pdf_path)
+        text, count = await run_bg_audit(report_text, pdf_path)
     except Exception as exc:  # noqa: BLE001 - still publish an explicitly incomplete shell
         text, count = "", 0
         incomplete_reasons.append("report_text_unavailable")
@@ -2008,7 +2009,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                 sheet_filter = material_sheet_filters.get(str(file)) or material_sheet_filters.get(file.name)
             if sheet_filter is None:
                 sheet_filter = _manifest_rule_sheets(Path(file), material_manifest)
-            item = await asyncio.to_thread(
+            item = await run_bg_audit(
                 _read_material_for_audit, read_material, file, output_dir, sheet_filter,
             )
             return file, item, None
@@ -2248,7 +2249,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         })
         import image_facts
         try:
-            facts = await asyncio.to_thread(image_facts.scan_pdf, visual_pdf)
+            facts = await run_bg_audit(image_facts.scan_pdf, visual_pdf)
             facts_markdown = image_facts.to_markdown(facts)
             (output_dir / "image-facts.json").write_text(
                 json.dumps(facts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -2297,7 +2298,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
     table_material = None
     if prepared_report and "table_supplement" in prepared_report:
         try:
-            table_material = await asyncio.to_thread(
+            table_material = await run_bg_audit(
                 _prepared_table_material, prepared_report, pdf_path, output_dir,
                 (source_metadata or {}).get("sha256"),
             )
@@ -2486,44 +2487,49 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             reason = quote(str(cross_provenance.get("pending_reason") or "来源位置未能核对。"), safe="")
             incomplete_reasons.append(f"stage_provenance_pending:{quote('跨项目核查', safe='')}:{reason}")
 
-    initial_warnings = _report_completeness_warnings(markdown, required_rule_ids)
-    initial_warnings.extend(_input_dependency_warnings(markdown, active_rules, materials))
-    summary_markdown = _saved_summary_source_markdown(output_dir)
-    if summary_markdown is not None:
-        initial_warnings.extend(_report_completeness_warnings(summary_markdown, required_rule_ids))
-        initial_warnings = list(dict.fromkeys(initial_warnings))
-    from audit_workflow import canonicalize_combined_report_after_id_mapping
-    normalized = normalize_publishable_report(
-        canonicalize_combined_report_after_id_mapping(_strip_summary_provenance(markdown)),
-        required_rule_ids, rules_dir=rules_dir,
-        preserved_source_markdown=summary_markdown,
-        materials=materials,
-        ruleset=active_rules,
-    )
-    from finding_ids import normalize_published_finding_ids
-    normalized, finding_id_warnings = normalize_published_finding_ids(normalized)
-    normalized = canonicalize_combined_report_after_id_mapping(normalized)
-    incomplete_reasons.extend(finding_id_warnings)
-    normalized = _apply_source_identity(normalized, source_metadata)
-    normalized = normalized.replace("报告未完成", "报告已生成，部分结果待复核")
-    if initial_warnings:
-        incomplete_reasons.extend(initial_warnings)
-    if "报告已生成，部分结果待复核" in normalized and not initial_warnings and partial_failure_type:
-        incomplete_reasons.append("incomplete_report_shell")
-    if require_visual and any(reason.startswith("required_visual_") for reason in incomplete_reasons):
-        if "视觉核查状态" not in normalized:
-            normalized = normalized.rstrip() + "\n\n" + _report_resource("visual-incomplete.md") + "\n"
-    pipeline_block = _pipeline_incomplete_block(
-        incomplete_reasons, failure_type=partial_failure_type,
-        visual_prepare_error=visual_prepare_error, failed_materials=failed_materials,
-    )
-    normalized = _insert_pipeline_incomplete_block(normalized, pipeline_block)
-    render_source = output_dir / "audit.md"
-    render_source.write_text(normalized, encoding="utf-8")
+    def _normalize_before_delivery_sync() -> Path:
+        init_warns = _report_completeness_warnings(markdown, required_rule_ids)
+        init_warns.extend(_input_dependency_warnings(markdown, active_rules, materials))
+        summ_md = _saved_summary_source_markdown(output_dir)
+        if summ_md is not None:
+            init_warns.extend(_report_completeness_warnings(summ_md, required_rule_ids))
+            init_warns = list(dict.fromkeys(init_warns))
+        from audit_workflow import canonicalize_combined_report_after_id_mapping
+        norm = normalize_publishable_report(
+            canonicalize_combined_report_after_id_mapping(_strip_summary_provenance(markdown)),
+            required_rule_ids, rules_dir=rules_dir,
+            preserved_source_markdown=summ_md,
+            materials=materials,
+            ruleset=active_rules,
+        )
+        from finding_ids import normalize_published_finding_ids
+        norm, fid_warns = normalize_published_finding_ids(norm)
+        norm = canonicalize_combined_report_after_id_mapping(norm)
+        incomplete_reasons.extend(fid_warns)
+        norm = _apply_source_identity(norm, source_metadata)
+        norm = norm.replace("报告未完成", "报告已生成，部分结果待复核")
+        if init_warns:
+            incomplete_reasons.extend(init_warns)
+        if "报告已生成，部分结果待复核" in norm and not init_warns and partial_failure_type:
+            incomplete_reasons.append("incomplete_report_shell")
+        if require_visual and any(reason.startswith("required_visual_") for reason in incomplete_reasons):
+            if "视觉核查状态" not in norm:
+                norm = norm.rstrip() + "\n\n" + _report_resource("visual-incomplete.md") + "\n"
+        pipe_block = _pipeline_incomplete_block(
+            incomplete_reasons, failure_type=partial_failure_type,
+            visual_prepare_error=visual_prepare_error, failed_materials=failed_materials,
+        )
+        norm = _insert_pipeline_incomplete_block(norm, pipe_block)
+        src = output_dir / "audit.md"
+        src.write_text(norm, encoding="utf-8")
+        return src
+
+    render_source = await run_bg_audit(_normalize_before_delivery_sync)
+    normalized = render_source.read_text(encoding="utf-8")
     await _emit_progress(on_progress, "delivery", 0, 1, "正在生成审核报告 Word")
     output_docx = output_dir / "audit-report.docx"
     try:
-        result = await asyncio.to_thread(
+        result = await run_bg_audit(
             deliver_report, render_source, pdf_path, output_docx,
             selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
             **({"retry_run_dir": retry_project_run_dir}
@@ -2571,7 +2577,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         incomplete_reasons.append("docx_delivery_failed")
         incomplete_reasons.append("docx_render_fallback")
     if evidence_problems or docx_missing or publication_fallback:
-        preview_path = await asyncio.to_thread(_render_report_docx_fallback, fallback_source, output_docx)
+        preview_path = await run_bg_audit(_render_report_docx_fallback, fallback_source, output_docx)
         if preview_path is None:
             incomplete_reasons.append("html_preview_unavailable")
         result.update({"report_file": str(output_docx), "report_docx": str(output_docx),
@@ -2607,7 +2613,7 @@ async def run_cli(args: argparse.Namespace) -> None:
     output = args.out.resolve()
     print("Preparing report locally before model submission.", flush=True)
     prep_started = _time.perf_counter()
-    prepared = await asyncio.to_thread(prepare_report, args.report, output)
+    prepared = await run_bg_audit(prepare_report, args.report, output)
     visual = None
     if not getattr(args, "no_visual", False):
         import inspect as _inspect
@@ -2617,7 +2623,7 @@ async def run_cli(args: argparse.Namespace) -> None:
                 visual_kwargs["desensitized_pdf"] = prepared["pdf"]
         except (TypeError, ValueError):
             pass
-        visual = await asyncio.to_thread(
+        visual = await run_bg_audit(
             prepare_visual_pdf,
             args.report,
             output,

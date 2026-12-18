@@ -32,6 +32,7 @@ if str(_API_DIR) not in sys.path:
     sys.path.insert(0, str(_API_DIR))
 
 import batch_audit
+from bg_executors import run_in_bg_audit
 import evidence as evidence_module
 import standards_service
 from storage import report_data_dir
@@ -637,8 +638,8 @@ def _previous_report_visual_dir(document: dict[str, Any], runs_root: Path, sourc
 
 
 async def _thread_to_completion(function: Any, *args: Any, **kwargs: Any) -> Any:
-    """Await a filesystem worker to completion even if its request is cancelled."""
-    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    """Await a background filesystem worker to completion without occupying foreground threads."""
+    worker = asyncio.create_task(run_in_bg_audit(function, *args, **kwargs))
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
@@ -1086,8 +1087,8 @@ async def _run_saved_report_regeneration(
     host = getattr(context, "host", context)
     data_root = report_data_dir(host).resolve()
     new_attempt.parent.mkdir(parents=True, exist_ok=True)
-    await asyncio.to_thread(shutil.copytree, source_attempt, new_attempt)
-    raw_markdown = await asyncio.to_thread(
+    await run_in_bg_audit(shutil.copytree, source_attempt, new_attempt)
+    raw_markdown = await run_in_bg_audit(
         (new_attempt / "audit-raw.md").read_text, encoding="utf-8",
     )
     rules_dir = new_attempt / "library" / "rules"
@@ -1102,8 +1103,9 @@ async def _run_saved_report_regeneration(
     resolved_report_no = str(document.get("report_no") or "").strip() or extract_report_no(
         "", str(document.get("file_name") or ""),
     )
+    rule_ids = await run_in_bg_audit(lambda: load_rules(rules_dir).ids)
     delivery = await run_document_audit.render_saved_report(
-        raw_markdown, new_attempt, prepared_pdf, load_rules(rules_dir).ids,
+        raw_markdown, new_attempt, prepared_pdf, rule_ids,
         rules_dir=rules_dir,
         source_metadata={
             "file_name": document.get("file_name"),
@@ -1112,28 +1114,28 @@ async def _run_saved_report_regeneration(
             "sha256": document.get("sha256"),
         },
     )
-    rendered_markdown = await asyncio.to_thread(
-        (new_attempt / "audit.md").read_text, encoding="utf-8",
-    )
-    verification, summary = _llm_report_metadata(
-        rendered_markdown, load_rules(rules_dir).ids, allow_incomplete=True,
-    )
-    completion_path = new_attempt / "completion.json"
-    completion = json.loads(completion_path.read_text(encoding="utf-8")) if completion_path.is_file() else {}
-    if completion.get("completion_status") == "needs_review":
-        verification["completion_status"] = "needs_review"
-        verification["warnings"] = list(dict.fromkeys([
-            *verification.get("warnings", []), *completion.get("warnings", []),
-        ]))
-        verification["completeness"] = {
-            **verification.get("completeness", {}),
-            "pipeline_status": "needs_review",
-            "pipeline_warnings": completion.get("warnings", []),
-        }
-    await asyncio.to_thread(
-        (new_attempt / "verification.json").write_text,
-        json.dumps(verification, ensure_ascii=False, indent=2), encoding="utf-8",
-    )
+
+    def _finalize_regen_verification_sync() -> tuple[dict[str, Any], dict[str, Any]]:
+        rendered_md = (new_attempt / "audit.md").read_text(encoding="utf-8")
+        ver, summ = _llm_report_metadata(rendered_md, rule_ids, allow_incomplete=True)
+        comp_path = new_attempt / "completion.json"
+        comp = json.loads(comp_path.read_text(encoding="utf-8")) if comp_path.is_file() else {}
+        if comp.get("completion_status") == "needs_review":
+            ver["completion_status"] = "needs_review"
+            ver["warnings"] = list(dict.fromkeys([
+                *ver.get("warnings", []), *comp.get("warnings", []),
+            ]))
+            ver["completeness"] = {
+                **ver.get("completeness", {}),
+                "pipeline_status": "needs_review",
+                "pipeline_warnings": comp.get("warnings", []),
+            }
+        (new_attempt / "verification.json").write_text(
+            json.dumps(ver, ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+        return ver, summ
+
+    verification, summary = await run_in_bg_audit(_finalize_regen_verification_sync)
     report_path = Path(str(delivery.get("report_file") or delivery.get("report_docx") or "")).resolve()
     try:
         report_path.relative_to(data_root)
@@ -1212,11 +1214,11 @@ async def _run_document_audit_body(
     try:
         if attempt_dir is None:
             attempt_dir = report_data_dir(host) / "documents" / document_id / "runs" / uuid.uuid4().hex
-        await asyncio.to_thread(attempt_dir.mkdir, parents=True, exist_ok=True)
+        await run_in_bg_audit(attempt_dir.mkdir, parents=True, exist_ok=True)
         slot_marker = attempt_dir / "slot-acquired.json"
         if not slot_marker.exists():
             try:
-                await asyncio.to_thread(
+                await run_in_bg_audit(
                     standards_service.write_json,
                     slot_marker,
                     {"execution_started_at": datetime.now(timezone.utc).isoformat()},
@@ -1277,7 +1279,7 @@ async def _run_document_audit_body(
                     if isinstance(loaded_prep, dict):
                         prepared = {**loaded_prep, "pdf": str(prepared_pdf)}
                         # Drop stale table supplement if user uploaded a manual replacement PDF
-                        live_pdf_sha = await asyncio.to_thread(audit_preparation.file_digest, prepared_pdf)
+                        live_pdf_sha = await run_in_bg_audit(audit_preparation.file_digest, prepared_pdf)
                         if str(loaded_prep.get("pdf_sha256") or "") != live_pdf_sha:
                             prepared.pop("table_supplement", None)
                 except (OSError, ValueError):
@@ -1294,7 +1296,7 @@ async def _run_document_audit_body(
             prepare_kwargs: dict[str, Any] = {}
             if "visual_cache_dir" in _explicit_param_names(audit_preparation.prepare_report):
                 prepare_kwargs["visual_cache_dir"] = visual_cache_dir_shared
-            prepared = await asyncio.to_thread(
+            prepared = await run_in_bg_audit(
                 audit_preparation.prepare_report, document["file_path"], prepared_dir, **prepare_kwargs,
             )
             prepared_pdf = Path(str(prepared.get("pdf") or "")).resolve()
@@ -1319,7 +1321,7 @@ async def _run_document_audit_body(
             visual_kwargs: dict[str, Any] = {}
             if "desensitized_pdf" in _explicit_param_names(audit_preparation.prepare_visual_pdf):
                 visual_kwargs["desensitized_pdf"] = prepared_pdf
-            visual_source = await asyncio.to_thread(
+            visual_source = await run_in_bg_audit(
                 audit_preparation.prepare_visual_pdf,
                 document["file_path"],
                 visual_cache_dir_shared,
@@ -1402,7 +1404,7 @@ async def _run_document_audit_body(
         async def save_model_requests() -> None:
             async with model_requests_lock:
                 snapshot = {"requests": [request.copy() for request in model_requests]}
-                writer = asyncio.create_task(asyncio.to_thread(
+                writer = asyncio.create_task(run_in_bg_audit(
                     standards_service.write_json, attempt_dir / "model-requests.json", snapshot,
                 ))
                 try:
@@ -1666,27 +1668,31 @@ async def _run_document_audit_body(
             raise RuntimeError("Skill audit did not create a downloadable Word document")
         if not raw_path.is_file():
             raise RuntimeError("Skill audit did not create report Markdown")
-        raw_markdown = raw_path.read_text(encoding="utf-8")
-        from _rules import load_rules
-        verification, summary = _llm_report_metadata(
-            raw_markdown, load_rules(rules_dir).ids, allow_incomplete=True,
-        )
-        completion_path = attempt_dir / "completion.json"
-        if completion_path.is_file():
-            completion = json.loads(completion_path.read_text(encoding="utf-8"))
-            if completion.get("completion_status") == "needs_review":
-                verification["completion_status"] = "needs_review"
-                verification["warnings"] = list(dict.fromkeys([
-                    *verification.get("warnings", []),
-                    *completion.get("warnings", []),
-                ]))
-                verification["completeness"] = {
-                    **verification.get("completeness", {}),
-                    "pipeline_status": "needs_review",
-                }
-        (attempt_dir / "verification.json").write_text(
-            json.dumps(verification, ensure_ascii=False, indent=2), encoding="utf-8",
-        )
+        def _finalize_audit_verification_sync() -> tuple[dict[str, Any], dict[str, Any]]:
+            raw_md = raw_path.read_text(encoding="utf-8")
+            from _rules import load_rules
+            ver, summ = _llm_report_metadata(
+                raw_md, load_rules(rules_dir).ids, allow_incomplete=True,
+            )
+            comp_path = attempt_dir / "completion.json"
+            if comp_path.is_file():
+                comp = json.loads(comp_path.read_text(encoding="utf-8"))
+                if comp.get("completion_status") == "needs_review":
+                    ver["completion_status"] = "needs_review"
+                    ver["warnings"] = list(dict.fromkeys([
+                        *ver.get("warnings", []),
+                        *comp.get("warnings", []),
+                    ]))
+                    ver["completeness"] = {
+                        **ver.get("completeness", {}),
+                        "pipeline_status": "needs_review",
+                    }
+            (attempt_dir / "verification.json").write_text(
+                json.dumps(ver, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+            return ver, summ
+
+        verification, summary = await run_in_bg_audit(_finalize_audit_verification_sync)
         await store.update(document_id,
             status="completed",
             progress=100,

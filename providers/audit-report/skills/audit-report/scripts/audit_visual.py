@@ -22,6 +22,7 @@ from typing import Any, Awaitable, Callable, Mapping
 
 from PIL import Image
 import pymupdf
+from _bg_pool import run_bg_audit
 
 _PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
@@ -159,7 +160,7 @@ async def transcribe_material_images(
                 raise _VisualPreparationError(
                     "material_image_missing", "Embedded material image is unavailable",
                 )
-            data = await asyncio.to_thread(source.read_bytes)
+            data = await run_bg_audit(source.read_bytes)
             identifier = str(item.get("identifier") or f"{item.get('sheet', '')}!{item.get('cell', '')}".strip("!"))
             img_sha = hashlib.sha256(data).hexdigest()
             payload.append({
@@ -993,7 +994,7 @@ async def _inspect_report_impl(
         ) from exc
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
-        page_count = await asyncio.to_thread(_read_pdf_page_count, pdf_path)
+        page_count = await run_bg_audit(_read_pdf_page_count, pdf_path)
     except Exception as exc:
         raise _VisualPreparationError("visual_pdf_invalid", "Visual report PDF could not be opened") from exc
     if page_count < 1:
@@ -1048,14 +1049,14 @@ async def _inspect_report_impl(
         async with semaphore:
             try:
                 try:
-                    images = await asyncio.to_thread(_render_pages, pdf_path, image_pages, visual_dpi)
+                    images = await run_bg_audit(_render_pages, pdf_path, image_pages, visual_dpi)
                 except Exception as exc:
                     raise _VisualPreparationError(
                         "visual_page_render_failed", "Visual page rendering failed",
                     ) from exc
                 page_text = "\n\n".join(text_pages[number] for number in image_pages)
                 try:
-                    prompt = await asyncio.to_thread(
+                    prompt = await run_bg_audit(
                         _build_visual_prompt, page_text, page_numbers, context_pages,
                         page_count=page_count, rules_dir=rules_dir,
                     )

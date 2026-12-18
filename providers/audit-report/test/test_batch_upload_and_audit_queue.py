@@ -342,3 +342,60 @@ def test_http_429_and_502_trigger_adaptive_bucket_queuing_and_auto_recovery(
 
     asyncio.run(_scenario())
 
+
+def test_background_audit_and_desens_executors_never_starve_foreground_threads() -> None:
+    """Saturating background audit & desensitization pools with 40 tasks leaves foreground asyncio.to_thread instant."""
+    import contextvars
+    import time
+    import bg_executors
+    import _bg_pool
+
+    assert bg_executors.get_bg_audit_executor() is _bg_pool.get_bg_audit_executor()
+    assert bg_executors.get_bg_audit_executor() is not bg_executors.get_bg_desens_executor()
+
+    stage_var: contextvars.ContextVar[str] = contextvars.ContextVar("stage_var", default="none")
+
+    async def _scenario() -> None:
+        release = threading.Event()
+        bg_thread_names: set[str] = set()
+        name_lock = threading.Lock()
+
+        def _heavy_bg_work() -> str:
+            with name_lock:
+                bg_thread_names.add(threading.current_thread().name)
+            release.wait(timeout=3.0)
+            return stage_var.get()
+
+        tok = stage_var.set("project-review:1.1")
+        try:
+            bg_tasks = [
+                *[asyncio.create_task(bg_executors.run_in_bg_audit(_heavy_bg_work)) for _ in range(20)],
+                *[asyncio.create_task(_bg_pool.run_bg_audit(_heavy_bg_work)) for _ in range(10)],
+                *[asyncio.create_task(bg_executors.run_in_bg_desens(_heavy_bg_work)) for _ in range(15)],
+            ]
+        finally:
+            stage_var.reset(tok)
+
+        # Give background pools time to fill every single background worker thread
+        await asyncio.sleep(0.05)
+
+        # Now fire 10 foreground requests on Python's default asyncio.to_thread executor!
+        t0 = time.perf_counter()
+        fg_threads = await asyncio.gather(*[
+            asyncio.to_thread(lambda: threading.current_thread().name)
+            for _ in range(10)
+        ])
+        fg_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        release.set()
+        bg_results = await asyncio.gather(*bg_tasks)
+
+        assert fg_elapsed_ms < 120.0, f"Foreground threads were starved ({fg_elapsed_ms:.1f}ms)!"
+        assert all(not name.startswith("audit-bg-") for name in fg_threads)
+        assert any(name.startswith("audit-bg-worker") for name in bg_thread_names)
+        assert any(name.startswith("audit-bg-desens") for name in bg_thread_names)
+        assert set(bg_results) == {"project-review:1.1"}
+
+    asyncio.run(_scenario())
+
+
