@@ -356,7 +356,7 @@ def apply_image_redactions(
                 work.save(tmp_out, format="WEBP", quality=92)
             else:
                 work.save(tmp_out, format="PNG", optimize=True)
-            tmp_out.replace(output_path)
+            _replace_with_retry(tmp_out, output_path)
         finally:
             tmp_out.unlink(missing_ok=True)
 
@@ -366,6 +366,49 @@ def apply_image_redactions(
         "applied_boxes": applied,
         "desensitized_sha256": sha256_file(output_path),
     }
+
+
+def _replace_with_retry(src: Path, dst: Path, *, retries: int = 12) -> None:
+    import errno
+    import time
+
+    last_exc: OSError | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.02 * (attempt + 1))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (5, 32) or exc.errno in (errno.EACCES, errno.EBUSY):
+                last_exc = exc
+                time.sleep(0.02 * (attempt + 1))
+            else:
+                raise
+    if src.is_file():
+        try:
+            if dst.exists() and dst.stat().st_nlink > 1:
+                dst.unlink()
+            dst.write_bytes(src.read_bytes())
+            src.unlink(missing_ok=True)
+            return
+        except OSError:
+            pass
+    if last_exc is not None:
+        raise last_exc
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        _replace_with_retry(tmp, path)
+    except OSError:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def desensitize_image(
@@ -412,8 +455,7 @@ def desensitize_image(
                     raw_ocr_items = list(runner(rgb) or [])
                 ocr_status = "ok"
                 if cache_file:
-                    cache_file.parent.mkdir(parents=True, exist_ok=True)
-                    cache_file.write_text(json.dumps(raw_ocr_items, ensure_ascii=False), encoding="utf-8")
+                    _atomic_write_json(cache_file, raw_ocr_items)
 
     boxes: list[dict[str, Any]] = []
     remaining_texts: list[str] = []
@@ -525,8 +567,7 @@ def detect_pdf_page_ocr_boxes(
             else:
                 raw_items = list(runner(rgb_img) or [])
         if cache_file:
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(json.dumps(raw_items, ensure_ascii=False), encoding="utf-8")
+            _atomic_write_json(cache_file, raw_items)
 
     if raw_out is not None and raw_items:
         raw_out.extend(raw_items)

@@ -10,7 +10,7 @@ import {
   isEagerPdfPage,
   renderDocxSheetHtml,
   formatStageErrorHint,
-} from './desensitization.js?v=24';
+} from './desensitization.js?v=25';
 import { createAdminAuditController } from './admin-audit.js?v=6';
 
 let desensCtrl = null;

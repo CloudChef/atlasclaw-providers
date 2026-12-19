@@ -164,15 +164,55 @@ async def tag_list(context: Any, *, manageable: bool = False) -> list[dict[str, 
         if not batch or page * 100 >= int(result.get("total", 0)):
             break
         page += 1
+    if not rows:
+        return []
+    counts_by_tag: dict[str, int] | None = None
+    if len(rows) > 1:
+        try:
+            doc_page, visible_doc_ids = 1, set()
+            while True:
+                doc_res = (await repo.db.management_query(
+                    "library_documents", management_operation,
+                    {"deleted_at": {"is_null": True}}, page=doc_page, page_size=200,
+                ) if management_operation else await repo.db.query(
+                    "library_documents", {"deleted_at": {"is_null": True}}, page=doc_page, page_size=200,
+                ))
+                doc_batch = doc_res.get("items", [])
+                for drow in doc_batch:
+                    if drow.get("id"):
+                        visible_doc_ids.add(str(drow["id"]))
+                if not doc_batch or doc_page * 200 >= int(doc_res.get("total", 0)):
+                    break
+                doc_page += 1
+            counts_by_tag = {str(r["id"]): 0 for r in rows}
+            if visible_doc_ids:
+                links = (
+                    await repo._all_management("library_document_tags", management_operation)
+                    if management_operation
+                    else await repo._all("library_document_tags", {})
+                )
+                seen_pairs: set[tuple[str, str]] = set()
+                for link in links:
+                    did = str(link.get("document_id") or "")
+                    tid = str(link.get("tag_id") or "")
+                    if did in visible_doc_ids and tid in counts_by_tag and (did, tid) not in seen_pairs:
+                        seen_pairs.add((did, tid))
+                        counts_by_tag[tid] += 1
+        except Exception:
+            counts_by_tag = None
     output = []
     for row in rows:
-        count = (await repo.db.management_query(
-            "library_documents", management_operation,
-            {"deleted_at": {"is_null": True}, "tag_ids": {"in": [row["id"]]}},
-            page=1, page_size=1,
-        )).get("total", 0) if management_operation else await repo.db.count("library_documents", {
-            "deleted_at": {"is_null": True}, "tag_ids": {"in": [row["id"]]},
-        })
+        tid = str(row["id"])
+        if counts_by_tag is not None:
+            count = counts_by_tag.get(tid, 0)
+        else:
+            count = (await repo.db.management_query(
+                "library_documents", management_operation,
+                {"deleted_at": {"is_null": True}, "tag_ids": {"in": [row["id"]]}},
+                page=1, page_size=1,
+            )).get("total", 0) if management_operation else await repo.db.count("library_documents", {
+                "deleted_at": {"is_null": True}, "tag_ids": {"in": [row["id"]]},
+            })
         if manage or count:
             output.append({"id": row["id"], "name": row["name"], "document_count": count})
     return sorted(output, key=lambda item: (item["name"].casefold(), item["id"]))
@@ -566,6 +606,36 @@ async def get_standard(host: Any, standard_id: str) -> dict[str, Any] | None:
     return record
 
 
+async def get_standards_by_ids(host: Any, standard_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Batch-load live accessible standards by ID in bounded chunks instead of N+1 queries."""
+    unique_ids = list(dict.fromkeys(str(i) for i in standard_ids if str(i).strip()))
+    if not unique_ids:
+        return {}
+    repo = LibraryRepository(host)
+    by_id: dict[str, dict[str, Any]] = {}
+    try:
+        for start in range(0, len(unique_ids), 200):
+            chunk = unique_ids[start:start + 200]
+            res = await repo.list(
+                page=1,
+                page_size=max(1, len(chunk)),
+                filters={"deleted_at": {"is_null": True}, "id": {"in": chunk}},
+            )
+            for item in res.get("items", []):
+                sid = str(item.get("id") or "")
+                if sid:
+                    item["material_type"] = material_type(item)
+                    item["kind"] = MATERIAL_TYPES[item["material_type"]]
+                    by_id[sid] = item
+        return by_id
+    except Exception:
+        for sid in unique_ids:
+            rec = await get_standard(host, sid)
+            if rec is not None:
+                by_id[sid] = rec
+        return by_id
+
+
 async def _tag_snapshot(host: Any, standard_id: str) -> dict[str, Any]:
     """Capture current tag IDs and names for an immutable audit manifest."""
     tags = await LibraryRepository(host).tag_records(standard_id)
@@ -839,7 +909,7 @@ async def get_rule_execution_plan(host: Any, standard_id: str) -> dict[str, Any]
         return None
     record_dir = standard_dir(host, standard_id)
     expected_sha = str(record.get("sha256") or "").strip().lower()
-    cached = await asyncio.to_thread(_load_valid_execution_plan, record_dir, expected_sha, record.get("rule_sheets"))
+    cached = await run_in_bg_desens(_load_valid_execution_plan, record_dir, expected_sha, record.get("rule_sheets"))
     if cached is not None:
         return cached
     # Lazy build if not yet preprocessed
@@ -848,12 +918,12 @@ async def get_rule_execution_plan(host: Any, standard_id: str) -> dict[str, Any]
     if str(scripts) not in sys.path:
         sys.path.insert(0, str(scripts))
     from selected_rules import read_rule_document
-    rules = await asyncio.to_thread(
+    rules = await run_in_bg_desens(
         read_rule_document, source, document_id=standard_id,
         file_name=record["file_name"], rule_sheets=record.get("rule_sheets"),
     )
-    sha = expected_sha or await asyncio.to_thread(_sha256, source)
-    built = await asyncio.to_thread(
+    sha = expected_sha or await run_in_bg_desens(_sha256, source)
+    built = await run_in_bg_desens(
         _write_preprocessed_artifact, record_dir, "audit_rules", sha,
         rules=rules, rule_sheets=record.get("rule_sheets"),
     )
@@ -892,7 +962,7 @@ async def update_rule_execution_plan_approvals(
         "llm_visual": sum(1 for r in rules_list if r.get("audit_track") == "llm_visual"),
     }
     record_dir = standard_dir(host, standard_id)
-    await asyncio.to_thread(write_json, _preprocessed_dir(record_dir) / "rule_execution_plan.json", plan)
+    await run_in_bg_desens(write_json, _preprocessed_dir(record_dir) / "rule_execution_plan.json", plan)
     return plan
 
 
@@ -1116,7 +1186,7 @@ async def compile_standard(host: Any, standard_id: str) -> None:
     record = await get_standard(host, standard_id)
     if record is None:
         return
-    await asyncio.to_thread(ensure_rules_config, host)
+    await run_in_bg_desens(ensure_rules_config, host)
     source = Path(str(record.get("file_path") or ""))
     if not source.is_file():
         await update_standard(host, standard_id, status=STATUS_FAILED, error_message="原始标准文件已丢失")
@@ -1184,7 +1254,7 @@ async def compile_standard(host: Any, standard_id: str) -> None:
         published = await _publish_compiled_standard(host, standard_id, pack_name, pack_path)
     finally:
         if not published:
-            if not await asyncio.to_thread(_configured_pack_is_active, host, pack_name):
+            if not await run_in_bg_desens(_configured_pack_is_active, host, pack_name):
                 shutil.rmtree(pack_dir, ignore_errors=True)
 
 

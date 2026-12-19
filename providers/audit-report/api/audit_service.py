@@ -703,7 +703,7 @@ async def _preflight_visual_model(
     frozen_manifest: dict[str, Any],
 ) -> None:
     """Fail fast before reserving a background audit when visual rules lack a vision model."""
-    if not await asyncio.to_thread(_snapshot_requires_vision, library_dir, frozen_manifest):
+    if not await run_in_bg_audit(_snapshot_requires_vision, library_dir, frozen_manifest):
         return
     checker = getattr(context, "check_model_binding", None)
     identity_runner = getattr(context, "visual_cache_identity", None)
@@ -863,7 +863,7 @@ async def start_document_audit(
                 "Shared material access changed while inputs were being frozen; confirm the selection again.",
                 status_code=409, code="selection_revoked",
             )
-        frozen_manifest = await asyncio.to_thread(
+        frozen_manifest = await run_in_bg_audit(
             standards_service.read_json, library_dir / "audit-library-snapshot.json",
         )
         await standards_service.validate_frozen_rule_access(context, frozen_manifest)
@@ -885,7 +885,7 @@ async def start_document_audit(
             await store.set_material_selection(document["id"], str(document.get("user_id") or ""), selected_standards, selected_attachments, reserved=True)
         await store.update(document["id"], snapshot_attempt_id=attempt_id)
     except BaseException:
-        await asyncio.to_thread(shutil.rmtree, attempt_dir, True)
+        await run_in_bg_audit(shutil.rmtree, attempt_dir, True)
         await store.update(document["id"], status=previous_status,
                                 progress=int(document.get("progress") or 0),
                                 progress_text=str(document.get("progress_text") or ""))
@@ -2322,7 +2322,7 @@ async def _extract_document(document: dict[str, Any], extract_dir: Path) -> tupl
     if not script.is_file():
         raise ProviderError("Document extraction tool is missing", status_code=500, code="extract_tool_missing")
     if extract_dir.is_dir():
-        await asyncio.to_thread(shutil.rmtree, extract_dir, True)
+        await run_in_bg_audit(shutil.rmtree, extract_dir, True)
     extract_dir.parent.mkdir(parents=True, exist_ok=True)
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(script), str(document["file_path"]), "--out", str(extract_dir), "--no-images",

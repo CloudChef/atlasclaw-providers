@@ -24,6 +24,7 @@ import io
 import json
 import logging
 import mimetypes
+import os
 import re
 import shutil
 import sys
@@ -40,6 +41,7 @@ import pymupdf
 
 _PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
+from bg_executors import run_in_bg_admin
 from errors import ProviderError
 import desensitization_service
 from library_repository import LibraryRepository
@@ -54,6 +56,8 @@ AUDIT_RESOURCE = "report_audit"
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _USER_CACHE: dict[int, tuple[float, dict[str, str]]] = {}
 _DOC_INSPECT_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_ADMIN_PDF_PAGE_CACHE: dict[tuple[Any, ...], tuple[bytes, dict[str, str]]] = {}
+_ADMIN_PDF_CACHE_LOCK = threading.Lock()
 _SYNC_STATE_TTL_SECONDS = 3.0
 _TENANT_SYNC_CACHE: dict[tuple[str, str], tuple[float, dict[str, dict[str, Any]], list[dict[str, Any]]]] = {}
 _INFLIGHT_TENANT_SYNC: dict[tuple[str, str], tuple[int, asyncio.Task[tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]]]] = {}
@@ -211,21 +215,28 @@ def _parse_json_obj(raw: Any) -> dict[str, Any]:
     return {}
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient", ""})
+
+
 def _extract_client_ip(request: Any) -> str:
     if request is None:
         return ""
-    headers = getattr(request, "headers", None)
-    if headers and hasattr(headers, "get"):
-        xff = str(headers.get("x-forwarded-for") or "").strip()
-        if xff:
-            return xff.split(",")[0].strip()[:64]
-        xri = str(headers.get("x-real-ip") or "").strip()
-        if xri:
-            return xri[:64]
     client = getattr(request, "client", None)
-    if client is not None:
-        return str(getattr(client, "host", "") or "")[:64]
-    return ""
+    client_host = str(getattr(client, "host", "") or "").strip() if client is not None else ""
+    trust_proxy = (
+        client_host.lower() in _LOOPBACK_HOSTS
+        or os.environ.get("ATLASCLAW_TRUST_PROXY_HEADERS", "").strip() == "1"
+    )
+    if trust_proxy:
+        headers = getattr(request, "headers", None)
+        if headers and hasattr(headers, "get"):
+            xff = str(headers.get("x-forwarded-for") or "").strip()
+            if xff:
+                return xff.split(",")[0].strip()[:64]
+            xri = str(headers.get("x-real-ip") or "").strip()
+            if xri:
+                return xri[:64]
+    return client_host[:64]
 
 
 async def _load_core_user_names(host: Any) -> dict[str, str]:
@@ -594,7 +605,7 @@ async def record_event(
         if document_snapshot is not None and document_snapshot.get("id"):
             did = str(document_snapshot["id"])
             doc_dir = resolve_owned_document_dir(host, document_snapshot, did)
-            inspected = await asyncio.to_thread(_inspect_doc_artifacts_sync, doc_dir, document_snapshot, eff_map)
+            inspected = await run_in_bg_admin(_inspect_doc_artifacts_sync, doc_dir, document_snapshot, eff_map)
             payload_body["ledger_snapshot"] = {k: v for k, v in inspected.items() if not k.startswith("_")}
 
         event_id = uuid.uuid4().hex
@@ -736,7 +747,7 @@ def _pack_deleted_doc_zip_sync(host: Any, doc_dir: Path, document: dict[str, Any
                     written_entries += 1
 
         if written_entries > 0:
-            tmp_zip.replace(zip_dest)
+            desensitization_service._replace_file_with_retry(tmp_zip, zip_dest)
             return zip_dest, flags
         tmp_zip.unlink(missing_ok=True)
         return None, flags
@@ -781,7 +792,7 @@ async def archive_document_before_delete(
             z_size = zip_file.stat().st_size if (zip_file and zip_file.is_file()) else 0
             return clean_ledger, z_size
 
-        deleted_ledger, zip_size = await asyncio.to_thread(_build_archive)
+        deleted_ledger, zip_size = await run_in_bg_admin(_build_archive)
         now_iso = deleted_ledger["deleted_at"]
         await db.create(
             AUDIT_RESOURCE,
@@ -912,7 +923,7 @@ async def _migrate_legacy_disk_audit_files_once(host: Any) -> None:
                         "created_at": str(dentry.get("deleted_at") or _now()),
                     })
 
-    await asyncio.to_thread(_collect_and_compress_sync)
+    await run_in_bg_admin(_collect_and_compress_sync)
     for row in rows_to_import:
         try:
             await db.create_if_absent(AUDIT_RESOURCE, row)
@@ -934,7 +945,7 @@ async def _migrate_legacy_disk_audit_files_once(host: Any) -> None:
             except OSError:
                 pass
 
-    await asyncio.to_thread(_remove_legacy_json_sync)
+    await run_in_bg_admin(_remove_legacy_json_sync)
 
 
 async def _fetch_all_report_audit_rows(host: Any) -> list[dict[str, Any]]:
@@ -1343,7 +1354,7 @@ async def _sync_tenant_audit_state_uncached(context: Any) -> tuple[dict[str, dic
 
         return ledger, backfill_rows
 
-    ledger, backfill_rows = await asyncio.to_thread(_build_ledger_and_backfill_sync)
+    ledger, backfill_rows = await run_in_bg_admin(_build_ledger_and_backfill_sync)
     if backfill_rows and db is not None:
         for bf_row in backfill_rows:
             try:
@@ -1743,7 +1754,7 @@ async def get_audit_document_detail(context: Any, document_id: str, base_api: st
     if entry is None:
         raise ProviderError("未找到该文档的审计台账记录。", status_code=404, code="document_not_found")
 
-    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+    resolved = await run_in_bg_admin(_resolve_doc_sources_sync, host, entry)
     mode = resolved["mode"]
     znames: set[str] = resolved["zip_names"]
     doc_base = f"{base_api}/admin/audit/documents/{document_id}"
@@ -1836,7 +1847,7 @@ async def preview_admin_desensitized_pdf(context: Any, document_id: str) -> tupl
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+    resolved = await run_in_bg_admin(_resolve_doc_sources_sync, host, entry)
 
     def _read_pdf() -> bytes:
         if resolved["mode"] == "live" and resolved["des_pdf"] is not None and resolved["des_pdf"].is_file():
@@ -1846,7 +1857,7 @@ async def preview_admin_desensitized_pdf(context: Any, document_id: str) -> tupl
                 return zf.read("desensitized.pdf")
         raise ProviderError("该文档暂无可调阅的脱敏 PDF 副本。", status_code=404, code="desensitized_not_found")
 
-    data = await asyncio.to_thread(_read_pdf)
+    data = await run_in_bg_admin(_read_pdf)
     stem = Path(str(entry.get("file_name") or "report")).stem
     return data, f"{stem}_脱敏.pdf"
 
@@ -1861,22 +1872,49 @@ async def preview_admin_desensitized_item(
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+    cache_ver = str(entry.get("bundle_sha256") or entry.get("updated_at") or entry.get("deleted_at") or "")
+    pdf_cache_key = (
+        _tenant_cache_root_key(host),
+        str(document_id),
+        str(item_id),
+        int(page or 1),
+        int(dpi or 130),
+        cache_ver,
+    )
+    with _ADMIN_PDF_CACHE_LOCK:
+        cached_pdf_page = _ADMIN_PDF_PAGE_CACHE.get(pdf_cache_key)
+    if cached_pdf_page is not None:
+        return "binary", cached_pdf_page[0], dict(cached_pdf_page[1])
+
+    resolved = await run_in_bg_admin(_resolve_doc_sources_sync, host, entry)
 
     def _render_sync() -> tuple[str, Any, dict[str, str]]:
+        from PIL import Image
+
         raw_bytes, raw_name, ext, diff_preview = _read_item_bytes_from_resolved_sync(host, entry, resolved, item_id)
         if ext == ".pdf":
             with _PYMUPDF_LOCK:
                 with pymupdf.open(stream=raw_bytes, filetype="pdf") as pdf_doc:
                     total = max(1, len(pdf_doc))
                     clamped = max(1, min(int(page or 1), total))
-                    png_bytes = pdf_doc[clamped - 1].get_pixmap(dpi=dpi).tobytes("png")
-            return "binary", png_bytes, {
+                    pix = pdf_doc[clamped - 1].get_pixmap(dpi=dpi, alpha=False)
+                    pix_w, pix_h = pix.width, pix.height
+                    raw_samples = bytes(pix.samples)
+            out_buf = io.BytesIO()
+            Image.frombytes("RGB", (pix_w, pix_h), raw_samples).save(out_buf, format="PNG", compress_level=3)
+            png_bytes = out_buf.getvalue()
+            headers = {
                 "Content-Type": "image/png",
                 "X-Page-Count": str(total),
                 "X-Current-Page": str(clamped),
+                "Cache-Control": "private, max-age=300",
                 "X-Content-Type-Options": "nosniff",
             }
+            with _ADMIN_PDF_CACHE_LOCK:
+                if len(_ADMIN_PDF_PAGE_CACHE) >= 64:
+                    _ADMIN_PDF_PAGE_CACHE.pop(next(iter(_ADMIN_PDF_PAGE_CACHE)), None)
+                _ADMIN_PDF_PAGE_CACHE[pdf_cache_key] = (png_bytes, dict(headers))
+            return "binary", png_bytes, headers
         if ext in desensitization_service.IMAGE_EXTENSIONS:
             mt = mimetypes.guess_type(f"item{ext}")[0] or "image/png"
             return "binary", raw_bytes, {
@@ -1901,7 +1939,7 @@ async def preview_admin_desensitized_item(
             )
             return "json", data, {}
 
-    return await asyncio.to_thread(_render_sync)
+    return await run_in_bg_admin(_render_sync)
 
 
 async def download_admin_desensitized_item(
@@ -1913,8 +1951,8 @@ async def download_admin_desensitized_item(
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
-    raw_bytes, raw_name, ext, _ = await asyncio.to_thread(
+    resolved = await run_in_bg_admin(_resolve_doc_sources_sync, host, entry)
+    raw_bytes, raw_name, ext, _ = await run_in_bg_admin(
         _read_item_bytes_from_resolved_sync, host, entry, resolved, item_id,
     )
     dl_name = f"{Path(raw_name).stem}_脱敏{ext}"
@@ -1929,7 +1967,7 @@ async def download_admin_desensitized_zip(context: Any, document_id: str) -> tup
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+    resolved = await run_in_bg_admin(_resolve_doc_sources_sync, host, entry)
 
     def _build() -> bytes:
         buf = io.BytesIO()
@@ -1994,7 +2032,7 @@ async def download_admin_desensitized_zip(context: Any, document_id: str) -> tup
             raise ProviderError("该文档暂无可打包下载的脱敏副本。", status_code=404, code="desensitized_not_found")
         return buf.getvalue()
 
-    zip_bytes = await asyncio.to_thread(_build)
+    zip_bytes = await run_in_bg_admin(_build)
     stem = standards_service.safe_name(Path(str(entry.get("file_name") or "report")).stem)
     return zip_bytes, f"{stem}_审计调阅脱敏包.zip"
 
@@ -2008,7 +2046,7 @@ async def get_admin_audit_report_html(
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+    resolved = await run_in_bg_admin(_resolve_doc_sources_sync, host, entry)
 
     def _load_html() -> bytes:
         mode = resolved["mode"]
@@ -2038,7 +2076,7 @@ async def get_admin_audit_report_html(
             )
         return data
 
-    data = await asyncio.to_thread(_load_html)
+    data = await run_in_bg_admin(_load_html)
     stem = Path(str(entry.get("file_name") or "report")).stem
     return data, f"文件审核_{stem}_审计调阅.html"
 
@@ -2050,7 +2088,7 @@ async def get_admin_audit_report_docx(context: Any, document_id: str) -> tuple[b
     entry = ledger.get(str(document_id))
     if entry is None:
         raise ProviderError("未找到该文档记录。", status_code=404, code="document_not_found")
-    resolved = await asyncio.to_thread(_resolve_doc_sources_sync, host, entry)
+    resolved = await run_in_bg_admin(_resolve_doc_sources_sync, host, entry)
 
     def _load_docx() -> bytes:
         if resolved["mode"] == "live" and resolved["report_docx"] is not None and resolved["report_docx"].is_file():
@@ -2060,7 +2098,7 @@ async def get_admin_audit_report_docx(context: Any, document_id: str) -> tuple[b
                 return zf.read("report/audit-report.docx")
         raise ProviderError("该文档暂无 Word 审核报告。", status_code=404, code="word_report_unavailable")
 
-    data = await asyncio.to_thread(_load_docx)
+    data = await run_in_bg_admin(_load_docx)
     stem = Path(str(entry.get("file_name") or "report")).stem
     return data, f"文件审核_{stem}_审核报告.docx"
 
@@ -2074,6 +2112,23 @@ def _fmt_cn_time(iso_str: Any) -> str:
         return dt.strftime("%Y年%m月%d日 %H:%M:%S")
     except ValueError:
         return s
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe_cell(val: Any) -> Any:
+    """Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `\\t`, `\\r`) in exported CSV cells."""
+    if not isinstance(val, str) or not val:
+        return val
+    stripped = val.lstrip(" ")
+    if val.startswith(_CSV_FORMULA_PREFIXES) or (stripped and stripped[0] in ("=", "+", "-", "@")):
+        return f"'{val}"
+    return val
+
+
+def _csv_safe_row(cells: list[Any]) -> list[Any]:
+    return [_csv_safe_cell(c) for c in cells]
 
 
 async def export_audit_csv(
@@ -2113,7 +2168,7 @@ async def export_audit_csv(
         aud_map = {"completed": "审核完成", "running": "审核中", "failed": "审核失败", "pending": "待审核"}
         for d in rows:
             gs = d.get("grade_summary") or {}
-            writer.writerow([
+            writer.writerow(_csv_safe_row([
                 d.get("document_id"),
                 d.get("file_name"),
                 d.get("owner_name"),
@@ -2138,7 +2193,7 @@ async def export_audit_csv(
                 gs.get("B", 0),
                 gs.get("C", 0),
                 "；".join(d.get("materials_used") or []),
-            ])
+            ]))
         fname = f"系统审计_文档脱敏与审核台账_{ts_tag}.csv"
         exported_count = len(rows)
     else:
@@ -2152,7 +2207,7 @@ async def export_audit_csv(
             "操作分类", "操作动作", "对象类型", "操作对象名称", "对象ID", "执行状态", "操作详情摘要",
         ])
         for e in rows_ev:
-            writer.writerow([
+            writer.writerow(_csv_safe_row([
                 e.get("event_id"),
                 _fmt_cn_time(e.get("timestamp")),
                 e.get("actor_name"),
@@ -2165,7 +2220,7 @@ async def export_audit_csv(
                 e.get("target_id"),
                 "成功" if e.get("status") == "success" else ("失败" if e.get("status") == "failed" else e.get("status")),
                 e.get("summary"),
-            ])
+            ]))
         fname = f"系统审计_全量操作日志_{ts_tag}.csv"
         exported_count = len(rows_ev)
 
