@@ -1089,7 +1089,8 @@ export function createDesensitizationController(deps) {
         return res.json();
       };
       const desData = await fetchJson('desensitized');
-      const origData = wb.compareMode ? await fetchJson('original') : null;
+      const effectiveCompare = wb.compareMode && Boolean(item.has_original_compare);
+      const origData = effectiveCompare ? await fetchJson('original') : null;
       if (reqVer !== wb.previewRequestVersion) return;
       wb.cachedPreview = { desData, origData };
       renderStructuredPreview(desData, origData);
@@ -1182,19 +1183,20 @@ export function createDesensitizationController(deps) {
   function renderVisualPreviewStage(item) {
     const isMultiPagePdf = item.extension === '.pdf' && Number(item.page_count || 0) > 1;
     const widthStyle = `width:${wb.zoom}%;`;
+    const effectiveCompare = wb.compareMode && Boolean(item.has_original_compare);
 
     if (!isMultiPagePdf) {
       if (typeof els.desensPreviewBody?._pdfScrollCleanup === 'function') {
         els.desensPreviewBody._pdfScrollCleanup();
       }
       const desUrl = itemPreviewUrl(wb.documentId, item.item_id, { mode: 'desensitized', page: 1, sha: item.desensitized_sha256 });
-      const origUrl = wb.compareMode ? itemPreviewUrl(wb.documentId, item.item_id, { mode: 'original', page: 1, sha: item.source_sha256 }) : '';
+      const origUrl = effectiveCompare ? itemPreviewUrl(wb.documentId, item.item_id, { mode: 'original', page: 1, sha: item.source_sha256 }) : '';
       const overlaysHtml = buildBoxesOverlayHtml(item, 1);
 
       const desColLabel = (item.ocr_boxes || []).length > 0 ? '脱敏后送审版（可点 OCR 框撤销误遮）' : '脱敏后送审版';
       const desPane = `
         <div class="desens-visual-col">
-          ${wb.compareMode ? `<div class="desens-col-label">${desColLabel}</div>` : ''}
+          ${effectiveCompare ? `<div class="desens-col-label">${desColLabel}</div>` : ''}
           <div class="desens-canvas-stage is-unloaded${wb.drawMode ? ' is-drawing' : ''}" data-redactable="1" data-page-no="1" style="${widthStyle}">
             <img class="desens-pdf-page-img" src="${escapeHtml(desUrl)}" alt="${escapeHtml(item.file_name)}" draggable="false" />
             <div class="desens-box-layer">${overlaysHtml}</div>
@@ -1202,7 +1204,7 @@ export function createDesensitizationController(deps) {
           </div>
         </div>
       `;
-      const origPane = wb.compareMode ? `
+      const origPane = effectiveCompare ? `
         <div class="desens-visual-col">
           <div class="desens-col-label">原始文件（仅本地对照，永不发给模型）</div>
           <div class="desens-canvas-stage is-unloaded" style="${widthStyle}">
@@ -1211,7 +1213,7 @@ export function createDesensitizationController(deps) {
         </div>
       ` : '';
 
-      els.desensPreviewBody.innerHTML = `<div class="desens-visual-grid${wb.compareMode ? ' is-compare' : ''}">${origPane}${desPane}</div>`;
+      els.desensPreviewBody.innerHTML = `<div class="desens-visual-grid${effectiveCompare ? ' is-compare' : ''}">${origPane}${desPane}</div>`;
       hydratePdfPageRow(els.desensPreviewBody);
       return;
     }
@@ -1220,7 +1222,7 @@ export function createDesensitizationController(deps) {
     wb.page = Math.max(1, Math.min(totalPages, Number(wb.page) || 1));
     const warnPagesSet = new Set((item.residual_warnings || []).map(w => Number(w.page)).filter(p => p >= 1));
     const desColLabel = (item.ocr_boxes || []).length > 0 ? '脱敏后送审版（可点 OCR 框撤销误遮）' : '脱敏后送审版';
-    const compareHeaderHtml = wb.compareMode ? `
+    const compareHeaderHtml = effectiveCompare ? `
       <div class="desens-pdf-compare-head">
         <div class="desens-col-label">原始文件（仅本地对照，永不发给模型）</div>
         <div class="desens-col-label">${desColLabel}</div>
@@ -1231,12 +1233,12 @@ export function createDesensitizationController(deps) {
     for (let p = 1; p <= totalPages; p += 1) {
       const eager = isEagerPdfPage(p, wb.page, 1);
       const desUrl = itemPreviewUrl(wb.documentId, item.item_id, { mode: 'desensitized', page: p, sha: item.desensitized_sha256 });
-      const origUrl = wb.compareMode ? itemPreviewUrl(wb.documentId, item.item_id, { mode: 'original', page: p, sha: item.source_sha256 }) : '';
+      const origUrl = effectiveCompare ? itemPreviewUrl(wb.documentId, item.item_id, { mode: 'original', page: p, sha: item.source_sha256 }) : '';
       const overlaysHtml = buildBoxesOverlayHtml(item, p);
       const desImgAttr = eager ? `src="${escapeHtml(desUrl)}"` : `data-lazy-src="${escapeHtml(desUrl)}"`;
       const origImgAttr = eager ? `src="${escapeHtml(origUrl)}"` : `data-lazy-src="${escapeHtml(origUrl)}"`;
 
-      const origCol = wb.compareMode ? `
+      const origCol = effectiveCompare ? `
         <div class="desens-visual-col">
           <div class="desens-canvas-stage is-unloaded" style="${widthStyle}">
             <img class="desens-pdf-page-img${eager ? '' : ' is-lazy'}" ${origImgAttr} alt="原件 第 ${p} 页" draggable="false" />
@@ -1259,7 +1261,7 @@ export function createDesensitizationController(deps) {
             <span>第 ${p} / ${totalPages} 页</span>
             ${warnPagesSet.has(p) ? '<span class="desens-page-warn-pill">⚠️ 疑似敏感残留</span>' : ''}
           </div>
-          <div class="desens-visual-grid${wb.compareMode ? ' is-compare' : ''}">${origCol}${desCol}</div>
+          <div class="desens-visual-grid${effectiveCompare ? ' is-compare' : ''}">${origCol}${desCol}</div>
         </div>
       `);
     }
@@ -1704,10 +1706,11 @@ export function createDesensitizationController(deps) {
     const isPdf = d.extension === '.pdf';
     const isImg = ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.gif'].includes(d.extension);
 
+    const effectiveStdMode = d.can_manage ? wb.stdMode : 'desensitized';
     const toolbar = `
       <div class="desens-preview-toolbar" style="margin-bottom:10px;">
-        <button type="button" class="btn btn-sm${wb.stdMode === 'desensitized' ? ' btn-primary' : ''}" data-std-action="mode-des">脱敏结果</button>
-        <button type="button" class="btn btn-sm${wb.stdMode === 'original' ? ' btn-primary' : ''}" data-std-action="mode-orig">原件对照</button>
+        <button type="button" class="btn btn-sm${effectiveStdMode === 'desensitized' ? ' btn-primary' : ''}" data-std-action="mode-des">脱敏结果</button>
+        ${d.can_manage ? `<button type="button" class="btn btn-sm${effectiveStdMode === 'original' ? ' btn-primary' : ''}" data-std-action="mode-orig">原件对照</button>` : ''}
         ${d.can_manage ? `<button type="button" class="btn btn-sm" data-std-action="add-terms">+ 自定义敏感词${(d.custom_terms || []).length ? ` (${d.custom_terms.length})` : ''}</button>` : ''}
         ${d.can_manage ? '<button type="button" class="btn btn-sm" data-std-action="replace">⬆ 上传替换版</button>' : ''}
       </div>
@@ -1724,9 +1727,9 @@ export function createDesensitizationController(deps) {
     let previewHtml = '';
     const isMultiStdPdf = isPdf && Number(d.page_count || 0) > 1;
     if (isPdf || isImg) {
-      const sha = wb.stdMode === 'original' ? d.source_sha256 : d.desensitized_sha256;
+      const sha = effectiveStdMode === 'original' ? d.source_sha256 : d.desensitized_sha256;
       if (!isMultiStdPdf) {
-        const url = standardPreviewUrl(d.standard_id, { mode: wb.stdMode, page: 1, sha });
+        const url = standardPreviewUrl(d.standard_id, { mode: effectiveStdMode, page: 1, sha });
         previewHtml = `
           <div class="desens-canvas-stage${wb.stdDrawMode ? ' is-drawing' : ''}" data-redactable="1" data-page-no="1" style="max-width:720px;margin:0 auto;">
             <img src="${escapeHtml(url)}" alt="${escapeHtml(d.file_name)}" draggable="false" />
@@ -1739,7 +1742,7 @@ export function createDesensitizationController(deps) {
         const rowsHtml = [];
         for (let p = 1; p <= totalPages; p += 1) {
           const eager = isEagerPdfPage(p, wb.stdPage, 1);
-          const url = standardPreviewUrl(d.standard_id, { mode: wb.stdMode, page: p, sha });
+          const url = standardPreviewUrl(d.standard_id, { mode: effectiveStdMode, page: p, sha });
           const imgAttr = eager ? `src="${escapeHtml(url)}"` : `data-lazy-src="${escapeHtml(url)}"`;
           rowsHtml.push(`
             <div class="desens-pdf-page-row" data-pdf-page-row="${p}">
@@ -1763,7 +1766,7 @@ export function createDesensitizationController(deps) {
         `;
       }
     } else {
-      const res = await fetch(standardPreviewUrl(d.standard_id, { mode: wb.stdMode, sha: d.desensitized_sha256 }), { credentials: 'same-origin' });
+      const res = await fetch(standardPreviewUrl(d.standard_id, { mode: effectiveStdMode, sha: d.desensitized_sha256 }), { credentials: 'same-origin' });
       const j = await res.json();
       if (j.preview_type === 'spreadsheet') {
         const sheets = j.sheets || [];

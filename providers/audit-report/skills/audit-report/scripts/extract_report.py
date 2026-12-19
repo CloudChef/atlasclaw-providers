@@ -249,6 +249,42 @@ def _convert_xls_to_xlsx_fallback(source: Path, destination: Path) -> tuple[Path
     return (destination, "") if destination.is_file() else (None, "xlrd conversion produced no output")
 
 
+def _replace_with_retry(src: Path, dst: Path, *, retries: int = 12) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows sharing/AV locks."""
+    import errno
+    import time
+
+    last_exc: OSError | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.02 * (attempt + 1))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (5, 32) or exc.errno in (errno.EACCES, errno.EBUSY):
+                last_exc = exc
+                time.sleep(0.02 * (attempt + 1))
+            else:
+                raise
+    if src.is_file():
+        try:
+            if dst.exists() and dst.stat().st_nlink > 1:
+                dst.unlink()
+            dst.write_bytes(src.read_bytes())
+            src.unlink(missing_ok=True)
+            return
+        except OSError:
+            pass
+    if last_exc is not None:
+        raise last_exc
+
+
+_MAX_OOXML_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+_MAX_OOXML_XML_BYTES = 128 * 1024 * 1024
+
+
 def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
     """Normalize floating body/nested tables (`<w:tblpPr>`) to inline tables for LibreOffice.
 
@@ -275,9 +311,14 @@ def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
 
         parser = _etree.XMLParser(resolve_entities=False, no_network=True)
         with zipfile.ZipFile(path) as zin:
-            names = set(zin.namelist())
+            infos = zin.infolist()
+            if len(infos) > 10_000 or sum(max(0, m.file_size) for m in infos) > _MAX_OOXML_UNCOMPRESSED_BYTES:
+                raise ValueError("OOXML package exceeds safe uncompressed size limits")
+            names = {m.filename for m in infos}
             if "word/document.xml" not in names:
                 return path
+            if zin.getinfo("word/document.xml").file_size > _MAX_OOXML_XML_BYTES:
+                raise ValueError("word/document.xml exceeds safe memory limits")
             doc_bytes = zin.read("word/document.xml")
             if b"tblpPr" not in doc_bytes:
                 if ext != ".docx":
@@ -332,6 +373,17 @@ def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
                         with zin.open(m) as src_f, zout.open(m.filename, "w") as dst_f:
                             shutil.copyfileobj(src_f, dst_f, length=65536)
             return staged_docx
+    except ValueError as exc:
+        if "exceeds safe" in str(exc):
+            raise
+        if ext != ".docx":
+            try:
+                staged_copy = stage_dir / f"{path.stem}.docx"
+                shutil.copy2(path, staged_copy)
+                return staged_copy
+            except OSError:
+                pass
+        return path
     except Exception:
         if ext != ".docx":
             try:
@@ -411,15 +463,24 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
                 "OPENBLAS_NUM_THREADS": "1",
                 "OMP_NUM_THREADS": "1",
             }
+            run_kwargs: dict = {"check": False, "capture_output": True, "env": env}
+            raw_timeout = os.environ.get("ATLASCLAW_SOFFICE_TIMEOUT_SECONDS", "").strip()
+            if raw_timeout:
+                try:
+                    run_kwargs["timeout"] = max(10, int(raw_timeout))
+                except ValueError:
+                    pass
             try:
-                proc = subprocess.run(cmd, check=False, capture_output=True, env=env)
+                proc = subprocess.run(cmd, **run_kwargs)
+            except subprocess.TimeoutExpired:
+                return None, "LibreOffice conversion timed out"
             except OSError as exc:
                 return None, f"LibreOffice conversion failed: {exc}"
             if proc.returncode != 0 or not produced.exists():
                 detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")[:300]
                 return None, f"LibreOffice conversion failed: {detail}"
             if produced.resolve() != output.resolve():
-                produced.replace(output)
+                _replace_with_retry(produced, output)
             return output, ""
         finally:
             shutil.rmtree(profile, ignore_errors=True)
@@ -466,12 +527,20 @@ def _convert_word_to_docx_with_com(source: Path, target: Path) -> Path | None:
         import win32com.client  # type: ignore
     except ImportError:
         return None
+    pythoncom_mod = None
+    try:
+        import pythoncom  # type: ignore
+        pythoncom.CoInitialize()
+        pythoncom_mod = pythoncom
+    except Exception:
+        pythoncom_mod = None
     target.parent.mkdir(parents=True, exist_ok=True)
-    word = win32com.client.DispatchEx("Word.Application")
-    word.Visible = False
-    word.DisplayAlerts = 0
+    word = None
     document = None
     try:
+        word = win32com.client.DispatchEx("Word.Application")
+        word.Visible = False
+        word.DisplayAlerts = 0
         document = word.Documents.Open(
             FileName=str(source),
             ConfirmConversions=False,
@@ -488,10 +557,16 @@ def _convert_word_to_docx_with_com(source: Path, target: Path) -> Path | None:
                 document.Close(False)
             except Exception:  # noqa: BLE001
                 pass
-        try:
-            word.Quit()
-        except Exception:  # noqa: BLE001
-            pass
+        if word is not None:
+            try:
+                word.Quit()
+            except Exception:  # noqa: BLE001
+                pass
+        if pythoncom_mod is not None:
+            try:
+                pythoncom_mod.CoUninitialize()
+            except Exception:  # noqa: BLE001
+                pass
     return target if target.is_file() else None
 
 

@@ -3,6 +3,7 @@
 """Prepare a local desensitized PDF using the existing skill programs."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
 from collections import Counter
@@ -51,18 +53,65 @@ _CACHED_UNAVAILABLE_SUPPLEMENT_REASONS = frozenset({
 })
 
 
+def _replace_with_retry(src: Path, dst: Path, *, retries: int = 12) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows sharing/AV locks (WinError 5 / 32)."""
+    last_exc: OSError | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.02 * (attempt + 1))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (5, 32) or exc.errno in (errno.EACCES, errno.EBUSY):
+                last_exc = exc
+                time.sleep(0.02 * (attempt + 1))
+            else:
+                raise
+    if src.is_file():
+        try:
+            if dst.exists() and dst.stat().st_nlink > 1:
+                dst.unlink()
+            dst.write_bytes(src.read_bytes())
+            src.unlink(missing_ok=True)
+            return
+        except OSError:
+            pass
+    if last_exc is not None:
+        raise last_exc
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        _replace_with_retry(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _convert_docx_with_word(source: Path, target: Path) -> Path:
     """Convert DOCX to PDF with local Microsoft Word when LibreOffice is absent."""
     try:
         import win32com.client  # type: ignore
     except ImportError as exc:
         raise RuntimeError("Neither LibreOffice nor pywin32 is available for DOCX to PDF conversion") from exc
+    pythoncom_mod = None
+    try:
+        import pythoncom  # type: ignore
+        pythoncom.CoInitialize()
+        pythoncom_mod = pythoncom
+    except Exception:
+        pythoncom_mod = None
     target.parent.mkdir(parents=True, exist_ok=True)
-    word = win32com.client.DispatchEx("Word.Application")
-    word.Visible = False
-    word.DisplayAlerts = 0
+    word = None
     document = None
     try:
+        word = win32com.client.DispatchEx("Word.Application")
+        word.Visible = False
+        word.DisplayAlerts = 0
         document = word.Documents.Open(
             FileName=str(source), ConfirmConversions=False, ReadOnly=True,
             AddToRecentFiles=False, Visible=False,
@@ -70,8 +119,20 @@ def _convert_docx_with_word(source: Path, target: Path) -> Path:
         document.SaveAs2(str(target), FileFormat=17)
     finally:
         if document is not None:
-            document.Close(False)
-        word.Quit()
+            try:
+                document.Close(False)
+            except Exception:
+                pass
+        if word is not None:
+            try:
+                word.Quit()
+            except Exception:
+                pass
+        if pythoncom_mod is not None:
+            try:
+                pythoncom_mod.CoUninitialize()
+            except Exception:
+                pass
     if not target.is_file():
         raise RuntimeError("Word did not produce the visual PDF")
     return target
@@ -179,12 +240,12 @@ def prepare_visual_pdf(
                         ) from word_exc
                     raise
             else:
-                converted.replace(candidate)
+                _replace_with_retry(converted, candidate)
                 conversion_renderer = "LibreOffice"
             page_count = _read_valid_pdf_pages(candidate)
             if page_count is None:
                 raise ValueError("Visual PDF is empty or encrypted")
-            candidate.replace(pdf)
+            _replace_with_retry(candidate, pdf)
             meta_tmp = work_dir / "visual-source.meta.json"
             meta_tmp.write_text(
                 json.dumps({
@@ -195,7 +256,7 @@ def prepare_visual_pdf(
                 }),
                 encoding="utf-8",
             )
-            meta_tmp.replace(meta_path)
+            _replace_with_retry(meta_tmp, meta_path)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
         return {"pdf": str(pdf), "page_count": page_count, "source_sha256": source_sha,
@@ -405,18 +466,27 @@ def prepare_report(
                     errors="replace",
                     env=sub_env,
                 )
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if line.startswith("__ATLAS_PROGRESS__\t") and progress_callback is not None:
-                        parts = line.split("\t", 2)
-                        if len(parts) == 3:
-                            try:
-                                progress_callback(int(parts[1]), parts[2])
-                            except Exception:
-                                pass
-                stderr_out = proc.stderr.read() if proc.stderr is not None else ""
-                rc = proc.wait()
+                try:
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if line.startswith("__ATLAS_PROGRESS__\t") and progress_callback is not None:
+                            parts = line.split("\t", 2)
+                            if len(parts) == 3:
+                                try:
+                                    progress_callback(int(parts[1]), parts[2])
+                                except Exception:
+                                    pass
+                    stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+                    subproc_timeout = max(60, int(os.environ.get("ATLASCLAW_DESENS_SUBPROC_TIMEOUT", "600")))
+                    rc = proc.wait(timeout=subproc_timeout)
+                finally:
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
                 if rc != 0 or not sanitized.is_file() or not desensitize_report_path.is_file():
                     raise RuntimeError(
                         f"Isolated desensitize_report subprocess exited with code {rc}: {stderr_out[-400:]}"
@@ -495,13 +565,14 @@ def prepare_report(
                 else:
                     clean_pdf = pdf
     final = output_dir / "desensitized.pdf"
-    clean_pdf.replace(final)
+    _replace_with_retry(clean_pdf, final)
     import shutil as _shutil
     desens_meta = json.loads((stage / "desensitize.json").read_text(encoding="utf-8"))
     page_ocr_raw = desens_meta.pop("page_ocr_raw", None)
     if isinstance(page_ocr_raw, dict):
-        (output_dir / "page-ocr-raw.json").write_text(
-            json.dumps(page_ocr_raw, ensure_ascii=False), encoding="utf-8",
+        _atomic_write_text(
+            output_dir / "page-ocr-raw.json",
+            json.dumps(page_ocr_raw, ensure_ascii=False),
         )
     source_page_count = None
     pagination_features = {"has_automatic_numbering": None, "has_page_number_fields": None}
@@ -527,8 +598,9 @@ def prepare_report(
     _shutil.rmtree(stage, ignore_errors=True)
     sig_presence = list(desens_meta.get("signature_presence") or [])
     if sig_presence:
-        (output_dir / "signature-presence.json").write_text(
-            json.dumps(sig_presence, ensure_ascii=False, indent=2), encoding="utf-8",
+        _atomic_write_text(
+            output_dir / "signature-presence.json",
+            json.dumps(sig_presence, ensure_ascii=False, indent=2),
         )
     record = {"preparation_version": PREPARATION_VERSION,
               "pdf": str(final), "source_sha256": original_sha,
@@ -546,9 +618,7 @@ def prepare_report(
               "split_label_regions": split_regions,
               "signature_presence": sig_presence,
               "desensitization": desens_meta}
-    temp = record_path.with_suffix(".tmp")
-    temp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp.replace(record_path)
+    _atomic_write_text(record_path, json.dumps(record, ensure_ascii=False, indent=2))
     return record
 
 def report_text(pdf_path: str | Path) -> tuple[str, int]:

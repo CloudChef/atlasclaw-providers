@@ -11,6 +11,7 @@ import html
 import json
 import math
 import mimetypes
+import os
 import re
 import shutil
 import sys
@@ -101,8 +102,11 @@ from audit_service import (  # noqa: E402
     _llm_report_metadata, _skill_dir, is_document_audit_active, reconcile_document, start_document_audit,
     start_report_regeneration,
 )
+run_in_bg_desens = _bg_executors_mod.run_in_bg_desens
+run_in_bg_preview = _bg_executors_mod.run_in_bg_preview
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
+MAX_UPLOAD_FILE_BYTES = max(16 * 1024 * 1024, int(os.environ.get("ATLASCLAW_MAX_UPLOAD_MB", "256")) * 1024 * 1024)
 _LOCATE_PAGES_TIMEOUT_SECONDS = 120.0
 ALLOWED_EXTENSIONS = frozenset(standards_service.SUPPORTED_SUFFIXES)
 REPORT_ALLOWED_EXTENSIONS = frozenset({".pdf", ".docx", ".doc", ".wps"})
@@ -717,14 +721,16 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
                 if not chunk:
                     break
                 total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_FILE_BYTES:
+                    raise ProviderError("上传文件大小超出限制（最大支持 256 MB）。", status_code=413, code="file_too_large")
                 file_obj.write(chunk)
-        extension = await asyncio.to_thread(_validate_upload, temp_path, file_name)
+        extension = await run_in_bg_preview(_validate_upload, temp_path, file_name)
         file_path = document_dir / f"original{extension}"
-        await asyncio.to_thread(temp_path.replace, file_path)
-        probe = await asyncio.to_thread(_probe_document, file_path, extension)
-        sha256 = await asyncio.to_thread(_sha256_file, file_path)
+        await run_in_bg_preview(desensitization_service._replace_file_with_retry, temp_path, file_path)
+        probe = await run_in_bg_preview(_probe_document, file_path, extension)
+        sha256 = await run_in_bg_preview(_sha256_file, file_path)
     except BaseException:
-        await asyncio.to_thread(shutil.rmtree, document_dir, True)
+        await run_in_bg_preview(shutil.rmtree, document_dir, True)
         raise
 
     report_no = str(form.get("report_no") or "").strip() or extract_report_no(probe.get("text", ""), file_name)
@@ -863,11 +869,9 @@ async def start_audit(request: Any, context: Any) -> dict[str, Any]:
 
     # Zero-bypass desensitization confirmation gate + verify every participating standard is desensitized
     if not retry and standard_ids:
-        std_recs = [
-            rec for sid in standard_ids
-            if (rec := await standards_service.get_standard(context.host, sid)) is not None
-        ]
-        await asyncio.to_thread(desensitization_service.assert_standards_desensitized, context.host, std_recs)
+        std_map = await standards_service.get_standards_by_ids(context.host, standard_ids)
+        std_recs = [std_map[sid] for sid in standard_ids if sid in std_map]
+        await run_in_bg_preview(desensitization_service.assert_standards_desensitized, context.host, std_recs)
 
     confirmation_receipt = desensitization_service.verify_confirmation_id_for_audit(
         context.host,
@@ -983,14 +987,18 @@ async def _desensitized_standard_ids(context: Any, candidate_ids: list[str]) -> 
     """Return the subset of candidate standard IDs that already have a valid desensitized copy."""
     if not candidate_ids or getattr(context, "host", None) is None:
         return []
-    out: list[str] = []
-    for ident in candidate_ids:
-        rec = await standards_service.get_standard(context.host, ident)
-        if rec is not None and await asyncio.to_thread(
-            desensitization_service.is_standard_desensitized, context.host, rec,
-        ):
-            out.append(str(ident))
-    return out
+    records_by_id = await standards_service.get_standards_by_ids(context.host, candidate_ids)
+    if not records_by_id:
+        return []
+    ordered_recs = [(str(ident), records_by_id[str(ident)]) for ident in candidate_ids if str(ident) in records_by_id]
+
+    def _filter_ready() -> list[str]:
+        return [
+            sid for sid, rec in ordered_recs
+            if desensitization_service.is_standard_desensitized(context.host, rec)
+        ]
+
+    return await run_in_bg_preview(_filter_ready)
 
 
 async def _default_selectable_standard_ids(context: Any) -> list[str]:
@@ -1009,23 +1017,31 @@ async def _undesensitized_selection_summary(context: Any, selected_ids: list[str
             "undesensitized_selected_names": [],
         }
     accessible = set(await standards_service.list_standard_ids(context.host, context=context))
-    undes_ids: list[str] = []
-    undes_names: list[str] = []
-    for ident in selected_ids:
-        if ident not in accessible:
-            continue
-        rec = await standards_service.get_standard(context.host, ident)
-        if rec is None:
-            continue
-        if not await asyncio.to_thread(desensitization_service.is_standard_desensitized, context.host, rec):
-            undes_ids.append(str(ident))
-            if len(undes_names) < 6:
-                undes_names.append(str(rec.get("file_name") or ident))
-    return {
-        "undesensitized_selected_count": len(undes_ids),
-        "undesensitized_selected_ids": undes_ids,
-        "undesensitized_selected_names": undes_names,
-    }
+    target_ids = [str(ident) for ident in selected_ids if ident in accessible]
+    if not target_ids:
+        return {
+            "undesensitized_selected_count": 0,
+            "undesensitized_selected_ids": [],
+            "undesensitized_selected_names": [],
+        }
+    records_by_id = await standards_service.get_standards_by_ids(context.host, target_ids)
+    ordered_recs = [(sid, records_by_id[sid]) for sid in target_ids if sid in records_by_id]
+
+    def _summarize_sync() -> dict[str, Any]:
+        undes_ids: list[str] = []
+        undes_names: list[str] = []
+        for sid, rec in ordered_recs:
+            if not desensitization_service.is_standard_desensitized(context.host, rec):
+                undes_ids.append(sid)
+                if len(undes_names) < 6:
+                    undes_names.append(str(rec.get("file_name") or sid))
+        return {
+            "undesensitized_selected_count": len(undes_ids),
+            "undesensitized_selected_ids": undes_ids,
+            "undesensitized_selected_names": undes_names,
+        }
+
+    return await run_in_bg_preview(_summarize_sync)
 
 
 async def _invalid_selection_ids(context: Any, selected_ids: list[str]) -> list[str]:
@@ -1081,7 +1097,7 @@ async def create_or_load_material_draft(request: Any, context: Any) -> dict[str,
     undes_summary = await _undesensitized_selection_summary(context, draft["standard_ids"])
     reuse_fn = getattr(desensitization_service, "get_reusable_desensitization_info", None)
     reuse_info = (
-        await asyncio.to_thread(
+        await run_in_bg_preview(
             reuse_fn,
             context.host,
             document,
@@ -1242,7 +1258,7 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
     attachment_id = uuid.uuid4().hex
     attachment_dir = _document_dir(context, str(document["id"])) / "attachments" / attachment_id
     temp_path = attachment_dir / "upload.part"
-    await asyncio.to_thread(attachment_dir.mkdir, parents=True, exist_ok=False)
+    await run_in_bg_preview(attachment_dir.mkdir, parents=True, exist_ok=False)
     total_bytes = 0
     try:
         with temp_path.open("wb") as file_obj:
@@ -1251,11 +1267,13 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
                 if not chunk:
                     break
                 total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_FILE_BYTES:
+                    raise ProviderError("上传文件大小超出限制（最大支持 256 MB）。", status_code=413, code="file_too_large")
                 file_obj.write(chunk)
-        extension = await asyncio.to_thread(_validate_upload, temp_path, file_name)
+        extension = await run_in_bg_preview(_validate_upload, temp_path, file_name)
         file_path = attachment_dir / f"original{extension}"
-        await asyncio.to_thread(temp_path.replace, file_path)
-        sha256 = await asyncio.to_thread(_sha256_file, file_path)
+        await run_in_bg_preview(desensitization_service._replace_file_with_retry, temp_path, file_path)
+        sha256 = await run_in_bg_preview(_sha256_file, file_path)
         record = await store.create_attachment({
             "id": attachment_id, "document_id": document["id"], "user_id": _user_id(context),
             "file_name": file_name, "file_path": str(file_path), "extension": extension,
@@ -1264,7 +1282,7 @@ async def upload_attachment(request: Any, context: Any) -> dict[str, Any]:
         if document.get("status") == "awaiting_confirmation":
             await store.update(document["id"], status="pending", progress=0, progress_text="附件已变更，请重新执行文档脱敏")
     except BaseException:
-        await asyncio.to_thread(shutil.rmtree, attachment_dir, True)
+        await run_in_bg_preview(shutil.rmtree, attachment_dir, True)
         raise
     await admin_audit_service.record_event(
         context,
@@ -1305,8 +1323,8 @@ async def _attachment_finding_pages(document: dict[str, Any], attachment_id: str
             break
     else:
         return {"file_name": record["file_name"], "page_count": None, "findings": {}}
-    source_sha = await asyncio.to_thread(_sha256_file, source)
-    pdf_sha = record.get("sha256") or await asyncio.to_thread(_sha256_file, path)
+    source_sha = await run_in_bg_preview(_sha256_file, source)
+    pdf_sha = record.get("sha256") or await run_in_bg_preview(_sha256_file, path)
     cache_key = hashlib.sha256(f"{pdf_sha}:{source_sha}".encode("utf-8")).hexdigest()
     cache_path = run_dir / f"final-pdf-pages-v1-{cache_key}.json"
     cached = _safe_read_owned_json(context, cache_path)
@@ -1334,7 +1352,7 @@ async def _attachment_finding_pages(document: dict[str, Any], attachment_id: str
     if not isinstance(result, dict):
         raise ProviderError("无法读取所选定稿 PDF。", status_code=422, code="pdf_unreadable")
     try:
-        await asyncio.to_thread(standards_service.write_json, cache_path, result)
+        await run_in_bg_preview(standards_service.write_json, cache_path, result)
     except OSError:
         pass
     return {"file_name": record["file_name"], **result}
@@ -1370,7 +1388,7 @@ async def delete_attachment(request: Any, context: Any) -> dict[str, Any]:
         current_dir.relative_to(_document_dir(context, str(document["id"])).resolve())
     except ValueError as exc:
         raise ProviderError("Attachment is outside its document storage", status_code=403, code="file_forbidden") from exc
-    await asyncio.to_thread(shutil.rmtree, current_dir, True)
+    await run_in_bg_preview(shutil.rmtree, current_dir, True)
     await admin_audit_service.record_event(
         context,
         request=request,
@@ -1422,7 +1440,7 @@ async def batch_delete_attachments(request: Any, context: Any) -> dict[str, Any]
         except ValueError:
             results.append({"id": ident, "success": False, "error_code": "file_forbidden", "message": "Attachment could not be removed."})
             continue
-        await asyncio.to_thread(shutil.rmtree, directory, True)
+        await run_in_bg_preview(shutil.rmtree, directory, True)
         results.append({"id": ident, "success": True, "error_code": "", "message": ""})
     succeeded = sum(bool(item["success"]) for item in results)
     if succeeded:
@@ -2657,7 +2675,7 @@ async def document_results(request: Any, context: Any) -> dict[str, Any]:
             temporary = _verification_path.with_name(f"{_verification_path.name}.{uuid.uuid4().hex}.tmp")
             try:
                 temporary.write_text(json.dumps(refreshed, ensure_ascii=False, indent=2), encoding="utf-8")
-                temporary.replace(_verification_path)
+                desensitization_service._replace_file_with_retry(temporary, _verification_path)
             finally:
                 temporary.unlink(missing_ok=True)
         # The JSON file may have been refreshed before a prior DB update failed.
@@ -2738,7 +2756,7 @@ async def delete_document(request: Any, context: Any) -> dict[str, Any]:
     if not deleted and (await store.get(document["id"], _user_id(context)) or {}).get("status") in {"running", "preparing"}:
         raise ProviderError("Cannot delete a document while its audit is running.", status_code=409, code="audit_running")
     if deleted:
-        await asyncio.to_thread(shutil.rmtree, doc_dir, True)
+        await run_in_bg_preview(shutil.rmtree, doc_dir, True)
         await admin_audit_service.record_event(
             context,
             request=request,
@@ -2770,7 +2788,7 @@ async def batch_delete_documents(request: Any, context: Any) -> dict[str, Any]:
             doc_dir = _document_dir(context, ident, document)
             await admin_audit_service.archive_document_before_delete(context, document, request=request)
             if await store.delete(ident, _user_id(context)):
-                await asyncio.to_thread(shutil.rmtree, doc_dir, True)
+                await run_in_bg_preview(shutil.rmtree, doc_dir, True)
                 await admin_audit_service.record_event(
                     context,
                     request=request,
@@ -3223,8 +3241,8 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
             code="unsupported_file",
         )
     standard_id = uuid.uuid4().hex
-    standard_dir = await asyncio.to_thread(standards_service.standard_dir, context.host, standard_id)
-    await asyncio.to_thread(lambda: standard_dir.mkdir(parents=True, exist_ok=True))
+    standard_dir = await run_in_bg_preview(standards_service.standard_dir, context.host, standard_id)
+    await run_in_bg_preview(lambda: standard_dir.mkdir(parents=True, exist_ok=True))
     temp_path = standard_dir / "upload.part"
     total_bytes = 0
     try:
@@ -3234,13 +3252,15 @@ async def upload_standard(request: Any, context: Any) -> dict[str, Any]:
                 if not chunk:
                     break
                 total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_FILE_BYTES:
+                    raise ProviderError("上传文件大小超出限制（最大支持 256 MB）。", status_code=413, code="file_too_large")
                 file_obj.write(chunk)
-        extension = await asyncio.to_thread(_validate_upload, temp_path, file_name)
+        extension = await run_in_bg_preview(_validate_upload, temp_path, file_name)
         file_path = standard_dir / f"original{extension}"
-        await asyncio.to_thread(temp_path.replace, file_path)
-        sha256 = await asyncio.to_thread(_sha256_file, file_path)
+        await run_in_bg_preview(desensitization_service._replace_file_with_retry, temp_path, file_path)
+        sha256 = await run_in_bg_preview(_sha256_file, file_path)
     except BaseException:
-        await asyncio.to_thread(shutil.rmtree, standard_dir, True)
+        await run_in_bg_preview(shutil.rmtree, standard_dir, True)
         raise
 
     standard = await standards_service.create_standard(
@@ -3282,7 +3302,7 @@ async def list_standard_rule_sheets(request: Any, context: Any) -> dict[str, Any
     if str(scripts) not in sys.path:
         sys.path.insert(0, str(scripts))
     from selected_rules import list_rule_sheets
-    return {"items": await asyncio.to_thread(list_rule_sheets, path),
+    return {"items": await run_in_bg_preview(list_rule_sheets, path),
             "selected": standard.get("rule_sheets")}
 
 
@@ -3365,15 +3385,71 @@ async def recompile_standard(request: Any, context: Any) -> dict[str, Any]:
 
 
 async def download_standard(request: Any, context: Any) -> Response:
-    """Return one shared audit standard file."""
+    """Return one shared audit standard file (serving strictly desensitized copy to non-managers)."""
     standard_id = str(context.path_params.get("standard_id") or "").strip()
     standard = await _require_standard(context, standard_id)
-    path = Path(str(standard.get("file_path") or ""))
-    if not path.is_file():
+    record_dir = standards_service.standard_dir(context.host, standard_id)
+    try:
+        raw_path = standards_service._contained_file(
+            Path(str(standard.get("file_path") or "")), record_dir,
+        )
+    except (OSError, ValueError) as exc:
+        raise ProviderError("Standard file is outside provider storage", status_code=403, code="file_forbidden") from exc
+    if not raw_path.is_file():
         raise ProviderError("Standard file is missing", status_code=404, code="file_not_found")
-    data = await asyncio.to_thread(path.read_bytes)
-    media_type = CONTENT_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    filename = quote(str(standard.get("file_name") or path.name))
+
+    can_manage = (
+        standards_service.can_operation(context, "library.manage")
+        or standards_service.access_values(context)[0]
+    )
+    serve_path = raw_path
+    display_name = str(standard.get("file_name") or raw_path.name)
+    if not can_manage:
+        raw_sha = str(standard.get("sha256") or "").strip()
+        valid_des = await run_in_bg_preview(
+            desensitization_service.load_valid_standard_desensitization,
+            record_dir,
+            raw_sha,
+        )
+        if valid_des is not None and valid_des.get("desensitized_path"):
+            serve_path = standards_service._contained_file(
+                Path(str(valid_des["desensitized_path"])), record_dir,
+            )
+        else:
+            des_status = str(standard.get("desensitization_status") or "").strip()
+            has_des_dir = (record_dir / "preprocessed" / "desensitized").exists()
+            if des_status in {"preparing", "failed"} or (des_status and not has_des_dir):
+                raise ProviderError(
+                    "该共享标准尚未完成脱敏，暂不可下载，请稍后重试或联系管理员。",
+                    status_code=409,
+                    code="standard_not_desensitized",
+                )
+            if len(raw_sha) == 64:
+                manifest = await run_in_bg_desens(
+                    desensitization_service.pre_desensitize_standard_sync,
+                    record_dir,
+                    raw_path,
+                    display_name,
+                    ocr_cache_dir=desensitization_service._ocr_cache_root(context.host),
+                )
+                await desensitization_service._persist_standard_desensitization_metadata(
+                    context.host, standard_id, manifest,
+                )
+                serve_path = standards_service._contained_file(
+                    Path(str(manifest["desensitized_path"])), record_dir,
+                )
+            elif has_des_dir:
+                raise ProviderError(
+                    "该共享标准尚未完成脱敏，暂不可下载，请稍后重试或联系管理员。",
+                    status_code=409,
+                    code="standard_not_desensitized",
+                )
+        if serve_path.suffix.lower() != Path(display_name).suffix.lower():
+            display_name = f"{Path(display_name).stem}{serve_path.suffix.lower()}"
+
+    data = await run_in_bg_preview(serve_path.read_bytes)
+    media_type = CONTENT_TYPES.get(serve_path.suffix.lower()) or mimetypes.guess_type(serve_path.name)[0] or "application/octet-stream"
+    filename = quote(display_name)
     return Response(content=data, media_type=media_type, headers={
         "Content-Disposition": f"attachment; filename*=utf-8''{filename}",
         "X-Content-Type-Options": "nosniff",
@@ -3459,10 +3535,14 @@ async def _read_single_upload_bytes(request: Any) -> tuple[bytes, str]:
         raise ProviderError("A replacement file is required.", status_code=422, code="file_required")
     file_name = str(getattr(upload, "filename", "") or "")
     chunks: list[bytes] = []
+    total_bytes = 0
     while True:
         chunk = await upload.read(UPLOAD_CHUNK_BYTES)
         if not chunk:
             break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_UPLOAD_FILE_BYTES:
+            raise ProviderError("上传文件大小超出限制（最大支持 256 MB）。", status_code=413, code="file_too_large")
         chunks.append(chunk)
     data = b"".join(chunks)
     if not data:
