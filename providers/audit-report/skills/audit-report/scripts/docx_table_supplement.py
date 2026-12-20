@@ -211,8 +211,8 @@ def _write_table_supplement_unlocked(sanitized: Path, audit_pdf: Path, output_di
                 parent = anchor.getparent()
                 if parent is not None:
                     parent.remove(anchor)
-        with tempfile.TemporaryDirectory(prefix="table-check-", dir=output_dir) as tmp:
-            stage = Path(tmp)
+        stage = Path(tempfile.mkdtemp(prefix="table-check-", dir=output_dir))
+        try:
             edited = stage / "inline.docx"
             new_doc_xml = etree.tostring(xml, encoding="UTF-8", xml_declaration=True, standalone=True)
             with ZipFile(sanitized) as original, ZipFile(edited, "w", compression=ZIP_STORED) as retry:
@@ -241,8 +241,10 @@ def _write_table_supplement_unlocked(sanitized: Path, audit_pdf: Path, output_di
                 try:
                     rc = proc.wait(timeout=SUPPLEMENT_RENDER_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired:
+                    sys_root = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip()
+                    tk_exe = str(Path(sys_root) / "System32" / "taskkill.exe") if sys_root and (Path(sys_root) / "System32" / "taskkill.exe").is_file() else "taskkill"
                     subprocess.call(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        [tk_exe, "/F", "/T", "/PID", str(proc.pid)],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
@@ -295,6 +297,18 @@ def _write_table_supplement_unlocked(sanitized: Path, audit_pdf: Path, output_di
             return {"status": "complete", "file": SUPPLEMENT_FILENAME,
                     "sha256": hashlib.sha256(blob).hexdigest(), "row_count": count,
                     "truncated": count < len(accepted)}
+        finally:
+            import time as _time
+            for _attempt in range(5):
+                try:
+                    if stage.exists():
+                        shutil.rmtree(stage)
+                    break
+                except OSError:
+                    if _attempt == 4:
+                        shutil.rmtree(stage, ignore_errors=True)
+                    else:
+                        _time.sleep(0.08 * (_attempt + 1))
     except Exception as exc:
         # Side evidence is optional. Never publish raw exception text or an unverified Word value.
         return {"status": "unavailable", "reason": type(exc).__name__}

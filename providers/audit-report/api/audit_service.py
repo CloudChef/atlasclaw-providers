@@ -2345,6 +2345,37 @@ async def _run_batch(
     return verdicts
 
 
+async def _terminate_async_proc_tree(proc: Any) -> None:
+    """Terminate an asyncio subprocess and any child process tree cleanly."""
+    if getattr(proc, "returncode", None) is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and pid:
+        sys_root = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip()
+        tk_exe = (
+            str(Path(sys_root) / "System32" / "taskkill.exe")
+            if sys_root and (Path(sys_root) / "System32" / "taskkill.exe").is_file()
+            else "taskkill"
+        )
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                tk_exe, "/F", "/T", "/PID", str(pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=10)
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        await proc.communicate()
+    except Exception:
+        pass
+
+
 async def _extract_document(document: dict[str, Any], extract_dir: Path) -> tuple[Path, dict[str, Any]]:
     """Extract page text with the skill script and return its markdown and manifest."""
     script = _skill_dir() / "scripts" / "extract_report.py"
@@ -2353,16 +2384,19 @@ async def _extract_document(document: dict[str, Any], extract_dir: Path) -> tupl
     if extract_dir.is_dir():
         await run_in_bg_audit(shutil.rmtree, extract_dir, True)
     extract_dir.parent.mkdir(parents=True, exist_ok=True)
+    extract_timeout = max(30, int(os.environ.get("AUDIT_EXTRACT_SUBPROC_TIMEOUT_SECONDS", "420")))
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(script), str(document["file_path"]), "--out", str(extract_dir), "--no-images",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, stderr = await proc.communicate()
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=extract_timeout)
+    except asyncio.TimeoutError as exc:
+        await _terminate_async_proc_tree(proc)
+        raise ProviderError(f"文档文本提取超时（超过 {extract_timeout}s）", status_code=422, code="extract_timeout") from exc
     except asyncio.CancelledError:
-        proc.kill()
-        await proc.communicate()
+        await _terminate_async_proc_tree(proc)
         raise
     markdown_files = sorted(extract_dir.glob("*/document.md"), key=lambda item: item.stat().st_mtime)
     if proc.returncode != 0 or not markdown_files:
@@ -2387,6 +2421,7 @@ async def _render_report(source: Path, destination: Path, report_no: str = "") -
     cmd = [sys.executable, str(script), str(source), "--out", str(destination), "--delivery"]
     if clean_no and clean_no not in {"—", "-", "未提供"}:
         cmd.extend(["--title", f"{clean_no}审核报告"])
+    render_timeout = max(30, int(os.environ.get("AUDIT_RENDER_SUBPROC_TIMEOUT_SECONDS", "180")))
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=str(source.parent),
@@ -2394,10 +2429,12 @@ async def _render_report(source: Path, destination: Path, report_no: str = "") -
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        _stdout, stderr = await proc.communicate()
+        _stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=render_timeout)
+    except asyncio.TimeoutError as exc:
+        await _terminate_async_proc_tree(proc)
+        raise ProviderError(f"审核报告渲染超时（超过 {render_timeout}s）", status_code=500, code="render_timeout") from exc
     except asyncio.CancelledError:
-        proc.kill()
-        await proc.communicate()
+        await _terminate_async_proc_tree(proc)
         raise
     if proc.returncode != 0 or not destination.is_file():
         detail = stderr.decode("utf-8", "replace").strip()[-300:]

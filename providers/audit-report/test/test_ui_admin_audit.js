@@ -209,3 +209,73 @@ test('createAdminAuditController renders loading state immediately and deduplica
   assert.match(els.adminEventRows.innerHTML, /测试报告\.pdf/);
 });
 
+test('admin audit controller applies serverUrl base_path prefix to all document and preview links', async () => {
+  const mod = await import('../ui/admin-audit.js');
+  const els = {
+    adminAuditKpis: { innerHTML: '' },
+    adminTabDocuments: { classList: { toggle() {} }, addEventListener() {} },
+    adminTabEvents: { classList: { toggle() {} }, addEventListener() {} },
+    adminAuditRefresh: { addEventListener() {} },
+    adminAuditSearch: { value: '', addEventListener() {} },
+    adminFilterActor: { value: '', innerHTML: '<option value="">全部操作人</option>', addEventListener() {} },
+    adminFilterDesens: { value: '', hidden: false, addEventListener() {} },
+    adminFilterAuditStatus: { value: '', hidden: false, addEventListener() {} },
+    adminFilterLifecycle: { value: '', hidden: false, addEventListener() {} },
+    adminFilterCategory: { value: '', hidden: true, addEventListener() {} },
+    adminAuditClearFilters: { addEventListener() {} },
+    adminAuditCount: { textContent: '' },
+    adminAuditPageLabel: { textContent: '' },
+    adminAuditPrev: { disabled: false, addEventListener() {} },
+    adminAuditNext: { disabled: false, addEventListener() {} },
+    adminAuditPageSize: { value: '20', addEventListener() {} },
+    adminDocTableWrap: { hidden: false, querySelector: () => ({ classList: { toggle() {} } }) },
+    adminDocRows: { innerHTML: '' },
+    adminDocEmpty: { hidden: true },
+    adminEventTableWrap: { hidden: true, querySelector: () => ({ classList: { toggle() {} } }) },
+    adminEventRows: { innerHTML: '' },
+    adminEventEmpty: { hidden: true },
+  };
+  const api = url => {
+    if (url === '/admin/audit/overview') {
+      return Promise.resolve({ summary: { total_documents: 1, active_documents: 1, deleted_documents: 0, total_events: 1, today_events: 1, sensitive_ops_count: 0 }, actors: ['admin'] });
+    }
+    if (url.startsWith('/admin/audit/documents')) {
+      return Promise.resolve({
+        total: 1,
+        page: 1,
+        items: [{
+          document_id: 'd1',
+          file_name: '反代子路径报告.pdf',
+          extension: '.pdf',
+          has_desensitized_pdf: true,
+          desensitization_status: 'confirmed',
+          audit_status: 'completed',
+          verdict: '通过',
+          findings_total: 0,
+          urls: {
+            desensitized_pdf: '/api/providers/audit-report/default/admin/audit/documents/d1/items/report:d1/download',
+            desensitized_zip: '/api/providers/audit-report/default/admin/audit/documents/d1/download-zip',
+            report_html: '/api/providers/audit-report/default/admin/audit/documents/d1/report?preview=html',
+            report_docx: '/api/providers/audit-report/default/admin/audit/documents/d1/report/download',
+          },
+        }],
+      });
+    }
+    return Promise.resolve({ items: [], total: 0, page: 1 });
+  };
+  const ctrl = mod.createAdminAuditController({
+    api,
+    apiBase: () => '/subpath/api/providers/audit-report/default',
+    serverUrl: u => (u && u.startsWith('/api/providers/') ? `/subpath${u}` : u),
+    escapeHtml: s => String(s ?? ''),
+    formatTime: s => String(s ?? ''),
+    formatDurationHuman: s => `${s}s`,
+    showToast() {},
+    fileBadge: () => '',
+    els,
+  });
+  await ctrl.loadAdminAudit({ refreshOverview: true });
+  assert.match(els.adminDocRows.innerHTML, /href="\/subpath\/api\/providers\/audit-report\/default\/admin\/audit\/documents\/d1\/download-zip"/);
+  assert.match(els.adminDocRows.innerHTML, /href="\/subpath\/api\/providers\/audit-report\/default\/admin\/audit\/documents\/d1\/report\?preview=html"/);
+});
+
