@@ -661,6 +661,30 @@ def _matching_line_bounds(page: pymupdf.Page, hits: list[pymupdf.Rect]) -> list[
     return bounds
 
 
+def _save_optimized_evidence_png(image, output: Path, *, max_side: int = 1440) -> None:
+    """Bound evidence pixel dimensions and palette-compress document/table crops without losing clarity."""
+    from PIL import Image
+
+    if max(image.width, image.height) > max_side:
+        scale_ratio = max_side / float(max(image.width, image.height))
+        new_size = (
+            max(1, int(round(image.width * scale_ratio))),
+            max(1, int(round(image.height * scale_ratio))),
+        )
+        image = image.resize(new_size, Image.Resampling.LANCZOS)
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    if image.getcolors(maxcolors=4096) is not None:
+        quantized = image.quantize(
+            colors=256,
+            method=Image.Quantize.FASTOCTREE,
+            dither=Image.Dither.NONE,
+        )
+        quantized.save(output, format="PNG", optimize=True, compress_level=6)
+    else:
+        image.save(output, format="PNG", compress_level=6)
+
+
 def capture_evidence_in_process(
     doc: pymupdf.Document,
     *,
@@ -730,24 +754,21 @@ def capture_evidence_in_process(
     annotated_rects = list(hits)
     if highlight_rect is not None:
         annotated_rects.append(highlight_rect)
-    if annotated_rects or border:
-        from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw
 
-        image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
-        if annotated_rects:
-            draw = ImageDraw.Draw(image, "RGBA")
-            scale = dpi / 72
-            for match in annotated_rects:
-                box = [round((match.x0 - clip.x0) * scale), round((match.y0 - clip.y0) * scale),
-                       round((match.x1 - clip.x0) * scale), round((match.y1 - clip.y0) * scale)]
-                draw.rectangle(box, fill=(220, 38, 38, 45), outline=(185, 28, 28, 235), width=3)
-        if border:
-            draw = ImageDraw.Draw(image)
-            width, height = image.size
-            draw.rectangle([2, 2, width - 3, height - 3], outline=(180, 35, 24), width=4)
-        image.save(output)
-    else:
-        pixmap.save(str(output))
+    image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
+    if annotated_rects:
+        draw = ImageDraw.Draw(image, "RGBA")
+        scale = dpi / 72
+        for match in annotated_rects:
+            box = [round((match.x0 - clip.x0) * scale), round((match.y0 - clip.y0) * scale),
+                   round((match.x1 - clip.x0) * scale), round((match.y1 - clip.y0) * scale)]
+            draw.rectangle(box, fill=(220, 38, 38, 45), outline=(185, 28, 28, 235), width=3)
+    if border:
+        draw = ImageDraw.Draw(image)
+        width, height = image.size
+        draw.rectangle([2, 2, width - 3, height - 3], outline=(180, 35, 24), width=4)
+    _save_optimized_evidence_png(image, output)
 
     if search and highlight_rect is not None:
         annotation_mode = "search+highlight_rect"

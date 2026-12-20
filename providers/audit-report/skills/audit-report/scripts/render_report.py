@@ -305,14 +305,46 @@ def renumber_h2(markdown: str) -> str:
     return "\n".join(out)
 
 
+_HTML_IMAGE_JPEG_THRESHOLD_BYTES = 120 * 1024
+_HTML_IMAGE_MAX_SIDE = 1440
+
+
+def _encode_evidence_for_html(path: Path) -> tuple[str, bytes]:
+    """Transcode large photo/full-page evidence crops to compact JPEG while keeping small text crops PNG."""
+    raw = path.read_bytes()
+    default_mime = mimetypes.guess_type(path.name)[0] or "image/png"
+    if len(raw) <= _HTML_IMAGE_JPEG_THRESHOLD_BYTES:
+        return default_mime, raw
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            rgb = img.convert("RGB")
+            if max(rgb.width, rgb.height) > _HTML_IMAGE_MAX_SIDE:
+                ratio = _HTML_IMAGE_MAX_SIDE / float(max(rgb.width, rgb.height))
+                rgb = rgb.resize(
+                    (max(1, int(round(rgb.width * ratio))), max(1, int(round(rgb.height * ratio)))),
+                    Image.Resampling.LANCZOS,
+                )
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=80, optimize=True)
+            jpeg_bytes = buf.getvalue()
+            if len(jpeg_bytes) < len(raw):
+                return "image/jpeg", jpeg_bytes
+    except Exception:
+        pass
+    return default_mime, raw
+
+
 def render_image(alt: str, src: str, base_dir: Path) -> str:
     path = Path(src)
     if not path.is_absolute():
         path = base_dir / path
     if not path.is_file():
         return f'<p class="missing-evidence">[缺少证据截图：{html.escape(src)}]</p>'
-    mime = mimetypes.guess_type(path.name)[0] or "image/png"
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    mime, payload = _encode_evidence_for_html(path)
+    encoded = base64.b64encode(payload).decode("ascii")
     return Template(load_template("evidence.html")).substitute(
         mime=html.escape(mime, quote=True), encoded=encoded,
         alt_attribute=html.escape(alt, quote=True), alt_text=inline(alt),

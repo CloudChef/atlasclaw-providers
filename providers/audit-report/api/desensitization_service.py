@@ -2657,14 +2657,17 @@ async def start_prepare_document_desensitization(
                 await run_in_bg_desens(_save_state, "failed", 100, "脱敏准备失败", error=friendly_err)
             except OSError:
                 logger.warning("Could not persist failed state.json for %s", doc_id, exc_info=True)
-            await store.update(
-                doc_id,
-                status=previous_status if previous_status in {"pending", "completed", "failed"} else "failed",
-                progress=0,
-                progress_text="脱敏准备失败",
-                error_code="desensitization_prepare_failed",
-                error_message=friendly_err,
-            )
+            try:
+                await store.update(
+                    doc_id,
+                    status=previous_status if previous_status in {"pending", "completed", "failed"} else "failed",
+                    progress=0,
+                    progress_text="脱敏准备失败",
+                    error_code="desensitization_prepare_failed",
+                    error_message=friendly_err,
+                )
+            except Exception:
+                logger.warning("Could not persist failed status in DB for %s", doc_id, exc_info=True)
             if sync:
                 raise
             return {}
@@ -3713,7 +3716,84 @@ async def confirm_document_desensitization(
         confirmation_receipt=receipt,
         allow_from_non_awaiting=allow_from_non_awaiting,
     )
+    try:
+        refreshed_after_confirm = await store.get(doc_id, user_id) or document
+        await run_in_bg_desens(
+            prune_superseded_document_runs,
+            host,
+            refreshed_after_confirm,
+            extra_keep_ids={attempt_id},
+        )
+    except Exception:
+        logger.debug("Superseded run pruning skipped after confirmation", exc_info=True)
     return receipt
+
+
+def prune_superseded_document_runs(
+    host: Any,
+    document: dict[str, Any],
+    *,
+    extra_keep_ids: set[str] | None = None,
+    min_age_seconds: float = 120.0,
+) -> int:
+    """Delete abandoned/superseded `runs/<old_attempt_id>` folders while keeping active & confirmed artifacts."""
+    import time
+
+    if host is None or not isinstance(document, dict) or not document.get("id"):
+        return 0
+    doc_id = str(document["id"])
+    try:
+        doc_root = _doc_dir(host, doc_id, document).resolve()
+        runs_dir = (doc_root / "runs").resolve()
+        runs_dir.relative_to(doc_root)
+    except (OSError, ValueError):
+        return 0
+    if not runs_dir.is_dir():
+        return 0
+
+    keep: set[str] = set(extra_keep_ids or ())
+    snap_id = str(document.get("snapshot_attempt_id") or "").strip()
+    if snap_id:
+        keep.add(snap_id)
+    for raw_path in (document.get("report_path"), document.get("desensitized_path")):
+        txt = str(raw_path or "").strip()
+        if not txt:
+            continue
+        try:
+            rel = Path(txt).resolve().relative_to(runs_dir)
+            if rel.parts:
+                keep.add(rel.parts[0])
+        except (OSError, ValueError):
+            continue
+    history = _read_confirmation_history(host, doc_id, document)
+    if history:
+        latest_conf_aid = str(history[-1].get("attempt_id") or "").strip()
+        if latest_conf_aid:
+            keep.add(latest_conf_aid)
+
+    now = time.time()
+    removed = 0
+    try:
+        subdirs = [p for p in runs_dir.iterdir() if p.is_dir()]
+    except OSError:
+        return 0
+    for cand in subdirs:
+        if cand.name in keep:
+            continue
+        try:
+            if min_age_seconds > 0 and (now - cand.stat().st_mtime) < min_age_seconds:
+                continue
+            state_path = cand / "desensitization" / "state.json"
+            if state_path.is_file():
+                st = _read_json(state_path)
+                if str(st.get("status") or "") in {"preparing", "running"}:
+                    continue
+            shutil.rmtree(cand, ignore_errors=True)
+            if not cand.exists():
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def sanitize_receipt_for_client(receipt: dict[str, Any] | None) -> dict[str, Any] | None:

@@ -4,13 +4,10 @@
 
 ## 所需离线模型文件（约 15 MB）
 
-将以下 3 个文件放置于任意以下目录之一（按查找优先级）：
+将以下 3 个文件放置于以下目录之一（按查找优先级，零主机绝对路径硬编码）：
 
-1. 环境变量 `ATLASCLAW_OCR_MODEL_DIR` 指定的目录
-2. 当前技能内置目录 `<document-desensitize>/models/`
-3. 宿主共享模型目录：
-   - Linux: `/opt/atlasclaw/models/ocr/`
-   - Windows: `C:\Users\Administrator\Desktop\atlasclaw\atlasclaw\atlasclaw\models\ocr\`
+1. 环境变量 `ATLASCLAW_OCR_MODEL_DIR` 显式指定的目录（可选覆盖）
+2. 当前技能内置标准目录 `<document-desensitize>/models/`（随安装包新装与升级自动分发，支持任意客户安装路径）
 
 必需文件名：
 - `ch_PP-OCRv4_det_infer.onnx`（文本检测模型，~4.5 MB）

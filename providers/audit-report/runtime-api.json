@@ -90,7 +90,8 @@
       "handler": "download_attachment",
       "capability": "documents",
       "access": "user",
-      "response": "binary"
+      "response": "binary",
+      "timeout_seconds": 180
     },
     {
       "id": "documents.attachments.delete",
@@ -122,7 +123,8 @@
       "handler": "download_document",
       "capability": "documents",
       "access": "user",
-      "response": "binary"
+      "response": "binary",
+      "timeout_seconds": 180
     },
     {
       "id": "documents.report",
@@ -132,7 +134,8 @@
       "handler": "download_report",
       "capability": "documents",
       "access": "user",
-      "response": "binary"
+      "response": "binary",
+      "timeout_seconds": 180
     },
     {
       "id": "documents.report_download",
@@ -142,7 +145,8 @@
       "handler": "download_report_file",
       "capability": "documents",
       "access": "user",
-      "response": "binary"
+      "response": "binary",
+      "timeout_seconds": 180
     },
     {
       "id": "documents.results",
@@ -182,7 +186,8 @@
       "handler": "delete_document",
       "capability": "documents",
       "access": "user",
-      "response": "json"
+      "response": "json",
+      "timeout_seconds": 120
     },
     {
       "id": "standards.list",
@@ -216,7 +221,8 @@
       "handler": "download_standard",
       "capability": "documents",
       "access": "user",
-      "response": "binary"
+      "response": "binary",
+      "timeout_seconds": 180
     },
     {
       "id": "standards.recompile",
@@ -249,7 +255,8 @@
       "handler": "download_desensitized",
       "id": "documents.desensitized",
       "path": "documents/{document_id}/desensitized",
-      "module": "api/handlers.py"
+      "module": "api/handlers.py",
+      "timeout_seconds": 180
     },
     {
       "response": "binary",
@@ -259,7 +266,8 @@
       "handler": "download_desensitized_file",
       "id": "documents.desensitized_download",
       "path": "documents/{document_id}/desensitized/download",
-      "module": "api/handlers.py"
+      "module": "api/handlers.py",
+      "timeout_seconds": 180
     },
     {
       "method": "POST",
@@ -323,7 +331,8 @@
       "capability": "documents",
       "access": "user",
       "required_operation": "library.manage",
-      "response": "json"
+      "response": "json",
+      "timeout_seconds": 120
     },
     {
       "id": "standards.batch_tags",
@@ -439,7 +448,8 @@
       "handler": "batch_delete_documents",
       "capability": "documents",
       "access": "user",
-      "response": "json"
+      "response": "json",
+      "timeout_seconds": 300
     },
     {
       "id": "documents.attachments.list",
@@ -692,7 +702,8 @@
       "handler": "admin_audit_overview",
       "capability": "documents",
       "access": "user",
-      "response": "json"
+      "response": "json",
+      "timeout_seconds": 120
     },
     {
       "id": "admin.audit.documents",
@@ -702,7 +713,8 @@
       "handler": "admin_list_audit_documents",
       "capability": "documents",
       "access": "user",
-      "response": "json"
+      "response": "json",
+      "timeout_seconds": 120
     },
     {
       "id": "admin.audit.document_detail",
@@ -712,7 +724,8 @@
       "handler": "admin_get_audit_document_detail",
       "capability": "documents",
       "access": "user",
-      "response": "json"
+      "response": "json",
+      "timeout_seconds": 120
     },
     {
       "id": "admin.audit.document_desensitized",
@@ -788,7 +801,8 @@
       "handler": "admin_list_audit_events",
       "capability": "documents",
       "access": "user",
-      "response": "json"
+      "response": "json",
+      "timeout_seconds": 120
     },
     {
       "id": "admin.audit.export",
@@ -799,7 +813,7 @@
       "capability": "documents",
       "access": "user",
       "response": "binary",
-      "timeout_seconds": 60
+      "timeout_seconds": 120
     }
   ]
 }

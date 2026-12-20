@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "schema_version": 3,
+  "schema_version": 4,
   "provider_type": "audit-report",
   "models": "db/models.py",
   "resources": [
@@ -590,6 +590,32 @@
           "name": "ix_report_audit_cat_created",
           "columns": ["category", "created_at"]
         }
+      ]
+    },
+    {
+      "from_version": 3,
+      "to_version": 4,
+      "operations": [
+        { "op": "widen_text_column", "resource": "documents", "column": "file_name" },
+        { "op": "widen_text_column", "resource": "documents", "column": "file_path" },
+        { "op": "widen_text_column", "resource": "documents", "column": "progress_text" },
+        { "op": "widen_text_column", "resource": "documents", "column": "grade_summary" },
+        { "op": "widen_text_column", "resource": "documents", "column": "report_path" },
+        { "op": "widen_text_column", "resource": "documents", "column": "report_name" },
+        { "op": "widen_text_column", "resource": "documents", "column": "report_generated_at" },
+        { "op": "widen_text_column", "resource": "documents", "column": "desensitized_path" },
+        { "op": "widen_text_column", "resource": "documents", "column": "desensitized_name" },
+        { "op": "widen_text_column", "resource": "documents", "column": "standard_ids" },
+        { "op": "widen_text_column", "resource": "documents", "column": "attachment_ids" },
+        { "op": "widen_text_column", "resource": "documents", "column": "error_message" },
+        { "op": "widen_text_column", "resource": "attachments", "column": "file_path" },
+        { "op": "widen_text_column", "resource": "library_documents", "column": "file_path" },
+        { "op": "widen_text_column", "resource": "library_documents", "column": "read_error" },
+        { "op": "widen_text_column", "resource": "library_documents", "column": "pack" },
+        { "op": "widen_text_column", "resource": "library_documents", "column": "payload" },
+        { "op": "widen_text_column", "resource": "library_changes", "column": "affected_ids" },
+        { "op": "widen_text_column", "resource": "report_audit", "column": "summary" },
+        { "op": "widen_text_column", "resource": "report_audit", "column": "payload" }
       ]
     }
   ],

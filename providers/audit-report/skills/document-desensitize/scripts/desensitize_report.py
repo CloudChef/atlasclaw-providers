@@ -1168,6 +1168,7 @@ def desensitize_pdf(
     policy: DesensitizationPolicy | None = None,
     scan_residual: bool = False,
     progress_callback: Callable[[int, str], None] | None = None,
+    safe_raster_fallback: bool = False,
 ) -> dict:
     with _PYMUPDF_LOCK:
         return _desensitize_pdf_unlocked(
@@ -1186,10 +1187,108 @@ def desensitize_pdf(
             policy=policy,
             scan_residual=scan_residual,
             progress_callback=progress_callback,
+            safe_raster_fallback=safe_raster_fallback,
         )
 
 
 desensitize_pdf._is_default_desensitize_pdf = True  # type: ignore[attr-defined]
+
+
+def _render_safe_raster_page(
+    src_page,
+    safe_out_doc,
+    lines: list[dict[str, Any]],
+    redaction_rects: list[Any],
+    pymupdf,
+    *,
+    dpi: int = 165,
+) -> None:
+    """Rasterize one page, paint solid black over all redaction rects, and rebuild a clean PDF page."""
+    import io as _io
+    from PIL import Image, ImageDraw
+
+    pw, ph = float(src_page.rect.width), float(src_page.rect.height)
+    padded_rects = [
+        pymupdf.Rect(
+            max(0.0, r.x0 - 1.2),
+            max(0.0, r.y0 - 1.2),
+            min(pw, r.x1 + 1.2),
+            min(ph, r.y1 + 1.2),
+        )
+        for r in redaction_rects
+        if not r.is_empty
+    ]
+    pix = src_page.get_pixmap(dpi=dpi, alpha=False)
+    img = Image.frombytes("RGB", (pix.width, pix.height), bytes(pix.samples))
+    if padded_rects:
+        draw = ImageDraw.Draw(img)
+        sx = pix.width / max(1.0, pw)
+        sy = pix.height / max(1.0, ph)
+        for r in padded_rects:
+            draw.rectangle(
+                [int(r.x0 * sx), int(r.y0 * sy), int(round(r.x1 * sx)), int(round(r.y1 * sy))],
+                fill=(0, 0, 0),
+            )
+    buf = _io.BytesIO()
+    img.save(buf, format="JPEG", quality=85, optimize=True)
+    new_page = safe_out_doc.new_page(width=pw, height=ph)
+    new_page.insert_image(pymupdf.Rect(0.0, 0.0, pw, ph), stream=buf.getvalue())
+
+    # Re-attach invisible searchable text ONLY for characters not intersecting any redaction rect
+    for ln in lines:
+        l_rect = ln["rect"]
+        if not any(l_rect.intersects(r) for r in padded_rects):
+            kept_txt = ln["text"].strip()
+            if kept_txt:
+                fs = max(6.0, min(24.0, float(l_rect.height) * 0.82))
+                try:
+                    new_page.insert_text(
+                        (float(l_rect.x0), float(l_rect.y1 - l_rect.height * 0.15)),
+                        kept_txt,
+                        fontsize=fs,
+                        fontname="china-ss",
+                        render_mode=3,
+                    )
+                except Exception:
+                    pass
+            continue
+        chars = ln.get("chars") or []
+        kept_chars: list[dict[str, Any]] = []
+        for ch in chars:
+            cb = pymupdf.Rect(ch["bbox"])
+            if not any(cb.intersects(r) for r in padded_rects):
+                kept_chars.append(ch)
+            elif kept_chars:
+                seg_txt = "".join(c["c"] for c in kept_chars).strip()
+                if seg_txt:
+                    c0 = pymupdf.Rect(kept_chars[0]["bbox"])
+                    fs = max(6.0, min(24.0, float(c0.height) * 0.82))
+                    try:
+                        new_page.insert_text(
+                            (float(c0.x0), float(c0.y1 - c0.height * 0.15)),
+                            seg_txt,
+                            fontsize=fs,
+                            fontname="china-ss",
+                            render_mode=3,
+                        )
+                    except Exception:
+                        pass
+                kept_chars = []
+        if kept_chars:
+            seg_txt = "".join(c["c"] for c in kept_chars).strip()
+            if seg_txt:
+                c0 = pymupdf.Rect(kept_chars[0]["bbox"])
+                fs = max(6.0, min(24.0, float(c0.height) * 0.82))
+                try:
+                    new_page.insert_text(
+                        (float(c0.x0), float(c0.y1 - c0.height * 0.15)),
+                        seg_txt,
+                        fontsize=fs,
+                        fontname="china-ss",
+                        render_mode=3,
+                    )
+                except Exception:
+                    pass
 
 
 def _desensitize_pdf_unlocked(
@@ -1209,6 +1308,7 @@ def _desensitize_pdf_unlocked(
     policy: DesensitizationPolicy | None = None,
     scan_residual: bool = False,
     progress_callback: Callable[[int, str], None] | None = None,
+    safe_raster_fallback: bool = False,
 ) -> dict:
     try:
         import pymupdf
@@ -1255,6 +1355,9 @@ def _desensitize_pdf_unlocked(
         }
         limit = doc.page_count if max_pages is None else min(doc.page_count, max_pages)
         ocr_statuses_seen: set[str] = set()
+        safe_out_doc = pymupdf.open() if safe_raster_fallback else None
+        if safe_raster_fallback:
+            stats["safe_raster_fallback"] = True
         import time as _time
         last_progress_ts = 0.0
 
@@ -1648,19 +1751,28 @@ def _desensitize_pdf_unlocked(
                                 rects.append(text_rect(l1, ps, len(t1)))
                                 rects.append(text_rect(l2, lead_ws, lead_ws + (pe - len(t1))))
                                 stats["custom_term_hits"] += 1
-            _redact_pdf_text(page, rects, stats)
+            page_all_redactions: list[Any] = list(rects)
+            if not safe_raster_fallback:
+                _redact_pdf_text(page, rects, stats)
+            else:
+                stats["redacted_regions"] += len(rects)
 
-            for widget in list(page.widgets() or []):
-                if any(region.intersects(widget.rect) for region in signature_regions):
-                    page.delete_widget(widget)
-                    stats["removed_signature_widgets"] += 1
-            for annotation in list(page.annots() or []):
-                if any(region.intersects(annotation.rect) for region in signature_regions):
-                    page.delete_annot(annotation)
-            for region in signature_regions:
-                page.add_redact_annot(region, fill=(0, 0, 0))
-            if signature_regions:
-                page.apply_redactions(images=1, graphics=2)
+            if not safe_raster_fallback:
+                for widget in list(page.widgets() or []):
+                    if any(region.intersects(widget.rect) for region in signature_regions):
+                        page.delete_widget(widget)
+                        stats["removed_signature_widgets"] += 1
+                for annotation in list(page.annots() or []):
+                    if any(region.intersects(annotation.rect) for region in signature_regions):
+                        page.delete_annot(annotation)
+                for region in signature_regions:
+                    page.add_redact_annot(region, fill=(0, 0, 0))
+                if signature_regions:
+                    page.apply_redactions(images=1, graphics=2)
+                    stats["redacted_signatures"] += len(signature_regions)
+                    stats["redacted_regions"] += len(signature_regions)
+            elif signature_regions:
+                page_all_redactions.extend(signature_regions)
                 stats["redacted_signatures"] += len(signature_regions)
                 stats["redacted_regions"] += len(signature_regions)
 
@@ -1672,7 +1784,7 @@ def _desensitize_pdf_unlocked(
             # Header/footer logo images: redact images in the top/bottom bands.
             # Note: fetch fresh `get_image_info` if text/signature redactions modified page streams,
             # otherwise reuse pre-pass infos (and only pass hashes=True when repeated candidates exist).
-            if rects or signature_regions or page_index not in cached_page_img_infos:
+            if (not safe_raster_fallback and (rects or signature_regions)) or page_index not in cached_page_img_infos:
                 page_infos = page.get_image_info(hashes=bool(repeated_body_digests), xrefs=False)
             else:
                 page_infos = cached_page_img_infos[page_index]
@@ -1706,10 +1818,14 @@ def _desensitize_pdf_unlocked(
                             min(1.0, clipped.y1 / page.rect.height),
                         ))
 
-            for rect in image_rects:
-                page.add_redact_annot(rect, fill=(0, 0, 0))
-            if image_rects:
-                page.apply_redactions(images=2, graphics=0)
+            if not safe_raster_fallback:
+                for rect in image_rects:
+                    page.add_redact_annot(rect, fill=(0, 0, 0))
+                if image_rects:
+                    page.apply_redactions(images=2, graphics=0)
+                    stats["redacted_regions"] += len(image_rects)
+            elif image_rects:
+                page_all_redactions.extend(image_rects)
                 stats["redacted_regions"] += len(image_rects)
 
             # L2 Offline OCR on scanned pages (no text layer) or pages containing body images
@@ -1748,26 +1864,37 @@ def _desensitize_pdf_unlocked(
                 if ocr_boxes:
                     stats["ocr_boxes"].extend(ocr_boxes)
                     pw, ph = page.rect.width, page.rect.height
-                    applied_ocr = 0
+                    ocr_rects_page = []
                     for ob in ocr_boxes:
                         if not ob.get("enabled", True):
                             continue
                         bx0, by0, bx1, by1 = ob["bbox"]
-                        page.add_redact_annot(pymupdf.Rect(bx0 * pw, by0 * ph, bx1 * pw, by1 * ph), fill=(0, 0, 0))
-                        applied_ocr += 1
-                    if applied_ocr:
-                        page.apply_redactions(images=2, graphics=0)
-                        stats["redacted_regions"] += applied_ocr
+                        ocr_rects_page.append(pymupdf.Rect(bx0 * pw, by0 * ph, bx1 * pw, by1 * ph))
+                    if ocr_rects_page:
+                        if not safe_raster_fallback:
+                            for o_rect in ocr_rects_page:
+                                page.add_redact_annot(o_rect, fill=(0, 0, 0))
+                            page.apply_redactions(images=2, graphics=0)
+                        else:
+                            page_all_redactions.extend(ocr_rects_page)
+                        stats["redacted_regions"] += len(ocr_rects_page)
 
             # L3 User manual redaction boxes (physical pixel + text erasure)
             page_manual = manual_by_page.get(page_no)
             if page_manual:
                 pw, ph = page.rect.width, page.rect.height
-                for bx0, by0, bx1, by1 in page_manual:
-                    page.add_redact_annot(pymupdf.Rect(bx0 * pw, by0 * ph, bx1 * pw, by1 * ph), fill=(0, 0, 0))
-                page.apply_redactions(images=2, graphics=2)
+                man_rects = [pymupdf.Rect(bx0 * pw, by0 * ph, bx1 * pw, by1 * ph) for bx0, by0, bx1, by1 in page_manual]
+                if not safe_raster_fallback:
+                    for m_rect in man_rects:
+                        page.add_redact_annot(m_rect, fill=(0, 0, 0))
+                    page.apply_redactions(images=2, graphics=2)
+                else:
+                    page_all_redactions.extend(man_rects)
                 stats["manual_redacted_boxes"] += len(page_manual)
                 stats["redacted_regions"] += len(page_manual)
+
+            if safe_out_doc is not None:
+                _render_safe_raster_page(page, safe_out_doc, lines, page_all_redactions, pymupdf)
 
         if enable_ocr:
             if "ok" in ocr_statuses_seen or "cached" in ocr_statuses_seen:
@@ -1777,31 +1904,33 @@ def _desensitize_pdf_unlocked(
             else:
                 stats["ocr_status"] = "skipped_no_images"
 
-        # Tagged PDF exports can retain Office picture descriptions outside the page content.
-        for xref in range(1, doc.xref_length()):
-            try:
-                if doc.xref_get_key(xref, "S") != ("name", "/Figure"):
+        target_doc = safe_out_doc if safe_out_doc is not None else doc
+        if safe_out_doc is None:
+            # Tagged PDF exports can retain Office picture descriptions outside the page content.
+            for xref in range(1, doc.xref_length()):
+                try:
+                    if doc.xref_get_key(xref, "S") != ("name", "/Figure"):
+                        continue
+                    for key in ("Alt", "T"):
+                        kind, description = doc.xref_get_key(xref, key)
+                        if kind == "string" and PICTURE_PATH_RE.search(description):
+                            doc.xref_set_key(xref, key, "null")
+                except Exception:
+                    stats["skipped_corrupt_xrefs"] += 1
                     continue
-                for key in ("Alt", "T"):
-                    kind, description = doc.xref_get_key(xref, key)
-                    if kind == "string" and PICTURE_PATH_RE.search(description):
-                        doc.xref_set_key(xref, key, "null")
-            except Exception:
-                stats["skipped_corrupt_xrefs"] += 1
-                continue
 
         if clear_metadata:
-            doc.set_metadata({})
+            target_doc.set_metadata({})
             try:
-                doc.del_xml_metadata()
+                target_doc.del_xml_metadata()
             except Exception:
                 pass
             stats["metadata_cleared"] = True
 
         if scan_residual:
             warnings_all: list[dict[str, Any]] = []
-            for p_idx in range(limit):
-                p_txt = doc[p_idx].get_text("text") or ""
+            for p_idx in range(target_doc.page_count if safe_out_doc is not None else limit):
+                p_txt = target_doc[p_idx].get_text("text") or ""
                 if p_txt.strip():
                     warnings_all.extend(
                         scan_residual_risks(p_txt, pol, location=f"第 {p_idx + 1} 页", max_warnings=10)
@@ -1812,9 +1941,14 @@ def _desensitize_pdf_unlocked(
             stats["residual_scanned"] = True
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        doc.save(str(output_path), garbage=4, deflate=True)
+        if safe_out_doc is not None:
+            safe_out_doc.save(str(output_path), deflate=True)
+        else:
+            doc.save(str(output_path), garbage=4, deflate=True)
         return stats
     finally:
+        if "safe_out_doc" in locals() and safe_out_doc is not None:
+            safe_out_doc.close()
         doc.close()
 
 
@@ -2079,6 +2213,7 @@ def main() -> int:
     parser.add_argument("--scan-residual", action="store_true", help="Run post-redaction residual risk scan")
     parser.add_argument("--options-json", help="JSON file with structured desensitize_pdf options")
     parser.add_argument("--progress-stdout", action="store_true", help="Emit tab-delimited PROGRESS lines to stdout")
+    parser.add_argument("--safe-raster-fallback", action="store_true", help="Rebuild clean rasterized pages without MuPDF apply_redactions")
     args = parser.parse_args()
 
     input_path = Path(args.input)
@@ -2122,6 +2257,7 @@ def main() -> int:
             ocr_disabled_boxes=set(disabled_raw) if isinstance(disabled_raw, list) else None,
             scan_residual=bool(opts.get("scan_residual", args.scan_residual)),
             progress_callback=progress_cb,
+            safe_raster_fallback=bool(opts.get("safe_raster_fallback", args.safe_raster_fallback)),
         )
     else:
         raise SystemExit("Only .docx and .pdf are supported; use desensitize_bundle.py for all formats.")

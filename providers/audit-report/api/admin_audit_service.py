@@ -62,6 +62,19 @@ _SYNC_STATE_TTL_SECONDS = 3.0
 _TENANT_SYNC_CACHE: dict[tuple[str, str], tuple[float, dict[str, dict[str, Any]], list[dict[str, Any]]]] = {}
 _INFLIGHT_TENANT_SYNC: dict[tuple[str, str], tuple[int, asyncio.Task[tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]]]] = {}
 _TENANT_CACHE_EPOCH: dict[str, int] = {}
+_BACKFILL_COMPLETED_TENANTS: set[tuple[str, str]] = set()
+_MAX_IN_MEMORY_AUDIT_EVENTS = 10000
+_ALREADY_COMPRESSED_ARCHIVE_EXTS = frozenset({
+    ".pdf", ".docx", ".xlsx", ".xlsm", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".zip",
+})
+
+
+def _archive_zip_compress_type(arcname: str) -> int:
+    return (
+        zipfile.ZIP_STORED
+        if Path(arcname).suffix.lower() in _ALREADY_COMPRESSED_ARCHIVE_EXTS
+        else zipfile.ZIP_DEFLATED
+    )
 
 
 def _stat_mtime_ns(path: Path | None) -> int:
@@ -669,7 +682,7 @@ def _pack_deleted_doc_zip_sync(host: Any, doc_dir: Path, document: dict[str, Any
                 des_pdf_candidates.extend(sorted(doc_dir.glob("prepared-v*/desensitized.pdf"), reverse=True))
             for cand in des_pdf_candidates:
                 if cand.is_file() and _is_allowed_desensitized_path(cand, host):
-                    zf.write(cand, "desensitized.pdf")
+                    zf.write(cand, "desensitized.pdf", compress_type=_archive_zip_compress_type("desensitized.pdf"))
                     flags["has_desensitized_pdf"] = True
                     flags["has_desensitized_bundle"] = True
                     written_entries += 1
@@ -720,7 +733,7 @@ def _pack_deleted_doc_zip_sync(host: Any, doc_dir: Path, document: dict[str, Any
                                 ext = dp.suffix.lower() or str(it.get("extension") or ".bin")
                                 safe_iid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(it.get("item_id") or "item"))
                                 arcname = f"desensitization/items/{safe_iid}{ext}"
-                                zf.write(dp, arcname)
+                                zf.write(dp, arcname, compress_type=_archive_zip_compress_type(arcname))
                                 it_copy["archive_arcname"] = arcname
                                 flags["has_desensitized_bundle"] = True
                                 written_entries += 1
@@ -735,7 +748,8 @@ def _pack_deleted_doc_zip_sync(host: Any, doc_dir: Path, document: dict[str, Any
                 for fname in ("audit-report.html", "audit-report.docx", "verification.json", "delivery.json", "workflow.json"):
                     src_f = target_run / fname
                     if src_f.is_file():
-                        zf.write(src_f, f"report/{fname}")
+                        arc_rep = f"report/{fname}"
+                        zf.write(src_f, arc_rep, compress_type=_archive_zip_compress_type(arc_rep))
                         written_entries += 1
                         if fname == "audit-report.html":
                             flags["has_report_html"] = True
@@ -743,7 +757,7 @@ def _pack_deleted_doc_zip_sync(host: Any, doc_dir: Path, document: dict[str, Any
                             flags["has_report_docx"] = True
                 snap_f = target_run / "library" / "audit-library-snapshot.json"
                 if snap_f.is_file():
-                    zf.write(snap_f, "report/audit-library-snapshot.json")
+                    zf.write(snap_f, "report/audit-library-snapshot.json", compress_type=zipfile.ZIP_DEFLATED)
                     written_entries += 1
 
         if written_entries > 0:
@@ -948,26 +962,48 @@ async def _migrate_legacy_disk_audit_files_once(host: Any) -> None:
     await run_in_bg_admin(_remove_legacy_json_sync)
 
 
-async def _fetch_all_report_audit_rows(host: Any) -> list[dict[str, Any]]:
-    """Query all tenant rows in `report_audit` using Core's scoped ProviderDatabase."""
+async def _fetch_all_report_audit_rows(
+    host: Any,
+    *,
+    max_event_rows: int = _MAX_IN_MEMORY_AUDIT_EVENTS,
+) -> list[dict[str, Any]]:
+    """Query tenant rows in `report_audit` (all `deleted_doc` rows + bounded recent `event` rows)."""
     db = getattr(host, "db", None)
     if db is None:
         return []
-    rows: list[dict[str, Any]] = []
+    deleted_rows: list[dict[str, Any]] = []
     page = 1
     while True:
         res = await db.query(
             AUDIT_RESOURCE,
+            filters={"record_type": {"eq": "deleted_doc"}},
             order_by=[("created_at", "asc"), ("id", "asc")],
             page=page,
             page_size=500,
         )
         batch = res.get("items") or []
-        rows.extend(batch)
-        if len(rows) >= int(res.get("total", 0)) or not batch:
+        deleted_rows.extend(batch)
+        if len(deleted_rows) >= int(res.get("total", 0)) or not batch:
             break
         page += 1
-    return rows
+
+    event_rows: list[dict[str, Any]] = []
+    page = 1
+    while len(event_rows) < max_event_rows:
+        res = await db.query(
+            AUDIT_RESOURCE,
+            filters={"record_type": {"eq": "event"}},
+            order_by=[("created_at", "desc"), ("id", "desc")],
+            page=page,
+            page_size=min(500, max_event_rows - len(event_rows)),
+        )
+        batch = res.get("items") or []
+        event_rows.extend(batch)
+        if len(event_rows) >= int(res.get("total", 0)) or not batch:
+            break
+        page += 1
+    event_rows.reverse()
+    return deleted_rows + event_rows
 
 
 async def _fetch_all_tenant_db_documents(host: Any) -> list[dict[str, Any]]:
@@ -1048,10 +1084,16 @@ async def sync_tenant_audit_state(context: Any) -> tuple[dict[str, dict[str, Any
 
 
 async def _sync_tenant_audit_state_uncached(context: Any) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Synchronize live documents + `report_audit` DB rows + idempotent historical backfill into `report_audit`."""
+    """Synchronize live documents + `report_audit` DB rows + one-time idempotent historical backfill."""
     host = getattr(context, "host", context)
     db = getattr(host, "db", None)
-    await _migrate_legacy_disk_audit_files_once(host)
+    root_key = _tenant_cache_root_key(host)
+    can_lib_chg = "1" if standards_service.can_operation(context, "library.access.manage") else "0"
+    bf_scope_key = (root_key, can_lib_chg)
+    need_historical_backfill = bf_scope_key not in _BACKFILL_COMPLETED_TENANTS
+
+    if need_historical_backfill:
+        await _migrate_legacy_disk_audit_files_once(host)
 
     user_map = await _load_core_user_names(host)
     audit_rows = await _fetch_all_report_audit_rows(host)
@@ -1059,18 +1101,36 @@ async def _sync_tenant_audit_state_uncached(context: Any) -> tuple[dict[str, dic
 
     std_rows: list[dict[str, Any]] = []
     lib_changes: list[dict[str, Any]] = []
-    try:
-        repo = LibraryRepository(host)
-        std_res = await repo.list(page=1, page_size=500, filters={})
-        std_rows = list(std_res.get("items") or [])
-    except Exception:
-        pass
-    try:
-        if standards_service.can_operation(context, "library.access.manage") and db is not None:
-            chg_res = await db.query("library_changes", order_by=[("created_at", "asc")], page=1, page_size=500)
-            lib_changes = list(chg_res.get("items") or [])
-    except Exception:
-        pass
+    if need_historical_backfill:
+        try:
+            repo = LibraryRepository(host)
+            std_page = 1
+            while True:
+                std_res = await repo.list(page=std_page, page_size=500, filters={})
+                std_batch = list(std_res.get("items") or [])
+                std_rows.extend(std_batch)
+                if len(std_rows) >= int(std_res.get("total", 0)) or not std_batch:
+                    break
+                std_page += 1
+        except Exception:
+            pass
+        try:
+            if standards_service.can_operation(context, "library.access.manage") and db is not None:
+                chg_page = 1
+                while True:
+                    chg_res = await db.query(
+                        "library_changes",
+                        order_by=[("created_at", "asc")],
+                        page=chg_page,
+                        page_size=500,
+                    )
+                    chg_batch = list(chg_res.get("items") or [])
+                    lib_changes.extend(chg_batch)
+                    if len(lib_changes) >= int(chg_res.get("total", 0)) or not chg_batch:
+                        break
+                    chg_page += 1
+        except Exception:
+            pass
 
     eff_user_map = dict(user_map)
     existing_ids: set[str] = set()
@@ -1163,6 +1223,8 @@ async def _sync_tenant_audit_state_uncached(context: Any) -> tuple[dict[str, dic
             ):
                 inspected["owner_name"] = prev_snap["owner_name"]
             ledger[did] = {**prev_snap, **inspected, "deleted": False}
+            if not need_historical_backfill:
+                continue
             merged = ledger[did]
 
             bf_up = _deterministic_bf_id(f"bf:doc_upload:{did}")
@@ -1362,6 +1424,8 @@ async def _sync_tenant_audit_state_uncached(context: Any) -> tuple[dict[str, dic
                 events.append(_db_row_to_event(saved))
             except Exception:
                 logger.debug("Skipping duplicate/failed backfill row %s", bf_row.get("id"), exc_info=True)
+    if need_historical_backfill and db is not None:
+        _BACKFILL_COMPLETED_TENANTS.add(bf_scope_key)
 
     return ledger, events
 
@@ -1574,6 +1638,37 @@ async def list_audit_events(
 ) -> dict[str, Any]:
     require_admin_audit_access(context)
     _, events = await sync_tenant_audit_state(context)
+    p = max(1, int(page or 1))
+    ps = max(1, min(int(page_size or 30), 200))
+
+    # Fast SQL pushdown when no free-text / multi-column OR filter is active
+    host = getattr(context, "host", context)
+    db = getattr(host, "db", None)
+    if (
+        db is not None
+        and not q.strip()
+        and not actor.strip()
+        and not document_id.strip()
+        and not date_from.strip()
+        and not date_to.strip()
+    ):
+        sql_filters: dict[str, Any] = {"record_type": {"eq": "event"}}
+        if category.strip():
+            sql_filters["category"] = {"eq": category.strip()}
+        if action.strip():
+            sql_filters["action"] = {"eq": action.strip()}
+        if status.strip():
+            sql_filters["status"] = {"eq": status.strip()}
+        res = await db.query(
+            AUDIT_RESOURCE,
+            filters=sql_filters,
+            order_by=[("created_at", "desc"), ("id", "desc")],
+            page=p,
+            page_size=ps,
+        )
+        items = [_db_row_to_event(r) for r in (res.get("items") or [])]
+        return {"items": items, "total": int(res.get("total", len(items))), "page": p, "page_size": ps}
+
     filtered = _filter_events(
         events,
         q=q, actor=actor, category=category, action=action,
@@ -1581,8 +1676,6 @@ async def list_audit_events(
         date_from=date_from, date_to=date_to,
     )
     total = len(filtered)
-    p = max(1, int(page or 1))
-    ps = max(1, min(int(page_size or 30), 200))
     start = (p - 1) * ps
     return {"items": filtered[start:start + ps], "total": total, "page": p, "page_size": ps}
 

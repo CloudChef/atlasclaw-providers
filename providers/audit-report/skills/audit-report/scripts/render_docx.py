@@ -269,6 +269,41 @@ def _add_finding_summary(document: Document, lines: list[str], style: dict[str, 
     return True, 0, True
 
 
+_DOCX_IMAGE_JPEG_THRESHOLD_BYTES = 120 * 1024
+_DOCX_IMAGE_MAX_SIDE = 1440
+
+
+def _prepare_docx_picture_source(path: Path) -> tuple[Any, float]:
+    """Return (path_or_bytesio_stream, aspect_ratio), transcoding large photo crops to compact JPEG."""
+    try:
+        import io
+        from PIL import Image as PilImage
+
+        raw_size = path.stat().st_size
+        with PilImage.open(path) as pil_img:
+            width, height = pil_img.size
+            aspect = (width / height) if height else 1.0
+            if raw_size > _DOCX_IMAGE_JPEG_THRESHOLD_BYTES or max(width, height) > _DOCX_IMAGE_MAX_SIDE:
+                rgb = pil_img.convert("RGB")
+                if max(rgb.width, rgb.height) > _DOCX_IMAGE_MAX_SIDE:
+                    ratio = _DOCX_IMAGE_MAX_SIDE / float(max(rgb.width, rgb.height))
+                    rgb = rgb.resize(
+                        (max(1, int(round(rgb.width * ratio))), max(1, int(round(rgb.height * ratio)))),
+                        PilImage.Resampling.LANCZOS,
+                    )
+                    aspect = (rgb.width / rgb.height) if rgb.height else aspect
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=80, optimize=True)
+                if buf.tell() < raw_size:
+                    buf.seek(0)
+                    return buf, aspect
+            return str(path), aspect
+    except Exception:
+        from docx.image.image import Image
+        image = Image.from_file(str(path))
+        return str(path), image.width / image.height
+
+
 def _add_evidence(document: Document, entries: list[tuple[str, Path]], style: dict[str, Any],
                   available_width: float, max_height: float) -> int:
     if not entries:
@@ -294,12 +329,10 @@ def _add_evidence(document: Document, entries: list[tuple[str, Path]], style: di
             paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
             paragraph.paragraph_format.keep_with_next = True
             run = paragraph.add_run()
-            from docx.image.image import Image
-            image = Image.from_file(str(path))
-            aspect = image.width / image.height
+            pic_source, aspect = _prepare_docx_picture_source(path)
             image_width = min(width_in, max_height * aspect)
             image_height = image_width / aspect
-            run.add_picture(str(path), width=Inches(image_width), height=Inches(image_height))
+            run.add_picture(pic_source, width=Inches(image_width), height=Inches(image_height))
             embedded += 1
             cap = cell.add_paragraph()
             cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
