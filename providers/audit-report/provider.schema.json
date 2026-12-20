@@ -53,7 +53,7 @@
         "scope": "instance",
         "default": "",
         "label": "Report storage directory",
-        "placeholder": "/opt/atlasclaw/documents/provider/audit-report/reports"
+        "placeholder": "留空则默认保存在安装目录下，或填写自定义绝对路径"
       },
       {
         "name": "standards_dir",
@@ -62,7 +62,7 @@
         "scope": "instance",
         "default": "",
         "label": "Shared standards storage directory",
-        "placeholder": "/opt/atlasclaw/documents/provider/audit-report/standards"
+        "placeholder": "留空则默认保存在安装目录下，或填写自定义绝对路径"
       }
     ]
   },

@@ -496,9 +496,20 @@ def _comparison_verification_state(
 
 def _font_file() -> Path | None:
     candidates: list[Path] = []
+    explicit_font = os.environ.get("ATLASCLAW_CJK_FONT_PATH", "").strip()
+    if explicit_font:
+        candidates.append(Path(explicit_font))
     if os.name == "nt":
-        windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
-        candidates.extend([windir / "Fonts" / "msyh.ttc", windir / "Fonts" / "simsun.ttc"])
+        win_font_dirs: list[Path] = []
+        sys_win = (os.environ.get("WINDIR") or os.environ.get("SystemRoot") or "").strip()
+        if sys_win:
+            win_font_dirs.append(Path(sys_win) / "Fonts")
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            win_font_dirs.append(Path(local_app) / "Microsoft" / "Windows" / "Fonts")
+        for font_dir in win_font_dirs:
+            for fname in ("msyh.ttc", "msyh.ttf", "simsun.ttc", "simhei.ttf", "Deng.ttf"):
+                candidates.append(font_dir / fname)
     candidates.extend([
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
         Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),

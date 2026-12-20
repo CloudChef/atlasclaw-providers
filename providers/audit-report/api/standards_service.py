@@ -1291,7 +1291,8 @@ def _configured_pack_is_active(host: Any, pack_name: str) -> bool:
 
 
 async def _run(cmd: list[str], *, cwd: Path) -> tuple[int, str]:
-    """Run a skill script and return its status code and combined output."""
+    """Run a skill script with a wall-clock timeout and return its status code and combined output."""
+    compile_timeout = max(30, int(os.environ.get("AUDIT_RULE_COMPILE_TIMEOUT_SECONDS", "180")))
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1302,7 +1303,32 @@ async def _run(cmd: list[str], *, cwd: Path) -> tuple[int, str]:
     except OSError as exc:
         return 1, f"规则编译失败：{exc}"
     try:
-        stdout, _ = await proc.communicate()
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=compile_timeout)
+    except asyncio.TimeoutError:
+        if proc.returncode is None:
+            pid = getattr(proc, "pid", None)
+            if os.name == "nt" and pid:
+                sys_root = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip()
+                tk_exe = (
+                    str(Path(sys_root) / "System32" / "taskkill.exe")
+                    if sys_root and (Path(sys_root) / "System32" / "taskkill.exe").is_file()
+                    else "taskkill"
+                )
+                try:
+                    killer = await asyncio.create_subprocess_exec(
+                        tk_exe, "/F", "/T", "/PID", str(pid),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(killer.wait(), timeout=10)
+                except Exception:
+                    pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            await proc.communicate()
+        return 1, f"规则编译超时（超过 {compile_timeout}s）"
     except asyncio.CancelledError:
         if proc.returncode is None:
             proc.kill()

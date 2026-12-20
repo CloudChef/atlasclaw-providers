@@ -418,8 +418,14 @@ def _kill_subproc_tree(proc: subprocess.Popen) -> None:
         return
     if os.name == "nt":
         try:
+            sys_root = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip()
+            tk_exe = (
+                str(Path(sys_root) / "System32" / "taskkill.exe")
+                if sys_root and (Path(sys_root) / "System32" / "taskkill.exe").is_file()
+                else "taskkill"
+            )
             _ORIG_SUBPROCESS_RUN(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                [tk_exe, "/F", "/T", "/PID", str(proc.pid)],
                 check=False,
                 capture_output=True,
                 timeout=10,

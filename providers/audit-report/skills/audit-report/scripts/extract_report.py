@@ -128,17 +128,67 @@ def choose_output_dir(out_root: Path, source: Path) -> Path:
     return candidate
 
 
+def _windows_soffice_registry_candidates() -> list[str]:
+    if os.name != "nt":
+        return []
+    found: list[str] = []
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        return found
+    for hive_name in ("HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER"):
+        hive = getattr(winreg, hive_name, None)
+        if hive is None:
+            continue
+        for subkey, is_dir in (
+            (r"SOFTWARE\LibreOffice\UNO\InstallPath", True),
+            (r"SOFTWARE\WOW6432Node\LibreOffice\UNO\InstallPath", True),
+            (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\soffice.exe", False),
+        ):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    val, _ = winreg.QueryValueEx(key, "")
+                    if isinstance(val, str) and val.strip():
+                        raw = val.strip().strip('"')
+                        found.append(str(Path(raw) / "soffice.exe") if is_dir else raw)
+            except OSError:
+                continue
+    return found
+
+
 def find_soffice() -> str | None:
-    candidates = [
+    candidates: list[str | None] = []
+    explicit_env = os.environ.get("ATLASCLAW_SOFFICE_PATH", "").strip()
+    if explicit_env:
+        candidates.append(explicit_env)
+    # Portable/bundled layout relative to current runtime (<InstallRoot>/service/LibreOffice/program/soffice.exe)
+    try:
+        exe_path = Path(sys.executable).resolve()
+        for parent in list(exe_path.parents)[:5]:
+            portable = parent / "service" / "LibreOffice" / "program" / ("soffice.exe" if os.name == "nt" else "soffice")
+            candidates.append(str(portable))
+    except OSError:
+        pass
+    candidates.extend([
         shutil.which("soffice"),
         shutil.which("libreoffice"),
-        r"C:\Program Files\LibreOffice\program\soffice.exe",
-        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-        "/usr/bin/soffice",
-    ]
+    ])
+    if os.name == "nt":
+        candidates.extend(_windows_soffice_registry_candidates())
+        seen_dirs: set[str] = set()
+        for env_key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+            prog_dir = os.environ.get(env_key, "").strip()
+            if prog_dir and prog_dir.lower() not in seen_dirs:
+                seen_dirs.add(prog_dir.lower())
+                candidates.append(str(Path(prog_dir) / "LibreOffice" / "program" / "soffice.exe"))
+    else:
+        candidates.extend([
+            "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+            "/usr/bin/soffice",
+            "/usr/local/bin/soffice",
+        ])
     for candidate in candidates:
-        if candidate and Path(candidate).exists():
+        if candidate and Path(candidate).is_file():
             return str(candidate)
     return None
 
@@ -304,13 +354,22 @@ def _sweep_stale_lo_temp_dirs(*, max_age_seconds: float = 7200.0) -> None:
             continue
 
 
+def _taskkill_cmd(pid: int) -> list[str]:
+    sys_root = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip()
+    if sys_root:
+        exe = Path(sys_root) / "System32" / "taskkill.exe"
+        if exe.is_file():
+            return [str(exe), "/F", "/T", "/PID", str(pid)]
+    return ["taskkill", "/F", "/T", "/PID", str(pid)]
+
+
 def _kill_soffice_process_tree(proc: subprocess.Popen[bytes]) -> None:
     """Terminate hung `soffice` and any child `soffice.bin` processes cleanly on Windows and POSIX."""
     pid = getattr(proc, "pid", None)
     if os.name == "nt" and pid:
         try:
             _ORIG_SUBPROCESS_RUN(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                _taskkill_cmd(int(pid)),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=10,
@@ -547,14 +606,17 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
             run_kwargs: dict = {"check": False, "capture_output": True, "env": env}
             timeout_val: int | None = None
             raw_timeout = os.environ.get("ATLASCLAW_SOFFICE_TIMEOUT_SECONDS", "").strip()
-            if raw_timeout:
+            if raw_timeout and raw_timeout != "0":
                 try:
                     timeout_val = max(10, int(raw_timeout))
                     run_kwargs["timeout"] = timeout_val
                 except ValueError:
                     timeout_val = None
+            effective_popen_timeout: int | None = (
+                None if raw_timeout == "0" else (timeout_val if timeout_val is not None else 300)
+            )
             try:
-                if timeout_val is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+                if effective_popen_timeout is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
                     popen_proc = subprocess.Popen(
                         cmd,
                         stdout=subprocess.PIPE,
@@ -562,7 +624,7 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
                         env=env,
                     )
                     try:
-                        out_bytes, err_bytes = popen_proc.communicate(timeout=timeout_val)
+                        out_bytes, err_bytes = popen_proc.communicate(timeout=effective_popen_timeout)
                     except subprocess.TimeoutExpired:
                         _kill_soffice_process_tree(popen_proc)
                         return None, "LibreOffice conversion timed out"

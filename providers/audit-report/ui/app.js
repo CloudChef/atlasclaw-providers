@@ -11,7 +11,7 @@ import {
   renderDocxSheetHtml,
   formatStageErrorHint,
 } from './desensitization.js?v=26';
-import { createAdminAuditController } from './admin-audit.js?v=7';
+import { createAdminAuditController } from './admin-audit.js?v=8';
 
 let desensCtrl = null;
 let adminAuditCtrl = null;
@@ -4384,7 +4384,7 @@ function start() {
   });
   desensCtrl.bindDesensitizationEvents();
   adminAuditCtrl = createAdminAuditController({
-    api, apiBase, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
+    api, apiBase, serverUrl, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
     attachPdfScrollViewer, scrollToPdfPage, isEagerPdfPage, renderDocxSheetHtml,
   });
   adminAuditCtrl.bindAdminAuditEvents();

@@ -406,3 +406,80 @@ def test_item7_and_item8_temp_run_pruning_and_powershell_bundle_scripts_parse(tm
     assert not old_abandoned.exists()
     assert confirmed_run.is_dir()
     assert active_run.is_dir()
+
+
+def test_zero_hardcoded_paths_and_arbitrary_d_drive_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+    import audit_delivery
+
+    # 1. Static scan across all deliverable code/UI/schema files in providers/audit-report
+    drive_re = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")
+    checked_files = 0
+    for fpath in sorted(ROOT.rglob("*")):
+        if not fpath.is_file():
+            continue
+        rel_parts = fpath.relative_to(ROOT).parts
+        if any(p in {"test", "tests", "__pycache__", "models"} for p in rel_parts):
+            continue
+        if fpath.suffix.lower() not in {".py", ".js", ".html", ".css", ".json"}:
+            continue
+        if fpath.name == "import_builtin_rules.py":
+            # CLI docstring example check: ensure no executable lines have drive letters
+            lines = fpath.read_text(encoding="utf-8").splitlines()
+            in_doc = False
+            for lineno, line in enumerate(lines, 1):
+                if '"""' in line:
+                    if line.count('"""') == 1:
+                        in_doc = not in_doc
+                    continue
+                if in_doc or line.strip().startswith("#"):
+                    continue
+                cleaned = re.sub(r"https?://\S+", "", line)
+                assert not drive_re.search(cleaned), f"Hardcoded drive path in {fpath}:{lineno}: {line}"
+            checked_files += 1
+            continue
+        checked_files += 1
+        text = fpath.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if line.strip().startswith("#"):
+                continue
+            cleaned = re.sub(r"https?://\S+", "", line)
+            assert not drive_re.search(cleaned), f"Hardcoded drive path in {fpath.relative_to(ROOT)}:{lineno}: {line}"
+            assert "/opt/atlasclaw" not in cleaned, f"Hardcoded /opt/atlasclaw in {fpath.relative_to(ROOT)}:{lineno}: {line}"
+            assert "192.168." not in cleaned, f"Hardcoded LAN IP in {fpath.relative_to(ROOT)}:{lineno}: {line}"
+    assert checked_files >= 30
+
+    # 2. Dynamic LibreOffice discovery in arbitrary customer directory (e.g. D:/atlasclaw/service/LibreOffice)
+    fake_d_root = tmp_path / "D_drive" / "atlasclaw"
+    fake_soffice = fake_d_root / "service" / "LibreOffice" / "program" / ("soffice.exe" if os.name == "nt" else "soffice")
+    fake_soffice.parent.mkdir(parents=True, exist_ok=True)
+    fake_soffice.write_bytes(b"MZ")
+    fake_py = fake_d_root / "atlasclaw" / "env" / "Scripts" / "python.exe"
+    fake_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_py.write_bytes(b"MZ")
+
+    monkeypatch.delenv("ATLASCLAW_SOFFICE_PATH", raising=False)
+    monkeypatch.setattr(extract_report.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(extract_report, "_windows_soffice_registry_candidates", lambda: [])
+    monkeypatch.setenv("ProgramW6432", str(tmp_path / "empty_prog1"))
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "empty_prog2"))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "empty_prog3"))
+    monkeypatch.setattr(extract_report.sys, "executable", str(fake_py))
+    assert Path(extract_report.find_soffice() or "").resolve() == fake_soffice.resolve()
+
+    # Also verify dynamic ProgramFiles on non-C drive works when not bundled under service/
+    fake_soffice.unlink()
+    d_prog = tmp_path / "D_Program_Files"
+    d_prog_soffice = d_prog / "LibreOffice" / "program" / "soffice.exe"
+    d_prog_soffice.parent.mkdir(parents=True, exist_ok=True)
+    d_prog_soffice.write_bytes(b"MZ")
+    if os.name == "nt":
+        monkeypatch.setenv("ProgramFiles", str(d_prog))
+        assert Path(extract_report.find_soffice() or "").resolve() == d_prog_soffice.resolve()
+
+    # 3. Dynamic CJK font discovery without hardcoded C:\Windows
+    fake_font = tmp_path / "D_Windows" / "Fonts" / "msyh.ttc"
+    fake_font.parent.mkdir(parents=True, exist_ok=True)
+    fake_font.write_bytes(b"ttcf")
+    monkeypatch.setenv("ATLASCLAW_CJK_FONT_PATH", str(fake_font))
+    assert audit_delivery._font_file() == fake_font

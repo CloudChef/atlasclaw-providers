@@ -48,9 +48,14 @@ export function categoryBadgeClass(category) {
 
 export function createAdminAuditController(deps) {
   const {
-    api, apiBase, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
+    api, apiBase, serverUrl, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
     attachPdfScrollViewer, scrollToPdfPage, isEagerPdfPage, renderDocxSheetHtml,
   } = deps;
+  const resolveUrl = value => {
+    if (!value) return '';
+    if (typeof serverUrl === 'function') return serverUrl(String(value)) || String(value);
+    return String(value);
+  };
   const checkEagerPage = typeof isEagerPdfPage === 'function'
     ? isEagerPdfPage
     : ((p, active = 1) => Math.abs(Number(p) - Number(active)) <= 1);
@@ -230,10 +235,10 @@ export function createAdminAuditController(deps) {
         contentActions.push(`<button type="button" class="desens-files-link admin-strong-link" data-admin-open-preview="${escapeHtml(docId)}">查看脱敏内容</button>`);
         const subLinks = [];
         if (doc.urls?.desensitized_pdf) {
-          subLinks.push(`<a class="progress-doc-link" href="${escapeHtml(doc.urls.desensitized_pdf)}" target="_blank" rel="noopener">脱敏PDF ↗</a>`);
+          subLinks.push(`<a class="progress-doc-link" href="${escapeHtml(resolveUrl(doc.urls.desensitized_pdf))}" target="_blank" rel="noopener">脱敏PDF ↗</a>`);
         }
         if (doc.urls?.desensitized_zip) {
-          subLinks.push(`<a class="progress-doc-link" href="${escapeHtml(doc.urls.desensitized_zip)}" target="_blank" rel="noopener">脱敏包ZIP</a>`);
+          subLinks.push(`<a class="progress-doc-link" href="${escapeHtml(resolveUrl(doc.urls.desensitized_zip))}" target="_blank" rel="noopener">脱敏包ZIP</a>`);
         }
         if (subLinks.length) contentActions.push(`<span class="admin-sub-links">${subLinks.join(' · ')}</span>`);
       } else {
@@ -252,10 +257,10 @@ export function createAdminAuditController(deps) {
         : (doc.audit_status === 'failed' && doc.error_message ? `<small class="admin-err-hint" title="${escapeHtml(doc.error_message)}">${escapeHtml(doc.error_message.slice(0, 36))}</small>` : '');
       const reportLinks = [];
       if (doc.urls?.report_html) {
-        reportLinks.push(`<a class="progress-doc-link" href="${escapeHtml(doc.urls.report_html)}" target="_blank" rel="noopener">审核问题报告 ↗</a>`);
+        reportLinks.push(`<a class="progress-doc-link" href="${escapeHtml(resolveUrl(doc.urls.report_html))}" target="_blank" rel="noopener">审核问题报告 ↗</a>`);
       }
       if (doc.urls?.report_docx) {
-        reportLinks.push(`<a class="progress-doc-link" href="${escapeHtml(doc.urls.report_docx)}" target="_blank" rel="noopener">Word 报告</a>`);
+        reportLinks.push(`<a class="progress-doc-link" href="${escapeHtml(resolveUrl(doc.urls.report_docx))}" target="_blank" rel="noopener">Word 报告</a>`);
       }
 
       return `
@@ -561,10 +566,10 @@ export function createAdminAuditController(deps) {
     const catMap = { report: '主报告', attachment: '补充附件', image: '文档嵌图', standard: '共享标准' };
 
     const topActions = [
-      doc.urls?.desensitized_pdf ? `<a class="btn btn-sm" href="${escapeHtml(doc.urls.desensitized_pdf)}" target="_blank" rel="noopener">新窗口打开脱敏 PDF ↗</a>` : '',
-      doc.urls?.desensitized_zip ? `<a class="btn btn-sm" href="${escapeHtml(doc.urls.desensitized_zip)}" target="_blank" rel="noopener">⬇ 打包下载脱敏包</a>` : '',
-      doc.urls?.report_html ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(doc.urls.report_html)}" target="_blank" rel="noopener">查看审核问题报告 ↗</a>` : '',
-      doc.urls?.report_docx ? `<a class="btn btn-sm" href="${escapeHtml(doc.urls.report_docx)}" target="_blank" rel="noopener">⬇ 下载 Word 报告</a>` : '',
+      doc.urls?.desensitized_pdf ? `<a class="btn btn-sm" href="${escapeHtml(resolveUrl(doc.urls.desensitized_pdf))}" target="_blank" rel="noopener">新窗口打开脱敏 PDF ↗</a>` : '',
+      doc.urls?.desensitized_zip ? `<a class="btn btn-sm" href="${escapeHtml(resolveUrl(doc.urls.desensitized_zip))}" target="_blank" rel="noopener">⬇ 打包下载脱敏包</a>` : '',
+      doc.urls?.report_html ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(resolveUrl(doc.urls.report_html))}" target="_blank" rel="noopener">查看审核问题报告 ↗</a>` : '',
+      doc.urls?.report_docx ? `<a class="btn btn-sm" href="${escapeHtml(resolveUrl(doc.urls.report_docx))}" target="_blank" rel="noopener">⬇ 下载 Word 报告</a>` : '',
     ].filter(Boolean).join('');
 
     const materialsList = (doc.materials_used || []).length
@@ -597,7 +602,7 @@ export function createAdminAuditController(deps) {
               ? `<span class="muted">${it.excluded ? '未送审' : '无归档副本'}</span>`
               : [
                 `<button type="button" class="action receipt-preview-btn${isSelected ? ' is-active' : ''}" data-admin-item-preview="${escapeHtml(iid)}">${isSelected ? '收起内容' : '查看脱敏内容'}</button>`,
-                it.download_url ? `<a class="progress-doc-link" href="${escapeHtml(it.download_url)}" target="_blank" rel="noopener">下载脱敏件</a>` : '',
+                it.download_url ? `<a class="progress-doc-link" href="${escapeHtml(resolveUrl(it.download_url))}" target="_blank" rel="noopener">下载脱敏件</a>` : '',
               ].filter(Boolean).join(' · ');
             return `
               <tr class="${isSelected ? 'is-selected-row' : ''}">
@@ -705,7 +710,8 @@ export function createAdminAuditController(deps) {
     }
     box.hidden = false;
     const shaShort = encodeURIComponent((item.desensitized_sha256 || '').slice(0, 10));
-    const buildAdminPageUrl = p => `${item.preview_url}?page=${p}&sha=${shaShort}`;
+    const resolvedPreviewBase = resolveUrl(item.preview_url);
+    const buildAdminPageUrl = p => `${resolvedPreviewBase}?page=${p}&sha=${shaShort}`;
     const probeUrl = buildAdminPageUrl(1);
     box.innerHTML = `<div class="receipt-preview-head"><strong>📄 ${escapeHtml(item.file_name)}</strong><span class="muted loading-inline">正在加载脱敏后内容预览…</span></div>`;
 
@@ -728,10 +734,10 @@ export function createAdminAuditController(deps) {
 
       const headActions = [
         item.category === 'report' && data.document?.urls?.desensitized_pdf
-          ? `<a class="progress-doc-link" href="${escapeHtml(data.document.urls.desensitized_pdf)}" target="_blank" rel="noopener">新窗口打开完整脱敏 PDF ↗</a>`
+          ? `<a class="progress-doc-link" href="${escapeHtml(resolveUrl(data.document.urls.desensitized_pdf))}" target="_blank" rel="noopener">新窗口打开完整脱敏 PDF ↗</a>`
           : '',
         item.download_url
-          ? `<a class="progress-doc-link" href="${escapeHtml(item.download_url)}" target="_blank" rel="noopener">⬇ 下载该脱敏件</a>`
+          ? `<a class="progress-doc-link" href="${escapeHtml(resolveUrl(item.download_url))}" target="_blank" rel="noopener">⬇ 下载该脱敏件</a>`
           : '',
         '<button type="button" class="action" data-admin-close-inline-preview>收起预览</button>',
       ].filter(Boolean).join(' · ');
