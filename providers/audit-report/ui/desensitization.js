@@ -815,10 +815,15 @@ export function createDesensitizationController(deps) {
       await loadSelectedItemPreview();
     } catch (error) {
       if (wb.documentId !== docId) return;
+      if (error?.status === 401 || error?.sessionExpired) {
+        clearPoll();
+      }
       els.desensPreparingPanel.hidden = true;
       els.desensWorkbenchBody.hidden = false;
       els.desensGateBanner.innerHTML = `<span class="error-line">加载脱敏确认清单失败：${escapeHtml(error.message)}</span>`;
-      showToast(error.message, 'error');
+      if (!error?.sessionExpired) {
+        showToast(error.message, 'error');
+      }
     }
   }
 

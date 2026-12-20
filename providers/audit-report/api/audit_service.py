@@ -48,13 +48,17 @@ AUDIT_SKILL_ID = "audit-report:audit-report"
 _RATE_LIMIT_CLASS_NAMES = frozenset({"ModelRateLimitError", "RateLimitError", "ModelQuotaExceededError"})
 _TRANSIENT_NET_CLASS_NAMES = frozenset({
     "APIConnectionError",
+    "APITimeoutError",
     "ConnectError",
     "ConnectTimeout",
     "PoolTimeout",
     "ReadError",
+    "ReadTimeout",
     "RemoteProtocolError",
     "ServerDisconnectedError",
+    "TimeoutError",
     "WriteError",
+    "WriteTimeout",
 })
 _PAYMENT_REQUIRED_TEXT_RE = re.compile(
     r"(?:\bHTTP\s*402\b|\bstatus[_\s=:]*402\b|402\s+Payment\s+Required|payment[_\s]+required|insufficient[_\s]+credits|more\s+credits|can\s+only\s+afford)",
@@ -257,6 +261,15 @@ def max_bucket_concurrent_calls() -> int:
         return max(2, int(os.environ.get("AUDIT_MODEL_BUCKET_MAX_CALLS", "32")))
     except ValueError:
         return 32
+
+
+def max_model_call_timeout_seconds() -> float:
+    """Hard wall-clock ceiling for a single in-flight LLM stage call so stalled SSE streams never deadlock slots."""
+    try:
+        val = float(os.environ.get("AUDIT_MODEL_CALL_TIMEOUT_SECONDS", "480"))
+        return max(5.0, val)
+    except ValueError:
+        return 480.0
 
 
 async def _resolve_model_bucket_key(context: Any) -> str:
@@ -1456,7 +1469,10 @@ async def _run_document_audit_body(
                             model_bucket_key,
                             on_queued=_notify_throttle_queue,
                         ) as call_bucket:
-                            result = await runner(**kwargs)
+                            result = await asyncio.wait_for(
+                                runner(**kwargs),
+                                timeout=max_model_call_timeout_seconds(),
+                            )
                             call_bucket.record_success()
                         successful_model_calls += 1
                         if attempt_idx > 0:
@@ -1745,6 +1761,19 @@ async def _run_document_audit_body(
             error_code="",
             error_message="",
         )
+        try:
+            import desensitization_service
+            host_obj = _host(context)
+            if host_obj is not None:
+                refreshed_for_prune = await store.get(document_id, str(document.get("user_id") or "")) or document
+                await run_in_bg_audit(
+                    desensitization_service.prune_superseded_document_runs,
+                    host_obj,
+                    refreshed_for_prune,
+                    extra_keep_ids={attempt_dir.name},
+                )
+        except Exception:
+            logger.debug("Superseded run pruning skipped after audit completion", exc_info=True)
         try:
             import admin_audit_service
             refreshed = await store.get(document_id, str(document.get("user_id") or "")) or document

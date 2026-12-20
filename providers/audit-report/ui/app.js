@@ -10,8 +10,8 @@ import {
   isEagerPdfPage,
   renderDocxSheetHtml,
   formatStageErrorHint,
-} from './desensitization.js?v=25';
-import { createAdminAuditController } from './admin-audit.js?v=6';
+} from './desensitization.js?v=26';
+import { createAdminAuditController } from './admin-audit.js?v=7';
 
 let desensCtrl = null;
 let adminAuditCtrl = null;
@@ -218,6 +218,7 @@ const MESSAGES = {
     failedSummary: '审核失败',
     coverageLimit: '文档超出完整审核范围，请拆分后重试',
     auditInterrupted: '服务重启导致审核中断，请重试',
+    sessionExpired: '登录会话已过期，请刷新页面重新登录',
     reportNotReady: '报告尚未生成，请先完成审核',
     timeFilter: '上传时间',
     setupTitle: '审核资料',
@@ -549,6 +550,7 @@ const MESSAGES = {
     failedSummary: 'Audit failed',
     coverageLimit: 'Split the document and retry to audit all its content',
     auditInterrupted: 'The service restarted during the audit. Please retry.',
+    sessionExpired: 'Your login session has expired. Please refresh the page to sign in again.',
     reportNotReady: 'The report is not ready yet. Finish the audit first.',
     timeFilter: 'Upload time',
     setupTitle: 'Audit materials',
@@ -799,6 +801,8 @@ const state = {
   resultsRequestedFor: '',
   initialLoading: true,
   started: false,
+  sessionExpired: false,
+  sessionExpiredNotified: false,
 };
 
 const els = {};
@@ -862,6 +866,27 @@ function showToast(message, level = 'info') {
   showToast.timer = window.setTimeout(() => { els.toast.hidden = true; }, 3600);
 }
 
+function handleSessionExpired() {
+  state.sessionExpired = true;
+  if (state.pollTimer) { window.clearTimeout(state.pollTimer); state.pollTimer = null; }
+  if (state.standardsTimer) { window.clearTimeout(state.standardsTimer); state.standardsTimer = null; }
+  if (state.progressPollTimer) { window.clearTimeout(state.progressPollTimer); state.progressPollTimer = null; }
+  if (state.progressTickTimer) { window.clearInterval(state.progressTickTimer); state.progressTickTimer = null; }
+  if (desensCtrl && typeof desensCtrl.clearPoll === 'function') {
+    desensCtrl.clearPoll();
+  }
+  const msg = t('sessionExpired');
+  if (!state.sessionExpiredNotified) {
+    state.sessionExpiredNotified = true;
+    showToast(msg, 'error');
+    notifyCore(msg, 'error');
+  }
+  const err = new Error(msg);
+  err.status = 401;
+  err.sessionExpired = true;
+  return err;
+}
+
 async function api(path, options = {}) {
   const maxRetries = options.retry === false ? 0 : 2;
   let response = null;
@@ -884,6 +909,13 @@ async function api(path, options = {}) {
     await new Promise(resolve => window.setTimeout(resolve, 800 * (attempt + 1)));
   }
   if (lastFetchError) throw lastFetchError;
+  if (response.status === 401) {
+    throw handleSessionExpired();
+  }
+  if (response.ok && state.sessionExpired) {
+    state.sessionExpired = false;
+    state.sessionExpiredNotified = false;
+  }
   let payload = null;
   try { payload = await response.json(); } catch (_) { payload = null; }
   if (!response.ok) {
@@ -900,12 +932,17 @@ async function apiAt(url, options = {}) {
   const target = serverUrl(url);
   if (!target) throw new Error('Invalid server URL');
   const response = await fetch(target, { credentials: 'same-origin', ...options });
+  if (response.status === 401) {
+    throw handleSessionExpired();
+  }
   let payload = null;
   try { payload = await response.json(); } catch (_) { payload = null; }
   if (!response.ok) {
     const detail = payload?.detail;
     const message = typeof detail === 'string' ? detail : (detail?.message || `HTTP ${response.status}`);
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
   }
   return payload;
 }
@@ -1153,7 +1190,9 @@ async function loadDocuments() {
       state.initialLoading = false;
       renderTable();
     }
-    showToast(error.message, 'error');
+    if (!error?.sessionExpired) {
+      showToast(error.message, 'error');
+    }
   }
 }
 
@@ -1534,7 +1573,7 @@ async function loadStandards() {
       state.standardsTimer = window.setTimeout(loadStandards, 4000);
     }
   } catch (error) {
-    if (requestVersion === state.libraryRequestVersion) showToast(error.message, 'error');
+    if (requestVersion === state.libraryRequestVersion && !error?.sessionExpired) showToast(error.message, 'error');
   }
 }
 

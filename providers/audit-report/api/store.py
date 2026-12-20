@@ -272,7 +272,7 @@ class HostDocumentRepository:
             self.resource, document["id"],
             {"status": current_status, "updated_at": document.get("updated_at")},
             {"status": "failed", "error_code": "host_restarted",
-             "error_message": "The audit host restarted before completion.", "progress": 100,
+             "error_message": "服务重启或升级导致当前任务中断，请点击重试。", "progress": 100,
              "progress_text": "脱敏准备中断" if is_preparing else "审核中断",
              "updated_at": datetime.now(timezone.utc).isoformat()},
         )

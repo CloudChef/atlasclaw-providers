@@ -42,18 +42,15 @@ _OCR_ENGINE_SINGLETON: "LocalOnnxOcrEngine | None" = None
 
 
 def resolve_ocr_model_dir(explicit_dir: str | Path | None = None) -> Path | None:
-    """Locate offline PP-OCRv4 ONNX model files if present on disk."""
-    candidates: list[Path] = []
-    if explicit_dir:
-        candidates.append(Path(explicit_dir))
-    env_dir = os.environ.get("ATLASCLAW_OCR_MODEL_DIR", "").strip()
-    if env_dir:
-        candidates.append(Path(env_dir))
-    candidates.extend([
-        SKILL_ROOT / "models",
-        Path("/opt/atlasclaw/models/ocr"),
-        Path(r"C:\Users\Administrator\Desktop\atlasclaw\atlasclaw\atlasclaw\models\ocr"),
-    ])
+    """Locate offline PP-OCRv4 ONNX model files bundled inside the skill (zero hardcoded host paths)."""
+    if explicit_dir is not None and str(explicit_dir).strip():
+        candidates = [Path(explicit_dir)]
+    else:
+        candidates = []
+        env_dir = os.environ.get("ATLASCLAW_OCR_MODEL_DIR", "").strip()
+        if env_dir:
+            candidates.append(Path(env_dir))
+        candidates.append(SKILL_ROOT / "models")
     for cand in candidates:
         if (
             cand.is_dir()

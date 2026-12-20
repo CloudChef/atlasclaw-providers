@@ -1367,7 +1367,8 @@ async def download_attachment(request: Any, context: Any) -> Response:
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     inline = media_type == "application/pdf" and getattr(request, "query_params", {}).get("preview") == "1"
     disposition = "inline" if inline else "attachment"
-    return Response(content=path.read_bytes(), media_type=media_type, headers={
+    data = await run_in_bg_preview(path.read_bytes)
+    return Response(content=data, media_type=media_type, headers={
         "Content-Disposition": f"{disposition}; filename*=utf-8''{filename}",
         "X-Content-Type-Options": "nosniff",
     })
@@ -1471,7 +1472,7 @@ async def regenerate_report(request: Any, context: Any) -> dict[str, Any]:
 async def download_document(request: Any, context: Any) -> Response:
     """Return the original report file."""
     document = await _require_document(context, _store(context))
-    data, path = _read_owned_file(context, document["file_path"])
+    data, path = await run_in_bg_preview(_read_owned_file, context, document["file_path"])
     media_type = CONTENT_TYPES.get(Path(path).suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     filename = quote(str(document["file_name"]))
     return Response(content=data, media_type=media_type, headers={
@@ -1487,17 +1488,17 @@ async def download_report(request: Any, context: Any) -> Response:
     report_path = str(document.get("report_path") or "")
     if not report_path:
         raise ProviderError("Audit report is not ready", status_code=404, code="report_not_ready")
-    stored_path = _owned_file_path(context, report_path)
+    stored_path = await run_in_bg_preview(_owned_file_path, context, report_path)
     preview_path = stored_path if stored_path.suffix.lower() == ".html" else stored_path.parent / "audit-report.html"
-    data, path = _read_owned_file(context, str(preview_path))
+    data, path = await run_in_bg_preview(_read_owned_file, context, str(preview_path))
     headers = {"X-Content-Type-Options": "nosniff"}
     params = getattr(request, "query_params", {})
-    verification = _safe_read_owned_json(context, path.parent / "verification.json")
+    verification = await run_in_bg_preview(_safe_read_owned_json, context, path.parent / "verification.json")
+    attachments = None
+    final_id = ""
+    final_matches = {}
+    error = ""
     if verification and (verification.get("findings") or verification.get("review_findings")):
-        attachments = None
-        final_id = ""
-        final_matches = {}
-        error = ""
         if Path(str(document.get("file_name") or "")).suffix.lower() in {".docx", ".doc", ".wps"}:
             attachments = await store.list_attachments(document["id"], _user_id(context))
             final_id = str(params.get("final_pdf") or "")
@@ -1509,12 +1510,26 @@ async def download_report(request: Any, context: Any) -> Response:
                     if exc.status_code not in (404, 422):
                         raise
                     error = "无法读取所选定稿 PDF，请检查附件并重新选择。"
-        embedded = params.get("embedded") == "1"
-        delivery = _safe_read_owned_json(context, path.parent / "delivery.json") or {}
-        data = link_report_pages(data, verification, embedded=embedded,
-                                 audit_pdf=_owned_file_exists(context, document.get("desensitized_path")),
-                                 captures=delivery.get("findings"),
-                                 attachments=attachments, final_id=final_id, final_matches=final_matches, error=error)
+
+    def _finalize_report_html_sync(raw_html: bytes) -> bytes:
+        out_html = raw_html
+        if verification and (verification.get("findings") or verification.get("review_findings")):
+            embedded = params.get("embedded") == "1"
+            delivery = _safe_read_owned_json(context, path.parent / "delivery.json") or {}
+            out_html = link_report_pages(
+                out_html,
+                verification,
+                embedded=embedded,
+                audit_pdf=_owned_file_exists(context, document.get("desensitized_path")),
+                captures=delivery.get("findings"),
+                attachments=attachments,
+                final_id=final_id,
+                final_matches=final_matches,
+                error=error,
+            )
+        return _replace_html_title(out_html, _report_preview_title(document, stored_path))
+
+    data = await run_in_bg_preview(_finalize_report_html_sync, data)
     # Always allow user-activated popups (e.g., opening desensitized#page=N in a new tab)
     # while keeping scripts/forms/network completely disabled inside the sandboxed HTML report.
     headers["Content-Security-Policy"] = (
@@ -1522,7 +1537,6 @@ async def download_report(request: Any, context: Any) -> Response:
         "img-src data: blob:; style-src 'unsafe-inline'; font-src data:; "
         "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
     )
-    data = _replace_html_title(data, _report_preview_title(document, stored_path))
     filename = quote(_report_download_filename(document, stored_path, path), safe="")
     headers["Content-Disposition"] = f"inline; filename*=utf-8''{filename}"
     return Response(content=data, media_type="text/html; charset=utf-8", headers=headers)
@@ -1534,7 +1548,7 @@ async def download_report_file(request: Any, context: Any) -> Response:
     report_path = str(document.get("report_path") or "")
     if not report_path:
         raise ProviderError("Audit report is not ready", status_code=404, code="report_not_ready")
-    data, path = _read_owned_file(context, report_path)
+    data, path = await run_in_bg_preview(_read_owned_file, context, report_path)
     if path.suffix.lower() != ".docx":
         raise ProviderError("This historical report has no Word delivery file.", status_code=409,
                             code="word_report_unavailable")
@@ -2737,7 +2751,7 @@ async def document_evidence(request: Any, context: Any) -> Response:
     raw_report_path = str(document.get("report_path") or "").strip()
     report_path = Path(raw_report_path) if raw_report_path else None
     evidence_dir = report_path.parent / "evidence" if report_path is not None else _document_dir(context, document["id"]) / "evidence"
-    data, _path = _read_owned_file(context, str(evidence_dir / name))
+    data, _path = await run_in_bg_preview(_read_owned_file, context, str(evidence_dir / name))
     return Response(content=data, media_type="image/png", headers={
         "Cache-Control": "private, max-age=3600",
         "X-Content-Type-Options": "nosniff",
@@ -2811,7 +2825,7 @@ async def batch_delete_documents(request: Any, context: Any) -> dict[str, Any]:
 async def download_desensitized(request: Any, context: Any) -> Response:
     """Return the prepared, desensitized PDF inline."""
     document = await _require_document(context, _store(context))
-    data, path = _read_owned_file(context, str(document.get("desensitized_path") or ""))
+    data, path = await run_in_bg_preview(_read_owned_file, context, str(document.get("desensitized_path") or ""))
     filename = quote(str(document.get("desensitized_name") or path.name))
     return Response(content=data, media_type="application/pdf", headers={
         "Content-Disposition": f"inline; filename*=utf-8''{filename}",
@@ -2822,7 +2836,7 @@ async def download_desensitized(request: Any, context: Any) -> Response:
 async def download_desensitized_file(request: Any, context: Any) -> Response:
     """Keep the legacy path authenticated but render the PDF inline for compatibility."""
     document = await _require_document(context, _store(context))
-    data, path = _read_owned_file(context, str(document.get("desensitized_path") or ""))
+    data, path = await run_in_bg_preview(_read_owned_file, context, str(document.get("desensitized_path") or ""))
     filename = quote(str(document.get("desensitized_name") or path.name))
     return Response(content=data, media_type="application/pdf", headers={
         "Content-Disposition": f"inline; filename*=utf-8''{filename}",

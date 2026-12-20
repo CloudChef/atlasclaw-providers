@@ -1487,9 +1487,19 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
                             })
                 except OSError as exc:
                     capture_errors.append(f"无法启动截图脚本：{exc}")
+            primary_capture = None
             if captures:
                 primary_capture = next((item for item in captures if item["page"] == page), captures[0])
-                shutil.copyfile(primary_capture["image"], image_path)
+                if is_r32:
+                    image_path.unlink(missing_ok=True)
+                else:
+                    src_cap = Path(str(primary_capture["image"]))
+                    if src_cap.resolve() != image_path.resolve():
+                        image_path.unlink(missing_ok=True)
+                        try:
+                            os.link(src_cap, image_path)
+                        except OSError:
+                            shutil.copyfile(src_cap, image_path)
                 # Keep the model-cited page at the legacy path for existing references.
                 capture_references = [f"![{finding_id} 证据：审核 PDF 物理页 {primary_capture['page']}](evidence/{finding_id}.png)"]
                 capture_references.extend(
@@ -1548,7 +1558,10 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
             findings.append({
                 "id": finding_id,
                 "page": page,
-                "image": str(image_path) if captures else None,
+                "image": (
+                    str(primary_capture["image"]) if (is_r32 and primary_capture is not None)
+                    else (str(image_path) if captures else None)
+                ),
                 "images": captures,
                 "comparison_images": comparison_images,
                 "comparison_errors": comparison_errors,

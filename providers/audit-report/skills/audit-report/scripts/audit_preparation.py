@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -388,9 +389,128 @@ def prepare_report(
                 pass
             else:
                 return record
-    scripts = Path(__file__).resolve().parent
     stage = output_dir / ("prepare-" + uuid.uuid4().hex)
     stage.mkdir()
+    try:
+        return _prepare_report_in_stage(
+            source,
+            output_dir,
+            stage,
+            original_sha=original_sha,
+            record_path=record_path,
+            visual_cache_dir=visual_cache_dir,
+            custom_terms=custom_terms,
+            manual_boxes=manual_boxes,
+            enable_ocr=enable_ocr,
+            ocr_model_dir=ocr_model_dir,
+            ocr_cache_dir=ocr_cache_dir,
+            ocr_disabled_boxes=ocr_disabled_boxes,
+            scan_residual=scan_residual,
+            progress_callback=progress_callback,
+        )
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _kill_subproc_tree(proc: subprocess.Popen) -> None:
+    """Terminate `proc` and any child processes (Windows `taskkill /F /T` or POSIX `kill`)."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            _ORIG_SUBPROCESS_RUN(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _run_isolated_desensitize_once(
+    sub_cmd: list[str],
+    sub_env: dict[str, str],
+    stderr_log_path: Path,
+    subproc_timeout: int,
+    progress_callback: Callable[[int, str], None] | None,
+) -> tuple[int, str, bool]:
+    """Run isolated `desensitize_report.py` without stderr pipe deadlock and with a full-lifecycle watchdog."""
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        _kill_subproc_tree(proc)
+
+    with stderr_log_path.open("w", encoding="utf-8", errors="replace") as stderr_fh:
+        proc = subprocess.Popen(
+            sub_cmd,
+            stdout=subprocess.PIPE,
+            stderr=stderr_fh,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=sub_env,
+        )
+        watchdog = threading.Timer(float(subproc_timeout), _on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if line.startswith("__ATLAS_PROGRESS__\t") and progress_callback is not None:
+                    parts = line.split("\t", 2)
+                    if len(parts) == 3:
+                        try:
+                            progress_callback(int(parts[1]), parts[2])
+                        except Exception:
+                            pass
+            rc = proc.wait(timeout=max(5, subproc_timeout))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_subproc_tree(proc)
+            rc = -9
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                _kill_subproc_tree(proc)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+    try:
+        stderr_out = stderr_log_path.read_text(encoding="utf-8", errors="replace") if stderr_log_path.is_file() else ""
+    except OSError:
+        stderr_out = ""
+    return rc, stderr_out, timed_out
+
+
+def _prepare_report_in_stage(
+    source: Path,
+    output_dir: Path,
+    stage: Path,
+    *,
+    original_sha: str,
+    record_path: Path,
+    visual_cache_dir: str | Path | None = None,
+    custom_terms: list[str] | tuple[str, ...] | str | None = None,
+    manual_boxes: list[dict] | None = None,
+    enable_ocr: bool = False,
+    ocr_model_dir: str | Path | None = None,
+    ocr_cache_dir: str | Path | None = None,
+    ocr_disabled_boxes: set[str] | None = None,
+    scan_residual: bool = True,
+    progress_callback: Callable[[int, str], None] | None = None,
+) -> dict:
+    from docx_table_supplement import write_table_supplement
+
+    scripts = Path(__file__).resolve().parent
     desensitize_report_path = stage / "desensitize.json"
     conversion_renderer = "none (source PDF)"
     single_pass_pdf_redaction = False
@@ -457,36 +577,39 @@ def prepare_report(
                     "OMP_NUM_THREADS": "1",
                     "MKL_NUM_THREADS": "1",
                 }
-                proc = subprocess.Popen(
+                subproc_timeout = max(1, int(os.environ.get("ATLASCLAW_DESENS_SUBPROC_TIMEOUT", "600")))
+                rc, stderr_out, timed_out = _run_isolated_desensitize_once(
                     sub_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=sub_env,
+                    sub_env,
+                    stage / "desensitize-stderr.log",
+                    subproc_timeout,
+                    progress_callback,
                 )
-                try:
-                    assert proc.stdout is not None
-                    for raw_line in proc.stdout:
-                        line = raw_line.strip()
-                        if line.startswith("__ATLAS_PROGRESS__\t") and progress_callback is not None:
-                            parts = line.split("\t", 2)
-                            if len(parts) == 3:
-                                try:
-                                    progress_callback(int(parts[1]), parts[2])
-                                except Exception:
-                                    pass
-                    stderr_out = proc.stderr.read() if proc.stderr is not None else ""
-                    subproc_timeout = max(60, int(os.environ.get("ATLASCLAW_DESENS_SUBPROC_TIMEOUT", "600")))
-                    rc = proc.wait(timeout=subproc_timeout)
-                finally:
-                    if proc.poll() is None:
+                if timed_out:
+                    raise RuntimeError(f"Isolated desensitize_report subprocess timed out after {subproc_timeout}s")
+                if rc != 0 or not sanitized.is_file() or not desensitize_report_path.is_file():
+                    # Native MuPDF C-layer crash (e.g., Windows 0xC0000005 / 3221225477 on corrupt XObject/SMask):
+                    # automatically retry once in safe rasterized physical-redaction fallback mode!
+                    sanitized.unlink(missing_ok=True)
+                    desensitize_report_path.unlink(missing_ok=True)
+                    if progress_callback is not None:
                         try:
-                            proc.kill()
-                            proc.wait(timeout=5)
+                            progress_callback(22, "检测到复杂图形图层，正在切换安全光栅化脱敏模式…")
                         except Exception:
                             pass
+                    options_payload["safe_raster_fallback"] = True
+                    options_path.write_text(json.dumps(options_payload, ensure_ascii=False), encoding="utf-8")
+                    rc, stderr_out, timed_out = _run_isolated_desensitize_once(
+                        [*sub_cmd, "--safe-raster-fallback"],
+                        sub_env,
+                        stage / "desensitize-fallback-stderr.log",
+                        subproc_timeout,
+                        progress_callback,
+                    )
+                    if timed_out:
+                        raise RuntimeError(
+                            f"Isolated desensitize_report safe fallback timed out after {subproc_timeout}s"
+                        )
                 if rc != 0 or not sanitized.is_file() or not desensitize_report_path.is_file():
                     raise RuntimeError(
                         f"Isolated desensitize_report subprocess exited with code {rc}: {stderr_out[-400:]}"
@@ -595,7 +718,6 @@ def prepare_report(
         except Exception as exc:
             # Supplemental evidence must not block delivery of the primary PDF.
             table_supplement = {"status": "unavailable", "reason": type(exc).__name__}
-    _shutil.rmtree(stage, ignore_errors=True)
     sig_presence = list(desens_meta.get("signature_presence") or [])
     if sig_presence:
         _atomic_write_text(

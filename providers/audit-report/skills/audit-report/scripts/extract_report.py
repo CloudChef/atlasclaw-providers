@@ -249,6 +249,85 @@ def _convert_xls_to_xlsx_fallback(source: Path, destination: Path) -> tuple[Path
     return (destination, "") if destination.is_file() else (None, "xlrd conversion produced no output")
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_LAST_LO_TEMP_SWEEP_AT = 0.0
+
+
+def _rmtree_with_retry(target: str | Path, *, retries: int = 10) -> None:
+    """Remove temporary LibreOffice profile/staging folders with short backoff on Windows AV/file locks."""
+    import errno
+    import time
+
+    path = Path(target)
+    if not path.exists():
+        return
+    for attempt in range(max(1, retries)):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            time.sleep(0.03 * (attempt + 1))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (5, 32, 145) or exc.errno in (errno.EACCES, errno.EBUSY, errno.ENOTEMPTY):
+                time.sleep(0.03 * (attempt + 1))
+            else:
+                break
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _sweep_stale_lo_temp_dirs(*, max_age_seconds: float = 7200.0) -> None:
+    """Periodically sweep abandoned `lo-profile-*` / `lo-stage-*` folders older than `max_age_seconds`."""
+    global _LAST_LO_TEMP_SWEEP_AT
+    import time
+
+    now = time.time()
+    if now - _LAST_LO_TEMP_SWEEP_AT < 3600.0:
+        return
+    _LAST_LO_TEMP_SWEEP_AT = now
+    tmp_root = Path(tempfile.gettempdir())
+    try:
+        entries = list(tmp_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        name = entry.name
+        if not (name.startswith("lo-profile-") or name.startswith("lo-stage-")):
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+            if now - entry.stat().st_mtime >= max_age_seconds:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def _kill_soffice_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate hung `soffice` and any child `soffice.bin` processes cleanly on Windows and POSIX."""
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and pid:
+        try:
+            _ORIG_SUBPROCESS_RUN(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _replace_with_retry(src: Path, dst: Path, *, retries: int = 12) -> None:
     """Atomically replace `dst` with `src`, retrying transient Windows sharing/AV locks."""
     import errno
@@ -418,6 +497,8 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
             return _convert_xls_to_xlsx_fallback(path, output)
         return None, "LibreOffice (soffice) not found; conversion skipped"
 
+    _sweep_stale_lo_temp_dirs()
+
     def _run_soffice(src_input: Path) -> tuple[Path | None, str]:
         profile = tempfile.mkdtemp(prefix="lo-profile-")
         try:
@@ -464,14 +545,32 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
                 "OMP_NUM_THREADS": "1",
             }
             run_kwargs: dict = {"check": False, "capture_output": True, "env": env}
+            timeout_val: int | None = None
             raw_timeout = os.environ.get("ATLASCLAW_SOFFICE_TIMEOUT_SECONDS", "").strip()
             if raw_timeout:
                 try:
-                    run_kwargs["timeout"] = max(10, int(raw_timeout))
+                    timeout_val = max(10, int(raw_timeout))
+                    run_kwargs["timeout"] = timeout_val
                 except ValueError:
-                    pass
+                    timeout_val = None
             try:
-                proc = subprocess.run(cmd, **run_kwargs)
+                if timeout_val is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+                    popen_proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                    )
+                    try:
+                        out_bytes, err_bytes = popen_proc.communicate(timeout=timeout_val)
+                    except subprocess.TimeoutExpired:
+                        _kill_soffice_process_tree(popen_proc)
+                        return None, "LibreOffice conversion timed out"
+                    proc = subprocess.CompletedProcess(
+                        cmd, popen_proc.returncode or 0, out_bytes, err_bytes,
+                    )
+                else:
+                    proc = subprocess.run(cmd, **run_kwargs)
             except subprocess.TimeoutExpired:
                 return None, "LibreOffice conversion timed out"
             except OSError as exc:
@@ -483,7 +582,7 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
                 _replace_with_retry(produced, output)
             return output, ""
         finally:
-            shutil.rmtree(profile, ignore_errors=True)
+            _rmtree_with_retry(profile)
 
     stage_dir = tempfile.mkdtemp(prefix="lo-stage-")
     try:
@@ -518,7 +617,7 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
 
         return None, note
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        _rmtree_with_retry(stage_dir)
 
 
 def _convert_word_to_docx_with_com(source: Path, target: Path) -> Path | None:
