@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import html
 import json
@@ -272,18 +272,27 @@ def max_model_call_timeout_seconds() -> float:
         return 480.0
 
 
-async def _resolve_model_bucket_key(context: Any) -> str:
-    """Derive a stable per-model-credential bucket key so users with distinct model keys never block each other."""
+async def _resolve_model_bucket_key(context: Any, *, kind: str = "doc") -> str:
+    """Derive a stable per-model-credential bucket key so users with distinct model keys never block each other.
+
+    `kind="doc"` returns `token:<fp>` (or `global`) for document-level concurrency slots;
+    `kind="text"` and `kind="visual"` resolve their respective skill model bindings so vision
+    latency or retries never block text requests.
+    """
+    normalized_kind = kind if kind in {"doc", "text", "visual"} else "doc"
+    prefix = "token" if normalized_kind == "doc" else f"{normalized_kind}:token"
+    fallback = "global" if normalized_kind == "doc" else f"{normalized_kind}:global"
     if context is None:
-        return "global"
+        return fallback
     explicit = str(getattr(context, "model_bucket_key", "") or "").strip()
     if explicit:
-        return f"token:{explicit}"
+        return f"{prefix}:{explicit}"
     visual_runtime = getattr(context, "visual_runtime", None)
     resolver = getattr(visual_runtime, "_resolve_binding", None) if visual_runtime is not None else None
     if callable(resolver):
         try:
-            res = resolver(skill_id=AUDIT_SKILL_ID, required_capabilities={})
+            req_caps = {"vision": True} if normalized_kind == "visual" else {}
+            res = resolver(skill_id=AUDIT_SKILL_ID, required_capabilities=req_caps)
             if asyncio.iscoroutine(res):
                 res = await res
             selection = res[0] if isinstance(res, tuple) and res else res
@@ -294,13 +303,17 @@ async def _resolve_model_bucket_key(context: Any) -> str:
                 or ""
             ).strip()
             if fp:
-                return f"token:{fp}"
+                return f"{prefix}:{fp}"
         except Exception:
             logger.debug("Model bucket binding resolution fell back to context attributes", exc_info=True)
     tok_id = str(getattr(context, "token_id", "") or "").strip()
     if tok_id:
-        return f"token:{tok_id}"
-    return "global"
+        return f"{prefix}:{tok_id}"
+    return fallback
+
+
+SHORT_DOC_PRIORITY_MAX_PAGES = 12
+DOC_QUEUE_STARVATION_SECONDS = 300.0
 
 
 @dataclass
@@ -308,6 +321,8 @@ class _AuditQueueWaiter:
     document_id: str
     store: Any
     event: asyncio.Event
+    page_count: int | None = None
+    enqueued_at: float = field(default_factory=time.monotonic)
     granted: bool = False
     cancelled: bool = False
 
@@ -320,7 +335,7 @@ class _CallQueueWaiter:
 
 
 class _ModelBucketScheduler:
-    """Per-model-key FIFO document & request scheduler with AIMD auto-queuing on HTTP 429/502/503."""
+    """Per-model-key document & request scheduler: preserves full concurrency slots and waits/retries on HTTP 429."""
 
     def __init__(self, bucket_key: str) -> None:
         self.bucket_key = bucket_key
@@ -336,23 +351,13 @@ class _ModelBucketScheduler:
         self.clean_streak: int = 0
 
     def is_throttled(self) -> bool:
-        return (
-            self.dynamic_doc_cap is not None
-            or self.dynamic_call_cap is not None
-            or time.monotonic() < self.cooldown_until
-        )
+        return time.monotonic() < self.cooldown_until
 
     def effective_doc_limit(self) -> int:
-        base = max_concurrent_document_audits()
-        if self.dynamic_doc_cap is None:
-            return base
-        return max(1, min(base, self.dynamic_doc_cap))
+        return max_concurrent_document_audits()
 
     def effective_call_limit(self) -> int:
-        base = max_bucket_concurrent_calls()
-        if self.dynamic_call_cap is None:
-            return base
-        return max(1, min(base, self.dynamic_call_cap))
+        return max_bucket_concurrent_calls()
 
     def queue_message(self, pos: int) -> str:
         if self.is_throttled():
@@ -374,12 +379,29 @@ class _ModelBucketScheduler:
             except Exception:
                 logger.debug("Queue position progress update skipped for %s", waiter.document_id, exc_info=True)
 
+    def _pop_next_doc_waiter(self) -> _AuditQueueWaiter | None:
+        while self.waiters and self.waiters[0].cancelled:
+            self.waiters.pop(0)
+        if not self.waiters:
+            return None
+        now = time.monotonic()
+        # Anti-starvation: if the oldest queued document has waited >= 300s, wake FIFO immediately
+        if now - self.waiters[0].enqueued_at >= DOC_QUEUE_STARVATION_SECONDS:
+            return self.waiters.pop(0)
+        # Prefer short reports (<= 12 pages) so 7-page reports are not blocked behind 50-page queues
+        for idx, waiter in enumerate(self.waiters):
+            if waiter.cancelled:
+                continue
+            if isinstance(waiter.page_count, int) and 0 < waiter.page_count <= SHORT_DOC_PRIORITY_MAX_PAGES:
+                return self.waiters.pop(idx)
+        return self.waiters.pop(0)
+
     def _wake_doc_waiters(self) -> None:
         limit = self.effective_doc_limit()
         woke_any = False
         while self.active < limit and self.waiters:
-            nxt = self.waiters.pop(0)
-            if nxt.cancelled:
+            nxt = self._pop_next_doc_waiter()
+            if nxt is None or nxt.cancelled:
                 continue
             self.active += 1
             nxt.granted = True
@@ -409,29 +431,26 @@ class _ModelBucketScheduler:
         self.active_calls = max(0, self.active_calls - 1)
         self._wake_call_waiters()
 
-    def record_throttle(self, retry_after_seconds: float | None, base_seconds: float) -> float:
-        """Apply shared bucket cooldown and shrink call/document concurrency when 429/502/503 occurs."""
+    def record_throttle(
+        self,
+        retry_after_seconds: float | None,
+        base_seconds: float,
+        *,
+        shrink_docs: bool = False,
+    ) -> float:
+        """Record cooldown wait before retry on HTTP 429 without reducing document or call concurrency slots."""
+        _ = shrink_docs
         self.throttle_streak += 1
         self.clean_streak = 0
         if isinstance(retry_after_seconds, (int, float)) and 0.0 < float(retry_after_seconds) <= 65.0:
             cooldown = min(65.0, float(retry_after_seconds) + random.uniform(0.05, 0.35))
         else:
             cooldown = min(
-                30.0,
-                base_seconds * (2 ** min(self.throttle_streak - 1, 4)) + random.uniform(0.05, 0.35),
+                20.0,
+                base_seconds * (2 ** min(self.throttle_streak - 1, 3)) + random.uniform(0.05, 0.35),
             )
         now = time.monotonic()
         self.cooldown_until = max(self.cooldown_until, now + cooldown)
-
-        cur_calls = self.effective_call_limit()
-        target_calls = max(1, min(cur_calls // 2 if cur_calls > 1 else 1, max(1, self.active_calls // 2)))
-        self.dynamic_call_cap = target_calls
-
-        base_docs = max_concurrent_document_audits()
-        floor_docs = min(2, base_docs)
-        cur_docs = self.effective_doc_limit()
-        if cur_docs > floor_docs:
-            self.dynamic_doc_cap = max(floor_docs, min(cur_docs - 1, max(floor_docs, self.active - 1)))
         if self.waiters:
             try:
                 asyncio.get_running_loop().create_task(self._refresh_positions())
@@ -440,24 +459,10 @@ class _ModelBucketScheduler:
         return cooldown
 
     def record_success(self) -> None:
-        """Gradually restore call and document concurrency after consecutive clean responses."""
+        """Reset throttle backoff streak after consecutive clean responses."""
         self.clean_streak += 1
         if self.clean_streak >= 2 and self.throttle_streak > 0:
             self.throttle_streak = max(0, self.throttle_streak - 1)
-        if self.dynamic_call_cap is not None and self.clean_streak % 2 == 0:
-            base_calls = max_bucket_concurrent_calls()
-            next_calls = self.dynamic_call_cap + 2
-            self.dynamic_call_cap = None if next_calls >= base_calls else next_calls
-            self._wake_call_waiters()
-        if (
-            self.dynamic_doc_cap is not None
-            and self.clean_streak % 4 == 0
-            and time.monotonic() >= self.cooldown_until
-        ):
-            base_docs = max_concurrent_document_audits()
-            next_docs = self.dynamic_doc_cap + 1
-            self.dynamic_doc_cap = None if next_docs >= base_docs else next_docs
-            self._wake_doc_waiters()
 
 
 class _LoopAuditScheduler:
@@ -499,14 +504,20 @@ async def _acquire_document_audit_slot(
     document_id: str,
     *,
     bucket_key: str = "global",
+    page_count: int | None = None,
 ):
-    """Acquire a per-model-bucket document audit execution slot in FIFO order."""
+    """Acquire a per-model-bucket document audit execution slot (short-report priority with anti-starvation)."""
     bucket = _get_audit_scheduler().bucket(bucket_key)
     limit = bucket.effective_doc_limit()
     if bucket.active < limit and not bucket.waiters:
         bucket.active += 1
     else:
-        waiter = _AuditQueueWaiter(document_id=document_id, store=store, event=asyncio.Event())
+        waiter = _AuditQueueWaiter(
+            document_id=document_id,
+            store=store,
+            event=asyncio.Event(),
+            page_count=page_count if isinstance(page_count, int) and page_count > 0 else None,
+        )
         bucket.waiters.append(waiter)
         pos = sum(1 for w in bucket.waiters if not w.cancelled)
         try:
@@ -731,7 +742,7 @@ async def _preflight_visual_model(
             kwargs: dict[str, Any] = {"skill_id": AUDIT_SKILL_ID}
             try:
                 if "reasoning_effort" in inspect.signature(identity_runner).parameters:
-                    kwargs["reasoning_effort"] = "low"
+                    kwargs["reasoning_effort"] = "none"
             except (TypeError, ValueError):
                 pass
             result = identity_runner(**kwargs)
@@ -1210,15 +1221,44 @@ async def reconcile_document(store: HostDocumentRepository, document: dict[str, 
     return await store.get(document["id"], document["user_id"]) or document
 
 
+def _estimate_queued_page_count(
+    document: dict[str, Any],
+    confirmation_receipt: dict[str, Any] | None = None,
+) -> int | None:
+    """Extract already-known page count without blocking on PDF parsing before queue entry."""
+    for source in (document, confirmation_receipt or {}):
+        for key in ("page_count", "report_page_count", "prepared_page_count", "source_page_count"):
+            raw = source.get(key)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                return raw
+    prep_dir = str((confirmation_receipt or {}).get("preparation_dir") or "").strip()
+    if prep_dir:
+        prep_json = Path(prep_dir) / "preparation.json"
+        try:
+            if prep_json.is_file():
+                payload = json.loads(prep_json.read_text(encoding="utf-8"))
+                if isinstance(payload, dict):
+                    for key in ("prepared_page_count", "page_count", "source_page_count"):
+                        val = payload.get(key)
+                        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                            return val
+        except (OSError, ValueError):
+            pass
+    return None
+
+
 async def _run_document_audit(
     context: Any, store: HostDocumentRepository, document: dict[str, Any], attempt_dir: Path | None = None,
     *, visual_cache_dir: Path | None = None, retry_project_run_dir: Path | None = None,
     confirmation_receipt: dict[str, Any] | None = None,
 ) -> None:
-    """Acquire a per-model-bucket FIFO execution slot, then run the LLM audit pipeline."""
+    """Acquire a per-model-bucket execution slot, then run the LLM audit pipeline."""
     document_id = str(document["id"])
-    bucket_key = await _resolve_model_bucket_key(context)
-    async with _acquire_document_audit_slot(store, document_id, bucket_key=bucket_key):
+    bucket_key = await _resolve_model_bucket_key(context, kind="doc")
+    est_pages = _estimate_queued_page_count(document, confirmation_receipt)
+    async with _acquire_document_audit_slot(
+        store, document_id, bucket_key=bucket_key, page_count=est_pages,
+    ):
         await _run_document_audit_body(
             context,
             store,
@@ -1444,6 +1484,9 @@ async def _run_document_audit_body(
                 except OSError:
                     logger.warning("Could not persist audit model request timing", exc_info=True)
 
+        text_call_bucket_key = await _resolve_model_bucket_key(context, kind="text")
+        visual_call_bucket_key = await _resolve_model_bucket_key(context, kind="visual")
+
         async def timed_model_call(kind: str, runner: Any, kwargs: dict[str, Any]) -> Any:
             nonlocal successful_model_calls, failed_model_calls, text_failures, visual_failures
             nonlocal rate_limit_failures, max_retry_after_seconds, saw_payment_required_402
@@ -1458,6 +1501,7 @@ async def _run_document_audit_body(
                     text_failures += 1
                 raise cached_quota_exc
 
+            call_bucket_key = visual_call_bucket_key if kind == "visual" else text_call_bucket_key
             request: dict[str, Any] = {"kind": kind, "started_at": datetime.now(timezone.utc).isoformat()}
             model_requests.append(request)
             try:
@@ -1466,7 +1510,7 @@ async def _run_document_audit_body(
                 while True:
                     try:
                         async with _acquire_bucket_call_slot(
-                            model_bucket_key,
+                            call_bucket_key,
                             on_queued=_notify_throttle_queue,
                         ) as call_bucket:
                             result = await asyncio.wait_for(
@@ -1474,6 +1518,8 @@ async def _run_document_audit_body(
                                 timeout=max_model_call_timeout_seconds(),
                             )
                             call_bucket.record_success()
+                            if kind != "visual":
+                                _get_audit_scheduler().bucket(model_bucket_key).record_success()
                         successful_model_calls += 1
                         if attempt_idx > 0:
                             request["retries"] = attempt_idx
@@ -1482,27 +1528,34 @@ async def _run_document_audit_body(
                         info = _classify_model_call_error(call_exc)
                         ra = info.get("retry_after_seconds")
                         up_status = info.get("upstream_status")
-                        is_backpressure_signal = bool(
+                        # Only genuine HTTP 429 / explicit rate-limit shrinks shared bucket concurrency;
+                        # 502 / 503 / 504 gateway errors back off per-request without locking out sibling documents.
+                        is_rate_limit_signal = bool(
                             info["is_transient_retryable"]
-                            and (info["is_rate_limit"] or up_status in {429, 502, 503, 504})
+                            and (info["is_rate_limit"] or up_status == 429)
+                        )
+                        is_gateway_transient = bool(
+                            info["is_transient_retryable"]
+                            and not is_rate_limit_signal
+                            and up_status in {502, 503, 504}
                         )
                         if isinstance(ra, (int, float)):
                             max_retry_after_seconds = ra if max_retry_after_seconds is None else max(max_retry_after_seconds, float(ra))
-                        retry_cap = max_throttle_retries if is_backpressure_signal else max_model_retries
+                        retry_cap = max_throttle_retries if (is_rate_limit_signal or is_gateway_transient) else max_model_retries
                         if info["is_transient_retryable"] and attempt_idx < retry_cap:
                             attempt_idx += 1
-                            if is_backpressure_signal:
-                                bucket = _get_audit_scheduler().bucket(model_bucket_key)
-                                delay = bucket.record_throttle(
-                                    float(ra) if isinstance(ra, (int, float)) else None,
+                            if is_rate_limit_signal:
+                                ra_float = float(ra) if isinstance(ra, (int, float)) else None
+                                call_bucket = _get_audit_scheduler().bucket(call_bucket_key)
+                                delay = call_bucket.record_throttle(
+                                    ra_float,
                                     retry_base_seconds,
                                 )
                                 await _notify_throttle_queue()
                                 logger.warning(
-                                    "Model bucket %s throttled on %s for %s (status=%s, queued retry %d/%d, cooldown=%.2fs): %s",
-                                    model_bucket_key, kind, document_id, up_status, attempt_idx, retry_cap, delay, call_exc,
+                                    "Model bucket %s rate-limited on %s for %s (status=%s, wait+retry %d/%d, cooldown=%.2fs): %s",
+                                    call_bucket_key, kind, document_id, up_status, attempt_idx, retry_cap, delay, call_exc,
                                 )
-                                # Re-entering the loop will wait cleanly on _acquire_bucket_call_slot's FIFO queue & cooldown
                                 continue
                             if isinstance(ra, (int, float)) and 0.0 < ra <= 65.0:
                                 delay = min(65.0, float(ra) + random.uniform(0.1, 0.6))
@@ -1581,7 +1634,7 @@ async def _run_document_audit_body(
             if "stream" in runner_params:
                 call_kwargs["stream"] = True
             if "reasoning_effort" in runner_params:
-                call_kwargs["reasoning_effort"] = "low"
+                call_kwargs["reasoning_effort"] = "none"
             answer = await timed_model_call("visual", runner, call_kwargs)
             if not isinstance(answer, str) or not answer.strip():
                 raise ProviderError(
@@ -1599,7 +1652,7 @@ async def _run_document_audit_body(
                     identity_params = _explicit_param_names(identity_runner)
                     identity_kwargs: dict[str, Any] = {"skill_id": AUDIT_SKILL_ID}
                     if "reasoning_effort" in identity_params:
-                        identity_kwargs["reasoning_effort"] = "low"
+                        identity_kwargs["reasoning_effort"] = "none"
                     identity = identity_runner(**identity_kwargs)
                     if asyncio.iscoroutine(identity):
                         identity = await identity

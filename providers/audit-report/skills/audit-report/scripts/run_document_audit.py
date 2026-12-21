@@ -261,6 +261,11 @@ async def request_markdown(
     effective_max_tokens = _effective_max_tokens(model, max_tokens)
     if effective_max_tokens is not None:
         payload["max_tokens"] = effective_max_tokens
+    elif (
+        str(model.get("provider") or "").lower() == "openrouter"
+        or "openrouter.ai" in str(model.get("base_url") or "").lower()
+    ):
+        payload["max_tokens"] = 16384
     _apply_cli_reasoning_effort(payload, model, reasoning_effort)
     chunks: list[str] = []
     usage: dict = {}
@@ -335,6 +340,11 @@ async def request_visual(
     effective_max_tokens = _effective_max_tokens(model, max_tokens)
     if effective_max_tokens is not None:
         payload["max_tokens"] = effective_max_tokens
+    elif (
+        str(model.get("provider") or "").lower() == "openrouter"
+        or "openrouter.ai" in str(model.get("base_url") or "").lower()
+    ):
+        payload["max_tokens"] = 4096
     _apply_cli_reasoning_effort(payload, model, reasoning_effort)
     try:
         if client is not None:
@@ -1226,7 +1236,14 @@ def _visual_failure_details(
         for page in result.get("pages", [])
         if isinstance(page, int) and 1 <= page <= page_count
     }
-    unavailable_pages = set(range(1, page_count + 1)) - completed_pages
+    skipped_no_image_pages = {
+        int(item["page"])
+        for item in (manifest.get("pages") or [])
+        if isinstance(item, dict)
+        and isinstance(item.get("page"), int)
+        and item.get("status") == "skipped_no_image"
+    }
+    unavailable_pages = set(range(1, page_count + 1)) - completed_pages - skipped_no_image_pages
     if not unavailable_pages:
         return ""
 
@@ -1917,7 +1934,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                          rules_dir: Path | None = None,
                          visual_pdf: Path | None = None,
                          submit_visual: Callable[[str, list[dict[str, Any]]], Awaitable[str]] | None = None,
-                         visual_dpi: int = 144,
+                         visual_dpi: int = 128,
                          require_visual: bool = False,
                          visual_prepare_error: str | None = None,
                          source_metadata: dict[str, Any] | None = None,
@@ -2083,6 +2100,9 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             visual_cache_dir=page_cache_dir, read_only_cache=report_visual_cache_dir is not None,
             visual_cache_identity=visual_cache_identity,
             visual_cache_context=visual_cache_context,
+            only_visual_pages=True,
+            group_size=audit_visual.SELECTIVE_GROUP_SIZE,
+            image_format="jpeg",
         ))
         if count > 0:
             index_task = start_index_task(active_rules)
@@ -2152,10 +2172,11 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                     "reference_id": _next_material_reference_id(materials),
                 })
 
+    visual_skipped_no_images = False
     if submit_visual is not None and visual_pdf is not None:
         import audit_visual
         if parallel_results is None:
-            await _emit_progress(on_progress, "visual", 0, 1, "正在核查页面图像")
+            await _emit_progress(on_progress, "visual", 0, 1, "正在筛查并核查页面图像")
         try:
             if parallel_results is None:
                 inspection_task = asyncio.create_task(audit_visual.inspect_report(
@@ -2164,6 +2185,9 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                     visual_cache_dir=page_cache_dir, read_only_cache=report_visual_cache_dir is not None,
                     visual_cache_identity=visual_cache_identity,
                     visual_cache_context=visual_cache_context,
+                    only_visual_pages=True,
+                    group_size=audit_visual.SELECTIVE_GROUP_SIZE,
+                    image_format="jpeg",
                 ))
                 if count > 0:
                     index_task = start_index_task(active_rules)
@@ -2192,17 +2216,29 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                 page for group in visual_results for page in (group.get("pages") or [])
                 if isinstance(page, int)
             })
-            for index, result in enumerate(visual_results, start=1):
-                pages = result.get("pages") or []
-                group_number = result.get("group")
-                if not isinstance(group_number, int) or group_number < 1:
-                    group_number = ((pages[0] - 1) // audit_visual.GROUP_SIZE + 1) if pages else index
-                label = f"第 {pages[0]}–{pages[-1]} 页" if pages else f"组 {index}"
-                visual_sections.append(
-                    _report_resource("visual-group-heading.md", GROUP=str(group_number), LABEL=label)
-                    + "\n\n" + result.get("markdown", "").strip()
+            if not visual_results:
+                visual_skipped_no_images = True
+                visual_markdown = (
+                    _report_resource("visual-record-title.md")
+                    + "\n\n本报告经本地页面图像特征筛查，未发现待核查的试验照片、扫描页或曲线图表页，已自动跳过视觉模型调用。"
                 )
-            visual_markdown = _report_resource("visual-record-title.md") + "\n\n" + "\n\n---\n\n".join(visual_sections)
+            else:
+                for index, result in enumerate(visual_results, start=1):
+                    pages = result.get("pages") or []
+                    group_number = result.get("group")
+                    if not isinstance(group_number, int) or group_number < 1:
+                        group_number = ((pages[0] - 1) // audit_visual.SELECTIVE_GROUP_SIZE + 1) if pages else index
+                    label = f"第 {pages[0]}–{pages[-1]} 页" if len(pages) > 1 else (f"第 {pages[0]} 页" if pages else f"组 {index}")
+                    visual_sections.append(
+                        _report_resource("visual-group-heading.md", GROUP=str(group_number), LABEL=label)
+                        + "\n\n" + result.get("markdown", "").strip()
+                    )
+                visual_markdown = _report_resource("visual-record-title.md") + "\n\n" + "\n\n---\n\n".join(visual_sections)
+                if count > len(visual_observed_pages) > 0:
+                    skipped_cnt = count - len(visual_observed_pages)
+                    visual_markdown += (
+                        f"\n\n---\n\n> 注：其余 {skipped_cnt} 页经本地页面筛查为纯文字/表格页（无试验照片或曲线图），已自动跳过视觉模型核查。"
+                    )
             visual_incomplete = False
         except Exception as exc:  # noqa: BLE001 - visible missing stage, continue with text and partial evidence
             visual_stage_started = True
@@ -2248,16 +2284,32 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             "reference_id": _next_material_reference_id(materials),
         })
         import image_facts
-        try:
-            facts = await run_bg_audit(image_facts.scan_pdf, visual_pdf)
+        if visual_skipped_no_images:
+            facts = {
+                "pdf": str(Path(visual_pdf).resolve()),
+                "page_count": count,
+                "image_count": 0,
+                "images": [],
+                "displayed_boxes": {},
+                "exact_duplicates": [],
+                "ratio_median": None,
+                "ratio_outliers": [],
+            }
             facts_markdown = image_facts.to_markdown(facts)
             (output_dir / "image-facts.json").write_text(
                 json.dumps(facts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
-        except Exception as exc:  # noqa: BLE001 - local image facts are supplemental, not a gate
-            incomplete_reasons.append("local_image_facts_unavailable")
-            partial_failure_type = partial_failure_type or type(exc).__name__
-            facts_markdown = _report_resource("image-facts-unavailable.md")
+        else:
+            try:
+                facts = await run_bg_audit(image_facts.scan_pdf, visual_pdf)
+                facts_markdown = image_facts.to_markdown(facts)
+                (output_dir / "image-facts.json").write_text(
+                    json.dumps(facts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+            except Exception as exc:  # noqa: BLE001 - local image facts are supplemental, not a gate
+                incomplete_reasons.append("local_image_facts_unavailable")
+                partial_failure_type = partial_failure_type or type(exc).__name__
+                facts_markdown = _report_resource("image-facts-unavailable.md")
         materials.append({
             "filename": "image-facts.md",
             "kind": "visual-facts",
@@ -2270,7 +2322,15 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             on_progress, "visual", 1, 1,
             (_report_resource("visual-progress-partial.md") if visual_has_validated_groups
              else _report_resource("visual-progress-failed.md"))
-            if visual_incomplete else "页面图像核查完成",
+            if visual_incomplete else (
+                "报告无待核查图片页，已自动跳过"
+                if visual_skipped_no_images
+                else (
+                    f"页面图像核查完成（已核查 {len(visual_observed_pages)}/{count} 页含图页）"
+                    if 0 < len(visual_observed_pages) < count
+                    else "页面图像核查完成"
+                )
+            ),
         )
     elif require_visual:
         visual_markdown = _report_resource("visual-stage-not-run.md")
@@ -2370,6 +2430,24 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
              "validated": False}
             for request in index_requests if isinstance(request, dict)
         ]
+        visual_manifest_status = ""
+        try:
+            if (output_dir / "visual" / "visual.json").is_file():
+                visual_manifest_status = str(
+                    json.loads((output_dir / "visual" / "visual.json").read_text(encoding="utf-8")).get("status") or ""
+                )
+        except (OSError, ValueError):
+            visual_manifest_status = ""
+        visual_wf_status = (
+            "skipped" if (visual_skipped_no_images or visual_manifest_status == "skipped") else
+            "validated_observations" if (
+                visual_observations_validated
+                and (len(visual_observed_pages) == count or visual_manifest_status == "complete")
+            ) else
+            "partial" if visual_has_validated_groups else
+            "partial" if visual_observations_validated else
+            "failed" if visual_stage_started and visual_incomplete else "not_submitted"
+        )
         workflow_state = {
             "status": "incomplete", "page_count": count, "rule_ids": list(required_rule_ids),
             "materials": [{"reference_id": item.get("reference_id") or f"M{index:02d}",
@@ -2384,13 +2462,9 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                       "reason": "项目目录索引未能通过验证；项目、跨项目和总结阶段未提交。",
                       "attempts": index_record.get("attempts", [])},
             "requests": normalized_requests,
-            "visual": {"status": "validated_observations"
-                       if visual_observations_validated and len(visual_observed_pages) == count else
-                       "partial" if visual_has_validated_groups else
-                       "partial" if visual_observations_validated else
-                       "failed" if visual_stage_started and visual_incomplete else "not_submitted",
+            "visual": {"status": visual_wf_status,
                        "observed_pages": visual_observed_pages,
-                       "manifest_file": "visual/visual.json" if visual_stage_started else None},
+                       "manifest_file": "visual/visual.json" if (visual_stage_started or visual_manifest_status) else None},
             "projects": [], "cross_group_plan": {"status": "not_submitted"},
             "cross_review": {"status": "not_submitted"},
             "summary": {"status": "not_submitted"},
@@ -2724,18 +2798,19 @@ async def run_cli(args: argparse.Namespace) -> None:
         print(f"{event['stage']} {event['completed']}/{event['total']}: {event['message']}", flush=True)
 
     async def submit_visual(prompt: str, images: list[dict[str, Any]]) -> str:
-        print(f"Submitting visual audit request to {visual_model['model']} (effort=low, images={len(images)}).", flush=True)
+        print(f"Submitting visual audit request to {visual_model['model']} (effort=none, images={len(images)}).", flush=True)
         req_started = _time.perf_counter()
+        vis_max_tokens = min(max_tokens, 4096) if isinstance(max_tokens, int) else None
         try:
             text, usage = await request_visual(
-                visual_model, prompt, images, max_tokens,
-                reasoning_effort="low", client=shared_client, return_usage=True,
+                visual_model, prompt, images, vis_max_tokens,
+                reasoning_effort="none", client=shared_client, return_usage=True,
             )
         except Exception as exc:
             usage_records.append({
                 "stage": "visual",
                 "model": visual_model["model"],
-                "reasoning_effort": "low",
+                "reasoning_effort": "none",
                 "duration_seconds": round(_time.perf_counter() - req_started, 3),
                 "image_count": len(images),
                 "status": "failed",
@@ -2748,7 +2823,7 @@ async def run_cli(args: argparse.Namespace) -> None:
         usage_records.append({
             "stage": "visual",
             "model": visual_model["model"],
-            "reasoning_effort": "low",
+            "reasoning_effort": "none",
             "duration_seconds": round(_time.perf_counter() - req_started, 3),
             "image_count": len(images),
             "response_characters": len(text),
@@ -2765,7 +2840,7 @@ async def run_cli(args: argparse.Namespace) -> None:
             on_progress=progress,
             visual_pdf=Path(visual["pdf"]) if visual else None,
             submit_visual=submit_visual if visual else None,
-            visual_dpi=getattr(args, "visual_dpi", 144),
+            visual_dpi=getattr(args, "visual_dpi", 128),
             visual_cache_dir=getattr(args, "visual_cache_dir", None),
             rules_dir=getattr(args, "rules_dir", None),
             **({"prepared_report": prepared} if "table_supplement" in prepared else {}),
@@ -2791,7 +2866,7 @@ def main() -> int:
     parser.add_argument("--model", help="Optional text model override (reuses base_url/api_key from token config)")
     parser.add_argument("--visual-model", help="Optional model override for page-image review")
     parser.add_argument("--visual-cache-dir", type=Path, help="Optional disk cache directory for visual & material image reviews")
-    parser.add_argument("--visual-dpi", type=int, default=144, help="Page render DPI for visual review")
+    parser.add_argument("--visual-dpi", type=int, default=128, help="Page render DPI for visual review")
     parser.add_argument("--no-visual", action="store_true", help="Disable page-image visual review")
     parser.add_argument("--max-output-tokens", type=int)
     parser.add_argument("--rules-dir", type=Path, help="Explicit frozen rules snapshot directory")

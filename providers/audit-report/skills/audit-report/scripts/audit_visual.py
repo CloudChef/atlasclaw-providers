@@ -32,6 +32,9 @@ VisualCacheIdentity = Callable[[], Awaitable[str | None] | str | None]
 PAGE_MARKER = re.compile(r"(?m)^## Page (\d+)\s*$")
 GROUP_SIZE = 8
 RENDER_DPI = 144
+SELECTIVE_GROUP_SIZE = 4
+SELECTIVE_RENDER_DPI = 128
+JPEG_QUALITY = 82
 VISUAL_HEADING = re.compile(r"(?m)^### Page (\d+)\s*$")
 WRITER_LOCK_PROTOCOL = 1
 
@@ -479,8 +482,203 @@ def _read_pdf_page_count(pdf_path: Path) -> int:
             return int(pdf.page_count)
 
 
-def _render_pages(pdf_path: Path, page_numbers: list[int], dpi: int = RENDER_DPI) -> list[dict[str, Any]]:
-    """Render selected one-based PDF pages as separate PNG payloads without monopolizing `_PYMUPDF_LOCK`."""
+def _inspect_xref_visual_nature(pdf: Any, xref: int) -> tuple[str, bool]:
+    """Return `(sha256_digest, is_solid_single_color_patch)` for one embedded PDF image xref."""
+    raw_bytes: bytes | None = None
+    pil_img: Image.Image | None = None
+    if xref > 0:
+        try:
+            extracted = pdf.extract_image(xref)
+            if isinstance(extracted, dict) and isinstance(extracted.get("image"), (bytes, bytearray)):
+                raw_bytes = bytes(extracted["image"])
+                pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        except Exception:
+            pil_img = None
+    if pil_img is None and xref > 0:
+        try:
+            pix = pymupdf.Pixmap(pdf, xref)
+            if pix.n - pix.alpha != 3:
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            raw_bytes = bytes(pix.samples)
+            pil_img = Image.frombytes("RGB", (max(1, pix.width), max(1, pix.height)), raw_bytes)
+        except Exception:
+            return f"xref:{xref}", False
+    if pil_img is None:
+        return f"xref:{xref}", False
+    digest = hashlib.sha256(raw_bytes or b"").hexdigest()
+    thumb = pil_img.resize((min(24, max(1, pil_img.width)), min(24, max(1, pil_img.height))))
+    extrema = thumb.getextrema()
+    # Pure black desensitization boxes or solid single-color bars have near-zero RGB channel spread
+    if isinstance(extrema, (list, tuple)) and len(extrema) == 3 and all(
+        isinstance(ch, tuple) and len(ch) == 2 for ch in extrema
+    ):
+        spread = max(int(ch[1]) - int(ch[0]) for ch in extrema)
+        if spread <= 12:
+            return digest, True
+    return digest, False
+
+
+def detect_visual_candidate_pages(
+    pdf_path: Path,
+    text_pages: Mapping[int, str] | None = None,
+) -> list[int]:
+    """Identify 1-based PDF pages containing meaningful photos, scans, or vector charts.
+
+    Filters out pure-black/white desensitization patches, microscopic icons, and recurring
+    header/footer template logos so pure-text reports make 0 vision LLM calls and reports
+    with 1-2 photo pages only render and submit those pages.
+    """
+    pdf_path = Path(pdf_path)
+    xref_cache: dict[int, tuple[str, bool]] = {}
+    page_placements: dict[int, list[dict[str, Any]]] = {}
+    digest_pages: dict[str, set[int]] = {}
+    digest_all_margin_small: dict[str, bool] = {}
+    candidates: set[int] = set()
+
+    with _PYMUPDF_LOCK:
+        with pymupdf.open(pdf_path) as pdf:
+            page_count = int(pdf.page_count)
+            page_dims: dict[int, tuple[float, float]] = {}
+            page_vector_boxes: dict[int, list[tuple[tuple[int, int, int, int], int]]] = {}
+            box_page_occurrences: dict[tuple[int, int, int, int], set[int]] = {}
+            for page_idx in range(page_count):
+                pno = page_idx + 1
+                page = pdf[page_idx]
+                rect = page.rect
+                pw = max(1.0, float(rect.width))
+                ph = max(1.0, float(rect.height))
+                page_dims[pno] = (pw, ph)
+                page_area = pw * ph
+
+                placements: list[dict[str, Any]] = []
+                try:
+                    img_infos = page.get_image_info(xrefs=True)
+                except TypeError:
+                    img_infos = page.get_image_info()
+                for info in img_infos:
+                    bbox = pymupdf.Rect(info.get("bbox") or (0, 0, 0, 0)) * page.rotation_matrix
+                    disp_w = abs(float(bbox.width))
+                    disp_h = abs(float(bbox.height))
+                    px_w = int(info.get("width") or 0)
+                    px_h = int(info.get("height") or 0)
+                    # Skip tiny icons, thin borders, or 1x1 spacer masks
+                    if disp_w < 32.0 or disp_h < 32.0:
+                        continue
+                    if (0 < px_w < 40) or (0 < px_h < 40):
+                        continue
+                    xref = int(info.get("xref") or 0)
+                    if xref > 0:
+                        if xref not in xref_cache:
+                            xref_cache[xref] = _inspect_xref_visual_nature(pdf, xref)
+                        digest, is_solid = xref_cache[xref]
+                    else:
+                        raw_digest = info.get("digest")
+                        digest = (
+                            raw_digest.hex()
+                            if isinstance(raw_digest, (bytes, bytearray))
+                            else f"inline:{pno}:{round(bbox.x0, 1)}:{round(bbox.y0, 1)}"
+                        )
+                        is_solid = False
+                    if is_solid:
+                        continue
+                    area_ratio = (disp_w * disp_h) / page_area
+                    in_header_or_footer = (float(bbox.y1) <= ph * 0.16) or (float(bbox.y0) >= ph * 0.86)
+                    is_margin_logo_shape = in_header_or_footer and area_ratio < 0.08
+                    placements.append({
+                        "digest": digest,
+                        "area_ratio": area_ratio,
+                        "is_margin_logo_shape": is_margin_logo_shape,
+                    })
+                    digest_pages.setdefault(digest, set()).add(pno)
+                    digest_all_margin_small[digest] = (
+                        digest_all_margin_small.get(digest, True) and is_margin_logo_shape
+                    )
+                page_placements[pno] = placements
+
+                # Collect stroked vector curve / chart plot segments (excluding fill-only glyph watermarks,
+                # simple table grid lines, margin logos, and cross-page recurring watermark shapes)
+                vec_entries: list[tuple[tuple[int, int, int, int], int]] = []
+                try:
+                    drawings = page.get_drawings()
+                except Exception:
+                    drawings = []
+                for drawing in drawings:
+                    # Fill-only shapes without stroke (`color is None`) are text glyph outlines / watermarks, not line charts
+                    if drawing.get("color") is None:
+                        continue
+                    d_rect = drawing.get("rect")
+                    box_key = (0, 0, 0, 0)
+                    if d_rect is not None:
+                        dr = pymupdf.Rect(d_rect)
+                        if float(dr.y1) <= ph * 0.12 or float(dr.y0) >= ph * 0.90:
+                            continue
+                        if abs(float(dr.width)) < 8.0 and abs(float(dr.height)) < 8.0:
+                            continue
+                        box_key = (round(float(dr.x0)), round(float(dr.y0)), round(float(dr.x1)), round(float(dr.y1)))
+                    seg_cnt = 0
+                    for item in drawing.get("items") or ():
+                        if not item:
+                            continue
+                        op = item[0]
+                        if op == "c":
+                            seg_cnt += 1
+                        elif op == "l" and len(item) >= 3:
+                            p1, p2 = item[1], item[2]
+                            if abs(float(p1.x) - float(p2.x)) > 1.5 and abs(float(p1.y) - float(p2.y)) > 1.5:
+                                seg_cnt += 1
+                    if seg_cnt > 0:
+                        vec_entries.append((box_key, seg_cnt))
+                        if box_key != (0, 0, 0, 0):
+                            box_page_occurrences.setdefault(box_key, set()).add(pno)
+                page_vector_boxes[pno] = vec_entries
+
+                # Check scanned / image-only pages (very little extractable text + large bitmap)
+                if placements:
+                    raw_txt = (
+                        str(text_pages.get(pno) or "")
+                        if text_pages is not None and pno in text_pages
+                        else page.get_text("text")
+                    )
+                    body_txt = re.sub(r"(?m)^## Page \d+\s*$", "", raw_txt)
+                    non_ws_chars = len(re.sub(r"\s+", "", body_txt))
+                    if non_ws_chars < 25 and any(pl["area_ratio"] >= 0.15 for pl in placements):
+                        candidates.add(pno)
+
+            recurring_vector_watermarks = {
+                bkey
+                for bkey, bpages in box_page_occurrences.items()
+                if len(bpages) >= 3 or (page_count >= 2 and len(bpages) == page_count)
+            }
+            for pno, vec_entries in page_vector_boxes.items():
+                non_watermark_segs = sum(
+                    cnt for bkey, cnt in vec_entries if bkey not in recurring_vector_watermarks
+                )
+                if non_watermark_segs >= 24:
+                    candidates.add(pno)
+
+    recurring_header_logos = {
+        digest
+        for digest, pages_with_digest in digest_pages.items()
+        if digest_all_margin_small.get(digest, False)
+        and (len(pages_with_digest) >= 3 or (page_count >= 2 and len(pages_with_digest) == page_count))
+    }
+    for pno, placements in page_placements.items():
+        if pno in candidates:
+            continue
+        if any(pl["digest"] not in recurring_header_logos for pl in placements):
+            candidates.add(pno)
+
+    return sorted(candidates)
+
+
+def _render_pages(
+    pdf_path: Path,
+    page_numbers: list[int],
+    dpi: int = RENDER_DPI,
+    *,
+    image_format: str = "png",
+) -> list[dict[str, Any]]:
+    """Render selected one-based PDF pages as separate PNG or JPEG payloads without monopolizing `_PYMUPDF_LOCK`."""
     raw_rasters: list[tuple[int, int, int, bytes]] = []
     with _PYMUPDF_LOCK:
         pdf = pymupdf.open(pdf_path)
@@ -498,13 +696,20 @@ def _render_pages(pdf_path: Path, page_numbers: list[int], dpi: int = RENDER_DPI
         with _PYMUPDF_LOCK:
             pdf.close()
 
+    use_jpeg = str(image_format or "png").strip().lower() in {"jpeg", "jpg"}
     images: list[dict[str, Any]] = []
     for page_number, width, height, samples in raw_rasters:
         buf = io.BytesIO()
-        Image.frombytes("RGB", (width, height), samples).save(buf, format="PNG", compress_level=3)
+        pil_image = Image.frombytes("RGB", (width, height), samples)
+        if use_jpeg:
+            pil_image.save(buf, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+            media_type = "image/jpeg"
+        else:
+            pil_image.save(buf, format="PNG", compress_level=3)
+            media_type = "image/png"
         images.append({
             "data": buf.getvalue(),
-            "media_type": "image/png",
+            "media_type": media_type,
             "identifier": f"page-{page_number}",
             "page": page_number,
         })
@@ -752,7 +957,7 @@ def load_completed_visual_results(output_dir: Path) -> list[dict[str, Any]]:
         groups = manifest.get("groups")
     except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
         return []
-    if (not isinstance(manifest, dict) or manifest.get("status") not in {"complete", "failed", "cancelled"}
+    if (not isinstance(manifest, dict) or manifest.get("status") not in {"complete", "failed", "cancelled", "skipped"}
             or not isinstance(page_count, int) or page_count < 1
             or not isinstance(group_size, int) or group_size < 1
             or not isinstance(page_records, list) or len(page_records) != page_count
@@ -760,6 +965,22 @@ def load_completed_visual_results(output_dir: Path) -> list[dict[str, Any]]:
         return []
     if [p.get("page") if isinstance(p, dict) else None for p in page_records] != list(range(1, page_count + 1)):
         return []
+    is_selective = bool(manifest.get("only_visual_pages"))
+    candidate_pages = manifest.get("candidate_pages") if is_selective else None
+    if is_selective:
+        if not isinstance(candidate_pages, list) or any(
+            type(p) is not int or not (1 <= p <= page_count) for p in candidate_pages
+        ):
+            return []
+        expected_group_slices = [
+            candidate_pages[pos:pos + group_size]
+            for pos in range(0, len(candidate_pages), group_size)
+        ]
+    else:
+        expected_group_slices = [
+            list(range(start, min(start + group_size, page_count + 1)))
+            for start in range(1, page_count + 1, group_size)
+        ]
     group_counts = Counter(
         group.get("group") for group in groups
         if isinstance(group, dict) and type(group.get("group")) is int
@@ -770,11 +991,10 @@ def load_completed_visual_results(output_dir: Path) -> list[dict[str, Any]]:
         if not isinstance(group, dict) or group.get("status") != "complete":
             continue
         number = group.get("group")
-        if type(number) is not int or number < 1 or number in duplicate_groups:
+        if type(number) is not int or number < 1 or number > len(expected_group_slices) or number in duplicate_groups:
             continue
-        start = (number - 1) * group_size + 1
-        expected_pages = list(range(start, min(start + group_size, page_count + 1)))
-        expected_context = [start - 1] if start > 1 else []
+        expected_pages = expected_group_slices[number - 1]
+        expected_context = [] if is_selective else ([expected_pages[0] - 1] if expected_pages and expected_pages[0] > 1 else [])
         pages, context = group.get("pages"), group.get("context_pages")
         if (not expected_pages or pages != expected_pages or context != expected_context
                 or any(page_records[p - 1].get("status") != "complete"
@@ -805,7 +1025,14 @@ def load_completed_visual_results(output_dir: Path) -> list[dict[str, Any]]:
 
 
 def _load_complete_cache(
-    cache_dir: Path | None, page_count: int, dpi: int,
+    cache_dir: Path | None,
+    page_count: int,
+    dpi: int,
+    *,
+    expected_group_size: int = GROUP_SIZE,
+    only_visual_pages: bool = False,
+    candidate_pages: list[int] | None = None,
+    image_format: str = "png",
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Read a structurally complete visual cache from one prior attempt directory."""
     if cache_dir is None:
@@ -825,7 +1052,12 @@ def _load_complete_cache(
         cached_group_size = int(manifest.get("group_size"))
     except (TypeError, ValueError):
         return None, None
-    if cached_pages != page_count or cached_dpi != dpi or cached_group_size != GROUP_SIZE:
+    if cached_pages != page_count or cached_dpi != dpi or cached_group_size != expected_group_size:
+        return None, None
+    if bool(manifest.get("only_visual_pages")) != bool(only_visual_pages):
+        return None, None
+    cached_fmt = str(manifest.get("image_format") or "png").strip().lower()
+    if cached_fmt != str(image_format or "png").strip().lower():
         return None, None
 
     expected_page_numbers = list(range(1, page_count + 1))
@@ -833,11 +1065,20 @@ def _load_complete_cache(
     if not isinstance(pages, list) or [item.get("page") if isinstance(item, dict) else None for item in pages] != expected_page_numbers:
         return None, None
     expected_groups: list[tuple[int, list[int], list[int]]] = []
-    for start in range(1, page_count + 1, GROUP_SIZE):
-        group_number = len(expected_groups) + 1
-        group_pages = list(range(start, min(start + GROUP_SIZE, page_count + 1)))
-        context = [start - 1] if start > 1 else []
-        expected_groups.append((group_number, group_pages, context))
+    if only_visual_pages:
+        cands = list(candidate_pages or [])
+        if manifest.get("candidate_pages") != cands:
+            return None, None
+        for pos in range(0, len(cands), expected_group_size):
+            group_number = len(expected_groups) + 1
+            group_pages = cands[pos:pos + expected_group_size]
+            expected_groups.append((group_number, group_pages, []))
+    else:
+        for start in range(1, page_count + 1, expected_group_size):
+            group_number = len(expected_groups) + 1
+            group_pages = list(range(start, min(start + expected_group_size, page_count + 1)))
+            context = [start - 1] if start > 1 else []
+            expected_groups.append((group_number, group_pages, context))
     groups = manifest.get("groups")
     if not isinstance(groups, list) or len(groups) != len(expected_groups):
         return None, None
@@ -976,13 +1217,11 @@ async def _inspect_report_impl(
     visual_cache_identity: VisualCacheIdentity | None = None,
     visual_cache_context: str | None = None,
     visual_dpi: int = RENDER_DPI,
+    only_visual_pages: bool = False,
+    group_size: int | None = None,
+    image_format: str = "png",
 ) -> list[dict[str, Any]]:
-    """Render and submit every page in groups of eight, adding prior-page context.
-
-    The local workflow handles page slicing, image rendering, metadata, raw
-    response retention, and coverage only. All visible content interpretation
-    and audit judgments belong to the visual model.
-    """
+    """Render and submit report pages in bounded groups (selective image-bearing pages or full report)."""
     pdf_path, output_dir = Path(pdf_path), Path(output_dir)
     try:
         visual_dpi = int(visual_dpi)
@@ -992,6 +1231,12 @@ async def _inspect_report_impl(
         raise _VisualPreparationError(
             "visual_render_settings_invalid", "Visual render DPI must be a positive integer",
         ) from exc
+    normalized_format = "jpeg" if str(image_format or "png").strip().lower() in {"jpeg", "jpg"} else "png"
+    eff_group_size = (
+        int(group_size)
+        if isinstance(group_size, int) and group_size >= 1
+        else (SELECTIVE_GROUP_SIZE if only_visual_pages else GROUP_SIZE)
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
         page_count = await run_bg_audit(_read_pdf_page_count, pdf_path)
@@ -1000,42 +1245,118 @@ async def _inspect_report_impl(
     if page_count < 1:
         raise _VisualPreparationError("visual_pdf_empty", "Visual review requires a non-empty PDF")
     text_pages = _split_pages(report_text, page_count)
-    cache_manifest, cache_manifest_sha256 = _load_complete_cache(visual_cache_dir, page_count, visual_dpi)
+
+    candidate_pages: list[int] | None = None
+    manifest_path = output_dir / "visual.json"
+    if only_visual_pages:
+        try:
+            candidate_pages = await run_bg_audit(detect_visual_candidate_pages, pdf_path, text_pages)
+        except Exception:
+            # Fail-safe: if local image detection encounters an unexpected PDF structure, inspect all pages
+            candidate_pages = list(range(1, page_count + 1))
+        if not candidate_pages:
+            skipped_manifest: dict[str, Any] = {
+                "status": "skipped",
+                "skipped_reason": "no_visual_pages",
+                "only_visual_pages": True,
+                "candidate_pages": [],
+                "image_format": normalized_format,
+                "writer_lock_protocol": WRITER_LOCK_PROTOCOL,
+                "page_count": page_count,
+                "render_dpi": visual_dpi,
+                "group_size": eff_group_size,
+                "cache_context": visual_cache_context,
+                "pages": [
+                    {"page": page, "status": "skipped_no_image", "group": None}
+                    for page in range(1, page_count + 1)
+                ],
+                "groups": [],
+                "errors": [],
+            }
+            _save_json(manifest_path, skipped_manifest)
+            await _emit(on_progress, 0, 0, "报告无待核查图片页，已自动跳过")
+            return []
+
+    cache_manifest, cache_manifest_sha256 = _load_complete_cache(
+        visual_cache_dir,
+        page_count,
+        visual_dpi,
+        expected_group_size=eff_group_size,
+        only_visual_pages=only_visual_pages,
+        candidate_pages=candidate_pages,
+        image_format=normalized_format,
+    )
     groups: list[dict[str, Any]] = []
-    for start in range(1, page_count + 1, GROUP_SIZE):
-        page_numbers = list(range(start, min(start + GROUP_SIZE, page_count + 1)))
-        context_pages = [start - 1] if start > 1 else []
-        groups.append({
-            "group": len(groups) + 1,
-            "pages": page_numbers,
-            "context_pages": context_pages,
-            "status": "pending",
-            "response_file": f"visual/{len(groups) + 1:03d}-raw.md",
-            "prompt_sha256": None,
-            "input_prompt_sha256": None,
-            "prompt_characters": None,
-            "images": [],
-            "attempts": [],
-            "submitted": False,
-            "reused": False,
-            "cache_source": None,
-            "error_type": None,
-            "diagnostics": None,
-            "cache_identity": None,
-        })
+    page_to_group: dict[int, int] = {}
+    if only_visual_pages and candidate_pages is not None:
+        for pos in range(0, len(candidate_pages), eff_group_size):
+            page_numbers = candidate_pages[pos:pos + eff_group_size]
+            g_num = len(groups) + 1
+            for pno in page_numbers:
+                page_to_group[pno] = g_num
+            groups.append({
+                "group": g_num,
+                "pages": page_numbers,
+                "context_pages": [],
+                "status": "pending",
+                "response_file": f"visual/{g_num:03d}-raw.md",
+                "prompt_sha256": None,
+                "input_prompt_sha256": None,
+                "prompt_characters": None,
+                "images": [],
+                "attempts": [],
+                "submitted": False,
+                "reused": False,
+                "cache_source": None,
+                "error_type": None,
+                "diagnostics": None,
+                "cache_identity": None,
+            })
+    else:
+        for start in range(1, page_count + 1, eff_group_size):
+            page_numbers = list(range(start, min(start + eff_group_size, page_count + 1)))
+            context_pages = [start - 1] if start > 1 else []
+            g_num = len(groups) + 1
+            for pno in page_numbers:
+                page_to_group[pno] = g_num
+            groups.append({
+                "group": g_num,
+                "pages": page_numbers,
+                "context_pages": context_pages,
+                "status": "pending",
+                "response_file": f"visual/{g_num:03d}-raw.md",
+                "prompt_sha256": None,
+                "input_prompt_sha256": None,
+                "prompt_characters": None,
+                "images": [],
+                "attempts": [],
+                "submitted": False,
+                "reused": False,
+                "cache_source": None,
+                "error_type": None,
+                "diagnostics": None,
+                "cache_identity": None,
+            })
     manifest: dict[str, Any] = {
         "status": "running",
         "writer_lock_protocol": WRITER_LOCK_PROTOCOL,
         "page_count": page_count,
         "render_dpi": visual_dpi,
-        "group_size": GROUP_SIZE,
+        "group_size": eff_group_size,
+        "image_format": normalized_format,
+        **({"only_visual_pages": True, "candidate_pages": candidate_pages} if only_visual_pages else {}),
         "cache_context": visual_cache_context,
-        "pages": [{"page": page, "status": "pending", "group": (page - 1) // GROUP_SIZE + 1}
-                  for page in range(1, page_count + 1)],
+        "pages": [
+            (
+                {"page": page, "status": "pending", "group": page_to_group[page]}
+                if page in page_to_group
+                else {"page": page, "status": "skipped_no_image", "group": None}
+            )
+            for page in range(1, page_count + 1)
+        ],
         "groups": groups,
         "errors": [],
     }
-    manifest_path = output_dir / "visual.json"
     visual_max_concurrency = max(1, int(os.environ.get("AUDIT_VISUAL_MAX_CONCURRENCY", "8")))
     semaphore = asyncio.Semaphore(visual_max_concurrency)
     completed = 0
@@ -1049,7 +1370,9 @@ async def _inspect_report_impl(
         async with semaphore:
             try:
                 try:
-                    images = await run_bg_audit(_render_pages, pdf_path, image_pages, visual_dpi)
+                    images = await run_bg_audit(
+                        lambda: _render_pages(pdf_path, image_pages, visual_dpi, image_format=normalized_format),
+                    )
                 except Exception as exc:
                     raise _VisualPreparationError(
                         "visual_page_render_failed", "Visual page rendering failed",
@@ -1172,10 +1495,46 @@ async def _inspect_report_impl(
                         }
                         raise
                     except Exception as exc:
-                        attempt["status"] = "failed"
-                        attempt["error_type"] = type(exc).__name__
-                        attempt["diagnostics"] = _safe_diagnostics(exc)
-                        raise
+                        diag = _safe_diagnostics(exc)
+                        # If a multi-page group hits a 502/503/504 gateway payload error, automatically
+                        # split into single-page sub-requests before failing the group.
+                        can_split_gateway = (
+                            attempt_number == 0
+                            and len(page_numbers) > 1
+                            and diag.get("status") in {502, 503, 504}
+                            and diag.get("category") not in {"empty_text", "agent_validation", "validation_error"}
+                        )
+                        if can_split_gateway:
+                            sub_sections: list[str] = []
+                            by_page_img = {img["page"]: img for img in image_payload}
+                            try:
+                                for single_pno in page_numbers:
+                                    single_prompt = await run_bg_audit(
+                                        lambda p=single_pno: _build_visual_prompt(
+                                            text_pages[p], [p], [], page_count=page_count, rules_dir=rules_dir,
+                                        ),
+                                    )
+                                    single_raw = await submit_visual(single_prompt, [by_page_img[single_pno]])
+                                    _validate_response(single_raw, [single_pno], [])
+                                    sub_sections.append(single_raw.strip())
+                                raw = "\n\n".join(sub_sections)
+                                attempt["split_fallback_pages"] = list(page_numbers)
+                            except asyncio.CancelledError:
+                                attempt["status"] = "cancelled"
+                                attempt["diagnostics"] = {
+                                    "category": "cancelled", "type": "CancelledError", "causes": [],
+                                }
+                                raise
+                            except Exception as split_exc:
+                                attempt["status"] = "failed"
+                                attempt["error_type"] = type(split_exc).__name__
+                                attempt["diagnostics"] = _safe_diagnostics(split_exc)
+                                raise
+                        else:
+                            attempt["status"] = "failed"
+                            attempt["error_type"] = type(exc).__name__
+                            attempt["diagnostics"] = diag
+                            raise
                     actual_identity = getattr(raw, "cache_identity", None)
                     group["cache_identity"] = (
                         actual_identity if isinstance(actual_identity, str) and actual_identity else None
@@ -1347,6 +1706,9 @@ async def inspect_report(
     visual_cache_context: str | None = None,
     visual_dpi: int = RENDER_DPI,
     read_only_cache: bool = False,
+    only_visual_pages: bool = False,
+    group_size: int | None = None,
+    image_format: str = "png",
 ) -> list[dict[str, Any]]:
     """Run an exclusive, recoverable visual attempt with preparation diagnostics."""
     output_dir = Path(output_dir)
@@ -1374,6 +1736,9 @@ async def inspect_report(
                 visual_cache_identity=visual_cache_identity,
                 visual_cache_context=visual_cache_context,
                 visual_dpi=visual_dpi,
+                only_visual_pages=only_visual_pages,
+                group_size=group_size,
+                image_format=image_format,
             )
         except Exception as exc:
             try:

@@ -2197,26 +2197,50 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
 
     # 4. Report page visual review
     if vis_data is not None:
-        v_pages = [p for p in (vis_data.get("pages") or []) if isinstance(p, dict)]
-        v_groups = [g for g in (vis_data.get("groups") or []) if isinstance(g, dict)]
-        v_total = int(vis_data.get("page_count") or len(v_pages) or page_count or 0)
-        v_done = sum(1 for p in v_pages if _normalize_stage_status(p.get("status")) == "complete")
-        v_errs = len(vis_data.get("errors") or [])
-        v_status = _normalize_stage_status(vis_data.get("status"), "running")
-        if v_status == "complete" and v_total and v_done == 0:
-            v_done = v_total
-        detail_parts = [f"已核查 {v_done}/{v_total} 页"] if v_total else []
-        if v_errs:
-            detail_parts.append(f"{v_errs} 页识别异常")
-        vis_stage = {
-            "key": "visual", "label": "报告页面图像核查", "status": v_status,
-            "completed": v_done, "total": v_total,
-            "duration_seconds": None, "detail": " · ".join(detail_parts),
-        }
-        if v_status in {"failed", "needs_review"} or v_errs > 0:
-            v_hint = _collect_stage_error_hint(vis_data, *v_groups, is_visual=True)
-            if v_hint:
-                vis_stage["error_hint"] = v_hint
+        raw_vis_status = str(vis_data.get("status") or "").strip().lower()
+        if raw_vis_status == "skipped":
+            vis_stage = {
+                "key": "visual", "label": "报告页面图像核查", "status": "skipped",
+                "completed": 0, "total": 0,
+                "duration_seconds": 0.0, "detail": "报告无待核查图片页，已自动跳过",
+            }
+        else:
+            v_pages = [p for p in (vis_data.get("pages") or []) if isinstance(p, dict)]
+            v_groups = [g for g in (vis_data.get("groups") or []) if isinstance(g, dict)]
+            v_total = int(vis_data.get("page_count") or len(v_pages) or page_count or 0)
+            v_errs = len(vis_data.get("errors") or [])
+            v_status = _normalize_stage_status(vis_data.get("status"), "running")
+            is_selective_vis = bool(vis_data.get("only_visual_pages")) and isinstance(vis_data.get("candidate_pages"), list)
+            if is_selective_vis:
+                cand_set = {int(x) for x in vis_data["candidate_pages"] if isinstance(x, int)}
+                cand_total = len(cand_set)
+                cand_done = sum(
+                    1 for p in v_pages
+                    if p.get("page") in cand_set and _normalize_stage_status(p.get("status")) == "complete"
+                )
+                if v_status == "complete" and cand_total and cand_done == 0:
+                    cand_done = cand_total
+                skipped_cnt = max(0, v_total - cand_total)
+                skip_note = f"（其余 {skipped_cnt} 页纯文字已跳过）" if skipped_cnt else ""
+                detail_parts = [f"已核查 {cand_done}/{cand_total} 页含图页{skip_note}"] if cand_total else []
+                v_done_display, v_total_display = cand_done, cand_total
+            else:
+                v_done = sum(1 for p in v_pages if _normalize_stage_status(p.get("status")) == "complete")
+                if v_status == "complete" and v_total and v_done == 0:
+                    v_done = v_total
+                detail_parts = [f"已核查 {v_done}/{v_total} 页"] if v_total else []
+                v_done_display, v_total_display = v_done, v_total
+            if v_errs:
+                detail_parts.append(f"{v_errs} 页识别异常")
+            vis_stage = {
+                "key": "visual", "label": "报告页面图像核查", "status": v_status,
+                "completed": v_done_display, "total": v_total_display,
+                "duration_seconds": None, "detail": " · ".join(detail_parts),
+            }
+            if v_status in {"failed", "needs_review"} or v_errs > 0:
+                v_hint = _collect_stage_error_hint(vis_data, *v_groups, is_visual=True)
+                if v_hint:
+                    vis_stage["error_hint"] = v_hint
     elif wf_data is not None or doc_status == "completed":
         vis_stage = {"key": "visual", "label": "报告页面图像核查", "status": "complete" if doc_status == "completed" else "skipped", "completed": page_count, "total": page_count, "duration_seconds": None, "detail": ""}
     elif doc_status == "running" and prep_stage["status"] == "complete":
@@ -2393,6 +2417,15 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             )
             if p_hint:
                 proj_stage["error_hint"] = p_hint
+    elif idx_stage["status"] == "complete" and not discovered_projects and (
+        str(wf.get("status") or "") in {"complete", "needs_review"}
+        or str((wf.get("cross_group_plan") or {}).get("mode") or "") == "zero_projects_skip"
+    ):
+        proj_stage = {
+            "key": "projects", "label": "分项检测审核", "status": "skipped",
+            "completed": 0, "total": 0, "duration_seconds": 0.0,
+            "detail": "未识别到检测项目，已直接跳过", "items": [],
+        }
     else:
         proj_stage = {"key": "projects", "label": "分项检测审核", "status": "pending", "completed": 0, "total": len(discovered_projects), "duration_seconds": None, "detail": "", "items": []}
 
@@ -2466,12 +2499,22 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
             if cg_hint:
                 cg_stage["error_hint"] = cg_hint
     elif cg_plan is not None or plan_reqs:
-        p_st = _normalize_stage_status((cg_plan or {}).get("status"), "running")
-        if p_st == "complete" and not cg_reqs and not wf_groups:
+        raw_plan_st = str((cg_plan or {}).get("status") or "").strip().lower()
+        p_st = _normalize_stage_status(raw_plan_st, "running")
+        if (raw_plan_st == "skipped" or p_st in {"complete", "skipped"}) and not cg_reqs and not wf_groups:
+            skip_detail = (
+                "单项目报告（公共页已合并核查，无需跨项目对比）"
+                if plan_mode == "single_project_skip_cross"
+                else (
+                    "未识别到检测项目，已直接跳过"
+                    if plan_mode == "zero_projects_skip"
+                    else "无需额外跨项目核查"
+                )
+            )
             cg_stage = {
                 "key": "cross_review", "label": "公共页与跨项目一致性核查",
                 "status": "skipped", "completed": 0, "total": 0, "duration_seconds": 0.0,
-                "detail": "无需额外跨项目核查", "items": [],
+                "detail": skip_detail, "items": [],
             }
         else:
             cg_stage = {
@@ -2504,7 +2547,9 @@ def _build_document_progress_payload(context: Any, document: dict[str, Any]) -> 
         ev_errs = len((delivery_data or {}).get("evidence_errors") or [])
         summ_mode = str(summ_meta.get("mode") or "")
         dedup_cnt = int(summ_meta.get("dedup_merged_count") or 0)
-        if summ_mode == "local_single_project_fast_path":
+        if summ_mode == "local_zero_project_fast_path":
+            summ_label = "未识别到检测项目，已快速生成结论"
+        elif summ_mode == "local_single_project_fast_path":
             summ_label = "单项目本地快速汇总完成"
         elif summ_mode == "local_deterministic_summary":
             summ_label = f"本地汇总去重完成（合并 {dedup_cnt} 项重复）" if dedup_cnt > 0 else "本地综合汇总完成"

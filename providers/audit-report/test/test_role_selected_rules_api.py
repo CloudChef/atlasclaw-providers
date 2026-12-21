@@ -262,11 +262,12 @@ async def test_role_snapshot_drives_real_prompt_builders_and_full_workflow(tmp_p
         "## Page 1\n样品名称：门板", [], 1, submit, tmp_path / "run",
         rules_dir=Path(snapshot["rules_dir"]),
     )
-    assert len(prompts) == 5
+    assert len(prompts) == 2
     assert "### 规则核查" in prompts[1]
     assert "R46" not in result
     manifest = json.loads((tmp_path / "run/workflow.json").read_text(encoding="utf-8"))
     assert manifest["projects"][0]["status"] == "complete"
+    assert manifest["cross_review"]["status"] == "skipped"
     assert manifest["summary"]["status"] == "complete"
 
 

@@ -1285,6 +1285,53 @@ _NUMERIC_SKIP_LINE_RE = re.compile(
     re.I,
 )
 _SPACED_NA_RE = re.compile(r"(?i)(?<![A-Za-z])(?:N\s+/\s*A|N\s*/\s+A)(?![A-Za-z])")
+_NUMERIC_SERIES_LINE_RE = re.compile(r"^\s*(?:[+-]?\d+\.\d+|[+-]?\d+)(?:\s+(?:[+-]?\d+\.\d+|[+-]?\d+)){2,}\s*$")
+_PRE_LABEL_RE = re.compile(r"(?:试验前|测试前|实验前|初始|Pre-?test|Initial)", re.I)
+_POST_LABEL_RE = re.compile(r"(?:试验后|测试后|实验后|最终|Post-?test|After)", re.I)
+_CHANGE_LABEL_RE = re.compile(r"(?:变化率|变化|衰减率|降低率|Change\s*rate|Change)", re.I)
+
+
+def _extract_labeled_numeric_rows(page_lines: list[tuple[int, str]]) -> list[dict[str, Any]]:
+    """Extract horizontal multi-column numeric data rows paired with their preceding Pre/Post/Change labels."""
+    rows: list[dict[str, Any]] = []
+    last_numeric_idx = -1
+    for idx, (line_no, text) in enumerate(page_lines):
+        stripped = text.strip()
+        if not stripped or not _NUMERIC_SERIES_LINE_RE.match(stripped):
+            continue
+        tokens = stripped.split()
+        # Exclude pure integer index headers like `1 2 3 4 5 6`
+        if not any("." in tok for tok in tokens):
+            last_numeric_idx = idx
+            continue
+        try:
+            values = [float(tok) for tok in tokens]
+        except ValueError:
+            continue
+        start_k = max(last_numeric_idx + 1, idx - 4)
+        ctx_parts = [
+            page_lines[k][1].strip()
+            for k in range(start_k, idx)
+            if page_lines[k][1].strip() and not _NUMERIC_SERIES_LINE_RE.match(page_lines[k][1].strip())
+        ]
+        last_numeric_idx = idx
+        ctx = " ".join(ctx_parts[-2:])
+        role = ""
+        if _CHANGE_LABEL_RE.search(ctx):
+            role = "change"
+        elif _POST_LABEL_RE.search(ctx):
+            role = "post"
+        elif _PRE_LABEL_RE.search(ctx):
+            role = "pre"
+        rows.append({
+            "line_no": line_no,
+            "tokens": tokens,
+            "values": values,
+            "decimals": [len(tok.split(".")[1]) if "." in tok else 0 for tok in tokens],
+            "role": role,
+            "context": ctx,
+        })
+    return rows
 
 
 def _op_env_format_and_numeric(pages: dict[int, list[tuple[int, str]]]) -> dict[str, Any]:
@@ -1292,6 +1339,7 @@ def _op_env_format_and_numeric(pages: dict[int, list[tuple[int, str]]]) -> dict[
     humids: list[dict[str, Any]] = []
     decimal_inconsistencies: list[dict[str, Any]] = []
     na_space_anomalies: list[dict[str, Any]] = []
+    rate_change_anomalies: list[dict[str, Any]] = []
 
     for pno, page_lines in sorted(pages.items()):
         joined = "\n".join(text for _, text in page_lines)
@@ -1350,12 +1398,80 @@ def _op_env_format_and_numeric(pages: dict[int, list[tuple[int, str]]]) -> dict[
                 ),
             })
 
+        series_rows = _extract_labeled_numeric_rows(page_lines)
+        for s_row in series_rows:
+            if len(s_row["tokens"]) >= 4:
+                s_counts = Counter(s_row["decimals"])
+                if len(s_counts) > 1:
+                    s_ranked = s_counts.most_common()
+                    s_maj_dec, s_maj_cnt = s_ranked[0]
+                    if s_maj_cnt > s_ranked[1][1]:
+                        s_outliers = [
+                            f"第{col_idx + 1}项「{tok}」({dec}位)"
+                            for col_idx, (tok, dec) in enumerate(zip(s_row["tokens"], s_row["decimals"]))
+                            if dec != s_maj_dec
+                        ]
+                        decimal_inconsistencies.append({
+                            "page": pno,
+                            "unit": s_row["role"] or "table_row",
+                            "majority_decimals": s_maj_dec,
+                            "majority_count": s_maj_cnt,
+                            "total_count": len(s_row["tokens"]),
+                            "outliers": s_outliers[:8],
+                            "detail": (
+                                f"Page {pno} L{s_row['line_no']} 同行实测数据序列共 {len(s_row['tokens'])} 项，"
+                                f"大多数（{s_maj_cnt} 项）为 {s_maj_dec} 位小数，少数项数位不一致：{', '.join(s_outliers[:5])}"
+                            ),
+                        })
+
+        for r_idx in range(len(series_rows) - 2):
+            pre_r, post_r, chg_r = series_rows[r_idx], series_rows[r_idx + 1], series_rows[r_idx + 2]
+            if (
+                pre_r["role"] == "pre"
+                and post_r["role"] == "post"
+                and chg_r["role"] == "change"
+                and len(pre_r["values"]) == len(post_r["values"]) == len(chg_r["values"])
+            ):
+                for col_idx, (pre_v, post_v, chg_v, chg_tok) in enumerate(
+                    zip(pre_r["values"], post_r["values"], chg_r["values"], chg_r["tokens"]),
+                    start=1,
+                ):
+                    if abs(pre_v) < 1e-9:
+                        continue
+                    drop_pct = (pre_v - post_v) / pre_v * 100.0
+                    signed_pct = (post_v - pre_v) / pre_v * 100.0
+                    abs_pct = abs(drop_pct)
+                    best_expected = min(
+                        (drop_pct, signed_pct, abs_pct),
+                        key=lambda cand: abs(cand - chg_v),
+                    )
+                    diff = abs(best_expected - chg_v)
+                    if diff > 0.15:
+                        rate_change_anomalies.append({
+                            "page": pno,
+                            "pre_line_no": pre_r["line_no"],
+                            "post_line_no": post_r["line_no"],
+                            "change_line_no": chg_r["line_no"],
+                            "column": col_idx,
+                            "pre": pre_v,
+                            "post": post_v,
+                            "reported_change": chg_tok,
+                            "expected_change": round(best_expected, 2),
+                            "detail": (
+                                f"Page {pno} 第 {col_idx} 列（试验前 L{pre_r['line_no']}={pre_v}，"
+                                f"试验后 L{post_r['line_no']}={post_v}，变化率 L{chg_r['line_no']}={chg_tok}%）："
+                                f"按变化率公式复算应为 {best_expected:.2f}%，报告填写 {chg_tok}%，偏差 {diff:.2f} 个百分点"
+                            ),
+                        })
+
     summary_parts: list[str] = []
     if temps or humids:
         summary_parts.append(
             f"抽取温度 {len(temps)} 处({', '.join(t['value'] + '℃(' + str(t['decimals']) + '位小数)' for t in temps[:4])})，"
             f"湿度 {len(humids)} 处({', '.join(h['value'] + '%RH(' + str(h['decimals']) + '位小数)' for h in humids[:4])})。"
         )
+    if rate_change_anomalies:
+        summary_parts.append("检出变化率计算偏差：" + "；".join(r["detail"] for r in rate_change_anomalies[:6]))
     if decimal_inconsistencies:
         summary_parts.append("；".join(d["detail"] for d in decimal_inconsistencies[:6]))
     if na_space_anomalies:
@@ -1364,9 +1480,10 @@ def _op_env_format_and_numeric(pages: dict[int, list[tuple[int, str]]]) -> dict[
         "operator": "env_format_and_numeric_check",
         "temperatures": temps,
         "humidities": humids,
+        "rate_change_anomalies": rate_change_anomalies,
         "decimal_inconsistencies": decimal_inconsistencies,
         "na_space_anomalies": na_space_anomalies,
-        "summary": " ".join(summary_parts) if summary_parts else "未抽取到环境温湿度、数位不一致或空值空格异常。",
+        "summary": " ".join(summary_parts) if summary_parts else "未抽取到环境温湿度、变化率计算偏差、数位不一致或空值空格异常。",
     }
 
 
@@ -1458,6 +1575,8 @@ def run_active_operators(
                     f"({m['ledger_sheet']}!R{m['ledger_row']}) | 差异/状态: {'; '.join(m['differences']) or '一致'} | 原行: {m['ledger_row_text'][:180]}"
                 )
         elif op == "env_format_and_numeric_check":
+            for item in (payload.get("rate_change_anomalies") or [])[:10]:
+                md_lines.append(f"- **变化率/百分比计算复核偏差（R42/R41/R44 确定性复算）**：{item['detail']}")
             for item in (payload.get("decimal_inconsistencies") or [])[:10]:
                 md_lines.append(f"- **小数位数多数基准差异（R40 增强）**：{item['detail']}")
             for item in (payload.get("na_space_anomalies") or [])[:10]:
