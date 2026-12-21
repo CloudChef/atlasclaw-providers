@@ -4777,8 +4777,9 @@ async def batch_confirm_and_start_audit_for_awaiting(
     acknowledged_declaration: bool,
     acknowledged_residual_risks: bool,
     client_ip: str = "",
+    start_audit: bool = True,
 ) -> dict[str, Any]:
-    """Confirm an `awaiting_confirmation` bundle in batch mode and start AI audit via the standard SHA-256 gate."""
+    """Confirm an `awaiting_confirmation` bundle in batch mode (and optionally start AI audit) via the SHA-256 gate."""
     host = context.host
     des_root, manifest = await run_in_bg_desens(_load_active_manifest, host, document)
     norm_terms = _normalize_custom_terms(manifest.get("custom_terms"))
@@ -4937,7 +4938,7 @@ async def batch_confirm_and_start_audit_for_awaiting(
             "bundle_sha256": live_bundle_sha,
             "acknowledged_declaration": acknowledged_declaration,
             "acknowledged_residual_risks": acknowledged_residual_risks,
-            "start_audit": True,
+            "start_audit": bool(start_audit),
         },
         client_ip=client_ip,
     )

@@ -463,6 +463,17 @@
       "timeout_seconds": 180
     },
     {
+      "id": "documents.batch_confirm_desensitization",
+      "method": "POST",
+      "path": "documents/batch-confirm-desensitization",
+      "module": "api/handlers.py",
+      "handler": "batch_confirm_desensitization_documents",
+      "capability": "audit",
+      "access": "user",
+      "response": "json",
+      "timeout_seconds": 180
+    },
+    {
       "id": "documents.batch_audit",
       "method": "POST",
       "path": "documents/batch-audit",

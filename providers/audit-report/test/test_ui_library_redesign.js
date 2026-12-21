@@ -214,7 +214,7 @@ test('selection toolbar enables batch desensitize and batch audit according to s
     selectedDocumentCount: { textContent: '' },
     documentSelectAllPage: { disabled: true, textContent: '' },
     documentClearSelection: { disabled: true },
-    documentBatchDesensitize: { disabled: true },
+    documentBatchDesensitize: { disabled: true, textContent: '', dataset: {} },
     documentBatchAudit: { disabled: true },
     documentBatchDelete: { disabled: true },
   });
@@ -223,13 +223,14 @@ test('selection toolbar enables batch desensitize and batch audit according to s
     initialLoading: false,
     items: [
       { id: 'raw-1', status: 'pending', desensitization_status: '' },
+      { id: 'await-1', status: 'awaiting_confirmation', desensitization_status: 'awaiting_confirmation' },
       { id: 'conf-1', status: 'pending', desensitization_status: 'confirmed', has_confirmation_receipt: true },
       { id: 'run-1', status: 'running', desensitization_status: 'confirmed' },
     ],
     uploadedDocuments: Object.create(null),
     documentPage: 1,
     documentPageSize: 20,
-    documentTotal: 3,
+    documentTotal: 4,
     selectedDocuments: new Set(['raw-1']),
   };
   const renderTable = helper('renderTable', {
@@ -241,26 +242,44 @@ test('selection toolbar enables batch desensitize and batch audit according to s
     t: key => key,
   });
 
-  // Raw doc selected -> batch desensitize enabled, batch audit disabled
+  // Raw doc selected -> desensitize enabled ('batchDesensitize'), submit audit disabled
   renderTable();
   assert.equal(els.documentBatchDesensitize.disabled, false);
+  assert.equal(els.documentBatchDesensitize.textContent, 'batchDesensitize');
+  assert.equal(els.documentBatchDesensitize.dataset.mode, 'desensitize');
   assert.equal(els.documentBatchAudit.disabled, true);
   assert.equal(els.documentSelectAllPage.textContent, 'selectAllPage');
 
-  // Confirmed doc selected -> both batch desensitize and batch audit enabled
+  // Awaiting confirmation doc selected -> button flips to 'confirmDesensitizeDone' ('确认完成脱敏'), submit audit stays disabled!
+  st.selectedDocuments = new Set(['await-1']);
+  renderTable();
+  assert.equal(els.documentBatchDesensitize.disabled, false);
+  assert.equal(els.documentBatchDesensitize.textContent, 'confirmDesensitizeDone');
+  assert.equal(els.documentBatchDesensitize.dataset.mode, 'confirm');
+  assert.equal(els.documentBatchAudit.disabled, true);
+
+  // Mixed awaiting + confirmed -> still requires confirming awaiting first ('confirmDesensitizeDone'), submit audit disabled!
+  st.selectedDocuments = new Set(['await-1', 'conf-1']);
+  renderTable();
+  assert.equal(els.documentBatchDesensitize.textContent, 'confirmDesensitizeDone');
+  assert.equal(els.documentBatchAudit.disabled, true);
+
+  // Confirmed doc selected -> desensitize returns to 'batchDesensitize' and submit audit becomes enabled!
   st.selectedDocuments = new Set(['conf-1']);
   renderTable();
   assert.equal(els.documentBatchDesensitize.disabled, false);
+  assert.equal(els.documentBatchDesensitize.textContent, 'batchDesensitize');
+  assert.equal(els.documentBatchDesensitize.dataset.mode, 'desensitize');
   assert.equal(els.documentBatchAudit.disabled, false);
 
-  // Only running doc selected -> neither batch desensitize nor batch audit enabled
+  // Only running doc selected -> neither desensitize nor submit audit enabled
   st.selectedDocuments = new Set(['run-1']);
   renderTable();
   assert.equal(els.documentBatchDesensitize.disabled, true);
   assert.equal(els.documentBatchAudit.disabled, true);
 
   // All on page selected -> button toggles to unselectAllPage
-  st.selectedDocuments = new Set(['raw-1', 'conf-1', 'run-1']);
+  st.selectedDocuments = new Set(['raw-1', 'await-1', 'conf-1', 'run-1']);
   renderTable();
   assert.equal(els.documentSelectAllPage.textContent, 'unselectAllPage');
 });
