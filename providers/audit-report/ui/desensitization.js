@@ -720,7 +720,7 @@ export function createDesensitizationController(deps) {
     if (!els.desensQueueBadge) return;
     if (wb.queue.length > 0) {
       els.desensQueueBadge.hidden = false;
-      els.desensQueueBadge.textContent = `批量队列：剩余 ${wb.queue.length} 份待确认`;
+      els.desensQueueBadge.textContent = `待确认队列：剩余 ${wb.queue.length} 份`;
     } else {
       els.desensQueueBadge.hidden = true;
     }
@@ -1583,7 +1583,7 @@ export function createDesensitizationController(deps) {
       const listHtml = warnItems.map(i => `<li><strong>${escapeHtml(i.file_name)}</strong>：${(i.residual_warnings || []).slice(0, 5).map(w => `${escapeHtml(w.reason || '')}（<code>${escapeHtml(w.snippet || '')}</code>）`).join('；')}</li>`).join('');
       const nextHint = startAudit
         ? '如确认均为非敏感信息，点击「已核实非敏感，确认放行」将正式启动 AI 审核；否则请取消并返回继续脱敏。'
-        : '如确认均为非敏感信息，点击「已核实非敏感，确认放行」将保存脱敏确认（可稍后在列表勾选批量提交审核）；否则请取消并返回继续脱敏。';
+        : '如确认均为非敏感信息，点击「已核实非敏感，确认放行」将保存脱敏确认（可稍后在列表勾选后点击「提交审核」）；否则请取消并返回继续脱敏。';
       openManagementDialog(
         '确认疑似敏感残留项',
         `<p>当前仍有 <strong>${prog.totalWarnings}</strong> 处疑似敏感残留告警未清除，请逐项确认是否均为非敏感技术信息：</p><ul class="desens-confirm-warn-list">${listHtml}</ul><p class="muted">${nextHint}</p>`,
@@ -1622,7 +1622,7 @@ export function createDesensitizationController(deps) {
       });
       const okMsg = startAudit
         ? '脱敏已人工确认并正式开始 AI 审核'
-        : '已完成脱敏确认，可在列表勾选后批量提交审核';
+        : '已完成脱敏确认，可在列表勾选后点击「提交审核」';
       showToast(okMsg, 'success');
       notifyCore(okMsg, 'success');
       clearPoll();
@@ -1653,7 +1653,7 @@ export function createDesensitizationController(deps) {
       els.desensConfirmButton.textContent = '确认符合脱敏规范并开始 AI 审核';
       if (els.desensConfirmOnlyButton) {
         els.desensConfirmOnlyButton.classList?.remove('is-loading');
-        els.desensConfirmOnlyButton.textContent = '确认脱敏（稍后批量审核）';
+        els.desensConfirmOnlyButton.textContent = '仅确认脱敏';
       }
       renderSignoffBar();
     }
