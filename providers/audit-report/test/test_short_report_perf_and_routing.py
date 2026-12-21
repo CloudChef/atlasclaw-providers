@@ -668,4 +668,91 @@ def test_deterministic_rate_of_change_and_row_decimal_precheck() -> None:
     assert "17.78%" in md and "20.78%" in md
 
 
+@pytest.mark.asyncio
+async def test_material_image_cache_parses_h3_and_skips_second_vision_call(tmp_path: Path) -> None:
+    """Multi-image transcriptions using `### <identifier>` headings must populate `_visual_cache` and skip LLM calls on subsequent runs."""
+    import audit_visual
+
+    img1 = tmp_path / "logo1.png"
+    img2 = tmp_path / "formula2.png"
+    img1.write_bytes(b"fake-png-bytes-1")
+    img2.write_bytes(b"fake-png-bytes-2")
+    id1 = "M02:ledger.xlsx:Sheet1!B1:image1.png:aa7fa5a4f9bb"
+    id2 = "M04:rules.xlsx:Sheet1!D45:image1.png:9c43f321178d"
+    items = [
+        {"path": str(img1), "identifier": id1, "sheet": "Sheet1", "cell": "B1", "media_type": "image/png"},
+        {"path": str(img2), "identifier": id2, "sheet": "Sheet1", "cell": "D45", "media_type": "image/png"},
+    ]
+    calls = 0
+
+    async def fake_submit_visual(prompt: str, payload: list[dict]) -> str:
+        nonlocal calls
+        calls += 1
+        return (
+            f"### {id1}\n\n- **Logo:** GDTS 帅测检测\n\n---\n\n"
+            f"### {id2}\n\n- **Formula:** (pre - post) / pre * 100%\n"
+        )
+
+    cache_dir = tmp_path / "_visual_cache"
+    out1 = await audit_visual.transcribe_material_images(
+        items, fake_submit_visual, tmp_path / "run1",
+        visual_cache_dir=cache_dir, visual_cache_identity="qwen3.7-plus",
+    )
+    assert calls == 1
+    assert id1 in out1 and id2 in out1
+
+    # Second run on another document sharing the same tenant `_visual_cache` MUST make 0 vision calls!
+    out2 = await audit_visual.transcribe_material_images(
+        items, fake_submit_visual, tmp_path / "run2",
+        visual_cache_dir=cache_dir, visual_cache_identity="qwen3.7-plus",
+    )
+    assert calls == 1
+    assert "GDTS 帅测检测" in out2 and "(pre - post) / pre * 100%" in out2
+    m2 = json.loads((tmp_path / "run2" / "material-visual.json").read_text(encoding="utf-8"))
+    assert m2["cache_hit"] is True
+    assert all(im["status"] == "cached" and im["cached"] is True for im in m2["images"])
+
+
+def test_page_agnostic_visual_facts_eager_and_supplement_project_prefetch() -> None:
+    """Page-agnostic compact visual-facts must be eager, and supplement PDFs must prefetch project-title stems."""
+    import audit_evidence
+    import audit_workflow
+
+    materials = [
+        {
+            "reference_id": "M01",
+            "filename": "Q-JLY-spec.pdf",
+            "kind": "supplement",
+            "content": "\n".join([f"第{i}条 通用技术要求说明" for i in range(1, 180)] + [
+                "4.5 短周期热老化：85±2℃ 保持 24h 后表面不得出现起泡、裂纹或变形。"
+            ]),
+            "sha256": "a" * 64,
+        },
+        {
+            "reference_id": "M05",
+            "filename": "embedded-material-images.md",
+            "kind": "visual-facts",
+            "content": "## M04:rules.xlsx:Sheet1!D45:image1.png\n变化率计算公式图片描述",
+            "sha256": "b" * 64,
+        },
+        {
+            "reference_id": "M07",
+            "filename": "image-facts.md",
+            "kind": "visual-facts",
+            "content": "# 本地图片尺寸事实\n\n- 图片数量：0\n",
+            "sha256": "c" * 64,
+        },
+    ]
+    eager = audit_workflow._materials_for_project(materials, 1, 3)
+    eager_ids = {item["reference_id"] for item in eager}
+    assert "M05" in eager_ids and "M07" in eager_ids
+
+    store = audit_evidence.EvidenceStore(materials, "## Page 1\n3.1 耐短周期热老化\n", 1)
+    hits = store.prefetch_supplement_matches("3.1 耐短周期热老化", ["M01"])
+    assert len(hits) == 1
+    assert hits[0]["status"] == "ok"
+    assert "短周期热老化" in hits[0]["content"]
+
+
+
 

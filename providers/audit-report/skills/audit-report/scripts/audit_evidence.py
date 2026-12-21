@@ -650,6 +650,87 @@ class EvidenceStore:
                     prefetched.append({**unmatched_resp, "request": unmatched_req})
         return prefetched
 
+    def prefetch_supplement_matches(
+        self,
+        project_name: str,
+        reference_ids: list[str] | None = None,
+        *,
+        max_result_chars: int = 8000,
+    ) -> list[dict[str, Any]]:
+        """Prefetch targeted project-title clauses from supplement PDFs/DOCXs (e.g. customer technical specs).
+
+        Avoids a dedicated Round-0 LLM search roundtrip on customer technical specification supplements
+        without flooding the prompt with unrelated chapters.
+        """
+        refs = (
+            list(reference_ids)
+            if reference_ids is not None
+            else [
+                ref for ref, rec in self._records.items()
+                if ref != "REPORT" and rec.get("kind") == "supplement"
+            ]
+        )
+        if not refs or max_result_chars < 1:
+            return []
+
+        cleaned_title = re.sub(r"^\s*\d+(?:\.\d+)*\s*[-.、:：)\s]*", "", str(project_name or "")).strip()
+        cleaned_title = re.sub(r"[（(][^）)]*[）)]", " ", cleaned_title).strip()
+        primary_terms: list[str] = []
+        seen_norms: set[str] = set()
+        for raw_part in re.split(r"[\/、，,&及和+]+", cleaned_title):
+            part = raw_part.strip()
+            pnorm = _normalize(part)
+            if len(pnorm) >= 2 and pnorm not in seen_norms:
+                seen_norms.add(pnorm)
+                primary_terms.append(part)
+
+        stem_terms: list[str] = []
+        for term in primary_terms:
+            candidates = [
+                re.sub(r"^(?:耐|抗)", "", term).strip(),
+                re.sub(r"(?:试验|测试|检测|性能|测定)$", "", term).strip(),
+            ]
+            stripped_both = re.sub(r"(?:试验|测试|检测|性能|测定)$", "", candidates[0]).strip()
+            if stripped_both:
+                candidates.append(stripped_both)
+            if len(candidates[0]) >= 5 and re.match(r"^(?:短周期|长周期|高低温|交变)", candidates[0]):
+                tail = re.sub(r"^(?:短周期|长周期|高低温|交变)", "", candidates[0]).strip()
+                if len(tail) >= 2:
+                    candidates.append(tail)
+            for cand in candidates:
+                cnorm = _normalize(cand)
+                if len(cnorm) >= 2 and cnorm not in seen_norms:
+                    seen_norms.add(cnorm)
+                    stem_terms.append(cand)
+
+        prefetched: list[dict[str, Any]] = []
+        for ref in refs:
+            rec = self._records.get(ref)
+            if not rec or rec.get("read_error"):
+                continue
+            if rec["line_count"] <= 120 and len(rec["text"]) <= 4500:
+                req = {"reference_id": ref, "operation": "read", "line_start": 1, "line_end": max(1, rec["line_count"])}
+                resp = self.resolve(req)
+                if resp.get("status") == "ok":
+                    prefetched.append({**resp, "request": req})
+                continue
+            if not primary_terms:
+                continue
+            req = {"reference_id": ref, "operation": "search", "terms": primary_terms[:6]}
+            resp = self.resolve(req, max_search_chars=max_result_chars)
+            if resp.get("status") == "ok" and resp.get("content"):
+                prefetched.append({**resp, "request": req})
+                continue
+            if stem_terms:
+                stem_req = {"reference_id": ref, "operation": "search", "terms": stem_terms[:6]}
+                stem_resp = self.resolve(stem_req, max_search_chars=max_result_chars)
+                if stem_resp.get("status") in {"ok", "no_match"}:
+                    prefetched.append({**stem_resp, "request": stem_req})
+                    continue
+            if resp.get("status") == "no_match":
+                prefetched.append({**resp, "request": req})
+        return prefetched
+
     def prefetch_attachment_part_rows(self, report_frontmatter: str) -> list[dict[str, Any]]:
         """Expose applicant rows containing an exact part number printed on the report cover."""
         parts = {_normalize(value) for value in re.findall(

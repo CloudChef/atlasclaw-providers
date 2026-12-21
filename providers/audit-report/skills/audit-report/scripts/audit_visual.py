@@ -81,16 +81,34 @@ def _visual_writer_lock(output_dir: Path):
 
 
 def _split_material_sections(transcription: str, identifiers: list[str]) -> dict[str, str]:
-    """Split a multi-image transcription by `## <identifier>` headings."""
+    """Split a multi-image transcription by Markdown headings (`##`..`######` or bold header lines)."""
     if not identifiers:
         return {}
+
+    def _clean_body(text: str) -> str:
+        return re.sub(r"(?:\r?\n)+---[ \t]*\s*$", "", text.strip()).strip()
+
     if len(identifiers) == 1:
         ident = identifiers[0]
-        cleaned = re.sub(rf"(?m)^##\s+{re.escape(ident)}\s*\r?\n?", "", transcription, count=1).strip()
-        return {ident: cleaned or transcription.strip()}
+        cleaned = re.sub(
+            rf"(?m)^#{{1,6}}\s+(?:\d+[.)、]\s+)?[*`\s]*{re.escape(ident)}[*`\s]*\r?\n?",
+            "",
+            transcription,
+            count=1,
+        ).strip()
+        return {ident: _clean_body(cleaned or transcription)}
     positions: list[tuple[int, int, str]] = []
     for ident in identifiers:
-        match = re.search(rf"(?m)^##[ \t]+{re.escape(ident)}[ \t]*$", transcription)
+        match = re.search(
+            rf"(?m)^#{{1,6}}[ \t]+(?:\d+[.)、][ \t]+)?(?:location\s*[:：]\s*)?[*`\s]*{re.escape(ident)}[*`\s]*$",
+            transcription,
+            flags=re.IGNORECASE,
+        )
+        if match is None:
+            match = re.search(
+                rf"(?m)^[ \t]*(?:[-*][ \t]+)?(?:\*\*|`)?{re.escape(ident)}(?:\*\*|`)?[ \t]*$",
+                transcription,
+            )
         if match:
             positions.append((match.start(), match.end(), ident))
     if len(positions) != len(identifiers):
@@ -99,7 +117,7 @@ def _split_material_sections(transcription: str, identifiers: list[str]) -> dict
     result: dict[str, str] = {}
     for idx, (_start, body_start, ident) in enumerate(positions):
         body_end = positions[idx + 1][0] if idx + 1 < len(positions) else len(transcription)
-        result[ident] = transcription[body_start:body_end].strip()
+        result[ident] = _clean_body(transcription[body_start:body_end])
     return result
 
 
@@ -322,6 +340,7 @@ async def transcribe_material_images(
         final_path.write_bytes(raw_bytes)
         for record in image_records:
             record["status"] = "cached"
+            record["cached"] = True
         attempt.update(
             status="complete", cache_hit=True, cache_hits=cache_hits,
             response_file=final_path.name,
@@ -339,8 +358,10 @@ async def transcribe_material_images(
     # Submit ONLY deduplicated uncached representative images (chunked by MATERIAL_IMAGE_GROUP_SIZE)
     try:
         from audit_project_prompts import build_material_image_prompt
-        for record in image_records:
-            record["status"] = "submitted"
+        for idx, record in enumerate(image_records):
+            is_hit = payload[idx]["sha256"] in cached_bodies
+            record["status"] = "cached" if is_hit else "submitted"
+            record["cached"] = bool(is_hit)
         _save_json(manifest_path, manifest)
         chunk_transcriptions: list[str] = []
         for start_idx in range(0, len(unique_misses), MATERIAL_IMAGE_GROUP_SIZE):
