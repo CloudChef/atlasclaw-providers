@@ -2735,9 +2735,19 @@ def _materials_for_project(
                 selected.append(item)
             continue
         if item.get("kind") == "visual-facts":
-            selected.extend(_materials_for_group(
+            group_hits = _materials_for_group(
                 [item], set(range(page_start, page_end + 1)), [],
-            ))
+            )
+            if group_hits:
+                selected.extend(group_hits)
+            else:
+                raw_content = str(item.get("content") or "")
+                if (
+                    raw_content.strip()
+                    and len(raw_content) <= 6000
+                    and not re.search(r"(?:第\s*\d+\s*页|\bPage\s*\d+\b)", raw_content, re.IGNORECASE)
+                ):
+                    selected.append(item)
             continue
         if item.get("kind") != "visual":
             continue
@@ -3531,6 +3541,14 @@ async def execute_audit(
                 prefetch_text,
                 [item["reference_id"] for item in llm_materials if item.get("kind") in {"standard", "ledger"}],
             )
+            supplement_refs = [item["reference_id"] for item in llm_materials if item.get("kind") == "supplement"]
+            if supplement_refs:
+                prefetched_evidence.extend(
+                    evidence_store.prefetch_supplement_matches(
+                        str(project.get("title") or project.get("name") or ""),
+                        supplement_refs,
+                    )
+                )
             for prefetched_item in prefetched_evidence:
                 stage_evidence.record_resolution(prefetched_item)
             if is_single_project_unified and attachment_part_rows:
