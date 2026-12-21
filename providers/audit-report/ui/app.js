@@ -275,6 +275,7 @@ const MESSAGES = {
     unselectAllPage: '取消本页',
     clearSelection: '清空选择',
     batchDesensitize: '脱敏',
+    confirmDesensitizeDone: '确认完成脱敏',
     batchSubmitAudit: '提交审核',
     batchDelete: '删除',
     uploadAlreadyDesensitizedLabel: '上传的是已脱敏文档（跳过本地脱敏，可直接提交审核）',
@@ -615,6 +616,7 @@ const MESSAGES = {
     unselectAllPage: 'Unselect page',
     clearSelection: 'Clear selection',
     batchDesensitize: 'Desensitize',
+    confirmDesensitizeDone: 'Confirm desensitization',
     batchSubmitAudit: 'Submit audit',
     batchDelete: 'Delete',
     uploadAlreadyDesensitizedLabel: 'Uploaded files are already desensitized (skip local desensitization)',
@@ -1178,8 +1180,10 @@ function renderTable() {
   els.documentClearSelection.disabled = state.selectedDocuments.size === 0;
   els.documentBatchDelete.disabled = state.selectedDocuments.size === 0;
   if (els.documentBatchDesensitize || els.documentBatchAudit) {
-    let canDesensitize = false;
-    let canAudit = false;
+    let rawCount = 0;
+    let awaitingCount = 0;
+    let confirmedCount = 0;
+    let unknownCount = 0;
     if (state.selectedDocuments.size > 0) {
       for (const selectedId of state.selectedDocuments) {
         const key = String(selectedId);
@@ -1187,26 +1191,36 @@ function renderTable() {
           || (state.uploadedDocuments ? state.uploadedDocuments[key] : null)
           || null;
         if (!doc) {
-          canDesensitize = true;
-          canAudit = true;
+          unknownCount += 1;
           continue;
         }
         const st = String(doc.status || '');
         const dst = String(doc.desensitization_status || '');
         if (st === 'running' || st === 'preparing' || dst === 'preparing') continue;
-        canDesensitize = true;
-        if (
-          dst === 'confirmed'
-          || Boolean(doc.has_confirmation_receipt)
-          || st === 'awaiting_confirmation'
+        if (dst === 'confirmed' || Boolean(doc.has_confirmation_receipt)) {
+          confirmedCount += 1;
+        } else if (
+          st === 'awaiting_confirmation'
           || dst === 'awaiting_confirmation'
           || Boolean(doc.actions?.includes?.('confirm_desensitization'))
         ) {
-          canAudit = true;
+          awaitingCount += 1;
+        } else {
+          rawCount += 1;
         }
       }
     }
-    if (els.documentBatchDesensitize) els.documentBatchDesensitize.disabled = !canDesensitize;
+    const canDesensitize = (rawCount + awaitingCount + confirmedCount + unknownCount) > 0;
+    const isConfirmMode = awaitingCount > 0 && rawCount === 0;
+    const canAudit = (confirmedCount + unknownCount) > 0 && awaitingCount === 0 && rawCount === 0;
+    if (els.documentBatchDesensitize) {
+      els.documentBatchDesensitize.disabled = !canDesensitize;
+      els.documentBatchDesensitize.textContent = t(isConfirmMode ? 'confirmDesensitizeDone' : 'batchDesensitize');
+      if (els.documentBatchDesensitize.dataset) {
+        els.documentBatchDesensitize.dataset.mode = isConfirmMode ? 'confirm' : 'desensitize';
+      }
+      els.documentBatchDesensitize.classList?.toggle('is-confirm-mode', isConfirmMode);
+    }
     if (els.documentBatchAudit) els.documentBatchAudit.disabled = !canAudit;
   }
 }
@@ -2222,7 +2236,7 @@ function bindBatchStandardsChecklistEvents(container, readyCount, onChange) {
     }
   });
   container.addEventListener('change', event => {
-    if (event.target.matches?.('input[data-batch-std], #batchAuditDeclarationCheck, #batchAuditResidualCheck')) {
+    if (event.target.matches?.('input[data-batch-std], #batchAuditDeclarationCheck, #batchAuditResidualCheck, #batchConfirmDeclarationCheck, #batchConfirmResidualCheck')) {
       updateHeaderAndNotify();
     }
   });
@@ -2340,6 +2354,131 @@ async function openBatchDesensitizeDialog() {
     els.managementBody.innerHTML = `<p class="error-line" role="alert">${escapeHtml(error.message)}</p>`;
     showToast(error.message, 'error');
   }
+}
+
+async function openBatchConfirmDesensitizeDialog() {
+  const selectedIds = [...state.selectedDocuments].map(String);
+  if (!selectedIds.length || state.batchDialogBusy) return;
+  const awaitingDocs = [];
+  const confirmedDocs = [];
+  const unknownIds = [];
+  for (const id of selectedIds) {
+    const doc = findDocument(id);
+    if (!doc) {
+      unknownIds.push(id);
+    } else if (isDocBusy(doc)) {
+      continue;
+    } else if (isDocConfirmedDesensitized(doc)) {
+      confirmedDocs.push(doc);
+    } else if (isDocAwaitingDesensConfirm(doc)) {
+      awaitingDocs.push(doc);
+    }
+  }
+  const targetIds = [...awaitingDocs.map(d => String(d.id)), ...unknownIds];
+  if (!targetIds.length) {
+    await openBatchDesensitizeDialog();
+    return;
+  }
+
+  const docsWithWarnings = awaitingDocs.filter(d => (Number(d.pending_residual_warning_count) || 0) > 0);
+  const totalResidualWarnings = docsWithWarnings.reduce((sum, d) => sum + (Number(d.pending_residual_warning_count) || 0), 0);
+  const warnNames = docsWithWarnings.slice(0, 3).map(d => `${d.file_name} (${d.pending_residual_warning_count}处)`).join('、');
+  const pillsHtml = [
+    awaitingDocs.length > 0 ? `<span class="batch-stat-pill is-pending">待确认 ${awaitingDocs.length} 份</span>` : '',
+    confirmedDocs.length > 0 ? `<span class="batch-stat-pill is-ready">已确认 ${confirmedDocs.length} 份</span>` : '',
+    unknownIds.length > 0 ? `<span class="batch-stat-pill is-info">跨页已选 ${unknownIds.length} 份</span>` : '',
+  ].filter(Boolean).join('');
+
+  const residualHtml = totalResidualWarnings > 0
+    ? `
+      <label class="batch-checkbox-line is-warn">
+        <input type="checkbox" id="batchConfirmResidualCheck">
+        <span>其中 ${docsWithWarnings.length} 份文档检出共 ${totalResidualWarnings} 处疑似敏感残留提示（${escapeHtml(warnNames)}${docsWithWarnings.length > 3 ? ' 等' : ''}），我已核实均为非敏感技术信息并确认放行。</span>
+      </label>
+    `
+    : '';
+
+  const bodyHtml = `
+    <div class="batch-dialog-root">
+      <div class="batch-dialog-summary">
+        <div class="batch-summary-head">
+          <span class="batch-summary-title">确认 <strong>${targetIds.length}</strong> 份文档已完成脱敏核验</span>
+          <span class="batch-summary-pills">${pillsHtml}</span>
+        </div>
+        <div class="batch-summary-desc">确认后状态将更新为「已脱敏」，工具栏「提交审核」按钮随即启用。如需补充敏感词重跑，可<button type="button" class="action batch-inline-action" data-switch-redesensitize>重新执行脱敏</button>。</div>
+        ${renderSelectedDocChipsHtml([...awaitingDocs, ...confirmedDocs], unknownIds.length)}
+      </div>
+      ${residualHtml}
+      <label class="batch-checkbox-line">
+        <input type="checkbox" id="batchConfirmDeclarationCheck">
+        <span>我已按《脱敏数据规范》核实所选文档（或已点击文档行逐份预览核对），确认无未脱敏的客户/供应商名称、联系方式、个人签名及保密项目代号等敏感信息，确认完成脱敏。</span>
+      </label>
+    </div>
+  `;
+
+  openManagementDialog('确认完成脱敏', bodyHtml, null, '确认完成脱敏');
+  const dialogVersion = state.managementDialogVersion;
+  const syncConfirmBtn = () => {
+    if (state.batchDialogBusy || dialogVersion !== state.managementDialogVersion) return;
+    const declOk = Boolean(els.managementBody.querySelector('#batchConfirmDeclarationCheck')?.checked);
+    const resOk = totalResidualWarnings === 0 || Boolean(els.managementBody.querySelector('#batchConfirmResidualCheck')?.checked);
+    els.managementSave.disabled = !(declOk && resOk);
+  };
+  syncConfirmBtn();
+  els.managementBody.querySelector('#batchConfirmDeclarationCheck')?.addEventListener('change', syncConfirmBtn);
+  els.managementBody.querySelector('#batchConfirmResidualCheck')?.addEventListener('change', syncConfirmBtn);
+  els.managementBody.querySelector('[data-switch-redesensitize]')?.addEventListener('click', () => {
+    void openBatchDesensitizeDialog();
+  });
+
+  state.managementAction = async () => {
+    if (state.batchDialogBusy) return;
+    const declChecked = Boolean(els.managementBody.querySelector('#batchConfirmDeclarationCheck')?.checked);
+    if (!declChecked) {
+      showToast('请先勾选脱敏合规确认声明。', 'error');
+      return;
+    }
+    const resChecked = Boolean(els.managementBody.querySelector('#batchConfirmResidualCheck')?.checked);
+    if (totalResidualWarnings > 0 && !resChecked) {
+      showToast('请先勾选疑似敏感残留放行确认，或点进文档消除残留告警。', 'error');
+      return;
+    }
+    state.batchDialogBusy = true;
+    els.managementSave.disabled = true;
+    els.managementSave.classList?.add('is-loading');
+    els.managementSave.textContent = '正在确认脱敏…';
+    try {
+      const result = await api('/documents/batch-confirm-desensitization', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: targetIds,
+          acknowledged_declaration: true,
+          acknowledged_residual_risks: totalResidualWarnings > 0 ? resChecked : true,
+        }),
+      });
+      closeManagementDialog();
+      await loadDocuments();
+      if (!result.failed) {
+        showToast(`已完成 ${Number(result.confirmed) || Number(result.succeeded) || 0} 份文档脱敏确认，现在可点击「提交审核」`, 'success');
+      } else {
+        const firstErr = (result.items || []).find(it => !it.success)?.message || '';
+        showToast(
+          `已确认 ${Number(result.confirmed) || 0} 份，${Number(result.failed)} 份失败${firstErr ? `：${firstErr}` : ''}`,
+          Number(result.confirmed) > 0 ? 'info' : 'error',
+        );
+      }
+    } catch (error) {
+      showToast(error.message, 'error');
+    } finally {
+      state.batchDialogBusy = false;
+      if (dialogVersion === state.managementDialogVersion) {
+        els.managementSave.classList?.remove('is-loading');
+        els.managementSave.textContent = '确认完成脱敏';
+        syncConfirmBtn();
+      }
+    }
+  };
 }
 
 async function openBatchAuditDialog() {
@@ -4404,7 +4543,15 @@ function bindEvents() {
   els.libraryPageSize.addEventListener('change', () => { state.standardPageSize = Number(els.libraryPageSize.value); state.standardPage = 1; loadStandards(); });
   if (els.documentSelectAllPage) els.documentSelectAllPage.addEventListener('click', toggleSelectAllCurrentPageDocuments);
   els.documentClearSelection.addEventListener('click', () => { state.selectedDocuments.clear(); renderTable(); });
-  if (els.documentBatchDesensitize) els.documentBatchDesensitize.addEventListener('click', openBatchDesensitizeDialog);
+  if (els.documentBatchDesensitize) {
+    els.documentBatchDesensitize.addEventListener('click', () => {
+      if (els.documentBatchDesensitize.dataset?.mode === 'confirm') {
+        void openBatchConfirmDesensitizeDialog();
+      } else {
+        void openBatchDesensitizeDialog();
+      }
+    });
+  }
   if (els.documentBatchAudit) els.documentBatchAudit.addEventListener('click', openBatchAuditDialog);
   els.documentBatchDelete.addEventListener('click', () => showConfirm(t('confirmDeleteMany', { count: state.selectedDocuments.size }), deleteSelectedDocuments));
   els.documentPrevious.addEventListener('click', () => { if (state.documentPage > 1) { state.documentPage -= 1; loadDocuments(); } });

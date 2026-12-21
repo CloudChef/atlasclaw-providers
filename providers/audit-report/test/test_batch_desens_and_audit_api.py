@@ -606,3 +606,90 @@ def test_llm_call_and_token_optimizations() -> None:
     assert "DTS-SM-102" in slim_ev[0]["content"]
     assert all("columns" not in loc for loc in slim_ev[0]["locations"])
 
+
+@pytest.mark.asyncio
+async def test_batch_confirm_desensitization_transitions_awaiting_to_confirmed_without_starting_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice = _context(tmp_path, user_id="alice", admin=True)
+    await _setup_desensitized_rule_standard(alice, "std-rules")
+    monkeypatch.setattr(
+        desensitization_service,
+        "schedule_document_desensitization_prewarm",
+        lambda *_a, **_kw: False,
+    )
+
+    started_audits: list[str] = []
+
+    async def _fake_start_confirmed_audit(
+        context, store, document, *, attempt_dir, attempt_id, standard_ids, attachment_ids, confirmation_receipt, allow_from_non_awaiting=False,
+    ):
+        started_audits.append(str(document["id"]))
+        await store.update(str(document["id"]), status="running", snapshot_attempt_id=attempt_id)
+
+    monkeypatch.setattr(audit_service, "start_confirmed_document_audit", _fake_start_confirmed_audit)
+    monkeypatch.setattr(audit_service, "_preflight_visual_model", lambda *a, **kw: asyncio.sleep(0))
+
+    doc_a = await handlers.upload_document(
+        _Request(form={"file": _Upload("a.pdf", _make_pdf_bytes(["报告编号：GDTSQ2602143A01C", "联系电话：13800138000"]))}),
+        alice,
+    )
+    doc_b = await handlers.upload_document(
+        _Request(form={"file": _Upload("b.pdf", _make_pdf_bytes(["报告编号：GDTSQ2602143A02C", "联系电话：13900139000"]))}),
+        alice,
+    )
+
+    # Batch-desensitize both -> awaiting_confirmation
+    await handlers.batch_desensitize_documents(
+        _Request(payload={"ids": [doc_a["id"], doc_b["id"]], "standard_ids": ["std-rules"]}),
+        alice,
+    )
+    for _ in range(100):
+        listed = await handlers.list_documents(_Request(), alice)
+        by_id = {d["id"]: d for d in listed["items"]}
+        if by_id[doc_a["id"]]["status"] == "awaiting_confirmation" and by_id[doc_b["id"]]["status"] == "awaiting_confirmation":
+            break
+        await asyncio.sleep(0.25)
+
+    # Without declaration -> fails with declaration_required
+    fail_resp = await handlers.batch_confirm_desensitization_documents(
+        _Request(payload={"ids": [doc_a["id"], doc_b["id"]], "acknowledged_declaration": False}),
+        alice,
+    )
+    assert fail_resp["confirmed"] == 0
+    assert fail_resp["failed"] == 2
+    assert all(it["error_code"] == "declaration_required" for it in fail_resp["items"])
+
+    # With declaration -> confirms both to `confirmed` + `pending` WITHOUT starting audit!
+    ok_resp = await handlers.batch_confirm_desensitization_documents(
+        _Request(payload={"ids": [doc_a["id"], doc_b["id"]], "acknowledged_declaration": True, "acknowledged_residual_risks": True}),
+        alice,
+    )
+    assert ok_resp["confirmed"] == 2
+    assert ok_resp["failed"] == 0
+    assert started_audits == [], "batch_confirm_desensitization_documents must NEVER start AI audit"
+
+    listed_after = await handlers.list_documents(_Request(), alice)
+    after_by_id = {d["id"]: d for d in listed_after["items"]}
+    for did in (doc_a["id"], doc_b["id"]):
+        assert after_by_id[did]["status"] == "pending"
+        assert after_by_id[did]["desensitization_status"] == "confirmed"
+        assert after_by_id[did]["has_confirmation_receipt"] is True
+
+    # Calling batch_confirm_desensitization_documents again skips already-confirmed docs idempotently
+    skip_resp = await handlers.batch_confirm_desensitization_documents(
+        _Request(payload={"ids": [doc_a["id"]], "acknowledged_declaration": True}),
+        alice,
+    )
+    assert skip_resp["skipped"] == 1
+    assert skip_resp["failed"] == 0
+
+    # Now batch_audit_documents starts both confirmed docs with 0 extra declaration needed!
+    aud_resp = await handlers.batch_audit_documents(
+        _Request(payload={"ids": [doc_a["id"], doc_b["id"]], "standard_ids": ["std-rules"]}),
+        alice,
+    )
+    assert aud_resp["succeeded"] == 2
+    assert started_audits == [doc_a["id"], doc_b["id"]]
+
+

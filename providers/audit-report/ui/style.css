@@ -740,6 +740,24 @@ select {
   color: #94a3b8;
 }
 
+.toolbar-btn.is-confirm-mode {
+  color: #b45309;
+  background: #fffbeb;
+  border-color: #fcd34d;
+  font-weight: 600;
+}
+
+.toolbar-btn.is-confirm-mode:hover:not(:disabled) {
+  background: #fef3c7;
+  border-color: #fbbf24;
+}
+
+.batch-inline-action {
+  padding: 0 3px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
 .selection-toolbar .toolbar-upload { margin-left: auto; }
 
 .selection-toolbar label,
