@@ -1209,6 +1209,7 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
         and not (fid in verified_merge_targets and rec.get("decision") == "撤回（重复合并）")
     }
     skipped_withdrawn_ids: set[str] = set()
+    appendix_refs: dict[str, str] = {}
 
     shared_source_doc: pymupdf.Document | None = None
     try:
@@ -1551,6 +1552,7 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
                     comparison_regions_valid, comparison_regions, comparison_images,
                     comparison_errors, page, normalized_area, issue_capture_areas,
                 )
+                appendix_refs[f"evidence/{finding_id}.png"] = primary_capture["reference"] if primary_capture else ""
             block = re.sub(
                 rf"(?m)^!\[[^\n]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png\)\s*$",
                 "", block,
@@ -1596,6 +1598,17 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
             "",
             markdown,
         )
+
+    # Archived project details can still cite the unpaged alias removed for comparison findings.
+    appendix = re.search(r"(?m)^#\s+附录：分项目审核原文\s*$", markdown)
+    if appendix and appendix_refs:
+        def replace_alias(match: re.Match[str]) -> str:
+            target = appendix_refs.get(match[2].strip())
+            if target is None:
+                return match[0]
+            return f"![{match[1]}]({target})" if target else ""
+
+        markdown = markdown[:appendix.end()] + IMAGE_RE.sub(replace_alias, markdown[appendix.end():])
 
     unresolved_image_findings = _missing_evidence_finding_ids(markdown, report_dir)
     for finding in findings:

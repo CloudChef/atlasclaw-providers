@@ -517,6 +517,7 @@ def _render_pdf_page_preview(
     dpi = max(72, min(int(dpi or 130), 220))
     cache_dir.mkdir(parents=True, exist_ok=True)
     req_page = max(1, int(page or 1))
+    cache_key = hashlib.sha256(cache_key.encode()).hexdigest()[:32]
     fast_png = cache_dir / f"{cache_key}_p{req_page}_d{dpi}.png"
     fast_meta = cache_dir / f"{cache_key}_p{req_page}_d{dpi}.json"
     if fast_png.is_file() and fast_meta.is_file():
@@ -567,7 +568,7 @@ def _render_pdf_page_preview(
     buf = io.BytesIO()
     Image.frombytes("RGB", (pix_w, pix_h), raw_samples or b"").save(buf, format="PNG", compress_level=3)
     png_bytes = buf.getvalue()
-    tmp = cache_file.with_name(f".{cache_file.name}.{uuid.uuid4().hex}.tmp")
+    tmp = cache_dir / f".{os.urandom(12).hex()}.tmp"
     try:
         tmp.write_bytes(png_bytes)
         _replace_file_with_retry(tmp, cache_file, retries=6, fallback_copy=False)
