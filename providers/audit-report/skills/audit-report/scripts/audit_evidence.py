@@ -479,17 +479,22 @@ class EvidenceStore:
             self._excel_code_index[ref] = {}
             return {}
         code_map: dict[str, str] = {}
+        row_hits: dict[str, int] = {}
+        is_ledger = record.get("kind") == "ledger"
         for line in record["lines"]:
             if not _EXCEL_POSITION.match(line):
                 continue
+            seen_in_line: set[str] = set()
             for cell_match in _EXCEL_CELL_VALUE.finditer(line):
                 cell_val = cell_match.group(1).strip()
                 if not cell_val:
                     continue
                 if _SHORT_EQUIPMENT_CELL.fullmatch(cell_val):
                     norm_short = _normalize(cell_val)
-                    if 3 <= len(norm_short) < 5 and norm_short not in code_map:
-                        code_map[norm_short] = cell_val
+                    if 3 <= len(norm_short) < 5:
+                        if norm_short not in code_map:
+                            code_map[norm_short] = cell_val
+                        seen_in_line.add(norm_short)
                     continue
                 if len(cell_val) < 5:
                     continue
@@ -500,8 +505,17 @@ class EvidenceStore:
                     if not (any(ch.isalpha() for ch in raw_token) and any(ch.isdigit() for ch in raw_token)):
                         continue
                     norm = _normalize(raw_token)
-                    if len(norm) >= 5 and norm not in code_map:
-                        code_map[norm] = raw_token
+                    if len(norm) >= 5:
+                        if norm not in code_map:
+                            code_map[norm] = raw_token
+                        seen_in_line.add(norm)
+            if is_ledger:
+                for norm in seen_in_line:
+                    row_hits[norm] = row_hits.get(norm, 0) + 1
+        if is_ledger and row_hits:
+            # Exclude generic chamber/instrument model prefixes shared across >5 rows so prefetch
+            # targets specific asset IDs without flooding prompts with unrelated equipment rows.
+            code_map = {norm: raw for norm, raw in code_map.items() if row_hits.get(norm, 0) <= 5}
         self._excel_code_index[ref] = code_map
         return code_map
 

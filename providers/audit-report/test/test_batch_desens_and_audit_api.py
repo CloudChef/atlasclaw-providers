@@ -471,3 +471,138 @@ def test_vision_batch_size_image_downscaling_watermark_filter_and_prompt_trimmin
     assert "source_document_id" not in compacted
     assert "source_fields" not in compacted
     assert compacted["id"] == "R22"
+
+
+def test_llm_call_and_token_optimizations() -> None:
+    import json
+    from audit_evidence import EvidenceStore
+    import audit_workflow
+
+    # 1. Prompt rule JSON strips duplicate provenance fields while keeping full rule_definition_manifest hash intact
+    bloated_rule = {
+        "id": "R01",
+        "module": "选中文档规则",
+        "title": "页码连续完整（来源：AI报告审核规则_final.xlsx；原编号：1）",
+        "severity": "C",
+        "fail_when": "页码不连续或与总页码不一致",
+        "stage": "project",
+        "scope": "single",
+        "requires": ["text"],
+        "check": {"type": "manual", "params": {}},
+        "source_document_id": "00000000-0000-0000-0000-000000000001",
+        "source_document_name": "AI报告审核规则_final.xlsx",
+        "source_rule_id": "1",
+        "source_rule_identity": "Sheet1:1",
+        "source_position": "Sheet1:3",
+        "source_title": "页码连续完整",
+        "source_requirement": "",
+        "severity_defaulted": False,
+        "severity_source": "低",
+        "source_sheet_name": "Sheet1",
+        "source_original_rule_id": "1",
+        "source_sheet_drawing_fingerprint": "f" * 64,
+        "source_aliases": [
+            {
+                "source_document_id": "00000000-0000-0000-0000-000000000001",
+                "source_document_name": "AI报告审核规则_final.xlsx",
+                "source_sheet_name": "Sheet1",
+                "source_rule_id": "1",
+                "source_position": "Sheet1:3",
+            }
+        ],
+    }
+    rs = SimpleNamespace(
+        packs=[{"pack": "selected", "version": "1.0.0", "status": "active"}],
+        rules={"R01": bloated_rule},
+        ids=["R01"],
+        selection_mode="authorized_documents",
+    )
+    prompt_json = audit_project_prompts._prompt_rule_json(rs)
+    full_json = audit_project_prompts._resolved_rule_json(rs)
+    assert len(prompt_json) < len(full_json) * 0.45
+    assert '"id": "R01"' in prompt_json
+    assert "source_aliases" not in prompt_json
+    assert "source_sheet_drawing_fingerprint" not in prompt_json
+    manifest = audit_project_prompts.rule_definition_manifest(rs, ["R01"])
+    assert manifest["source_refs"][0]["source_document_id"] == "00000000-0000-0000-0000-000000000001"
+
+    # 2. 5-column Markdown table with "本项目结果" header parses cleanly without false malformed warnings
+    md_5col = (
+        "## 项目 3.1 耐热老化\n\n"
+        "### 核查依据\n"
+        "| 规则号 | 检查项 | 阶段 | 本项目结果 | 依据/限制 |\n"
+        "|---|---|---|---|---|\n"
+        "| R01 | 页码连续完整 | 项目 | 待复核 | 第3页扫描模糊，需核对页脚原件 |\n"
+    )
+    norm_md, warns = audit_workflow.normalize_project_rule_table(md_5col, rs, [])
+    assert warns == [], f"Unexpected warnings on valid 5-col table: {warns}"
+    resps = audit_workflow._extract_rule_responses(norm_md, rs, warns)
+    assert resps["R01"]["status"] == "responded"
+    assert resps["R01"]["result"] == "待复核"
+
+    # 3. _autofill_pass_rule_report_evidence backfills REVIEW rows and normalizes unreferenced `used` materials
+    fake_stage = SimpleNamespace(
+        catalog=lambda: {
+            "stage_id": "project-review:3.1",
+            "exposed_ranges": [
+                {
+                    "reference_id": "REPORT",
+                    "line_start": 1,
+                    "line_end": 40,
+                    "content_sha256": "a" * 64,
+                    "range_sha256": "b" * 64,
+                    "source_position": [{"page": 1} for _ in range(40)],
+                    "mode": "eager",
+                }
+            ],
+        }
+    )
+    raw_contract_md = (
+        norm_md
+        + "\n```audit_contract\n"
+        + json.dumps({
+            "schema_version": 1,
+            "rules": [],
+            "materials": [{"reference_id": "M05", "status": "used", "rule_ids": [], "reason": "未实际引用", "evidence": []}],
+            "facts": [],
+            "facts_reason": "无跨项目事实",
+        }, ensure_ascii=False)
+        + "\n```"
+    )
+    repaired_md = audit_workflow._autofill_pass_rule_report_evidence(
+        raw_contract_md,
+        {"R01": "待复核"},
+        fake_stage,
+        rule_responses=resps,
+        ruleset=rs,
+        expected_rule_ids=["R01"],
+    )
+    repaired_json = json.loads(repaired_md.split("```audit_contract\n", 1)[1].split("\n```", 1)[0])
+    assert [r["rule_id"] for r in repaired_json["rules"]] == ["R01"]
+    assert repaired_json["rules"][0]["evidence"] == []
+    assert repaired_json["materials"][0]["status"] == "not_applicable"
+
+    # 4. Incremental JSON repair prompt uses compact exposure map (strips content_sha256 / duplicate page entries)
+    inc_prompt = audit_workflow._build_incremental_json_repair_prompt(
+        "audit_contract", ["rule:R01: missing"], repaired_md, fake_stage.catalog(),
+    )
+    assert inc_prompt is not None
+    assert "content_sha256" not in inc_prompt
+    assert "range_sha256" not in inc_prompt
+    assert inc_prompt.count('{"page":1}') == 1
+
+    # 5. Ledger prefetch skips generic model prefixes shared across >5 rows while matching specific asset IDs
+    ledger_lines = [f"[计量设备!A{i}:C{i}] A{i}=DTS-SM-{100 + i} | B{i}=温湿度箱 | C{i}=RTH-10m3" for i in range(1, 10)]
+    ledger_pos = [{"line_start": i, "line_end": i, "sheet": "计量设备", "row": i, "cell_range": f"A{i}:C{i}"} for i in range(1, 10)]
+    store = EvidenceStore(
+        [{"reference_id": "M02", "filename": "ledger.xlsx", "kind": "ledger", "content": "\n".join(ledger_lines), "source_position": ledger_pos}],
+        "## Page 1\n使用设备 DTS-SM-102 型号 RTH-10m3",
+        1,
+    )
+    pref = store.prefetch_excel_matches("使用设备 DTS-SM-102 型号 RTH-10m3", ["M02"])
+    assert len(pref) == 1
+    assert pref[0]["request"]["terms"] == ["DTS-SM-102"]
+    slim_ev = audit_workflow._model_evidence(pref)
+    assert "DTS-SM-102" in slim_ev[0]["content"]
+    assert all("columns" not in loc for loc in slim_ev[0]["locations"])
+
