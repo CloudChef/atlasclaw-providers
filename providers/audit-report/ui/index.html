@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=51" />
+  <link rel="stylesheet" href="style.css?v=53" />
 </head>
 <body>
   <main class="audit-page">
@@ -39,12 +39,17 @@
     </section>
 
     <section class="selection-toolbar">
-      <span id="selectedDocumentCount" class="muted">已选 0 项</span>
-      <button type="button" class="action" id="documentSelectAllPage">全选本页</button>
-      <button type="button" class="action" id="documentClearSelection">清空选择</button>
-      <button type="button" class="btn" id="documentBatchDesensitize" disabled>批量脱敏</button>
-      <button type="button" class="btn btn-primary" id="documentBatchAudit" disabled>批量提交审核</button>
-      <button type="button" class="btn danger-button" id="documentBatchDelete" disabled>删除</button>
+      <div class="selection-meta-group">
+        <span id="selectedDocumentCount" class="selection-count-badge">已选 0 项</span>
+        <button type="button" class="action" id="documentSelectAllPage">全选本页</button>
+        <button type="button" class="action" id="documentClearSelection">清空选择</button>
+      </div>
+      <span class="toolbar-divider" aria-hidden="true"></span>
+      <div class="selection-action-group">
+        <button type="button" class="btn toolbar-btn" id="documentBatchDesensitize" disabled>脱敏</button>
+        <button type="button" class="btn toolbar-btn btn-accent-soft" id="documentBatchAudit" disabled>提交审核</button>
+        <button type="button" class="btn toolbar-btn danger-button" id="documentBatchDelete" disabled>删除</button>
+      </div>
       <button type="button" class="btn btn-primary toolbar-upload" id="uploadButton">
         <span class="btn-icon" aria-hidden="true">↑</span>
         <span>上传文档</span>
@@ -232,7 +237,7 @@
           </label>
           <div class="desens-signoff-actions">
             <button type="button" class="btn" id="desensCancelButton">取消并返回</button>
-            <button type="button" class="btn" id="desensConfirmOnlyButton" disabled>确认脱敏（稍后批量审核）</button>
+            <button type="button" class="btn" id="desensConfirmOnlyButton" disabled>仅确认脱敏</button>
             <button type="button" class="btn btn-primary" id="desensConfirmButton" disabled>确认符合脱敏规范并开始 AI 审核</button>
           </div>
         </footer>
@@ -551,7 +556,17 @@
   </div>
 
   <div class="modal" id="managementDialog" hidden>
-    <div class="modal-card"><h2 id="managementTitle"></h2><div id="managementBody"></div><div class="modal-actions"><button type="button" class="btn" id="managementCancel">取消</button><button type="button" class="btn btn-primary" id="managementSave">保存</button></div></div>
+    <div class="modal-card">
+      <div class="modal-header modal-header-sticky">
+        <h2 id="managementTitle"></h2>
+        <button type="button" class="modal-close-btn" id="closeManagementIcon" aria-label="关闭">&times;</button>
+      </div>
+      <div id="managementBody"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="managementCancel">取消</button>
+        <button type="button" class="btn btn-primary" id="managementSave">保存</button>
+      </div>
+    </div>
   </div>
   <div class="modal" id="confirmDialog" hidden>
     <div class="modal-card"><h2 id="confirmTitle">确认操作</h2><p id="confirmMessage"></p><div class="modal-actions"><button type="button" class="btn" id="confirmCancel">取消</button><button type="button" class="btn btn-primary" id="confirmAccept">确认</button></div></div>
@@ -570,6 +585,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=78"></script>
+  <script type="module" src="app.js?v=80"></script>
 </body>
 </html>

@@ -10,7 +10,7 @@ import {
   isEagerPdfPage,
   renderDocxSheetHtml,
   formatStageErrorHint,
-} from './desensitization.js?v=27';
+} from './desensitization.js?v=28';
 import { createAdminAuditController } from './admin-audit.js?v=8';
 
 let desensCtrl = null;
@@ -274,13 +274,13 @@ const MESSAGES = {
     selectAllPage: '全选本页',
     unselectAllPage: '取消本页',
     clearSelection: '清空选择',
-    batchDesensitize: '批量脱敏',
-    batchSubmitAudit: '批量提交审核',
+    batchDesensitize: '脱敏',
+    batchSubmitAudit: '提交审核',
     batchDelete: '删除',
     uploadAlreadyDesensitizedLabel: '上传的是已脱敏文档（跳过本地脱敏，可直接提交审核）',
     uploadAlreadyDesensitizedHint: '勾选后将不再执行本地自动脱敏，请确保文档中不含客户/供应商名称、联系方式、个人签名及保密项目代号等敏感信息。',
-    batchUploadReadyToDesensitize: '已上传并自动勾选 {count} 份文档，可点击「批量脱敏」统一处理',
-    batchUploadReadyToAudit: '已上传并自动勾选 {count} 份已脱敏文档，可点击「批量提交审核」直接启动审核',
+    batchUploadReadyToDesensitize: '已上传并自动勾选 {count} 份文档，可点击「脱敏」统一处理',
+    batchUploadReadyToAudit: '已上传并自动勾选 {count} 份已脱敏文档，可点击「提交审核」直接启动审核',
     pageSize: '每页条数',
     nameSearch: '搜索文件名',
     tagFilter: '按 Tag 筛选（匹配任一）',
@@ -614,13 +614,13 @@ const MESSAGES = {
     selectAllPage: 'Select page',
     unselectAllPage: 'Unselect page',
     clearSelection: 'Clear selection',
-    batchDesensitize: 'Batch desensitize',
-    batchSubmitAudit: 'Batch audit',
+    batchDesensitize: 'Desensitize',
+    batchSubmitAudit: 'Submit audit',
     batchDelete: 'Delete',
     uploadAlreadyDesensitizedLabel: 'Uploaded files are already desensitized (skip local desensitization)',
     uploadAlreadyDesensitizedHint: 'Local automatic desensitization will be skipped. Ensure files contain no customer/supplier names, contacts, signatures, or confidential project codes.',
-    batchUploadReadyToDesensitize: 'Uploaded and selected {count} documents. Click "Batch desensitize" to prepare them together.',
-    batchUploadReadyToAudit: 'Uploaded and selected {count} desensitized documents. Click "Batch audit" to start auditing.',
+    batchUploadReadyToDesensitize: 'Uploaded and selected {count} documents. Click "Desensitize" to prepare them.',
+    batchUploadReadyToAudit: 'Uploaded and selected {count} desensitized documents. Click "Submit audit" to start.',
     pageSize: 'Rows per page',
     nameSearch: 'Search filenames',
     tagFilter: 'Filter by tags (match any)',
@@ -2143,6 +2143,21 @@ async function loadAllAccessibleStandardsForBatch() {
   return items;
 }
 
+function renderSelectedDocChipsHtml(docs, extraCount = 0) {
+  const list = Array.isArray(docs) ? docs.filter(Boolean) : [];
+  if (!list.length && !(extraCount > 0)) return '';
+  const shown = list.slice(0, 4);
+  const overflow = Math.max(0, list.length - shown.length) + Math.max(0, Number(extraCount) || 0);
+  const chips = shown.map(doc => {
+    const name = String(doc.file_name || doc.id || '');
+    return `<span class="batch-doc-chip" title="${escapeHtml(name)}">${fileBadge(name)}<span class="batch-doc-chip-name">${escapeHtml(name)}</span></span>`;
+  });
+  if (overflow > 0) {
+    chips.push(`<span class="batch-doc-chip is-more">+${overflow} 份</span>`);
+  }
+  return `<div class="batch-doc-chips">${chips.join('')}</div>`;
+}
+
 function renderBatchStandardsChecklistHtml(standards, preselectedSet) {
   if (!standards.length) {
     return `<p class="muted" role="alert">${escapeHtml(t('noAccessStandards'))}</p>`;
@@ -2156,19 +2171,23 @@ function renderBatchStandardsChecklistHtml(standards, preselectedSet) {
     const isRules = mType === 'audit_rules';
     const dStatus = String(std.desensitization_status || '');
     const dTxt = ready ? '已脱敏' : (dStatus === 'preparing' ? '脱敏中' : (dStatus === 'failed' ? '脱敏失败' : '未脱敏'));
-    const dCls = ready ? 'desens-pill-ready' : (dStatus === 'preparing' ? 'desens-pill-preparing' : 'desens-pill-none');
+    const dCls = ready ? 'is-ready' : (dStatus === 'preparing' ? 'is-preparing' : (dStatus === 'failed' ? 'is-failed' : 'is-none'));
     return `
-      <label class="batch-std-item${ready ? '' : ' is-disabled'}">
+      <label class="batch-std-item${ready ? '' : ' is-disabled'}${checked ? ' is-checked' : ''}">
         <input type="checkbox" data-batch-std="${escapeHtml(id)}" data-material-type="${escapeHtml(mType)}" ${checked ? 'checked' : ''} ${ready ? '' : 'disabled'}>
+        ${fileBadge(std.file_name)}
         <span class="batch-std-name" title="${escapeHtml(std.file_name)}">${escapeHtml(std.file_name)}</span>
         <span class="batch-std-type${isRules ? ' is-rules' : ''}">${escapeHtml(materialTypeLabel(mType))}</span>
-        <span class="desens-pill ${dCls}">${escapeHtml(dTxt)}</span>
+        <span class="batch-std-status ${dCls}">${escapeHtml(dTxt)}</span>
       </label>
     `;
   }).join('');
   return `
     <div class="batch-standards-header">
-      <span id="batchStdCountLabel">共享检测标准库（已选 ${preselectedSet.size} / ${readyCount} 份可用资料）</span>
+      <div class="batch-standards-title">
+        <span>共享检测标准库</span>
+        <span class="batch-std-count-pill" id="batchStdCountLabel">已选 ${preselectedSet.size} / ${readyCount}</span>
+      </div>
       <span class="batch-standards-actions">
         <button type="button" class="action" data-batch-std-select-all>全选可用</button>
         <button type="button" class="action" data-batch-std-clear>清空</button>
@@ -2181,10 +2200,15 @@ function renderBatchStandardsChecklistHtml(standards, preselectedSet) {
 function bindBatchStandardsChecklistEvents(container, readyCount, onChange) {
   if (!container || typeof container.addEventListener !== 'function') return;
   const updateHeaderAndNotify = () => {
-    const checkedInputs = [...container.querySelectorAll('input[data-batch-std]:checked')];
+    const allInputs = [...container.querySelectorAll('input[data-batch-std]')];
+    allInputs.forEach(inp => {
+      const row = inp.closest('.batch-std-item');
+      if (row) row.classList.toggle('is-checked', Boolean(inp.checked));
+    });
+    const checkedInputs = allInputs.filter(inp => inp.checked);
     const countEl = container.querySelector('#batchStdCountLabel');
     if (countEl) {
-      countEl.textContent = `共享检测标准库（已选 ${checkedInputs.length} / ${readyCount} 份可用资料）`;
+      countEl.textContent = `已选 ${checkedInputs.length} / ${readyCount}`;
     }
     if (typeof onChange === 'function') onChange(checkedInputs);
   };
@@ -2223,7 +2247,7 @@ async function openBatchDesensitizeDialog() {
   const alreadyPreparedCount = nonBusyDocs.filter(d => isDocConfirmedDesensitized(d) || isDocAwaitingDesensConfirm(d)).length;
   const allAlreadyPrepared = nonBusyDocs.length > 0 && alreadyPreparedCount === nonBusyDocs.length && knownDocs.length === selectedIds.length;
 
-  openManagementDialog('批量文档脱敏', '<p><span class="loading-inline">正在加载共享检测标准库…</span></p>', null, '开始批量脱敏');
+  openManagementDialog('文档脱敏', '<p><span class="loading-inline">正在加载共享检测标准库…</span></p>', null, '开始脱敏');
   const dialogVersion = state.managementDialogVersion;
   els.managementSave.disabled = true;
   try {
@@ -2232,21 +2256,28 @@ async function openBatchDesensitizeDialog() {
     const readyStandards = standards.filter(isStandardReadyForBatch);
     const preselected = new Set(readyStandards.map(s => String(s.id)));
     const skipNote = alreadyPreparedCount > 0 && !allAlreadyPrepared
-      ? `<div class="batch-skip-note">所选文档中有 ${alreadyPreparedCount} 份已处于「待确认」或「已脱敏」状态，默认自动跳过；如需全部重做可勾选下方重做选项。</div>`
+      ? `<div class="batch-skip-note">其中 ${alreadyPreparedCount} 份文档已处于「待确认」或「已脱敏」状态，默认自动跳过；如需重跑可勾选底部选项。</div>`
       : '';
     els.managementBody.innerHTML = `
-      <div class="batch-dialog-summary">
-        <div>已选 <strong>${selectedIds.length}</strong> 份文档，将在后台并行执行本地自动脱敏（文字、表格与图片 OCR 物理擦除）。脱敏完成后可在列表一键「批量提交审核」或逐份预览核验。</div>
-        ${skipNote}
+      <div class="batch-dialog-root">
+        <div class="batch-dialog-summary">
+          <div class="batch-summary-head">
+            <span class="batch-summary-title">已选 <strong>${selectedIds.length}</strong> 份文档执行本地自动脱敏</span>
+            <span class="batch-stat-pill is-info">后台并行处理</span>
+          </div>
+          <div class="batch-summary-desc">自动擦除正文、表格及图片 OCR 检出的敏感信息，完成后可直接勾选提交审核或逐份核验。</div>
+          ${renderSelectedDocChipsHtml(nonBusyDocs, Math.max(0, selectedIds.length - nonBusyDocs.length))}
+          ${skipNote}
+        </div>
+        ${renderBatchStandardsChecklistHtml(standards, preselected)}
+        <label class="batch-field-label">追加自定义敏感词<span class="batch-field-hint">（选填，换行或逗号分隔，跨全文、表格与嵌图擦除）</span>
+          <textarea id="batchDesensCustomTerms" rows="2" placeholder="例如：某主机厂简称、保密车型项目号"></textarea>
+        </label>
+        <label class="batch-checkbox-line">
+          <input type="checkbox" id="batchDesensForce" ${allAlreadyPrepared ? 'checked' : ''}>
+          <span>对已处于「已脱敏 / 待确认」状态的文档重新执行脱敏</span>
+        </label>
       </div>
-      ${renderBatchStandardsChecklistHtml(standards, preselected)}
-      <label class="batch-field-label">追加自定义敏感词（选填，每行或逗号分隔，将跨全文、表格及嵌图擦除）：
-        <textarea id="batchDesensCustomTerms" rows="3" placeholder="例如：某主机厂简称、保密车型项目号"></textarea>
-      </label>
-      <label class="batch-checkbox-line">
-        <input type="checkbox" id="batchDesensForce" ${allAlreadyPrepared ? 'checked' : ''}>
-        <span>对「已脱敏 / 待确认」状态的文档也重新执行脱敏</span>
-      </label>
     `;
     bindBatchStandardsChecklistEvents(els.managementBody, readyStandards.length, checkedInputs => {
       const hasRules = checkedInputs.some(inp => inp.dataset.materialType === 'audit_rules');
@@ -2272,7 +2303,7 @@ async function openBatchDesensitizeDialog() {
       state.batchDialogBusy = true;
       els.managementSave.disabled = true;
       els.managementSave.classList?.add('is-loading');
-      els.managementSave.textContent = '正在提交批量脱敏…';
+      els.managementSave.textContent = '正在提交脱敏…';
       try {
         const result = await api('/documents/batch-desensitize', {
           method: 'POST',
@@ -2299,7 +2330,7 @@ async function openBatchDesensitizeDialog() {
         state.batchDialogBusy = false;
         if (dialogVersion === state.managementDialogVersion) {
           els.managementSave.classList?.remove('is-loading');
-          els.managementSave.textContent = '开始批量脱敏';
+          els.managementSave.textContent = '开始脱敏';
           els.managementSave.disabled = false;
         }
       }
@@ -2338,16 +2369,16 @@ async function openBatchAuditDialog() {
     ...unknownIds,
   ];
   if (!eligibleIds.length) {
-    showToast('所选文档尚未完成脱敏，请先点击「批量脱敏」，或在上传时勾选「已脱敏文档」。', 'error');
+    showToast('所选文档尚未完成脱敏，请先点击「脱敏」，或在上传时勾选「已脱敏文档」。', 'error');
     return;
   }
 
   const needsSignoff = awaitingDocs.length > 0 || unknownIds.length > 0;
   const docsWithWarnings = awaitingDocs.filter(d => (Number(d.pending_residual_warning_count) || 0) > 0);
   const totalResidualWarnings = docsWithWarnings.reduce((sum, d) => sum + (Number(d.pending_residual_warning_count) || 0), 0);
-  const saveBtnText = `启动 AI 审核（${eligibleIds.length} 份）`;
+  const saveBtnText = '开始审核';
 
-  openManagementDialog('批量提交审核', '<p><span class="loading-inline">正在加载共享检测标准库…</span></p>', null, saveBtnText);
+  openManagementDialog('提交审核', '<p><span class="loading-inline">正在加载共享检测标准库…</span></p>', null, saveBtnText);
   const dialogVersion = state.managementDialogVersion;
   els.managementSave.disabled = true;
   try {
@@ -2355,12 +2386,12 @@ async function openBatchAuditDialog() {
     if (dialogVersion !== state.managementDialogVersion) return;
     const readyStandards = standards.filter(isStandardReadyForBatch);
     const preselected = new Set(readyStandards.map(s => String(s.id)));
-    const breakdownBits = [];
-    if (confirmedDocs.length > 0) breakdownBits.push(`已确认脱敏 ${confirmedDocs.length} 份`);
-    if (awaitingDocs.length > 0) breakdownBits.push(`待确认脱敏 ${awaitingDocs.length} 份`);
-    if (unknownIds.length > 0) breakdownBits.push(`跨页已选 ${unknownIds.length} 份`);
+    const breakdownPills = [];
+    if (confirmedDocs.length > 0) breakdownPills.push(`<span class="batch-stat-pill is-ready">已确认脱敏 ${confirmedDocs.length} 份</span>`);
+    if (awaitingDocs.length > 0) breakdownPills.push(`<span class="batch-stat-pill is-pending">待确认脱敏 ${awaitingDocs.length} 份</span>`);
+    if (unknownIds.length > 0) breakdownPills.push(`<span class="batch-stat-pill is-info">跨页已选 ${unknownIds.length} 份</span>`);
     const skipNote = ineligibleDocs.length > 0
-      ? `<div class="batch-skip-note">另有 ${ineligibleDocs.length} 份未脱敏或正在处理中的文档（${escapeHtml(ineligibleDocs.slice(0, 3).map(d => d.file_name).join('、'))}${ineligibleDocs.length > 3 ? ' 等' : ''}）将自动跳过。</div>`
+      ? `<div class="batch-skip-note">另有 ${ineligibleDocs.length} 份未脱敏或处理中的文档（${escapeHtml(ineligibleDocs.slice(0, 3).map(d => d.file_name).join('、'))}${ineligibleDocs.length > 3 ? ' 等' : ''}）将自动跳过。</div>`
       : '';
     const declHtml = needsSignoff
       ? `
@@ -2375,19 +2406,25 @@ async function openBatchAuditDialog() {
       ? `
         <label class="batch-checkbox-line is-warn">
           <input type="checkbox" id="batchAuditResidualCheck">
-          <span>⚠️ 其中 ${docsWithWarnings.length} 份文档检出共 ${totalResidualWarnings} 处疑似敏感残留提示（${escapeHtml(warnNames)}${docsWithWarnings.length > 3 ? ' 等' : ''}），我已核实均为非敏感技术信息并确认放行。</span>
+          <span>其中 ${docsWithWarnings.length} 份文档检出共 ${totalResidualWarnings} 处疑似敏感残留提示（${escapeHtml(warnNames)}${docsWithWarnings.length > 3 ? ' 等' : ''}），我已核实均为非敏感技术信息并确认放行。</span>
         </label>
       `
       : '';
 
     els.managementBody.innerHTML = `
-      <div class="batch-dialog-summary">
-        <div>本次将提交 <strong>${eligibleIds.length}</strong> 份文档进入 AI 审核队列${breakdownBits.length ? `（${escapeHtml(breakdownBits.join(' · '))}）` : ''}。</div>
-        ${skipNote}
+      <div class="batch-dialog-root">
+        <div class="batch-dialog-summary">
+          <div class="batch-summary-head">
+            <span class="batch-summary-title">将提交 <strong>${eligibleIds.length}</strong> 份文档进入 AI 审核队列</span>
+            <span class="batch-summary-pills">${breakdownPills.join('')}</span>
+          </div>
+          ${renderSelectedDocChipsHtml([...confirmedDocs, ...awaitingDocs], unknownIds.length)}
+          ${skipNote}
+        </div>
+        ${renderBatchStandardsChecklistHtml(standards, preselected)}
+        ${declHtml}
+        ${residualHtml}
       </div>
-      ${renderBatchStandardsChecklistHtml(standards, preselected)}
-      ${declHtml}
-      ${residualHtml}
     `;
     bindBatchStandardsChecklistEvents(els.managementBody, readyStandards.length, checkedInputs => {
       const hasRules = checkedInputs.some(inp => inp.dataset.materialType === 'audit_rules');
@@ -2419,7 +2456,7 @@ async function openBatchAuditDialog() {
       state.batchDialogBusy = true;
       els.managementSave.disabled = true;
       els.managementSave.classList?.add('is-loading');
-      els.managementSave.textContent = '正在批量启动审核…';
+      els.managementSave.textContent = '正在启动审核…';
       try {
         const result = await api('/documents/batch-audit', {
           method: 'POST',
@@ -2439,7 +2476,7 @@ async function openBatchAuditDialog() {
           notifyCore(t('auditStarted'), 'success');
         }
         if (!result.failed) {
-          showToast(`已批量启动 ${Number(result.succeeded) || 0} 份文档 AI 审核`, 'success');
+          showToast(`已启动 ${Number(result.succeeded) || 0} 份文档 AI 审核`, 'success');
         } else {
           const firstErr = (result.items || []).find(it => !it.success)?.message || '';
           showToast(
@@ -4265,6 +4302,7 @@ function bindEvents() {
     else if (els.progressModal && !els.progressModal.hidden) closeProgressModal();
     else if (els.resultModal && !els.resultModal.hidden) closeResultModal();
     else if (els.uploadModal && !els.uploadModal.hidden) closeUploadModal();
+    else if (els.managementDialog && !els.managementDialog.hidden && !state.batchDialogBusy) closeManagementDialog();
   });
   els.closeResult.addEventListener('click', closeResultModal);
   if (els.closeResultIcon) els.closeResultIcon.addEventListener('click', closeResultModal);
@@ -4395,6 +4433,12 @@ function bindEvents() {
     }
   });
   els.managementCancel.addEventListener('click', closeManagementDialog);
+  if (els.closeManagementIcon) els.closeManagementIcon.addEventListener('click', () => { if (!state.batchDialogBusy) closeManagementDialog(); });
+  if (els.managementDialog) {
+    els.managementDialog.addEventListener('click', event => {
+      if (event.target === els.managementDialog && !state.batchDialogBusy) closeManagementDialog();
+    });
+  }
   els.managementSave.addEventListener('click', () => state.managementAction ? state.managementAction() : closeManagementDialog());
   els.managementBody.addEventListener('click', managementEvents);
   els.setupBack.addEventListener('click', cancelMaterialSetup);
@@ -4753,6 +4797,7 @@ function start() {
     attachmentRetryFailed: document.getElementById('attachmentRetryFailed'),
     managementDialog: document.getElementById('managementDialog'),
     managementTitle: document.getElementById('managementTitle'),
+    closeManagementIcon: document.getElementById('closeManagementIcon'),
     managementBody: document.getElementById('managementBody'),
     managementCancel: document.getElementById('managementCancel'),
     managementSave: document.getElementById('managementSave'),
