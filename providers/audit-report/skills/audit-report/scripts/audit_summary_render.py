@@ -1496,3 +1496,48 @@ def render_summary_from_decision(
         "",
     ])
     return "\n".join(parts)
+
+
+def render_zero_project_report(
+    *,
+    active_rules: Any,
+    rule_severities: dict[str, str],
+    no_projects_reason: str = "",
+    report_no: str = "",
+    file_name: str = "report",
+) -> str:
+    """Deterministically render a complete, provenance-valid report when 0 test projects exist."""
+    rules_map: dict[str, dict[str, Any]] = getattr(active_rules, "rules", {}) or {}
+    ordered_ids: list[str] = list(getattr(active_rules, "ids", []) or rules_map.keys())
+    reason_suffix = f"（{no_projects_reason.strip()}）" if str(no_projects_reason or "").strip() else ""
+    decision = {
+        "schema_version": 1,
+        "report_no": report_no or "—",
+        "overall_verdict": "通过",
+        "executive_summary": f"本报告未识别到检测项目章节{reason_suffix}，无需执行分项检测与跨项目一致性核查。总评：通过。",
+        "candidate_dispositions": [],
+        "new_global_findings": [],
+        "rule_verdicts": [
+            {
+                "rule_id": rid,
+                "outcome": "NA",
+                "reason": "报告未识别到检测项目章节，无需执行分项及跨项目核查。",
+                "evidence_ids": [],
+                "resolved_scopes": [],
+            }
+            for rid in ordered_ids
+        ],
+    }
+    return render_summary_from_decision(
+        decision,
+        active_rules=active_rules,
+        rule_severities=rule_severities,
+        reviews=[],
+        cross_review="",
+        evidence_catalog={},
+        expected_candidate_ids=set(),
+        report_meta={
+            "file_name": file_name or "report",
+            **({"report_no": report_no} if report_no else {}),
+        },
+    )

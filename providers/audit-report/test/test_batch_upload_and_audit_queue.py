@@ -250,11 +250,12 @@ def test_default_concurrency_is_10_and_per_model_buckets_do_not_block_each_other
     asyncio.run(_scenario())
 
 
-def test_http_429_and_502_trigger_adaptive_bucket_queuing_and_auto_recovery(
+def test_http_429_triggers_gentle_adaptive_bucket_queuing_and_auto_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Detecting 429/502 shrinks call & doc concurrency into FIFO queues, then recovers back to 10 on clean calls."""
+    """HTTP 429 rate-limit waits + retries via cooldown without EVER shrinking document or call concurrency slots."""
     monkeypatch.delenv("AUDIT_MAX_CONCURRENT_DOCUMENTS", raising=False)
+    monkeypatch.delenv("AUDIT_MODEL_BUCKET_MAX_CALLS", raising=False)
 
     class FakeStore:
         def __init__(self) -> None:
@@ -264,13 +265,15 @@ def test_http_429_and_502_trigger_adaptive_bucket_queuing_and_auto_recovery(
             self.progress_calls.append((doc_id, fields.get("progress"), fields.get("progress_text")))
 
     async def _scenario() -> None:
+        import time
+
         store = FakeStore()
         bucket_key = "token:flaky-kimi"
         sched = audit_service._get_audit_scheduler()
         bucket = sched.bucket(bucket_key)
 
-        # Simulate 4 active documents when an upstream HTTP 429/502 burst arrives
-        gates = [asyncio.Event() for _ in range(4)]
+        # Simulate 9 active documents when an upstream HTTP 429 rate-limit arrives
+        gates = [asyncio.Event() for _ in range(9)]
 
         async def _doc_worker(i: int, g: asyncio.Event) -> None:
             async with audit_service._acquire_document_audit_slot(
@@ -278,34 +281,58 @@ def test_http_429_and_502_trigger_adaptive_bucket_queuing_and_auto_recovery(
             ):
                 await g.wait()
 
-        running_docs = [asyncio.create_task(_doc_worker(i, gates[i])) for i in range(4)]
+        running_docs = [asyncio.create_task(_doc_worker(i, gates[i])) for i in range(9)]
         await asyncio.sleep(0.02)
-        assert bucket.active == 4
+        assert bucket.active == 9
         assert bucket.effective_doc_limit() == 10
 
-        # Upstream returns HTTP 429 / 502 -> record_throttle shrinks doc limit & call limit and sets cooldown
+        # Upstream returns HTTP 429 -> record_throttle sets cooldown wait but NEVER shrinks doc (10) or call (32) slots!
         cooldown = bucket.record_throttle(retry_after_seconds=0.05, base_seconds=0.05)
         assert cooldown >= 0.05
         assert bucket.is_throttled() is True
-        assert bucket.effective_doc_limit() < 4  # shrunk to active - 1 = 3
-        assert bucket.effective_call_limit() == 1
+        assert bucket.effective_doc_limit() == 10
+        assert bucket.effective_call_limit() == 32
 
-        # A 5th document arriving during throttle automatically enters the FIFO queue with rate-limit notice!
-        fifth_entered = False
+        # Repeated 429s extend/maintain cooldown wait but NEVER reduce doc slots below 10 or call slots below 32
+        for _ in range(10):
+            bucket.record_throttle(retry_after_seconds=0.05, base_seconds=0.05)
+        assert bucket.effective_doc_limit() == 10
+        assert bucket.effective_call_limit() == 32
+        assert bucket.dynamic_doc_cap is None
+        assert bucket.dynamic_call_cap is None
 
-        async def _fifth_doc() -> None:
-            nonlocal fifth_entered
+        # A 10th document arriving during cooldown STILL enters its 10th concurrency slot immediately!
+        tenth_entered = asyncio.Event()
+        tenth_gate = asyncio.Event()
+
+        async def _tenth_doc() -> None:
             async with audit_service._acquire_document_audit_slot(
-                store, "d-5", bucket_key=bucket_key,  # type: ignore[arg-type]
+                store, "d-10", bucket_key=bucket_key,  # type: ignore[arg-type]
             ):
-                fifth_entered = True
+                tenth_entered.set()
+                await tenth_gate.wait()
 
-        t5 = asyncio.create_task(_fifth_doc())
+        t10 = asyncio.create_task(_tenth_doc())
         await asyncio.sleep(0.02)
-        assert fifth_entered is False
+        assert tenth_entered.is_set() is True
+        assert bucket.active == 10
+
+        # An 11th document (exceeding the full 10-doc cap) enters the wait queue with rate-limit notice while cooldown is active
+        eleventh_entered = False
+
+        async def _eleventh_doc() -> None:
+            nonlocal eleventh_entered
+            async with audit_service._acquire_document_audit_slot(
+                store, "d-11", bucket_key=bucket_key,  # type: ignore[arg-type]
+            ):
+                eleventh_entered = True
+
+        t11 = asyncio.create_task(_eleventh_doc())
+        await asyncio.sleep(0.02)
+        assert eleventh_entered is False
         assert any(msg and "模型触发限流保护，已进入审核队列" in msg for _id, _p, msg in store.progress_calls)
 
-        # Concurrent LLM calls on the throttled bucket serialize through the FIFO call queue + cooldown
+        # Concurrent LLM calls wait out the cooldown window and then all 6 execute concurrently without call-slot reduction
         call_notices = 0
 
         async def _on_queued() -> None:
@@ -314,31 +341,31 @@ def test_http_429_and_502_trigger_adaptive_bucket_queuing_and_auto_recovery(
 
         max_inflight_calls = 0
         inflight = 0
+        t_start = time.monotonic()
 
         async def _make_call() -> None:
             nonlocal inflight, max_inflight_calls
             async with audit_service._acquire_bucket_call_slot(bucket_key, on_queued=_on_queued) as b:
                 inflight += 1
                 max_inflight_calls = max(max_inflight_calls, inflight)
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.02)
                 inflight -= 1
                 b.record_success()
 
-        await asyncio.gather(*[_make_call() for _ in range(3)])
-        assert max_inflight_calls == 1  # strictly serialized while dynamic_call_cap == 1
+        await asyncio.gather(*[_make_call() for _ in range(6)])
+        elapsed = time.monotonic() - t_start
+        assert elapsed >= 0.03  # waited for cooldown before sending
+        assert max_inflight_calls == 6  # all 6 call slots preserved simultaneously after cooldown
         assert call_notices >= 1
-
-        # Additional clean successes ramp concurrency back up and wake the queued 5th document!
-        for _ in range(32):
-            bucket.record_success()
-        await asyncio.sleep(0.02)
+        assert bucket.is_throttled() is False
         assert bucket.effective_doc_limit() == 10
         assert bucket.effective_call_limit() == 32
-        assert fifth_entered is True
 
+        tenth_gate.set()
         for g in gates:
             g.set()
-        await asyncio.gather(*running_docs, t5)
+        await asyncio.gather(*running_docs, t10, t11)
+        assert eleventh_entered is True
 
     asyncio.run(_scenario())
 

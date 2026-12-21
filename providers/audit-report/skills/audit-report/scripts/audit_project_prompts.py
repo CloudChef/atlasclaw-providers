@@ -329,6 +329,9 @@ def build_project_prompt(
     ruleset: Any = None,
     material_catalog: list[dict] | None = None,
     exposure_map: dict[str, Any] | None = None,
+    backmatter: str = "",
+    single_project_unified: bool = False,
+    total_page_count: int | None = None,
 ) -> str:
     """Build a complete text-only per-project review prompt with all source materials."""
     active_rules = ruleset or _load_rules(rules_dir)
@@ -343,11 +346,28 @@ def build_project_prompt(
     page_end = int(project["page_end"])
     material_manifest = _current_material_manifest(materials)
     prompt_catalog = _material_catalog_with_rule_roles(material_catalog or material_manifest, active_rules)
+    effective_project_text = project_text
+    if single_project_unified:
+        extra_blocks: list[str] = []
+        if str(backmatter or "").strip():
+            tail_start = page_end + 1
+            tail_end = total_page_count if isinstance(total_page_count, int) and total_page_count >= tail_start else tail_start
+            extra_blocks.append(
+                f"\n\n---\n\n# 末尾公共页与声明页（第 {tail_start}–{tail_end} 页完整原生文本）\n"
+                "<BACKMATTER>\n" + str(backmatter).strip() + "\n</BACKMATTER>"
+            )
+        extra_blocks.append(
+            f"\n\n---\n\n# 单项目报告全页合并核查约定（全文共 {total_page_count or page_end} 页）\n"
+            "本报告仅包含 1 个检测项目，封面、前置汇总页、本项目正文及末尾声明/签章页均已在本轮完整开放，后续不再单独执行跨项目阶段：\n"
+            "1. 请在本轮**同时完成全部公共页规则（封面信息、目录、页码连续性、报告与样品编号映射、封面与分项日期链、签章完整性等）与当前检测项目规则**的核查，严禁将公共页规则写为“由汇总处理”；\n"
+            "2. 仅针对**多个不同检测项目之间互相比较**的纯跨项目对比规则（如不同检测项目间的日期重合、不同检测项目间同设备使用冲突），因本报告仅有 1 个检测项目无跨项目对比对象，直接记为“不适用”并写明“单项目报告无跨项目对比对象”。"
+        )
+        effective_project_text = project_text + "".join(extra_blocks)
     return render_prompt_template("project.md", SYSTEM=_system_text(active_rules), PROJECT_ID=project_id,
         TITLE=title, PAGE_START=str(page_start), PAGE_END=str(page_end), PROJECT_INDEX=f"{project_index:03d}",
         RULES=rules, RULE_CHECKLIST=_rule_checklist(active_rules), MATERIALS=_materials_text(materials),
         FRONTMATTER=frontmatter,
-        PROJECT_TEXT=project_text, TEXT_EVIDENCE=text_evidence_contract,
+        PROJECT_TEXT=effective_project_text, TEXT_EVIDENCE=text_evidence_contract,
         PROJECT_CONTRACT=project_contract, MATERIALS_CONTRACT=materials_contract,
         MATERIAL_CATALOG=json.dumps(prompt_catalog, ensure_ascii=False, separators=(", ", ": ")),
         AUDIT_CONTRACT=_audit_contract(exposure_map, prompt_catalog))

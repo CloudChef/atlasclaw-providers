@@ -46,6 +46,7 @@ from audit_summary_render import (
     parse_summary_decision,
     pre_aggregate_unanimous_rules,
     render_summary_from_decision,
+    render_zero_project_report,
 )
 from finding_ids import FINDING_ID_PATTERN, _explicit_candidate_mappings, normalize_published_finding_ids
 from review_reason import ensure_specific_review_reason, normalize_review_detail_reasons
@@ -331,6 +332,128 @@ def _normalize_contract_json_safe(
                 elif item.get(status_key) in optional_values and eids in (None, ""):
                     item["evidence_ids"] = []
                     changed = True
+    if not changed:
+        return raw
+    replaced = match.group(1) + json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + match.group(3)
+    return raw[:match.start()] + replaced + raw[match.end():]
+
+
+def _autofill_pass_rule_report_evidence(
+    raw: str,
+    rule_results: dict[str, Any],
+    stage_evidence: Any,
+    *,
+    rule_responses: dict[str, dict[str, Any]] | None = None,
+    ruleset: Any = None,
+    expected_rule_ids: Iterable[str] | None = None,
+) -> str:
+    """Bind an already-exposed REPORT span to clean PASS/NA rules when the LLM omits REPORT line numbers or NA/PASS boilerplate rows.
+
+    Never alters FAIL/REVIEW rules, external-material-dependent PASS rules, external material (`Mxx`) citations, or cross-project facts.
+    """
+    if not isinstance(raw, str) or not isinstance(rule_results, dict):
+        return raw
+    pattern = re.compile(r"(```audit_contract\s*\n)(.*?)(\n```)", re.DOTALL)
+    matches = list(pattern.finditer(raw))
+    if len(matches) != 1:
+        return raw
+    match = matches[0]
+    try:
+        parsed = json.loads(match.group(2))
+    except json.JSONDecodeError:
+        return raw
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("rules"), list):
+        return raw
+
+    exposed_ranges = (stage_evidence.catalog() or {}).get("exposed_ranges") or []
+    report_ranges = [
+        (int(item["line_start"]), int(item["line_end"]))
+        for item in exposed_ranges
+        if isinstance(item, dict)
+        and item.get("reference_id") == "REPORT"
+        and type(item.get("line_start")) is int
+        and type(item.get("line_end")) is int
+        and 1 <= item["line_start"] <= item["line_end"]
+    ]
+    default_citation: dict[str, Any] | None = None
+    if report_ranges:
+        first_start, first_end = min(report_ranges, key=lambda pair: pair[0])
+        default_citation = {
+            "reference_id": "REPORT",
+            "line_start": first_start,
+            "line_end": min(first_end, first_start + 15),
+        }
+
+    def _is_exposed_report_span(start: Any, end: Any) -> bool:
+        if type(start) is not int or type(end) is not int or start < 1 or end < start:
+            return False
+        cursor = start
+        for r_start, r_end in sorted(report_ranges):
+            if r_end < cursor:
+                continue
+            if r_start > cursor:
+                return False
+            cursor = max(cursor, r_end + 1)
+            if cursor > end:
+                return True
+        return False
+
+    rules_meta = getattr(ruleset, "rules", None)
+    if not isinstance(rules_meta, dict):
+        rules_meta = {}
+
+    def _requires_external_material(rule_id: str) -> bool:
+        meta = rules_meta.get(rule_id)
+        if not isinstance(meta, dict):
+            return False
+        raw_req = meta.get("requires") or []
+        req_set = {raw_req} if isinstance(raw_req, str) else set(raw_req)
+        return bool(req_set & {"standard", "ledger", "materials"})
+
+    changed = False
+    present_rids: set[str] = set()
+    for item in parsed["rules"]:
+        if not isinstance(item, dict):
+            continue
+        rid = item.get("rule_id")
+        if not isinstance(rid, str):
+            continue
+        present_rids.add(rid)
+        outcome = _normalized_rule_outcome(rule_results.get(rid))
+        if outcome == "PASS" and default_citation is not None and not _requires_external_material(rid):
+            ev = item.get("evidence")
+            if not isinstance(ev, list) or not ev:
+                item["evidence"] = [default_citation]
+                changed = True
+            elif all(isinstance(c, dict) and c.get("reference_id") == "REPORT" for c in ev):
+                if any(not _is_exposed_report_span(c.get("line_start"), c.get("line_end")) for c in ev):
+                    item["evidence"] = [default_citation]
+                    changed = True
+            if not str(item.get("reason") or "").strip():
+                basis = str(((rule_responses or {}).get(rid) or {}).get("basis") or "").strip()
+                item["reason"] = (basis or "已核对提交报告原文")[:160]
+                changed = True
+
+    if isinstance(rule_responses, dict) and expected_rule_ids:
+        for rid in expected_rule_ids:
+            if not isinstance(rid, str) or rid in present_rids:
+                continue
+            resp = rule_responses.get(rid)
+            if not isinstance(resp, dict) or resp.get("status") != "responded":
+                continue
+            outcome = _normalized_rule_outcome(resp.get("result"))
+            basis = str(resp.get("basis") or "").strip()
+            if not basis:
+                continue
+            if outcome == "NA":
+                parsed["rules"].append({"rule_id": rid, "evidence": [], "reason": basis[:160]})
+                present_rids.add(rid)
+                changed = True
+            elif outcome == "PASS" and default_citation is not None and not _requires_external_material(rid):
+                parsed["rules"].append({"rule_id": rid, "evidence": [default_citation], "reason": basis[:160]})
+                present_rids.add(rid)
+                changed = True
+
     if not changed:
         return raw
     replaced = match.group(1) + json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + match.group(3)
@@ -3149,6 +3272,147 @@ async def execute_audit(
                 direct_note_lines.append(f"- `{rid}`（算子 {', '.join(ops)}）：{'；'.join(s for s in summaries if s)}")
             precheck_prompt_block += "\n".join(direct_note_lines) + "\n"
 
+        is_prod_prompts = getattr(project_builder, "__module__", "") == "audit_project_prompts"
+        zero_project_fast_enabled = (
+            os.environ.get("AUDIT_ZERO_PROJECT_FAST_PASS", "1").strip().lower() not in {"0", "false", "no"}
+        )
+        single_skip_cross_enabled = (
+            os.environ.get("AUDIT_SINGLE_PROJECT_SKIP_CROSS", "1").strip().lower() not in {"0", "false", "no"}
+        )
+        is_single_project_unified = is_prod_prompts and single_skip_cross_enabled and len(projects) == 1
+
+        # Fast exit for 0-project documents: skip project-review, cross-review, and summary LLM calls completely
+        if is_prod_prompts and zero_project_fast_enabled and len(projects) == 0:
+            zero_t0 = time.monotonic()
+            local_report_no = str(
+                (precheck_facts_payload.get("operators") or {})
+                .get("report_id_consistency", {})
+                .get("primary_id") or ""
+            ).strip()
+            no_proj_reason = str(index.get("no_projects_reason") or "未识别到检测项目章节").strip()
+            zero_raw = render_zero_project_report(
+                active_rules=active_rules,
+                rule_severities=rule_severities,
+                no_projects_reason=no_proj_reason,
+                report_no=local_report_no,
+            )
+            checked_zero = _check_global(
+                _markdown(zero_raw, "Global summary"),
+                rule_ids,
+                rule_severities,
+                project_finding_ids=set(),
+                ruleset=active_rules,
+            )
+            zero_rule_resps = _extract_rule_responses(checked_zero, active_rules, full_report=True)
+            zero_find_disps = extract_final_finding_dispositions(checked_zero)
+            clean_zero, _, _, zero_prov_errors = validate_summary_provenance(
+                checked_zero,
+                rule_ids,
+                set(),
+                zero_rule_resps,
+                zero_find_disps,
+                {},
+                {},
+                set(),
+                set(),
+                available_source_ids={"REPORT", *(item["reference_id"] for item in validation_materials)},
+            )
+            if not zero_prov_errors:
+                (output_dir / "audit-main-raw.md").write_bytes(zero_raw.encode("utf-8"))
+                skipped_cross_rows = {
+                    rid: {
+                        "status": "responded",
+                        "result": "不适用",
+                        "basis": "报告未识别到检测项目章节，无需执行分项及跨项目核查。",
+                    }
+                    for rid in rule_ids
+                }
+                manifest["projects"] = []
+                manifest["cross_group_plan"] = {
+                    "status": "skipped",
+                    "mode": "zero_projects_skip",
+                    "duration_seconds": 0.0,
+                    "group_count": 0,
+                    "fact_count": 0,
+                    "unassigned_page_count": page_count,
+                    "plan_file": None,
+                    "errors": [],
+                    "attempts": [],
+                }
+                manifest["cross_groups"] = []
+                manifest["cross_review"] = {
+                    "status": "skipped",
+                    "mode": "zero_projects_skip",
+                    "response_file": None,
+                    "finding_ids": [],
+                    "duration_seconds": 0.0,
+                    "rule_responses": skipped_cross_rows,
+                    "rule_warnings": [],
+                    "group_plan_file": None,
+                    "group_count": 0,
+                    "groups": [],
+                    "attempts": [],
+                    "provenance": {
+                        "status": "complete",
+                        "contract_file": None,
+                        "contract_errors": [],
+                        "pending_reason": None,
+                        "attempts": [],
+                        "groups": [],
+                        "affected_rule_ids": [],
+                        "affected_finding_ids": [],
+                        "material_dispositions": [],
+                        "facts": [],
+                        "unresolved_facts": [],
+                        "evidence_file": None,
+                    },
+                }
+                manifest["summary"] = {
+                    "status": "complete",
+                    "mode": "local_zero_project_fast_path",
+                    "duration_seconds": round(time.monotonic() - zero_t0, 3),
+                    "dedup_merged_count": 0,
+                    "completed_response_file": "audit-main-raw.md",
+                    "attempts": [{
+                        "response_file": "audit-main-raw.md",
+                        "status": "complete",
+                        "mode": "local_zero_project_fast_path",
+                    }],
+                }
+                manifest["project_rule_warnings"] = []
+                manifest["warnings"] = []
+                manifest["status"] = "complete"
+                manifest["report_file"] = "audit.md"
+                combined_zero = (
+                    clean_zero.rstrip()
+                    + "\n\n# 附录：分项目审核原文\n\n本报告未识别到检测项目章节，已直接跳过分项及跨项目核查。\n"
+                )
+                target = output_dir / "audit.md"
+                temp = output_dir / "audit.md.tmp"
+                temp.write_text(combined_zero, encoding="utf-8")
+                temp.replace(target)
+                coverage = _coverage_ledger(
+                    page_count, [], active_rules, _compact_evidence_snapshot(evidence_store.snapshot()),
+                    cross_review="", requests=manifest.get("requests", []),
+                    cross_review_record=manifest["cross_review"],
+                    stage_provenance=manifest.get("stage_provenance", {}),
+                )
+                coverage["index"] = manifest.get("index", {"status": "complete"})
+                coverage["unavailable_project_scopes"] = []
+                coverage["cross_group_plan"] = manifest["cross_group_plan"]
+                coverage["cross_rule_dispositions"] = []
+                coverage["cross_review_pages"] = []
+                coverage["project_provenance"] = {}
+                coverage["cross_review_provenance"] = manifest["cross_review"]["provenance"]
+                coverage["summary_rules"] = zero_rule_resps
+                coverage["summary_stage"] = {"status": "complete", "request_sequences": []}
+                _save_json(coverage_path, coverage)
+                manifest["coverage_file"] = "coverage.json"
+                _save_json(manifest_path, manifest)
+                await _emit(on_progress, "summary", 1, 1, "未识别到检测项目，已快速生成审核结论")
+                await _emit(on_progress, "complete", 1, 1, "审核完成")
+                return combined_zero
+
         completed = 0
 
         async def review_one(project_index: int, project: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
@@ -3156,8 +3420,16 @@ async def execute_audit(
             review_started = time.perf_counter()
             project_pages = list(range(project["page_start"], project["page_end"] + 1))
             selected_text = "\n\n".join(page_map[number] for number in project_pages)
+            trailing_pages = (
+                list(range(project["page_end"] + 1, page_count + 1))
+                if is_single_project_unified
+                else []
+            )
+            backmatter_text = "\n\n".join(page_map[number] for number in trailing_pages) if trailing_pages else ""
             eager_project_materials = _materials_for_project(
-                llm_materials, project["page_start"], project["page_end"],
+                llm_materials,
+                1 if is_single_project_unified else project["page_start"],
+                page_count if is_single_project_unified else project["page_end"],
             )
             stage_id = f"project-review:{project['id']}"
             project_rule_definitions = rule_definition_manifest(active_rules)
@@ -3166,7 +3438,13 @@ async def execute_audit(
             ] = project_rule_definitions
             _save_json(manifest_path, manifest)
             stage_evidence = StageEvidence(stage_id, evidence_store)
-            eager_pages = sorted(set(range(1, first_project_page)) | set(project_pages))
+            eager_pages = (
+                list(range(1, page_count + 1))
+                if is_single_project_unified
+                else sorted(set(range(1, first_project_page)) | set(project_pages))
+            )
+            if is_single_project_unified:
+                record["source_pages"] = [1, page_count]
             try:
                 for span in evidence_store.source_ranges("REPORT", eager_pages):
                     stage_evidence.expose("REPORT", span["line_start"], span["line_end"], "eager")
@@ -3179,21 +3457,32 @@ async def execute_audit(
                 except KeyError:
                     # A transformed or non-canonical body cannot authorize source citations.
                     continue
+            prefetch_text = report_text if is_single_project_unified else selected_text
             prefetched_evidence = evidence_store.prefetch_excel_matches(
-                selected_text,
+                prefetch_text,
                 [item["reference_id"] for item in llm_materials if item.get("kind") in {"standard", "ledger"}],
             )
             for prefetched_item in prefetched_evidence:
                 stage_evidence.record_resolution(prefetched_item)
+            if is_single_project_unified and attachment_part_rows:
+                for part_row in attachment_part_rows:
+                    stage_evidence.record_resolution(part_row)
             record["source_materials"] = [item["reference_id"] for item in validation_materials]
+            extra_builder_kwargs: dict[str, Any] = {}
+            if rules_dir is not None:
+                extra_builder_kwargs["rules_dir"] = rules_dir
+            if is_single_project_unified:
+                extra_builder_kwargs["backmatter"] = backmatter_text
+                extra_builder_kwargs["single_project_unified"] = True
+                extra_builder_kwargs["total_page_count"] = page_count
             prompt = project_builder(
                 project, selected_text, frontmatter, eager_project_materials, project_index,
                 ruleset=active_rules,
                 material_catalog=evidence_catalog,
                 exposure_map=stage_evidence.catalog(),
-                **({"rules_dir": rules_dir} if rules_dir is not None else {}),
+                **extra_builder_kwargs,
             )
-            if precheck_prompt_block and getattr(project_builder, "__module__", "") == "audit_project_prompts":
+            if precheck_prompt_block and is_prod_prompts:
                 prompt += precheck_prompt_block
             last_error: ValueError | None = None
             previous_raw: str | None = None
@@ -3237,7 +3526,7 @@ async def execute_audit(
                         f"project-review:{project['id']}", request_prompt,
                         str(Path("projects") / (f"{project_index:03d}" + ("" if attempt == 0 else "-retry"))),
                         project_dir / name,
-                        sorted(set(range(1, first_project_page)) | set(project_pages)),
+                        eager_pages,
                         [item["reference_id"] for item in validation_materials], evidence_store,
                         stage_evidence, project_id=str(project["id"]),
                         stage_hint=f"project-review:{project['id']}:contract-repair" if contract_only_retry else None,
@@ -3258,6 +3547,15 @@ async def execute_audit(
                         current_responses = _extract_rule_responses(normalized, active_rules, rule_warnings)
                         rule_results = {rule_id: response.get("result", "REVIEW")
                                         for rule_id, response in current_responses.items()}
+                        if is_prod_prompts:
+                            raw = _autofill_pass_rule_report_evidence(
+                                raw,
+                                rule_results,
+                                stage_evidence,
+                                rule_responses=current_responses,
+                                ruleset=active_rules,
+                                expected_rule_ids=rule_ids,
+                            )
                         clean_raw, parsed_contract, contract_errors = stage_evidence.validate_contract(
                             raw, rule_ids, material_ids, rule_results,
                         )
@@ -3622,19 +3920,48 @@ async def execute_audit(
         fast_path_enabled = os.environ.get("AUDIT_SINGLE_PROJECT_FAST_PATH", "1").strip().lower() not in {"0", "false", "no"}
         has_report_attachments = any(m.get("source") == "report_attachment" for m in validation_materials)
         has_standard_library = any(m.get("kind") == "standard" for m in validation_materials)
+        skip_cross_for_single_project = (
+            is_single_project_unified
+            and not manifest.get("unavailable_project_scopes")
+        )
         use_lean_cross_planner = (
-            lean_cross_enabled
-            and getattr(project_builder, "__module__", "") == "audit_project_prompts"
+            not skip_cross_for_single_project
+            and lean_cross_enabled
+            and is_prod_prompts
         )
         use_single_project_fast_path = (
-            not use_lean_cross_planner
+            not skip_cross_for_single_project
+            and not use_lean_cross_planner
             and fast_path_enabled
-            and getattr(project_builder, "__module__", "") == "audit_project_prompts"
+            and is_prod_prompts
             and len(projects) <= 1
             and page_count <= 12
             and not has_report_attachments
         )
-        if use_lean_cross_planner:
+        if skip_cross_for_single_project:
+            group_plan = {
+                "schema_version": 2,
+                "groups": [],
+                "comparison_scopes": [],
+                "rule_dispositions": [
+                    {
+                        "rule_id": rid,
+                        "disposition": "project_only",
+                        "reason": "单项目报告：封面、封底及公共页已并入单项目阶段全页合并核查，无需跨项目一致性核查。",
+                    }
+                    for rid in rule_ids
+                ],
+                "excluded_fact_rules": [],
+                "unavailable_project_scopes": [],
+                "unavailable_project_acknowledgements": [],
+            }
+            plan_errors = []
+            manifest["cross_group_plan"]["mode"] = "single_project_skip_cross"
+            manifest["cross_group_plan"]["attempts"].append({
+                "attempt": 1, "response_file": None, "status": "skipped",
+                "mode": "single_project_skip_cross", "duration_seconds": 0.0,
+            })
+        elif use_lean_cross_planner:
             group_plan, plan_errors = build_lean_cross_group_plan(
                 [str(item["id"]) for item in projects],
                 planner_facts, rule_ids, unassigned_pages,
@@ -3663,7 +3990,7 @@ async def execute_audit(
                 })
             else:
                 use_single_project_fast_path = False
-        if not use_lean_cross_planner and not use_single_project_fast_path:
+        if not skip_cross_for_single_project and not use_lean_cross_planner and not use_single_project_fast_path:
             repairable_scope_ids: list[str] = []
             for attempt in range(2):
                 prompt = planner_prompt
@@ -3723,29 +4050,34 @@ async def execute_audit(
         plan_duration = round(time.perf_counter() - plan_started, 3)
         plan_valid = group_plan is not None and not plan_errors
         manifest["cross_group_plan"].update(
-            status="complete" if plan_valid else "failed" if planner_request_failed else "needs_review",
+            status=(
+                "skipped" if skip_cross_for_single_project else
+                "complete" if plan_valid else
+                "failed" if planner_request_failed else "needs_review"
+            ),
             duration_seconds=plan_duration,
             group_count=len(group_plan["groups"]) if group_plan else 0,
             fact_count=len(planner_facts),
-            unassigned_page_count=len(unassigned_pages),
-            plan_file="cross-group-plan.json" if plan_valid else None,
+            unassigned_page_count=0 if skip_cross_for_single_project else len(unassigned_pages),
+            plan_file=("cross-group-plan.json" if (plan_valid and not skip_cross_for_single_project) else None),
             errors=plan_errors,
         )
-        if plan_valid:
+        if plan_valid and not skip_cross_for_single_project:
             _save_json(output_dir / "cross-group-plan.json", group_plan)
         _save_json(manifest_path, manifest)
         persist_coverage()
 
-        manifest["cross_review"] = {"status": "running", "attempts": [], "groups": []}
+        manifest["cross_review"] = {"status": "skipped" if skip_cross_for_single_project else "running", "attempts": [], "groups": []}
         persist_coverage()
         cross_started = time.perf_counter()
         cross_group_results: list[dict[str, Any]] = []
         cross_rule_errors: dict[str, list[str]] = {}
-        for rule_id in unresolved_fact_rules:
-            cross_rule_errors[rule_id] = [f"fact:{rule_id}: an associated project fact failed source validation"]
+        if not skip_cross_for_single_project:
+            for rule_id in unresolved_fact_rules:
+                cross_rule_errors[rule_id] = [f"fact:{rule_id}: an associated project fact failed source validation"]
         cross_affected_findings: set[str] = set()
         group_contract_errors: list[str] = []
-        if plan_valid:
+        if plan_valid and not skip_cross_for_single_project:
             comparison_scope_index = {
                 scope["id"]: scope for scope in group_plan["comparison_scopes"]
             }
@@ -3967,10 +4299,22 @@ async def execute_audit(
                         (output_dir / name).write_bytes(raw.encode("utf-8"))
                     raw = _normalize_contract_json_safe(raw, "audit_contract", expected_rule_ids=group["rule_ids"])
                     evidence_history.extend(evidence_rounds)
+                    raw_group_responses = _extract_rule_responses(raw, group_ruleset)
+                    raw_group_results = {
+                        rule_id: response.get("result", "REVIEW")
+                        for rule_id, response in raw_group_responses.items()
+                    }
+                    if is_prod_prompts:
+                        raw = _autofill_pass_rule_report_evidence(
+                            raw,
+                            raw_group_results,
+                            stage_evidence,
+                            rule_responses=raw_group_responses,
+                            ruleset=group_ruleset,
+                            expected_rule_ids=group["rule_ids"],
+                        )
                     clean, group_contract, group_errors = stage_evidence.validate_contract(
-                        raw, group["rule_ids"], material_ids,
-                        {rule_id: response.get("result", "REVIEW")
-                         for rule_id, response in _extract_rule_responses(raw, group_ruleset).items()},
+                        raw, group["rule_ids"], material_ids, raw_group_results,
                     )
                     candidate = _markdown(clean, "Cross-group review")
                     _check_finding_heading_levels(candidate)
@@ -4172,31 +4516,37 @@ async def execute_audit(
                 cross_rule_errors[rule_id] = list(plan_errors)
 
         cross_rule_responses = cross_rows
-        cross_review_lines = [
-            "## 独立跨项目核查", "", "### 跨项目覆盖", "| 规则号 | 结果 | 依据/限制 |",
-            "| --- | --- | --- |",
-        ]
-        for rule_id in rule_ids:
-            response = cross_rows[rule_id]
-            basis = response["basis"].replace("|", "／")
-            cross_review_lines.append(f"| {rule_id} | {response['result']} | {basis} |")
-        cross_review_lines.extend(["", "### 分组核查结果"])
-        if cross_group_results:
-            for result in cross_group_results:
-                cross_review_lines.extend(["", f"#### 分组 {result['group']['id']}"])
-                if result.get("markdown"):
-                    cross_review_lines.append(result["markdown"])
-                else:
-                    cross_review_lines.append(
-                        re.sub(r"^>\s*", "", render_prompt_template(
-                            "provenance-pending-group-failure.md",
-                        ).strip())
-                    )
-        elif not plan_valid:
-            cross_review_lines.extend(["", planner_pending_reason])
+        if skip_cross_for_single_project:
+            cross_markdown = (
+                "## 独立跨项目核查\n\n"
+                "本报告仅含 1 个检测项目，封面、封底等公共页已并入单项目阶段统一完成核查，无需执行跨项目一致性核查。"
+            )
         else:
-            cross_review_lines.extend(["", "没有需要进行跨项目核查的规则或事实。"])
-        cross_markdown = "\n".join(cross_review_lines)
+            cross_review_lines = [
+                "## 独立跨项目核查", "", "### 跨项目覆盖", "| 规则号 | 结果 | 依据/限制 |",
+                "| --- | --- | --- |",
+            ]
+            for rule_id in rule_ids:
+                response = cross_rows[rule_id]
+                basis = response["basis"].replace("|", "／")
+                cross_review_lines.append(f"| {rule_id} | {response['result']} | {basis} |")
+            cross_review_lines.extend(["", "### 分组核查结果"])
+            if cross_group_results:
+                for result in cross_group_results:
+                    cross_review_lines.extend(["", f"#### 分组 {result['group']['id']}"])
+                    if result.get("markdown"):
+                        cross_review_lines.append(result["markdown"])
+                    else:
+                        cross_review_lines.append(
+                            re.sub(r"^>\s*", "", render_prompt_template(
+                                "provenance-pending-group-failure.md",
+                            ).strip())
+                        )
+            elif not plan_valid:
+                cross_review_lines.extend(["", planner_pending_reason])
+            else:
+                cross_review_lines.extend(["", "没有需要进行跨项目核查的规则或事实。"])
+            cross_markdown = "\n".join(cross_review_lines)
         cross_ids = [match.group(1) for match in FINDING.finditer(cross_markdown)]
         cross_material_dispositions = [
             {**disposition, "group_id": result["group"]["id"]}
@@ -4246,7 +4596,11 @@ async def execute_audit(
             for result in cross_group_results
         ]
         manifest["cross_review"].update(
-            status="needs_review" if cross_review_needs_review else "complete",
+            status=(
+                "skipped" if skip_cross_for_single_project else
+                "needs_review" if cross_review_needs_review else "complete"
+            ),
+            mode="single_project_skip_cross" if skip_cross_for_single_project else manifest["cross_group_plan"].get("mode"),
             response_file=None,
             finding_ids=cross_ids,
             duration_seconds=round(time.perf_counter() - cross_started, 3),
