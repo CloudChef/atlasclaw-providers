@@ -445,13 +445,42 @@ def _autofill_pass_rule_report_evidence(
             basis = str(resp.get("basis") or "").strip()
             if not basis:
                 continue
-            if outcome == "NA":
+            if outcome in {"NA", "REVIEW"}:
                 parsed["rules"].append({"rule_id": rid, "evidence": [], "reason": basis[:160]})
                 present_rids.add(rid)
                 changed = True
             elif outcome == "PASS" and default_citation is not None and not _requires_external_material(rid):
                 parsed["rules"].append({"rule_id": rid, "evidence": [default_citation], "reason": basis[:160]})
                 present_rids.add(rid)
+                changed = True
+
+    if isinstance(parsed.get("materials"), list):
+        cited_mids: set[str] = set()
+        for section_key in ("rules", "facts"):
+            for entry in parsed.get(section_key) if isinstance(parsed.get(section_key), list) else []:
+                if not isinstance(entry, dict):
+                    continue
+                for cit in entry.get("evidence") if isinstance(entry.get("evidence"), list) else []:
+                    if isinstance(cit, dict) and isinstance(cit.get("reference_id"), str):
+                        cited_mids.add(cit["reference_id"])
+        for m_item in parsed["materials"]:
+            if not isinstance(m_item, dict):
+                continue
+            mid = m_item.get("reference_id")
+            rids = m_item.get("rule_ids")
+            ev_list = m_item.get("evidence")
+            if (
+                isinstance(mid, str)
+                and m_item.get("status") == "used"
+                and not (isinstance(rids, list) and rids)
+                and mid not in cited_mids
+                and not (isinstance(ev_list, list) and ev_list)
+            ):
+                m_item["status"] = "not_applicable"
+                m_item["rule_ids"] = []
+                m_item["evidence"] = []
+                if not str(m_item.get("reason") or "").strip():
+                    m_item["reason"] = "本阶段未引用该资料作为规则或事实证据"
                 changed = True
 
     if not changed:
@@ -483,7 +512,8 @@ def _build_incremental_json_repair_prompt(
             err_text += "\n\nMatch the rule and disposition to these accepted main-report rows:\n" + "\n".join(rows)
         exposure_json = _summary_catalog_json(exposure_payload)
     else:
-        exposure_json = json.dumps(exposure_payload, ensure_ascii=False, separators=(",", ":"))
+        from audit_project_prompts import _exposure_map_text
+        exposure_json = _exposure_map_text(exposure_payload) if isinstance(exposure_payload, dict) else json.dumps(exposure_payload, ensure_ascii=False, separators=(",", ":"))
     return render_prompt_template(
         "contract-json-repair.md",
         FENCE_NAME=fence_name,
@@ -873,12 +903,46 @@ def _compact_evidence_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _compact_location_for_prompt(loc: Any) -> Any:
+    if not isinstance(loc, dict):
+        return loc
+    out = {k: v for k, v in loc.items() if k not in {"columns", "source_position"}}
+    positions = loc.get("source_position")
+    if isinstance(positions, list) and positions:
+        slim_pos = []
+        seen: set[str] = set()
+        for p in positions:
+            if not isinstance(p, dict):
+                continue
+            cp = {k: p[k] for k in ("page", "sheet", "table", "row", "cell_range", "document") if k in p}
+            sig = json.dumps(cp, ensure_ascii=False, sort_keys=True)
+            if cp and sig not in seen:
+                seen.add(sig)
+                slim_pos.append(cp)
+        if len(slim_pos) > 2:
+            sheets = {p.get("sheet") for p in slim_pos if p.get("sheet")}
+            pages = {p.get("page") for p in slim_pos if p.get("page") is not None}
+            if len(sheets) == 1 or len(pages) == 1:
+                slim_pos = [slim_pos[0], slim_pos[-1]]
+        if slim_pos:
+            out["source_position"] = slim_pos
+    return out
+
+
 def _model_evidence(responses: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep retrieved evidence and source locators while removing workflow bookkeeping."""
+    """Keep retrieved evidence and compact source locators while removing workflow bookkeeping."""
     allowed = {"reference_id", "operation", "content", "locations", "matched_locations",
                "content_sha256", "status", "error", "request", "context_status", "contexts",
                "context_unavailable_sheets"}
-    return [{key: value for key, value in item.items() if key in allowed} for item in responses]
+    compacted: list[dict[str, Any]] = []
+    for item in responses:
+        entry = {key: value for key, value in item.items() if key in allowed}
+        if isinstance(entry.get("locations"), list):
+            entry["locations"] = [_compact_location_for_prompt(loc) for loc in entry["locations"]]
+        if isinstance(entry.get("matched_locations"), list):
+            entry["matched_locations"] = [_compact_location_for_prompt(loc) for loc in entry["matched_locations"]]
+        compacted.append(entry)
+    return compacted
 
 
 def _force_missing_cross_rules_pending(markdown: str, missing_rule_ids: set[str]) -> str:
@@ -2035,15 +2099,20 @@ def normalize_project_rule_table(markdown: str, ruleset: Any,
     # Support explicitly header-declared multi-column tables (e.g. | 规则号 | 检查项 | 阶段 | 结果 | 依据/限制 |)
     # while keeping headerless extra-column rows strictly marked malformed.
     header_col_map: tuple[int, int, int, int] | None = None
+    _ID_HEADER_NAMES = {"规则号", "规则ID", "规则id", "规则", "编号", "#"}
+    _RESULT_HEADER_NAMES = {
+        "结果", "本项目结果", "审核结果", "核查结果", "判定结果", "本组结果",
+        "检查结果", "结论", "已有结论", "复核结果",
+    }
     for line in body.splitlines():
         if not line.lstrip().startswith("|"):
             continue
         hcells = [c.strip().strip("`* ") for c in line.strip().strip("|").split("|")]
-        if len(hcells) >= 3 and "规则号" in hcells and "结果" in hcells:
+        if len(hcells) >= 3:
+            id_idx = next((i for i, c in enumerate(hcells) if c in _ID_HEADER_NAMES), None)
+            res_idx = next((i for i, c in enumerate(hcells) if c in _RESULT_HEADER_NAMES), None)
             basis_idx = next((i for i, c in enumerate(hcells) if "依据" in c or "限制" in c or "说明" in c), None)
-            if basis_idx is not None:
-                id_idx = hcells.index("规则号")
-                res_idx = hcells.index("结果")
+            if id_idx is not None and res_idx is not None and basis_idx is not None:
                 if len({id_idx, res_idx, basis_idx}) == 3:
                     header_col_map = (len(hcells), id_idx, res_idx, basis_idx)
                     break
@@ -3969,6 +4038,7 @@ async def execute_audit(
                 rules_map=active_rules.rules,
                 has_report_attachments=has_report_attachments,
                 has_standard_library=has_standard_library,
+                max_rules_per_group=24 if len(unassigned_pages) <= 10 else 12,
             )
             plan_mode_name = "single_project_fast_path" if len(projects) <= 1 else "deterministic_lean_plan"
             manifest["cross_group_plan"]["mode"] = plan_mode_name

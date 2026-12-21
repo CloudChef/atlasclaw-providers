@@ -68,10 +68,15 @@ def _exposure_map_text(exposure_map: dict[str, Any] | None) -> str:
                 if compact and key not in seen_positions:
                     seen_positions.add(key)
                     unique_positions.append(compact)
+            if len(unique_positions) > 2:
+                sheets = {p.get("sheet") for p in unique_positions if p.get("sheet")}
+                pages = {p.get("page") for p in unique_positions if p.get("page") is not None}
+                if len(sheets) == 1 or len(pages) == 1:
+                    unique_positions = [unique_positions[0], unique_positions[-1]]
             if unique_positions:
                 locator["source_position"] = unique_positions
         ranges.append(locator)
-    return json.dumps(ranges, ensure_ascii=False, separators=(", ", ": "))
+    return json.dumps(ranges, ensure_ascii=False, separators=(",", ":"))
 
 
 def _rule_source_document_ids(ruleset: Any) -> set[str]:
@@ -110,6 +115,55 @@ def _material_catalog_with_rule_roles(catalog: list[dict[str, Any]], ruleset: An
             row["source_role"] = "authorized_rule_definition"
         result.append(row)
     return result
+
+
+_PROMPT_RULE_STRIP_KEYS = frozenset({
+    "source_aliases",
+    "source_document_id",
+    "source_document_name",
+    "source_rule_id",
+    "source_rule_identity",
+    "source_original_rule_id",
+    "source_position",
+    "source_sheet_name",
+    "source_sheet_drawing_fingerprint",
+    "severity_defaulted",
+    "severity_source",
+    "doc",
+    "source_row",
+})
+
+
+def _compact_prompt_rule_entry(rule: dict[str, Any]) -> dict[str, Any]:
+    """Strip bulky file-provenance metadata from prompt-facing rule definitions while preserving full rule semantics."""
+    compact: dict[str, Any] = {}
+    title_str = str(rule.get("title") or "")
+    for key, val in rule.items():
+        if key in _PROMPT_RULE_STRIP_KEYS:
+            continue
+        if val in (None, "", [], {}):
+            continue
+        if key == "source_title" and str(val) in title_str:
+            continue
+        if key == "check" and isinstance(val, dict):
+            cleaned_check = {ck: cv for ck, cv in val.items() if cv not in (None, "", [], {})}
+            if cleaned_check:
+                compact[key] = cleaned_check
+            continue
+        compact[key] = val
+    return compact
+
+
+def _prompt_rule_json(ruleset: Any, rule_ids: list[str] | None = None) -> str:
+    """Serialize compact rule definitions for LLM prompt consumption (keeps `"id": "Rxx"` spacing)."""
+    rules = getattr(ruleset, "rules", {})
+    selected = rules if rule_ids is None else {rule_id: rules[rule_id] for rule_id in rule_ids}
+    packs = [{key: pack[key] for key in ("pack", "version", "status") if key in pack}
+             for pack in getattr(ruleset, "packs", [])]
+    compact_rules = [_compact_prompt_rule_entry(r) if isinstance(r, dict) else r for r in selected.values()]
+    pack_str = json.dumps(packs, ensure_ascii=False, separators=(", ", ": "))
+    rule_lines = ",\n".join(json.dumps(r, ensure_ascii=False, separators=(", ", ": ")) for r in compact_rules)
+    return f'{{"packs": {pack_str}, "rules": [\n{rule_lines}\n]}}'
 
 
 def _resolved_rule_json(ruleset: Any, rule_ids: list[str] | None = None) -> str:
@@ -184,7 +238,7 @@ def _rule_context(rules_dir: Path | None = None, ruleset: Any = None) -> tuple[s
     ruleset = ruleset or load_rules(root=rules_dir)
     if not ruleset.rules:
         raise ValueError("The built-in rule JSON is empty")
-    resolved_json = _resolved_rule_json(ruleset)
+    resolved_json = _prompt_rule_json(ruleset)
     builtin_json = Path(str(ruleset.packs[0].get("path", ""))) if ruleset.packs else None
     rules_markdown = builtin_json.with_name("rules.md") if builtin_json else None
     default_rule_json = RULES_DIR / "builtin" / "rules.json"
@@ -428,7 +482,7 @@ def build_cross_group_planner_prompt(
     unavailable_project_scopes: list[dict[str, Any]] | None = None,
 ) -> str:
     """Ask the model to allocate validated facts, rules, and unassigned pages."""
-    rules = [ruleset.rules[rule_id] for rule_id in ruleset.ids]
+    rules = [_compact_prompt_rule_entry(ruleset.rules[rule_id]) for rule_id in ruleset.ids]
     return render_prompt_template(
         "cross-group-planner.md",
         PROJECTS=json.dumps(projects, ensure_ascii=False, separators=(",", ":")),
@@ -471,7 +525,7 @@ def build_cross_group_prompt(
                      if rule_id in getattr(ruleset, "builtin_ids", [])],
         selection_mode=getattr(ruleset, "selection_mode", "builtin"),
     )
-    rules_payload = [subset.rules[rule_id] for rule_id in subset.ids]
+    rules_payload = [_compact_prompt_rule_entry(subset.rules[rule_id]) for rule_id in subset.ids]
     prompt_catalog = _material_catalog_with_rule_roles(material_catalog, subset)
     cross_review_contract = (REFERENCE_DIR / "audit-cross-review.md").read_text(encoding="utf-8")
     return render_prompt_template(

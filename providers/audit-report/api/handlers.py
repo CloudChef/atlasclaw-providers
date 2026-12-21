@@ -3343,7 +3343,7 @@ def _schedule_prepare(context: Any, standard_id: str) -> None:
         async def _compile_submit(prompt: str) -> str:
             kwargs: dict[str, Any] = {"prompt": prompt, "skill_id": "audit-report"}
             if "reasoning_effort" in params:
-                kwargs["reasoning_effort"] = "low"
+                kwargs["reasoning_effort"] = "none"
             if "stream" in params:
                 kwargs["stream"] = True
             return str(await runner(**kwargs) or "")

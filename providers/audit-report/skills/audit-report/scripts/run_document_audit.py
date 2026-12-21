@@ -239,6 +239,8 @@ def _apply_cli_reasoning_effort(
         payload["reasoning"] = {"enabled": False} if effort == "none" else {"effort": effort}
     elif provider == "deepseek" and effort in {"none", "minimal"}:
         payload["thinking"] = {"type": "disabled"}
+    elif provider in {"opencode", "opencode-go"} or "opencode.ai" in base_url:
+        payload["reasoning_effort"] = "low" if effort in {"none", "minimal"} else ("high" if effort == "medium" else effort)
 
 
 async def request_markdown(
@@ -2722,10 +2724,11 @@ async def run_cli(args: argparse.Namespace) -> None:
         if (
             normalized == "index"
             or normalized.startswith("index-")
+            or normalized == "cross-group-plan"
             or normalized.endswith(":contract-repair")
             or normalized.endswith(":provenance-repair")
         ):
-            return "low"
+            return "none"
         return None
 
     def save_usage() -> None:

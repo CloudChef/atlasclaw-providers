@@ -1310,15 +1310,16 @@ async def _run_document_audit_body(
         text_system_prompt = system_prompt_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
         def _stage_reasoning_effort(stage: str) -> str | None:
-            """Apply low reasoning only to purely structural/repair stages; keep full reasoning for audit judgments."""
+            """Disable thinking overhead on structural/repair stages; keep full reasoning for audit judgments."""
             normalized = str(stage or "").strip().lower()
             if (
                 normalized == "index"
                 or normalized.startswith("index-")
+                or normalized == "cross-group-plan"
                 or normalized.endswith(":contract-repair")
                 or normalized.endswith(":provenance-repair")
             ):
-                return "low"
+                return "none"
             return None
 
         def _explicit_param_names(callable_obj: Any) -> set[str]:

@@ -43,7 +43,7 @@ def test_project_prompt_places_static_prefix_before_project_metadata() -> None:
         if a != b:
             break
         prefix_len += 1
-    assert prefix_len > 40_000, f"Expected >40k shared static prefix for KV cache reuse, got {prefix_len}"
+    assert prefix_len > 30_000, f"Expected >30k shared static prefix for KV cache reuse, got {prefix_len}"
     assert p1[:prefix_len].find("Shared frontmatter") != -1
 
 
