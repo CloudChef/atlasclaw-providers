@@ -38,6 +38,7 @@ class ApprovalRequestEvidence(BaseModel):
 
     request_id: str
     name: str = ""
+    catalog_id: str = ""
     catalog_name: str = ""
     description: str = ""
     state: str = ""

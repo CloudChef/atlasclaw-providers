@@ -903,3 +903,8 @@ def test_approval_projection_never_uses_an_unrelated_extensible_block():
     )
 
     assert projected.resource_specifications == {}
+
+
+def test_approval_projection_preserves_catalog_id():
+    projected = project_approval_item({"workflowId": "TIC20261221000001", "catalogId": "cat-1", "catalogName": "Svc"})
+    assert projected.catalog_id == "cat-1"

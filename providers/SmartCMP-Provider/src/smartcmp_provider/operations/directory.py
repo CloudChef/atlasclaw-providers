@@ -68,20 +68,49 @@ async def list_applications(
     client: SmartCmpClient,
     query: ApplicationListQuery,
 ) -> DirectoryItemsResult:
-    """List applications for one selected SmartCMP business group."""
+    """List applications visible to the current principal or within one business group."""
 
     business_group_id = query.business_group_id.strip()
-    if not business_group_id:
+    business_group_name = query.business_group_name.strip()
+    if not business_group_id and business_group_name:
+        business_group_id = await _resolve_business_group_id_by_name(
+            client,
+            business_group_name,
+        )
+    path = "/groups?query&page=1&size=50"
+    if business_group_id:
+        path += f"&businessGroupIds={quote(business_group_id, safe='')}"
+    payload = await client.request_json("GET", path)
+    return _directory_result(payload, projector=_project_application)
+
+
+async def _resolve_business_group_id_by_name(
+    client: SmartCmpClient,
+    name: str,
+) -> str:
+    """Resolve one visible SmartCMP business group name to its UUID."""
+
+    groups = await list_business_group_directory(
+        client, DirectorySearchQuery(query_value=name, page=1, size=50)
+    )
+    valid = [item for item in groups.items if str(item.get("id") or "").strip()]
+    exact = [
+        item for item in valid
+        if str(item.get("name") or "").strip().casefold() == name.casefold()
+    ]
+    matches = exact or valid
+    if len(matches) == 1:
+        return str(matches[0]["id"]).strip()
+    if not matches:
         raise SmartCmpValidationError(
-            "business_group_id is required.",
+            f"No accessible business group matched '{name}'.",
             trace_id=client.request.context.trace_id,
         )
-    payload = await client.request_json(
-        "GET",
-        "/groups",
-        params={"businessGroupIds": business_group_id},
+    names = ", ".join(str(item.get("name") or item.get("id")).strip() for item in matches[:10])
+    raise SmartCmpValidationError(
+        f"Multiple business groups matched '{name}': {names}. Specify an exact name or ID.",
+        trace_id=client.request.context.trace_id,
     )
-    return _directory_result(payload, projector=_project_application)
 
 
 async def list_components(

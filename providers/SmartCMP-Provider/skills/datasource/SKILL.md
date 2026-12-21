@@ -58,7 +58,7 @@ related:
   - resource
 
 tool_list_all_business_groups_name: "smartcmp_list_all_business_groups"
-tool_list_all_business_groups_description: "List SmartCMP business groups from the standalone UI directory endpoint. Treat 'business group' as the same scope concept users may call tenant, 租户, 部门, BU, Department, 项目, or Project. Use this for standalone discovery only; do not switch to the request workflow unless the user is actually preparing a request."
+tool_list_all_business_groups_description: "List SmartCMP business groups from the standalone UI directory endpoint. Treat 'business group' as the same scope concept users may call tenant, 租户, 部门, BU, Department, 项目, or Project. Use this for standalone business-group discovery only; do not call this tool when the user asks to list applications (call smartcmp_list_applications directly instead)."
 tool_list_all_business_groups_entrypoint: "scripts/adapter.py:list_all_business_groups"
 tool_list_all_business_groups_groups:
   - cmp
@@ -90,7 +90,7 @@ tool_list_all_business_groups_parameters: |
     }
   }
 tool_list_applications_name: "smartcmp_list_applications"
-tool_list_applications_description: "List SmartCMP applications for a selected business group. Use this as shared read-only reference data for request preparation or provider-native analysis workflows."
+tool_list_applications_description: "List SmartCMP applications (应用系统) visible to the current user, optionally filtered by business_group_id or business_group_name. Call this tool directly whenever the user asks to list applications, even when no business_group_id is given or only a business group name is mentioned; do NOT call smartcmp_list_all_business_groups first."
 tool_list_applications_entrypoint: "scripts/adapter.py:list_applications"
 tool_list_applications_groups:
   - cmp
@@ -106,10 +106,13 @@ tool_list_applications_parameters: |
     "properties": {
       "business_group_id": {
         "type": "string",
-        "description": "REQUIRED. UUID of the selected SmartCMP business group."
+        "description": "Optional UUID of the selected SmartCMP business group. Omit to list all applications visible to the current user."
+      },
+      "business_group_name": {
+        "type": "string",
+        "description": "Optional display name of the target SmartCMP business group (for example '我的业务组' or 'MyBG') when its UUID is not provided."
       }
-    },
-    "required": ["business_group_id"]
+    }
   }
 tool_list_components_name: "smartcmp_list_components"
 tool_list_components_description: "List SmartCMP component metadata for a catalog source key such as resource.windows. Use sourceKey, not catalogId. Do not use this tool for logical templates, OS templates, or cloud images."

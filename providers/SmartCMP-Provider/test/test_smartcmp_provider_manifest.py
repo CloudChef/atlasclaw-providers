@@ -49,6 +49,7 @@ def test_smartcmp_provider_manifest_declares_auth_modes_and_sensitive_fields() -
 def test_changed_workflow_mutations_declare_mutation_group() -> None:
     mutating_tool_groups = {
         "preapproval-agent/SKILL.md": ("tool_approve", "tool_reject"),
+        "request-decomposition-agent/SKILL.md": ("tool_submit",),
         "request/SKILL.md": ("tool_submit",),
     }
 

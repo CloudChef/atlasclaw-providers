@@ -2464,3 +2464,21 @@ def test_datasource_adapter_normalizes_optional_logical_template_fields(
     assert captured["input"].catalog_id == ""
     assert captured["input"].node_template_name == ""
     assert captured["input"].os_type == ""
+
+
+def test_datasource_applications_tool_only_ok_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    from smartcmp_provider.models.directory import DirectoryItemsResult
+
+    ds = _frontmatter(SKILLS_ROOT / "datasource" / "SKILL.md")
+    assert ds["tool_list_applications_result_mode"] == "tool_only_ok"
+    assert "required" not in json.loads(ds["tool_list_applications_parameters"])
+
+    adapter = _load(SKILLS_ROOT / "datasource" / "scripts" / "adapter.py", "test_ds_apps")
+
+    async def fake_exec(_ctx, _op, query):
+        assert query.business_group_id == "" and query.business_group_name == ""
+        return DirectoryItemsResult(items=({"id": "app-1", "name": "App-A"},), total=1), _resolved_request()
+
+    monkeypatch.setattr(adapter, "execute_with_request", fake_exec)
+    result = asyncio.run(adapter.list_applications(object()))
+    assert result["output"] == "Found 1 applications:\n1. App-A (`app-1`)"
