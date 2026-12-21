@@ -344,7 +344,7 @@ async def request_visual(
         str(model.get("provider") or "").lower() == "openrouter"
         or "openrouter.ai" in str(model.get("base_url") or "").lower()
     ):
-        payload["max_tokens"] = 4096
+        payload["max_tokens"] = 6144
     _apply_cli_reasoning_effort(payload, model, reasoning_effort)
     try:
         if client is not None:
@@ -1934,13 +1934,14 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                          rules_dir: Path | None = None,
                          visual_pdf: Path | None = None,
                          submit_visual: Callable[[str, list[dict[str, Any]]], Awaitable[str]] | None = None,
-                         visual_dpi: int = 128,
+                         visual_dpi: int = 108,
                          require_visual: bool = False,
                          visual_prepare_error: str | None = None,
                          source_metadata: dict[str, Any] | None = None,
                          material_manifest: dict[str, Any] | None = None,
                          material_sheet_filters: dict[str, set[str] | list[str] | tuple[str, ...]] | None = None,
                          visual_cache_dir: Path | None = None,
+                         material_visual_cache_dir: Path | None = None,
                          visual_cache_identity: Callable[[], Awaitable[str | None] | str | None] | None = None,
                          visual_cache_context: str | None = None,
                          prepared_report: dict[str, Any] | None = None,
@@ -2090,7 +2091,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         transcription_task = asyncio.create_task(audit_visual.transcribe_material_images(
             embedded_material_images, submit_visual, output_dir / "material-visual",
             rules_dir=rules_dir,
-            visual_cache_dir=visual_cache_dir,
+            visual_cache_dir=material_visual_cache_dir or visual_cache_dir,
             visual_cache_identity=visual_cache_identity,
             **material_retry,
         ))
@@ -2128,7 +2129,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                     transcription = await audit_visual.transcribe_material_images(
                         embedded_material_images, submit_visual, output_dir / "material-visual",
                         rules_dir=rules_dir,
-                        visual_cache_dir=visual_cache_dir,
+                        visual_cache_dir=material_visual_cache_dir or visual_cache_dir,
                         visual_cache_identity=visual_cache_identity,
                         **material_retry,
                     )

@@ -473,7 +473,7 @@ def _update_rule_tables(
                     row_modified = True
             if row_modified:
                 lines[index] = _replace_row(cells)
-        changed = True
+                changed = True
     return changed
 
 

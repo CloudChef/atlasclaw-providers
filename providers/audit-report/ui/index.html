@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>文档审核</title>
-  <link rel="stylesheet" href="style.css?v=50" />
+  <link rel="stylesheet" href="style.css?v=51" />
 </head>
 <body>
   <main class="audit-page">
@@ -40,7 +40,10 @@
 
     <section class="selection-toolbar">
       <span id="selectedDocumentCount" class="muted">已选 0 项</span>
+      <button type="button" class="action" id="documentSelectAllPage">全选本页</button>
       <button type="button" class="action" id="documentClearSelection">清空选择</button>
+      <button type="button" class="btn" id="documentBatchDesensitize" disabled>批量脱敏</button>
+      <button type="button" class="btn btn-primary" id="documentBatchAudit" disabled>批量提交审核</button>
       <button type="button" class="btn danger-button" id="documentBatchDelete" disabled>删除</button>
       <button type="button" class="btn btn-primary toolbar-upload" id="uploadButton">
         <span class="btn-icon" aria-hidden="true">↑</span>
@@ -229,6 +232,7 @@
           </label>
           <div class="desens-signoff-actions">
             <button type="button" class="btn" id="desensCancelButton">取消并返回</button>
+            <button type="button" class="btn" id="desensConfirmOnlyButton" disabled>确认脱敏（稍后批量审核）</button>
             <button type="button" class="btn btn-primary" id="desensConfirmButton" disabled>确认符合脱敏规范并开始 AI 审核</button>
           </div>
         </footer>
@@ -425,6 +429,13 @@
         <span>或点击选择文件（支持 .pdf、.docx、.doc、.wps 格式）</span>
       </label>
       <ul class="upload-list" id="uploadList"></ul>
+      <label class="upload-desens-option" id="uploadAlreadyDesensitizedWrap">
+        <input type="checkbox" id="uploadAlreadyDesensitized" />
+        <span>
+          <strong id="uploadAlreadyDesensitizedLabel">上传的是已脱敏文档（跳过本地脱敏，可直接提交审核）</strong>
+          <small id="uploadAlreadyDesensitizedHint">勾选后将不再执行本地自动脱敏，请确保文档中不含客户/供应商名称、联系方式、个人签名及保密项目代号等敏感信息。</small>
+        </span>
+      </label>
       <div class="modal-actions">
         <button type="button" class="btn" id="cancelUpload">取消</button>
         <button type="button" class="btn btn-primary" id="confirmUpload" disabled>开始上传</button>
@@ -559,6 +570,6 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="app.js?v=77"></script>
+  <script type="module" src="app.js?v=78"></script>
 </body>
 </html>

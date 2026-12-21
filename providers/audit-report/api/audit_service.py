@@ -1700,6 +1700,12 @@ async def _run_document_audit_body(
                 extra_audit_kwargs["require_confirmation"] = True
         if signature_presence and "signature_presence" in audit_prepared_params:
             extra_audit_kwargs["signature_presence"] = signature_presence
+        if "material_visual_cache_dir" in audit_prepared_params:
+            try:
+                from storage import tenant_report_root
+                extra_audit_kwargs["material_visual_cache_dir"] = tenant_report_root(host) / "_visual_cache"
+            except Exception:
+                pass
 
         from report_no import extract_report_no
         resolved_report_no = str(document.get("report_no") or "").strip() or extract_report_no(

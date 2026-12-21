@@ -499,7 +499,9 @@ def _collect_document_disk_dto_sync(context: Any, document: dict[str, Any]) -> d
             audit_rule_counts = dict(zip(count_keys, values))
     desens_meta = desensitization_service.load_document_desensitization_meta(context.host, document) if getattr(context, "host", None) is not None else {
         "desensitization_status": "",
+        "confirmation_mode": "",
         "pending_attempt_id": "",
+        "pending_residual_warning_count": 0,
         "confirmed_bundle_sha256": "",
         "confirmed_by": "",
         "confirmed_at": "",
@@ -580,7 +582,9 @@ async def _document_response(
         "created_at": document.get("created_at") or "",
         "updated_at": document.get("updated_at") or "",
         "desensitization_status": desens_meta["desensitization_status"],
+        "confirmation_mode": desens_meta.get("confirmation_mode", ""),
         "pending_attempt_id": desens_meta["pending_attempt_id"],
+        "pending_residual_warning_count": int(desens_meta.get("pending_residual_warning_count") or 0),
         "confirmed_bundle_sha256": desens_meta["confirmed_bundle_sha256"],
         "confirmed_by": desens_meta["confirmed_by"],
         "confirmed_at": desens_meta["confirmed_at"],
@@ -734,6 +738,7 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
         raise
 
     report_no = str(form.get("report_no") or "").strip() or extract_report_no(probe.get("text", ""), file_name)
+    already_desensitized = str(form.get("already_desensitized") or "").strip().lower() in {"1", "true", "yes", "on"}
 
     store = _store(context)
     document = await store.create({
@@ -758,11 +763,45 @@ async def upload_document(request: Any, context: Any) -> dict[str, Any]:
         target_id=document_id,
         target_name=str(document["file_name"]),
         document_id=document_id,
-        summary=f"上传待审文档「{document['file_name']}」（{probe.get('pages') or '—'} 页，{round(total_bytes / 1024, 1)} KB）",
-        details={"pages": probe.get("pages"), "size": total_bytes, "extension": extension, "report_no": report_no},
+        summary=f"上传待审文档「{document['file_name']}」（{probe.get('pages') or '—'} 页，{round(total_bytes / 1024, 1)} KB{'，声明为已脱敏文档' if already_desensitized else ''}）",
+        details={
+            "pages": probe.get("pages"),
+            "size": total_bytes,
+            "extension": extension,
+            "report_no": report_no,
+            "already_desensitized": already_desensitized,
+        },
         document_snapshot=document,
     )
-    if getattr(context, "host", None) is not None:
+    if already_desensitized and getattr(context, "host", None) is not None:
+        client_ip = ""
+        client = getattr(request, "client", None) if request is not None else None
+        if client is not None:
+            client_ip = str(getattr(client, "host", "") or "")
+        decl_receipt = await desensitization_service.register_uploaded_desensitized_document(
+            context, store, document, client_ip=client_ip,
+        )
+        document = await store.get(document_id, _user_id(context)) or document
+        with _DISK_DTO_CACHE_LOCK:
+            _DISK_DTO_CACHE.clear()
+        await admin_audit_service.record_event(
+            context,
+            request=request,
+            category="desensitization",
+            action="desensitization.declare_uploaded",
+            target_type="document",
+            target_id=document_id,
+            target_name=str(document["file_name"]),
+            document_id=document_id,
+            summary=f"上传时声明文档「{document['file_name']}」为已脱敏文档（跳过本地脱敏，校验码 {str(decl_receipt.get('bundle_sha256') or '')[:12]}）",
+            details={
+                "confirmation_id": decl_receipt.get("confirmation_id"),
+                "confirmation_mode": "uploaded_desensitized",
+                "bundle_sha256": decl_receipt.get("bundle_sha256"),
+            },
+            document_snapshot=document,
+        )
+    elif getattr(context, "host", None) is not None:
         prewarm_fn = getattr(desensitization_service, "schedule_document_desensitization_prewarm", None)
         if callable(prewarm_fn):
             try:
@@ -2867,6 +2906,361 @@ async def batch_delete_documents(request: Any, context: Any) -> dict[str, Any]:
     return {"items": results, "succeeded": succeeded, "failed": len(results) - succeeded}
 
 
+async def _validate_shared_standard_ids_only(context: Any, standard_ids: list[str]) -> list[dict[str, Any]]:
+    """Validate explicit shared standard IDs (accessible, readable, >=1 audit_rules, all desensitized)."""
+    records: list[dict[str, Any]] = []
+    rule_sources: list[str] = []
+    for sid in standard_ids:
+        rec = await standards_service.get_standard(context.host, sid)
+        if rec is None or not await standards_service.standard_accessible(context, sid):
+            raise ProviderError(
+                f"Selected shared standard is unavailable: {sid}",
+                status_code=409,
+                code="selected_standard_unavailable",
+            )
+        try:
+            path = standards_service._contained_file(
+                Path(str(rec.get("file_path") or "")),
+                standards_service.standard_dir(context.host, sid),
+            )
+        except (OSError, ValueError) as exc:
+            raise ProviderError(
+                f"Selected shared standard is unavailable: {sid}",
+                status_code=409,
+                code="selected_standard_unavailable",
+            ) from exc
+        if not path.is_file():
+            raise ProviderError(
+                f"Selected shared standard is missing: {sid}",
+                status_code=409,
+                code="selected_standard_unavailable",
+            )
+        if standards_service.material_type(rec) == "audit_rules":
+            rule_sources.append(sid)
+        records.append(rec)
+    if not rule_sources:
+        raise ProviderError("请选择审核规范；如无可用规范，请联系管理员授权。",
+                            status_code=422, code="audit_rules_required")
+    await run_in_bg_preview(desensitization_service.assert_standards_desensitized, context.host, records)
+    return records
+
+
+async def batch_desensitize_documents(request: Any, context: Any) -> dict[str, Any]:
+    """Batch-queue local desensitization across multiple owner-scoped documents (0 LLM calls)."""
+    store = _store(context)
+    user_id = _user_id(context)
+    payload = await _read_json_body(request)
+    ids = _selection_ids(payload.get("ids"), "ids")
+    force = payload.get("force") is True
+    custom_terms = payload.get("custom_terms")
+    explicit_standard_ids = (
+        _selection_ids(payload["standard_ids"], "standard_ids")
+        if "standard_ids" in payload and payload["standard_ids"] is not None
+        else None
+    )
+    if explicit_standard_ids is not None:
+        await _validate_shared_standard_ids_only(context, explicit_standard_ids)
+        default_standard_ids = explicit_standard_ids
+    else:
+        default_standard_ids = await _default_selectable_standard_ids(context)
+
+    results: list[dict[str, Any]] = []
+    queued = 0
+    skipped = 0
+    for ident in ids:
+        document = await store.get(ident, user_id)
+        if document is None:
+            results.append({"id": ident, "success": False, "skipped": False, "error_code": "not_found", "message": "文档不存在"})
+            continue
+        if (
+            document.get("status") in {"running", "preparing"}
+            or is_document_audit_active(store, ident)
+            or desensitization_service.is_document_preparing(store, ident)
+        ):
+            results.append({
+                "id": ident,
+                "success": False,
+                "skipped": False,
+                "error_code": "audit_already_running",
+                "message": "文档正在脱敏准备或审核中",
+            })
+            continue
+
+        des_meta = await run_in_bg_preview(desensitization_service.load_document_desensitization_meta, context.host, document)
+        if not force and (
+            document.get("status") == "awaiting_confirmation"
+            or des_meta.get("desensitization_status") in {"confirmed", "awaiting_confirmation"}
+        ):
+            skipped += 1
+            results.append({
+                "id": ident,
+                "success": True,
+                "skipped": True,
+                "status": str(document.get("status") or "pending"),
+                "desensitization_status": str(des_meta.get("desensitization_status") or ""),
+                "error_code": "",
+                "message": "已完成脱敏，已自动跳过",
+            })
+            continue
+
+        attachments = await store.list_attachments(ident, user_id)
+        valid_att_ids = [
+            str(att["id"]) for att in attachments
+            if Path(str(att.get("file_path") or "")).is_file()
+        ]
+        if explicit_standard_ids is not None:
+            doc_std_ids = list(explicit_standard_ids)
+        elif document.get("material_configured") and document.get("standard_ids"):
+            doc_std_ids = [str(x) for x in (document.get("standard_ids") or [])]
+        else:
+            doc_std_ids = list(default_standard_ids)
+
+        if document.get("material_configured"):
+            valid_set = set(valid_att_ids)
+            doc_att_ids = [str(x) for x in (document.get("attachment_ids") or []) if str(x) in valid_set]
+        else:
+            doc_att_ids = valid_att_ids
+
+        try:
+            await _validate_material_selection(context, store, document, doc_std_ids, doc_att_ids)
+            prep_res = await desensitization_service.start_prepare_document_desensitization(
+                context,
+                store,
+                document,
+                standard_ids=doc_std_ids,
+                attachment_ids=doc_att_ids,
+                custom_terms=custom_terms,
+                sync=False,
+            )
+            queued += 1
+            results.append({
+                "id": ident,
+                "success": True,
+                "skipped": False,
+                "attempt_id": prep_res.get("attempt_id", ""),
+                "status": prep_res.get("status", "preparing"),
+                "error_code": "",
+                "message": "",
+            })
+        except ProviderError as exc:
+            results.append({
+                "id": ident,
+                "success": False,
+                "skipped": False,
+                "error_code": exc.code,
+                "message": exc.detail,
+            })
+
+    with _DISK_DTO_CACHE_LOCK:
+        _DISK_DTO_CACHE.clear()
+    succeeded = sum(1 for item in results if item["success"])
+    failed = len(results) - succeeded
+    if queued > 0:
+        await admin_audit_service.record_event(
+            context,
+            request=request,
+            category="desensitization",
+            action="desensitization.batch_prepare",
+            target_type="document",
+            target_id=",".join(r["id"] for r in results if r["success"] and not r.get("skipped"))[:120],
+            target_name=f"批量脱敏 {queued} 份待审文档",
+            summary=f"触发批量文档脱敏（入队 {queued} 份，跳过已脱敏 {skipped} 份，失败 {failed} 份）",
+            details={"queued": queued, "skipped": skipped, "failed": failed, "force": force},
+        )
+    return {
+        "items": results,
+        "queued": queued,
+        "skipped": skipped,
+        "succeeded": succeeded,
+        "failed": failed,
+    }
+
+
+async def batch_audit_documents(request: Any, context: Any) -> dict[str, Any]:
+    """Batch-submit confirmed / pre-desensitized (or declared awaiting_confirmation) documents for AI audit."""
+    store = _store(context)
+    user_id = _user_id(context)
+    payload = await _read_json_body(request)
+    ids = _selection_ids(payload.get("ids"), "ids")
+    acknowledged_declaration = payload.get("acknowledged_declaration") is True
+    acknowledged_residual_risks = payload.get("acknowledged_residual_risks") is True
+    explicit_standard_ids = (
+        _selection_ids(payload["standard_ids"], "standard_ids")
+        if "standard_ids" in payload and payload["standard_ids"] is not None
+        else None
+    )
+    if explicit_standard_ids is not None:
+        await _validate_shared_standard_ids_only(context, explicit_standard_ids)
+        default_standard_ids = explicit_standard_ids
+    else:
+        default_standard_ids = await _default_selectable_standard_ids(context)
+
+    client_ip = ""
+    client = getattr(request, "client", None) if request is not None else None
+    if client is not None:
+        client_ip = str(getattr(client, "host", "") or "")
+
+    results: list[dict[str, Any]] = []
+    started = 0
+    for ident in ids:
+        document = await store.get(ident, user_id)
+        if document is None:
+            results.append({"id": ident, "success": False, "error_code": "not_found", "message": "文档不存在"})
+            continue
+        if (
+            document.get("status") in {"running", "preparing"}
+            or is_document_audit_active(store, ident)
+            or desensitization_service.is_document_preparing(store, ident)
+        ):
+            results.append({
+                "id": ident,
+                "success": False,
+                "error_code": "audit_already_running",
+                "message": "文档正在脱敏或审核中",
+            })
+            continue
+
+        attachments = await store.list_attachments(ident, user_id)
+        valid_att_ids = [
+            str(att["id"]) for att in attachments
+            if Path(str(att.get("file_path") or "")).is_file()
+        ]
+        if explicit_standard_ids is not None:
+            doc_std_ids = list(explicit_standard_ids)
+        elif document.get("material_configured") and document.get("standard_ids"):
+            doc_std_ids = [str(x) for x in (document.get("standard_ids") or [])]
+        else:
+            doc_std_ids = list(default_standard_ids)
+
+        if document.get("material_configured"):
+            valid_set = set(valid_att_ids)
+            doc_att_ids = [str(x) for x in (document.get("attachment_ids") or []) if str(x) in valid_set]
+        else:
+            doc_att_ids = valid_att_ids
+
+        try:
+            if document.get("status") == "awaiting_confirmation":
+                receipt = await desensitization_service.batch_confirm_and_start_audit_for_awaiting(
+                    context,
+                    store,
+                    document,
+                    standard_ids=explicit_standard_ids,
+                    acknowledged_declaration=acknowledged_declaration,
+                    acknowledged_residual_risks=acknowledged_residual_risks,
+                    client_ip=client_ip,
+                )
+                updated = await store.get(ident, user_id) or document
+                sanitized = desensitization_service.sanitize_receipt_for_client(receipt) or {}
+                await admin_audit_service.record_event(
+                    context,
+                    request=request,
+                    category="desensitization",
+                    action="desensitization.confirm",
+                    target_type="document",
+                    target_id=ident,
+                    target_name=str(document.get("file_name") or ""),
+                    document_id=ident,
+                    summary=(
+                        f"批量确认文档脱敏合规并启动 AI 审核「{document.get('file_name')}」"
+                        f"（覆盖 {sanitized.get('included_count', 1)} 份送审材料，校验码 {str(receipt.get('bundle_sha256') or '')[:12]}）"
+                    ),
+                    details={
+                        "batch": True,
+                        "confirmation_id": receipt.get("confirmation_id"),
+                        "bundle_sha256": receipt.get("bundle_sha256"),
+                        "included_count": sanitized.get("included_count"),
+                    },
+                    document_snapshot=updated,
+                )
+                started += 1
+                results.append({
+                    "id": ident,
+                    "success": True,
+                    "status": "running",
+                    "confirmation_id": receipt.get("confirmation_id", ""),
+                    "error_code": "",
+                    "message": "",
+                })
+                continue
+
+            await _validate_material_selection(context, store, document, doc_std_ids, doc_att_ids)
+            reused = await desensitization_service.try_reuse_confirmed_desensitization_and_start_audit(
+                context,
+                store,
+                document,
+                standard_ids=doc_std_ids,
+                attachment_ids=doc_att_ids,
+                client_ip=client_ip,
+            )
+            if reused is None:
+                results.append({
+                    "id": ident,
+                    "success": False,
+                    "error_code": "desensitization_required",
+                    "message": "文档或新增附件尚未完成脱敏确认，请先执行脱敏",
+                })
+                continue
+
+            updated = await store.get(ident, user_id) or document
+            await admin_audit_service.record_event(
+                context,
+                request=request,
+                category="audit",
+                action="audit.start",
+                target_type="document",
+                target_id=ident,
+                target_name=str(document.get("file_name") or ""),
+                document_id=ident,
+                summary=f"批量提交已脱敏文档启动 AI 审核「{document.get('file_name')}」（选用 {len(doc_std_ids)} 份共享标准、{len(doc_att_ids)} 份附件）",
+                details={
+                    "batch": True,
+                    "reused_confirmation": True,
+                    "confirmation_id": reused.get("confirmation_id"),
+                    "standard_count": len(doc_std_ids),
+                    "attachment_count": len(doc_att_ids),
+                },
+                document_snapshot=updated,
+            )
+            started += 1
+            results.append({
+                "id": ident,
+                "success": True,
+                "status": "running",
+                "confirmation_id": reused.get("confirmation_id", ""),
+                "error_code": "",
+                "message": "",
+            })
+        except ProviderError as exc:
+            results.append({
+                "id": ident,
+                "success": False,
+                "error_code": exc.code,
+                "message": exc.detail,
+            })
+
+    with _DISK_DTO_CACHE_LOCK:
+        _DISK_DTO_CACHE.clear()
+    failed = len(results) - started
+    if started > 0:
+        await admin_audit_service.record_event(
+            context,
+            request=request,
+            category="audit",
+            action="audit.batch_start",
+            target_type="document",
+            target_id=",".join(r["id"] for r in results if r["success"])[:120],
+            target_name=f"批量提交审核 {started} 份文档",
+            summary=f"批量提交文档启动 AI 审核（已启动 {started} 份，失败 {failed} 份）",
+            details={"started": started, "failed": failed},
+        )
+    return {
+        "items": results,
+        "started": started,
+        "succeeded": started,
+        "failed": failed,
+    }
+
+
 async def download_desensitized(request: Any, context: Any) -> Response:
     """Return the prepared, desensitized PDF inline."""
     document = await _require_document(context, _store(context))
@@ -3913,19 +4307,22 @@ async def confirm_document_desensitization(request: Any, context: Any) -> dict[s
     receipt = await desensitization_service.confirm_document_desensitization(
         context, store, document, payload, client_ip=client_ip,
     )
+    with _DISK_DTO_CACHE_LOCK:
+        _DISK_DTO_CACHE.clear()
     updated = await store.get(document["id"], _user_id(context)) or document
     sanitized = desensitization_service.sanitize_receipt_for_client(receipt) or {}
+    audit_started = receipt.get("audit_started") is not False
     await admin_audit_service.record_event(
         context,
         request=request,
         category="desensitization",
-        action="desensitization.confirm",
+        action="desensitization.confirm" if audit_started else "desensitization.confirm_only",
         target_type="document",
         target_id=str(document["id"]),
         target_name=str(document.get("file_name") or ""),
         document_id=str(document["id"]),
         summary=(
-            f"确认文档脱敏合规并启动 AI 审核「{document.get('file_name')}」"
+            f"确认文档脱敏合规{'并启动 AI 审核' if audit_started else '（暂不启动审核，待批量提交）'}「{document.get('file_name')}」"
             f"（覆盖 {sanitized.get('included_count', 1)} 份送审材料，校验码 {str(receipt.get('bundle_sha256') or '')[:12]}）"
         ),
         details={
@@ -3933,12 +4330,14 @@ async def confirm_document_desensitization(request: Any, context: Any) -> dict[s
             "bundle_sha256": receipt.get("bundle_sha256"),
             "included_count": sanitized.get("included_count"),
             "residual_warning_count": receipt.get("residual_warning_count"),
+            "audit_started": audit_started,
         },
         document_snapshot=updated,
     )
     return {
         **(await _document_response(context, updated)),
         "confirmation": sanitized,
+        "audit_started": audit_started,
     }
 
 

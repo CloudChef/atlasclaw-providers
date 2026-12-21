@@ -452,6 +452,28 @@
       "timeout_seconds": 300
     },
     {
+      "id": "documents.batch_desensitize",
+      "method": "POST",
+      "path": "documents/batch-desensitize",
+      "module": "api/handlers.py",
+      "handler": "batch_desensitize_documents",
+      "capability": "audit",
+      "access": "user",
+      "response": "json",
+      "timeout_seconds": 180
+    },
+    {
+      "id": "documents.batch_audit",
+      "method": "POST",
+      "path": "documents/batch-audit",
+      "module": "api/handlers.py",
+      "handler": "batch_audit_documents",
+      "capability": "audit",
+      "access": "user",
+      "response": "json",
+      "timeout_seconds": 180
+    },
+    {
       "id": "documents.attachments.list",
       "method": "GET",
       "path": "documents/{document_id}/attachments",
