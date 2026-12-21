@@ -10,7 +10,7 @@ import {
   isEagerPdfPage,
   renderDocxSheetHtml,
   formatStageErrorHint,
-} from './desensitization.js?v=26';
+} from './desensitization.js?v=27';
 import { createAdminAuditController } from './admin-audit.js?v=8';
 
 let desensCtrl = null;
@@ -271,8 +271,16 @@ const MESSAGES = {
     selectedCount: '已选 {count} 项',
     pageOf: '第 {page} / {pages} 页',
     selectPage: '选中本页',
+    selectAllPage: '全选本页',
+    unselectAllPage: '取消本页',
     clearSelection: '清空选择',
+    batchDesensitize: '批量脱敏',
+    batchSubmitAudit: '批量提交审核',
     batchDelete: '删除',
+    uploadAlreadyDesensitizedLabel: '上传的是已脱敏文档（跳过本地脱敏，可直接提交审核）',
+    uploadAlreadyDesensitizedHint: '勾选后将不再执行本地自动脱敏，请确保文档中不含客户/供应商名称、联系方式、个人签名及保密项目代号等敏感信息。',
+    batchUploadReadyToDesensitize: '已上传并自动勾选 {count} 份文档，可点击「批量脱敏」统一处理',
+    batchUploadReadyToAudit: '已上传并自动勾选 {count} 份已脱敏文档，可点击「批量提交审核」直接启动审核',
     pageSize: '每页条数',
     nameSearch: '搜索文件名',
     tagFilter: '按 Tag 筛选（匹配任一）',
@@ -603,8 +611,16 @@ const MESSAGES = {
     selectedCount: '{count} selected',
     pageOf: 'Page {page} of {pages}',
     selectPage: 'Select this page',
+    selectAllPage: 'Select page',
+    unselectAllPage: 'Unselect page',
     clearSelection: 'Clear selection',
+    batchDesensitize: 'Batch desensitize',
+    batchSubmitAudit: 'Batch audit',
     batchDelete: 'Delete',
+    uploadAlreadyDesensitizedLabel: 'Uploaded files are already desensitized (skip local desensitization)',
+    uploadAlreadyDesensitizedHint: 'Local automatic desensitization will be skipped. Ensure files contain no customer/supplier names, contacts, signatures, or confidential project codes.',
+    batchUploadReadyToDesensitize: 'Uploaded and selected {count} documents. Click "Batch desensitize" to prepare them together.',
+    batchUploadReadyToAudit: 'Uploaded and selected {count} desensitized documents. Click "Batch audit" to start auditing.',
     pageSize: 'Rows per page',
     nameSearch: 'Search filenames',
     tagFilter: 'Filter by tags (match any)',
@@ -773,6 +789,8 @@ const state = {
   uploadQueueIds: [],
   uploadQueueDocs: [],
   reportUploading: false,
+  lastUploadAlreadyDesensitized: false,
+  batchDialogBusy: false,
   currentUploadingFile: null,
   completedUploadingFiles: null,
   materialDrafts: Object.create(null),
@@ -1107,6 +1125,34 @@ function filteredItems() {
   return state.items;
 }
 
+function isDocBusy(doc) {
+  if (!doc) return false;
+  const st = String(doc.status || '');
+  const dst = String(doc.desensitization_status || '');
+  return st === 'running' || st === 'preparing' || dst === 'preparing';
+}
+
+function isDocConfirmedDesensitized(doc) {
+  if (!doc) return false;
+  const dst = String(doc.desensitization_status || '');
+  return dst === 'confirmed' || Boolean(doc.has_confirmation_receipt);
+}
+
+function isDocAwaitingDesensConfirm(doc) {
+  if (!doc) return false;
+  const st = String(doc.status || '');
+  const dst = String(doc.desensitization_status || '');
+  return st === 'awaiting_confirmation' || dst === 'awaiting_confirmation' || Boolean(doc.actions?.includes?.('confirm_desensitization'));
+}
+
+function toggleSelectAllCurrentPageDocuments() {
+  const pageIds = filteredItems().map(item => String(item.id));
+  if (!pageIds.length) return;
+  const allSelected = pageIds.every(id => state.selectedDocuments.has(id));
+  state.selectedDocuments = new Set(updateExplicitSelection([...state.selectedDocuments], pageIds, !allSelected));
+  renderTable();
+}
+
 function renderTable() {
   const items = filteredItems();
   if (state.initialLoading === true && items.length === 0) {
@@ -1124,8 +1170,45 @@ function renderTable() {
   els.documentPrevious.disabled = state.documentPage <= 1;
   els.documentNext.disabled = state.documentPage * state.documentPageSize >= state.documentTotal;
   els.selectedDocumentCount.textContent = t('selectedCount', { count: state.selectedDocuments.size });
+  const allOnPageSelected = items.length > 0 && items.every(item => state.selectedDocuments.has(String(item.id)));
+  if (els.documentSelectAllPage) {
+    els.documentSelectAllPage.disabled = items.length === 0;
+    els.documentSelectAllPage.textContent = t(allOnPageSelected ? 'unselectAllPage' : 'selectAllPage');
+  }
   els.documentClearSelection.disabled = state.selectedDocuments.size === 0;
   els.documentBatchDelete.disabled = state.selectedDocuments.size === 0;
+  if (els.documentBatchDesensitize || els.documentBatchAudit) {
+    let canDesensitize = false;
+    let canAudit = false;
+    if (state.selectedDocuments.size > 0) {
+      for (const selectedId of state.selectedDocuments) {
+        const key = String(selectedId);
+        const doc = (state.items || []).find(item => String(item.id) === key)
+          || (state.uploadedDocuments ? state.uploadedDocuments[key] : null)
+          || null;
+        if (!doc) {
+          canDesensitize = true;
+          canAudit = true;
+          continue;
+        }
+        const st = String(doc.status || '');
+        const dst = String(doc.desensitization_status || '');
+        if (st === 'running' || st === 'preparing' || dst === 'preparing') continue;
+        canDesensitize = true;
+        if (
+          dst === 'confirmed'
+          || Boolean(doc.has_confirmation_receipt)
+          || st === 'awaiting_confirmation'
+          || dst === 'awaiting_confirmation'
+          || Boolean(doc.actions?.includes?.('confirm_desensitization'))
+        ) {
+          canAudit = true;
+        }
+      }
+    }
+    if (els.documentBatchDesensitize) els.documentBatchDesensitize.disabled = !canDesensitize;
+    if (els.documentBatchAudit) els.documentBatchAudit.disabled = !canAudit;
+  }
 }
 
 async function fetchDocumentPage(page, pageSize) {
@@ -2037,6 +2120,349 @@ async function deleteSelectedDocuments() {
   state.selectedDocuments = new Set(failed.map(item => String(item.id)));
   showToast(t('partialFailure', { succeeded: result.succeeded || 0, failed: result.failed || 0 }), result.failed ? 'error' : 'success');
   await loadDocuments();
+}
+
+function isStandardReadyForBatch(standard) {
+  if (!materialIsAvailable(standard)) return false;
+  const ds = String(standard?.desensitization_status || '');
+  return ds === 'ready' || ds === 'pending_review' || Boolean(standard?.desensitization_summary?.library_confirmed);
+}
+
+async function loadAllAccessibleStandardsForBatch() {
+  const items = [];
+  let page = 1;
+  const pageSize = 100;
+  while (true) {
+    const payload = await api(`/standards?page=${page}&page_size=${pageSize}`);
+    const batch = Array.isArray(payload?.items) ? payload.items : [];
+    items.push(...batch);
+    const total = Number(payload?.total) || 0;
+    if (!batch.length || items.length >= total) break;
+    page += 1;
+  }
+  return items;
+}
+
+function renderBatchStandardsChecklistHtml(standards, preselectedSet) {
+  if (!standards.length) {
+    return `<p class="muted" role="alert">${escapeHtml(t('noAccessStandards'))}</p>`;
+  }
+  const readyCount = standards.filter(isStandardReadyForBatch).length;
+  const rowsHtml = standards.map(std => {
+    const id = String(std.id);
+    const ready = isStandardReadyForBatch(std);
+    const checked = ready && preselectedSet.has(id);
+    const mType = String(std.material_type || 'reference');
+    const isRules = mType === 'audit_rules';
+    const dStatus = String(std.desensitization_status || '');
+    const dTxt = ready ? '已脱敏' : (dStatus === 'preparing' ? '脱敏中' : (dStatus === 'failed' ? '脱敏失败' : '未脱敏'));
+    const dCls = ready ? 'desens-pill-ready' : (dStatus === 'preparing' ? 'desens-pill-preparing' : 'desens-pill-none');
+    return `
+      <label class="batch-std-item${ready ? '' : ' is-disabled'}">
+        <input type="checkbox" data-batch-std="${escapeHtml(id)}" data-material-type="${escapeHtml(mType)}" ${checked ? 'checked' : ''} ${ready ? '' : 'disabled'}>
+        <span class="batch-std-name" title="${escapeHtml(std.file_name)}">${escapeHtml(std.file_name)}</span>
+        <span class="batch-std-type${isRules ? ' is-rules' : ''}">${escapeHtml(materialTypeLabel(mType))}</span>
+        <span class="desens-pill ${dCls}">${escapeHtml(dTxt)}</span>
+      </label>
+    `;
+  }).join('');
+  return `
+    <div class="batch-standards-header">
+      <span id="batchStdCountLabel">共享检测标准库（已选 ${preselectedSet.size} / ${readyCount} 份可用资料）</span>
+      <span class="batch-standards-actions">
+        <button type="button" class="action" data-batch-std-select-all>全选可用</button>
+        <button type="button" class="action" data-batch-std-clear>清空</button>
+      </span>
+    </div>
+    <div class="batch-dialog-standards">${rowsHtml}</div>
+  `;
+}
+
+function bindBatchStandardsChecklistEvents(container, readyCount, onChange) {
+  if (!container || typeof container.addEventListener !== 'function') return;
+  const updateHeaderAndNotify = () => {
+    const checkedInputs = [...container.querySelectorAll('input[data-batch-std]:checked')];
+    const countEl = container.querySelector('#batchStdCountLabel');
+    if (countEl) {
+      countEl.textContent = `共享检测标准库（已选 ${checkedInputs.length} / ${readyCount} 份可用资料）`;
+    }
+    if (typeof onChange === 'function') onChange(checkedInputs);
+  };
+  container.addEventListener('click', event => {
+    if (event.target.closest('[data-batch-std-select-all]')) {
+      container.querySelectorAll('input[data-batch-std]:not(:disabled)').forEach(inp => { inp.checked = true; });
+      updateHeaderAndNotify();
+    } else if (event.target.closest('[data-batch-std-clear]')) {
+      container.querySelectorAll('input[data-batch-std]').forEach(inp => { inp.checked = false; });
+      updateHeaderAndNotify();
+    }
+  });
+  container.addEventListener('change', event => {
+    if (event.target.matches?.('input[data-batch-std], #batchAuditDeclarationCheck, #batchAuditResidualCheck')) {
+      updateHeaderAndNotify();
+    }
+  });
+  updateHeaderAndNotify();
+}
+
+function parseBatchCustomTerms(rawValue) {
+  const parts = String(rawValue || '').split(/[\r\n,，;；、]+/).map(s => s.trim()).filter(Boolean);
+  const invalidShort = parts.filter(s => s.length === 1 && s.charCodeAt(0) <= 127);
+  if (invalidShort.length > 0) {
+    return { error: `单个英文字母或数字「${invalidShort[0]}」过短，请输入至少 2 个字符（或单个汉字）`, terms: [] };
+  }
+  const terms = [...new Set(parts.filter(s => s.length >= 2 || (s.length === 1 && s.charCodeAt(0) > 127)))];
+  return { error: '', terms };
+}
+
+async function openBatchDesensitizeDialog() {
+  const selectedIds = [...state.selectedDocuments].map(String);
+  if (!selectedIds.length || state.batchDialogBusy) return;
+  const knownDocs = selectedIds.map(id => findDocument(id)).filter(Boolean);
+  const nonBusyDocs = knownDocs.filter(d => !isDocBusy(d));
+  const alreadyPreparedCount = nonBusyDocs.filter(d => isDocConfirmedDesensitized(d) || isDocAwaitingDesensConfirm(d)).length;
+  const allAlreadyPrepared = nonBusyDocs.length > 0 && alreadyPreparedCount === nonBusyDocs.length && knownDocs.length === selectedIds.length;
+
+  openManagementDialog('批量文档脱敏', '<p><span class="loading-inline">正在加载共享检测标准库…</span></p>', null, '开始批量脱敏');
+  const dialogVersion = state.managementDialogVersion;
+  els.managementSave.disabled = true;
+  try {
+    const standards = await loadAllAccessibleStandardsForBatch();
+    if (dialogVersion !== state.managementDialogVersion) return;
+    const readyStandards = standards.filter(isStandardReadyForBatch);
+    const preselected = new Set(readyStandards.map(s => String(s.id)));
+    const skipNote = alreadyPreparedCount > 0 && !allAlreadyPrepared
+      ? `<div class="batch-skip-note">所选文档中有 ${alreadyPreparedCount} 份已处于「待确认」或「已脱敏」状态，默认自动跳过；如需全部重做可勾选下方重做选项。</div>`
+      : '';
+    els.managementBody.innerHTML = `
+      <div class="batch-dialog-summary">
+        <div>已选 <strong>${selectedIds.length}</strong> 份文档，将在后台并行执行本地自动脱敏（文字、表格与图片 OCR 物理擦除）。脱敏完成后可在列表一键「批量提交审核」或逐份预览核验。</div>
+        ${skipNote}
+      </div>
+      ${renderBatchStandardsChecklistHtml(standards, preselected)}
+      <label class="batch-field-label">追加自定义敏感词（选填，每行或逗号分隔，将跨全文、表格及嵌图擦除）：
+        <textarea id="batchDesensCustomTerms" rows="3" placeholder="例如：某主机厂简称、保密车型项目号"></textarea>
+      </label>
+      <label class="batch-checkbox-line">
+        <input type="checkbox" id="batchDesensForce" ${allAlreadyPrepared ? 'checked' : ''}>
+        <span>对「已脱敏 / 待确认」状态的文档也重新执行脱敏</span>
+      </label>
+    `;
+    bindBatchStandardsChecklistEvents(els.managementBody, readyStandards.length, checkedInputs => {
+      const hasRules = checkedInputs.some(inp => inp.dataset.materialType === 'audit_rules');
+      if (!state.batchDialogBusy) {
+        els.managementSave.disabled = !hasRules;
+      }
+    });
+    state.managementAction = async () => {
+      if (state.batchDialogBusy) return;
+      const checkedInputs = [...els.managementBody.querySelectorAll('input[data-batch-std]:checked')];
+      if (!checkedInputs.some(inp => inp.dataset.materialType === 'audit_rules')) {
+        showToast(t('noReferenceMaterials'), 'error');
+        return;
+      }
+      const rawTerms = els.managementBody.querySelector('#batchDesensCustomTerms')?.value || '';
+      const parsedTerms = parseBatchCustomTerms(rawTerms);
+      if (parsedTerms.error) {
+        showToast(parsedTerms.error, 'error');
+        return;
+      }
+      const force = Boolean(els.managementBody.querySelector('#batchDesensForce')?.checked);
+      const standardIds = checkedInputs.map(inp => String(inp.dataset.batchStd));
+      state.batchDialogBusy = true;
+      els.managementSave.disabled = true;
+      els.managementSave.classList?.add('is-loading');
+      els.managementSave.textContent = '正在提交批量脱敏…';
+      try {
+        const result = await api('/documents/batch-desensitize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ids: selectedIds,
+            standard_ids: standardIds,
+            custom_terms: parsedTerms.terms,
+            force,
+          }),
+        });
+        closeManagementDialog();
+        await loadDocuments();
+        const parts = [`已启动 ${Number(result.succeeded) || 0} 份文档后台脱敏`];
+        if (Number(result.skipped) > 0) parts.push(`跳过 ${Number(result.skipped)} 份已脱敏/待确认文档`);
+        if (Number(result.failed) > 0) {
+          const firstErr = (result.items || []).find(it => !it.success)?.message || '';
+          parts.push(`${Number(result.failed)} 份失败${firstErr ? `（${firstErr}）` : ''}`);
+        }
+        showToast(parts.join('，'), Number(result.failed) > 0 && !result.succeeded ? 'error' : 'success');
+      } catch (error) {
+        showToast(error.message, 'error');
+      } finally {
+        state.batchDialogBusy = false;
+        if (dialogVersion === state.managementDialogVersion) {
+          els.managementSave.classList?.remove('is-loading');
+          els.managementSave.textContent = '开始批量脱敏';
+          els.managementSave.disabled = false;
+        }
+      }
+    };
+  } catch (error) {
+    if (dialogVersion !== state.managementDialogVersion) return;
+    els.managementBody.innerHTML = `<p class="error-line" role="alert">${escapeHtml(error.message)}</p>`;
+    showToast(error.message, 'error');
+  }
+}
+
+async function openBatchAuditDialog() {
+  const selectedIds = [...state.selectedDocuments].map(String);
+  if (!selectedIds.length || state.batchDialogBusy) return;
+  const confirmedDocs = [];
+  const awaitingDocs = [];
+  const unknownIds = [];
+  const ineligibleDocs = [];
+  for (const id of selectedIds) {
+    const doc = findDocument(id);
+    if (!doc) {
+      unknownIds.push(id);
+    } else if (isDocBusy(doc)) {
+      ineligibleDocs.push(doc);
+    } else if (isDocConfirmedDesensitized(doc)) {
+      confirmedDocs.push(doc);
+    } else if (isDocAwaitingDesensConfirm(doc)) {
+      awaitingDocs.push(doc);
+    } else {
+      ineligibleDocs.push(doc);
+    }
+  }
+  const eligibleIds = [
+    ...confirmedDocs.map(d => String(d.id)),
+    ...awaitingDocs.map(d => String(d.id)),
+    ...unknownIds,
+  ];
+  if (!eligibleIds.length) {
+    showToast('所选文档尚未完成脱敏，请先点击「批量脱敏」，或在上传时勾选「已脱敏文档」。', 'error');
+    return;
+  }
+
+  const needsSignoff = awaitingDocs.length > 0 || unknownIds.length > 0;
+  const docsWithWarnings = awaitingDocs.filter(d => (Number(d.pending_residual_warning_count) || 0) > 0);
+  const totalResidualWarnings = docsWithWarnings.reduce((sum, d) => sum + (Number(d.pending_residual_warning_count) || 0), 0);
+  const saveBtnText = `启动 AI 审核（${eligibleIds.length} 份）`;
+
+  openManagementDialog('批量提交审核', '<p><span class="loading-inline">正在加载共享检测标准库…</span></p>', null, saveBtnText);
+  const dialogVersion = state.managementDialogVersion;
+  els.managementSave.disabled = true;
+  try {
+    const standards = await loadAllAccessibleStandardsForBatch();
+    if (dialogVersion !== state.managementDialogVersion) return;
+    const readyStandards = standards.filter(isStandardReadyForBatch);
+    const preselected = new Set(readyStandards.map(s => String(s.id)));
+    const breakdownBits = [];
+    if (confirmedDocs.length > 0) breakdownBits.push(`已确认脱敏 ${confirmedDocs.length} 份`);
+    if (awaitingDocs.length > 0) breakdownBits.push(`待确认脱敏 ${awaitingDocs.length} 份`);
+    if (unknownIds.length > 0) breakdownBits.push(`跨页已选 ${unknownIds.length} 份`);
+    const skipNote = ineligibleDocs.length > 0
+      ? `<div class="batch-skip-note">另有 ${ineligibleDocs.length} 份未脱敏或正在处理中的文档（${escapeHtml(ineligibleDocs.slice(0, 3).map(d => d.file_name).join('、'))}${ineligibleDocs.length > 3 ? ' 等' : ''}）将自动跳过。</div>`
+      : '';
+    const declHtml = needsSignoff
+      ? `
+        <label class="batch-checkbox-line">
+          <input type="checkbox" id="batchAuditDeclarationCheck">
+          <span>我已按《脱敏数据规范》核实本次待确认脱敏文档及所选共享标准，确认无未脱敏的客户/供应商/联系方式/个人签名及保密项目代号等敏感信息，同意锁定脱敏副本并提交 AI 审核。</span>
+        </label>
+      `
+      : '';
+    const warnNames = docsWithWarnings.slice(0, 3).map(d => `${d.file_name} (${d.pending_residual_warning_count}处)`).join('、');
+    const residualHtml = totalResidualWarnings > 0
+      ? `
+        <label class="batch-checkbox-line is-warn">
+          <input type="checkbox" id="batchAuditResidualCheck">
+          <span>⚠️ 其中 ${docsWithWarnings.length} 份文档检出共 ${totalResidualWarnings} 处疑似敏感残留提示（${escapeHtml(warnNames)}${docsWithWarnings.length > 3 ? ' 等' : ''}），我已核实均为非敏感技术信息并确认放行。</span>
+        </label>
+      `
+      : '';
+
+    els.managementBody.innerHTML = `
+      <div class="batch-dialog-summary">
+        <div>本次将提交 <strong>${eligibleIds.length}</strong> 份文档进入 AI 审核队列${breakdownBits.length ? `（${escapeHtml(breakdownBits.join(' · '))}）` : ''}。</div>
+        ${skipNote}
+      </div>
+      ${renderBatchStandardsChecklistHtml(standards, preselected)}
+      ${declHtml}
+      ${residualHtml}
+    `;
+    bindBatchStandardsChecklistEvents(els.managementBody, readyStandards.length, checkedInputs => {
+      const hasRules = checkedInputs.some(inp => inp.dataset.materialType === 'audit_rules');
+      const declOk = !needsSignoff || Boolean(els.managementBody.querySelector('#batchAuditDeclarationCheck')?.checked);
+      const resOk = totalResidualWarnings === 0 || Boolean(els.managementBody.querySelector('#batchAuditResidualCheck')?.checked);
+      if (!state.batchDialogBusy) {
+        els.managementSave.disabled = !(hasRules && declOk && resOk);
+      }
+    });
+
+    state.managementAction = async () => {
+      if (state.batchDialogBusy) return;
+      const checkedInputs = [...els.managementBody.querySelectorAll('input[data-batch-std]:checked')];
+      if (!checkedInputs.some(inp => inp.dataset.materialType === 'audit_rules')) {
+        showToast(t('noReferenceMaterials'), 'error');
+        return;
+      }
+      const declChecked = Boolean(els.managementBody.querySelector('#batchAuditDeclarationCheck')?.checked);
+      if (needsSignoff && !declChecked) {
+        showToast('请先勾选脱敏合规声明后再提交审核。', 'error');
+        return;
+      }
+      const resChecked = Boolean(els.managementBody.querySelector('#batchAuditResidualCheck')?.checked);
+      if (totalResidualWarnings > 0 && !resChecked) {
+        showToast('请先勾选疑似敏感残留放行确认，或先点进文档消除残留告警。', 'error');
+        return;
+      }
+      const standardIds = checkedInputs.map(inp => String(inp.dataset.batchStd));
+      state.batchDialogBusy = true;
+      els.managementSave.disabled = true;
+      els.managementSave.classList?.add('is-loading');
+      els.managementSave.textContent = '正在批量启动审核…';
+      try {
+        const result = await api('/documents/batch-audit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ids: eligibleIds,
+            standard_ids: standardIds,
+            acknowledged_declaration: needsSignoff ? declChecked : false,
+            acknowledged_residual_risks: totalResidualWarnings > 0 ? resChecked : (needsSignoff && declChecked),
+          }),
+        });
+        const succeededSet = new Set((result.items || []).filter(it => it.success).map(it => String(it.id)));
+        state.selectedDocuments = new Set([...state.selectedDocuments].map(String).filter(id => !succeededSet.has(id)));
+        closeManagementDialog();
+        await loadDocuments();
+        if (Number(result.succeeded) > 0) {
+          notifyCore(t('auditStarted'), 'success');
+        }
+        if (!result.failed) {
+          showToast(`已批量启动 ${Number(result.succeeded) || 0} 份文档 AI 审核`, 'success');
+        } else {
+          const firstErr = (result.items || []).find(it => !it.success)?.message || '';
+          showToast(
+            `已启动 ${Number(result.succeeded) || 0} 份审核，${Number(result.failed)} 份未能启动${firstErr ? `：${firstErr}` : ''}`,
+            Number(result.succeeded) > 0 ? 'info' : 'error',
+          );
+        }
+      } catch (error) {
+        showToast(error.message, 'error');
+      } finally {
+        state.batchDialogBusy = false;
+        if (dialogVersion === state.managementDialogVersion) {
+          els.managementSave.classList?.remove('is-loading');
+          els.managementSave.textContent = saveBtnText;
+          els.managementSave.disabled = false;
+        }
+      }
+    };
+  } catch (error) {
+    if (dialogVersion !== state.managementDialogVersion) return;
+    els.managementBody.innerHTML = `<p class="error-line" role="alert">${escapeHtml(error.message)}</p>`;
+    showToast(error.message, 'error');
+  }
 }
 
 async function deleteSelectedStandards() {
@@ -3512,6 +3938,10 @@ function openUploadModal() {
   state.uploadValidationFailures = state.reportUploadResults.filter(item => !item.success && item.retryable === false).map(item => ({ file: item.file, error: item.error }));
   state.uploadQueueIds = [];
   state.uploadQueueDocs = [];
+  if (!state.pendingFiles.length) {
+    state.lastUploadAlreadyDesensitized = false;
+    if (els.uploadAlreadyDesensitized) els.uploadAlreadyDesensitized.checked = false;
+  }
   renderUploadList();
   els.uploadModal.hidden = false;
 }
@@ -3549,6 +3979,10 @@ function addFiles(fileList) {
 async function uploadPending() {
   const files = [...state.pendingFiles];
   if (!files.length || state.reportUploading) return;
+  const alreadyDesensitized = state.retryingReportUpload
+    ? Boolean(state.lastUploadAlreadyDesensitized || els.uploadAlreadyDesensitized?.checked)
+    : Boolean(els.uploadAlreadyDesensitized?.checked);
+  state.lastUploadAlreadyDesensitized = alreadyDesensitized;
   state.reportUploading = true;
   state.currentUploadingFile = files[0] || null;
   state.completedUploadingFiles = new Set();
@@ -3557,6 +3991,7 @@ async function uploadPending() {
   els.confirmUpload.classList?.add('is-loading');
   if (els.closeUploadIcon) els.closeUploadIcon.disabled = true;
   if (els.fileInput) els.fileInput.disabled = true;
+  if (els.uploadAlreadyDesensitized) els.uploadAlreadyDesensitized.disabled = true;
   els.dropzone?.classList?.add('is-uploading');
   const results = [];
   const failedFiles = [];
@@ -3571,6 +4006,7 @@ async function uploadPending() {
       showToast(t('uploading', { name: file.name }), 'info');
       const form = new FormData();
       form.append('file', file);
+      if (alreadyDesensitized) form.append('already_desensitized', 'true');
       try {
         const created = await api('/documents', { method: 'POST', body: form });
         if (created?.id) {
@@ -3593,6 +4029,7 @@ async function uploadPending() {
     els.cancelUpload.disabled = false;
     if (els.closeUploadIcon) els.closeUploadIcon.disabled = false;
     if (els.fileInput) els.fileInput.disabled = false;
+    if (els.uploadAlreadyDesensitized) els.uploadAlreadyDesensitized.disabled = false;
     els.dropzone?.classList?.remove('is-uploading');
   }
   state.pendingFiles = failedFiles;
@@ -3615,9 +4052,20 @@ async function uploadPending() {
   state.items = [...state.uploadQueueDocs.filter(doc => !state.items.some(item => item.id === doc.id)), ...state.items];
   state.uploadQueueIds = [];
   state.uploadQueueDocs = [];
-  if (uploadedIds.length) {
-    state.setupQueue = uploadedIds.slice(1);
-    await openMaterialSetup(uploadedIds[0], state.setupQueue);
+  if (uploadedIds.length === 1) {
+    state.setupQueue = [];
+    await openMaterialSetup(uploadedIds[0], []);
+    if (state.reportUploadResults.some(item => !item.success)) renderReportUploadResults();
+  } else if (uploadedIds.length > 1) {
+    state.setupQueue = [];
+    if (state.selectedDocuments instanceof Set) {
+      state.selectedDocuments = new Set(uploadedIds.map(String));
+    }
+    if (typeof renderTable === 'function') renderTable();
+    showToast(
+      t(alreadyDesensitized ? 'batchUploadReadyToAudit' : 'batchUploadReadyToDesensitize', { count: uploadedIds.length }),
+      'success',
+    );
     if (state.reportUploadResults.some(item => !item.success)) renderReportUploadResults();
   }
 }
@@ -3639,6 +4087,7 @@ async function retryReportUpload(index) {
     showToast(t('uploading', { name: failed.file.name }), 'info');
     const form = new FormData();
     form.append('file', failed.file);
+    if (state.lastUploadAlreadyDesensitized) form.append('already_desensitized', 'true');
     try {
       const created = await api('/documents', { method: 'POST', body: form });
       if (!created?.id) throw new Error('The uploaded report did not return an ID');
@@ -3750,7 +4199,16 @@ function bindEvents() {
     }
     const { action, id } = button.dataset;
     if (action === 'audit') startAudit(id);
-    else if (action === 'confirm-desensitization') desensCtrl?.openConfirmWorkbench(id);
+    else if (action === 'confirm-desensitization') {
+      const queue = state.selectedDocuments.has(String(id))
+        ? [...state.selectedDocuments].filter(sid => {
+          if (String(sid) === String(id)) return false;
+          const d = findDocument(sid);
+          return d && (isDocAwaitingDesensConfirm(d) || String(d.status || d.desensitization_status || '') === 'preparing');
+        })
+        : [];
+      desensCtrl?.openConfirmWorkbench(id, queue);
+    }
     else if (action === 'view-receipt') desensCtrl?.openReceiptModal(id);
     else if (action === 'retry') retryAudit(id);
     else if (action === 'reaudit') openMaterialSetup(id);
@@ -3906,7 +4364,10 @@ function bindEvents() {
   els.libraryPrevious.addEventListener('click', () => { if (state.standardPage > 1) { state.standardPage -= 1; loadStandards(); } });
   els.libraryNext.addEventListener('click', () => { if (state.standardPage * state.standardPageSize < state.standardTotal) { state.standardPage += 1; loadStandards(); } });
   els.libraryPageSize.addEventListener('change', () => { state.standardPageSize = Number(els.libraryPageSize.value); state.standardPage = 1; loadStandards(); });
+  if (els.documentSelectAllPage) els.documentSelectAllPage.addEventListener('click', toggleSelectAllCurrentPageDocuments);
   els.documentClearSelection.addEventListener('click', () => { state.selectedDocuments.clear(); renderTable(); });
+  if (els.documentBatchDesensitize) els.documentBatchDesensitize.addEventListener('click', openBatchDesensitizeDialog);
+  if (els.documentBatchAudit) els.documentBatchAudit.addEventListener('click', openBatchAuditDialog);
   els.documentBatchDelete.addEventListener('click', () => showConfirm(t('confirmDeleteMany', { count: state.selectedDocuments.size }), deleteSelectedDocuments));
   els.documentPrevious.addEventListener('click', () => { if (state.documentPage > 1) { state.documentPage -= 1; loadDocuments(); } });
   els.documentNext.addEventListener('click', () => { if (state.documentPage * state.documentPageSize < state.documentTotal) { state.documentPage += 1; loadDocuments(); } });
@@ -4132,7 +4593,11 @@ function applyLocale() {
   els.standardEmpty.querySelector('p').textContent = t('standardEmptyBody');
   els.selectedDocumentCount.textContent = t('selectedCount', { count: state.selectedDocuments.size });
   els.documentClearSelection.textContent = t('clearSelection');
+  if (els.documentBatchDesensitize) els.documentBatchDesensitize.textContent = t('batchDesensitize');
+  if (els.documentBatchAudit) els.documentBatchAudit.textContent = t('batchSubmitAudit');
   els.documentBatchDelete.textContent = t('batchDelete');
+  if (els.uploadAlreadyDesensitizedLabel) els.uploadAlreadyDesensitizedLabel.textContent = t('uploadAlreadyDesensitizedLabel');
+  if (els.uploadAlreadyDesensitizedHint) els.uploadAlreadyDesensitizedHint.textContent = t('uploadAlreadyDesensitizedHint');
   els.documentPageSize.setAttribute('aria-label', t('pageSize'));
   els.librarySearch.placeholder = t('nameSearch');
   els.libraryTagFilterButton.textContent = t('tagFilter');
@@ -4185,6 +4650,9 @@ function start() {
     dropzone: document.getElementById('dropzone'),
     fileInput: document.getElementById('fileInput'),
     uploadList: document.getElementById('uploadList'),
+    uploadAlreadyDesensitized: document.getElementById('uploadAlreadyDesensitized'),
+    uploadAlreadyDesensitizedLabel: document.getElementById('uploadAlreadyDesensitizedLabel'),
+    uploadAlreadyDesensitizedHint: document.getElementById('uploadAlreadyDesensitizedHint'),
     cancelUpload: document.getElementById('cancelUpload'),
     closeUploadIcon: document.getElementById('closeUploadIcon'),
     confirmUpload: document.getElementById('confirmUpload'),
@@ -4246,8 +4714,11 @@ function start() {
     libraryNext: document.getElementById('libraryNext'),
     libraryPageLabel: document.getElementById('libraryPageLabel'),
     libraryPageSize: document.getElementById('libraryPageSize'),
+    documentSelectAllPage: document.getElementById('documentSelectAllPage'),
     documentClearSelection: document.getElementById('documentClearSelection'),
     selectedDocumentCount: document.getElementById('selectedDocumentCount'),
+    documentBatchDesensitize: document.getElementById('documentBatchDesensitize'),
+    documentBatchAudit: document.getElementById('documentBatchAudit'),
     documentBatchDelete: document.getElementById('documentBatchDelete'),
     documentPrevious: document.getElementById('documentPrevious'),
     documentNext: document.getElementById('documentNext'),
@@ -4320,6 +4791,7 @@ function start() {
     desensSignoffProgress: document.getElementById('desensSignoffProgress'),
     desensDeclarationCheck: document.getElementById('desensDeclarationCheck'),
     desensCancelButton: document.getElementById('desensCancelButton'),
+    desensConfirmOnlyButton: document.getElementById('desensConfirmOnlyButton'),
     desensConfirmButton: document.getElementById('desensConfirmButton'),
     desensReplaceFileInput: document.getElementById('desensReplaceFileInput'),
     standardDesensModal: document.getElementById('standardDesensModal'),

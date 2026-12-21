@@ -41,9 +41,14 @@ def _host_db(host: SimpleNamespace) -> None:
 
 
 def _pdf(path: Path) -> None:
+    buf = io.BytesIO()
+    img = Image.new("RGB", (240, 160), (220, 230, 240))
+    img.putpixel((20, 20), (40, 90, 180))
+    img.save(buf, format="PNG")
     with pymupdf.open() as pdf:
         page = pdf.new_page()
         page.insert_text((40, 60), "Prepared visual page")
+        page.insert_image(pymupdf.Rect(40, 90, 280, 250), stream=buf.getvalue())
         pdf.save(path)
 
 

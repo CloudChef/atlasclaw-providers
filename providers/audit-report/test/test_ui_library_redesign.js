@@ -127,36 +127,142 @@ test('unsupported multi-upload files remain visible as named failures and never 
   assert.equal(visibleList, 'report.pdf|payload.exe: unsupported');
 });
 
-test('report upload processes success, failure, success, failure without requeueing successes', async () => {
+test('report upload processes success, failure, success, failure without requeueing successes and selects batch uploads on list', async () => {
   const files = [{ name: 'first.pdf' }, { name: 'retry.pdf' }, { name: 'middle.pdf' }, { name: 'retry-2.pdf' }];
   const requests = [];
   let initialSetup = null;
-  const uploadState = { pendingFiles: files, reportUploading: false, uploadQueueIds: [], uploadQueueDocs: [], reportUploadResults: [], uploadValidationFailures: [], uploadedDocuments: Object.create(null), items: [], setupQueue: [] };
+  let rendered = 0;
+  const uploadState = {
+    pendingFiles: files, reportUploading: false, uploadQueueIds: [], uploadQueueDocs: [],
+    reportUploadResults: [], uploadValidationFailures: [], uploadedDocuments: Object.create(null),
+    items: [], setupQueue: [], selectedDocuments: new Set(),
+  };
   class FakeFormData { append(key, value) { this[key] = value; } }
   const upload = asyncHelper('uploadPending', {
     state: uploadState,
     els: { cancelUpload: {}, confirmUpload: {}, uploadModal: {} },
+    t: (key, values = {}) => `${key}:${values.name || values.count || ''}`,
+    showToast() {},
+    FormData: FakeFormData,
+    api: async (_url, options) => {
+      const file = options.body.file;
+      requests.push({ name: file.name, alreadyDesensitized: options.body.already_desensitized || '' });
+      if (file.name === 'retry.pdf' || file.name === 'retry-2.pdf') throw new Error('temporary failure');
+      return { id: `id-${file.name}`, file_name: file.name };
+    },
+    loadDocuments: async () => {},
+    renderTable: () => { rendered += 1; },
+    renderReportUploadResults() {},
+    openMaterialSetup: async (id, queue) => { initialSetup = { id, queue: [...queue] }; },
+  });
+  await upload();
+  assert.deepEqual(requests.map(r => r.name), ['first.pdf', 'retry.pdf', 'middle.pdf', 'retry-2.pdf']);
+  assert.equal(requests.every(r => r.alreadyDesensitized === ''), true);
+  assert.deepEqual(uploadState.pendingFiles.map(file => file.name), ['retry.pdf', 'retry-2.pdf']);
+  assert.deepEqual(uploadState.reportUploadResults.map(item => [item.file.name, item.success]), [
+    ['first.pdf', true], ['retry.pdf', false], ['middle.pdf', true], ['retry-2.pdf', false],
+  ]);
+  assert.equal(initialSetup, null, 'multi-file upload stays on #auditView for batch desensitize/audit');
+  assert.deepEqual([...uploadState.selectedDocuments], ['id-first.pdf', 'id-middle.pdf']);
+  assert.equal(rendered, 1);
+});
+
+test('single report upload opens material setup and forwards already_desensitized when checked', async () => {
+  const files = [{ name: 'clean-report.pdf' }];
+  const sentFields = [];
+  let initialSetup = null;
+  const uploadState = {
+    pendingFiles: files, reportUploading: false, uploadQueueIds: [], uploadQueueDocs: [],
+    reportUploadResults: [], uploadValidationFailures: [], uploadedDocuments: Object.create(null),
+    items: [], setupQueue: [], selectedDocuments: new Set(),
+  };
+  class FakeFormData { append(key, value) { this[key] = value; } }
+  const upload = asyncHelper('uploadPending', {
+    state: uploadState,
+    els: { cancelUpload: {}, confirmUpload: {}, uploadModal: {}, uploadAlreadyDesensitized: { checked: true } },
     t: (key, values = {}) => `${key}:${values.name || ''}`,
     showToast() {},
     FormData: FakeFormData,
-    showToast() {},
     api: async (_url, options) => {
-      const file = options.body.file;
-      requests.push(file.name);
-      if (file.name === 'retry.pdf' || file.name === 'retry-2.pdf') throw new Error('temporary failure');
-      return { id: `id-${file.name}`, file_name: file.name };
+      sentFields.push({ name: options.body.file.name, alreadyDesensitized: options.body.already_desensitized });
+      return { id: 'id-clean-1', file_name: options.body.file.name, desensitization_status: 'confirmed', has_confirmation_receipt: true };
     },
     loadDocuments: async () => {},
     renderReportUploadResults() {},
     openMaterialSetup: async (id, queue) => { initialSetup = { id, queue: [...queue] }; },
   });
   await upload();
-  assert.deepEqual(requests, ['first.pdf', 'retry.pdf', 'middle.pdf', 'retry-2.pdf']);
-  assert.deepEqual(uploadState.pendingFiles.map(file => file.name), ['retry.pdf', 'retry-2.pdf']);
-  assert.deepEqual(uploadState.reportUploadResults.map(item => [item.file.name, item.success]), [
-    ['first.pdf', true], ['retry.pdf', false], ['middle.pdf', true], ['retry-2.pdf', false],
-  ]);
-  assert.deepEqual(initialSetup, { id: 'id-first.pdf', queue: ['id-middle.pdf'] });
+  assert.deepEqual(sentFields, [{ name: 'clean-report.pdf', alreadyDesensitized: 'true' }]);
+  assert.deepEqual(initialSetup, { id: 'id-clean-1', queue: [] });
+});
+
+test('selection toolbar enables batch desensitize and batch audit according to selected document states', () => {
+  assert.match(html, /id="documentSelectAllPage"/);
+  assert.match(html, /id="documentBatchDesensitize"/);
+  assert.match(html, /id="documentBatchAudit"/);
+  assert.match(html, /id="uploadAlreadyDesensitized"/);
+  assert.match(html, /id="desensConfirmOnlyButton"/);
+
+  const mkEls = () => ({
+    rows: { innerHTML: '' },
+    emptyState: { hidden: false },
+    table: { hidden: false },
+    count: { textContent: '' },
+    documentPage: { textContent: '' },
+    documentPrevious: { disabled: false },
+    documentNext: { disabled: false },
+    selectedDocumentCount: { textContent: '' },
+    documentSelectAllPage: { disabled: true, textContent: '' },
+    documentClearSelection: { disabled: true },
+    documentBatchDesensitize: { disabled: true },
+    documentBatchAudit: { disabled: true },
+    documentBatchDelete: { disabled: true },
+  });
+  const els = mkEls();
+  const st = {
+    initialLoading: false,
+    items: [
+      { id: 'raw-1', status: 'pending', desensitization_status: '' },
+      { id: 'conf-1', status: 'pending', desensitization_status: 'confirmed', has_confirmation_receipt: true },
+      { id: 'run-1', status: 'running', desensitization_status: 'confirmed' },
+    ],
+    uploadedDocuments: Object.create(null),
+    documentPage: 1,
+    documentPageSize: 20,
+    documentTotal: 3,
+    selectedDocuments: new Set(['raw-1']),
+  };
+  const renderTable = helper('renderTable', {
+    state: st,
+    els,
+    filteredItems: () => st.items,
+    renderDocumentRow: doc => `<tr><td>${doc.id}</td></tr>`,
+    escapeHtml: String,
+    t: key => key,
+  });
+
+  // Raw doc selected -> batch desensitize enabled, batch audit disabled
+  renderTable();
+  assert.equal(els.documentBatchDesensitize.disabled, false);
+  assert.equal(els.documentBatchAudit.disabled, true);
+  assert.equal(els.documentSelectAllPage.textContent, 'selectAllPage');
+
+  // Confirmed doc selected -> both batch desensitize and batch audit enabled
+  st.selectedDocuments = new Set(['conf-1']);
+  renderTable();
+  assert.equal(els.documentBatchDesensitize.disabled, false);
+  assert.equal(els.documentBatchAudit.disabled, false);
+
+  // Only running doc selected -> neither batch desensitize nor batch audit enabled
+  st.selectedDocuments = new Set(['run-1']);
+  renderTable();
+  assert.equal(els.documentBatchDesensitize.disabled, true);
+  assert.equal(els.documentBatchAudit.disabled, true);
+
+  // All on page selected -> button toggles to unselectAllPage
+  st.selectedDocuments = new Set(['raw-1', 'conf-1', 'run-1']);
+  renderTable();
+  assert.equal(els.documentSelectAllPage.textContent, 'unselectAllPage');
 });
 
 test('per-file retry index skips successes and keeps other failures queued', async () => {

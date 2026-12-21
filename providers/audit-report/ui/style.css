@@ -2282,3 +2282,186 @@ body.is-desens-busy-locked {
   font-size: 13px;
   line-height: 1.5;
 }
+
+/* Upload already-desensitized option & batch desensitize / batch audit dialogs */
+.upload-desens-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 10px 0 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.upload-desens-option:hover {
+  border-color: #94a3b8;
+  background: #f1f5f9;
+}
+
+.upload-desens-option:has(input:checked) {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+
+.upload-desens-option input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.upload-desens-option span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.upload-desens-option strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.upload-desens-option small {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #475569;
+}
+
+.batch-dialog-summary {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 13px;
+  color: #1e293b;
+  line-height: 1.5;
+}
+
+.batch-dialog-summary .batch-skip-note {
+  margin-top: 6px;
+  color: #b45309;
+  font-size: 12.5px;
+}
+
+.batch-standards-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 10px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.batch-standards-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 400;
+}
+
+.batch-dialog-standards {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 4px 0;
+  margin-bottom: 12px;
+}
+
+.batch-std-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+  cursor: pointer;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.batch-std-item:last-child {
+  border-bottom: none;
+}
+
+.batch-std-item:hover {
+  background: #f8fafc;
+}
+
+.batch-std-item.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.batch-std-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #0f172a;
+}
+
+.batch-std-type {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+}
+
+.batch-std-type.is-rules {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+  font-weight: 600;
+}
+
+.batch-field-label {
+  display: block;
+  margin: 10px 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #1e293b;
+}
+
+.batch-field-label textarea {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  box-sizing: border-box;
+}
+
+.batch-checkbox-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #1e293b;
+  cursor: pointer;
+}
+
+.batch-checkbox-line.is-warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+.batch-checkbox-line input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}

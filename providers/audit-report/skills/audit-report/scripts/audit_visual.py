@@ -32,9 +32,13 @@ VisualCacheIdentity = Callable[[], Awaitable[str | None] | str | None]
 PAGE_MARKER = re.compile(r"(?m)^## Page (\d+)\s*$")
 GROUP_SIZE = 8
 RENDER_DPI = 144
-SELECTIVE_GROUP_SIZE = 4
-SELECTIVE_RENDER_DPI = 128
-JPEG_QUALITY = 82
+SELECTIVE_GROUP_SIZE = 8
+SELECTIVE_RENDER_DPI = 108
+MAX_SELECTIVE_LONG_EDGE = 1280
+JPEG_QUALITY = 76
+MATERIAL_IMAGE_GROUP_SIZE = 8
+MATERIAL_MAX_LONG_EDGE = 1280
+MATERIAL_JPEG_QUALITY = 80
 VISUAL_HEADING = re.compile(r"(?m)^### Page (\d+)\s*$")
 WRITER_LOCK_PROTOCOL = 1
 
@@ -97,6 +101,49 @@ def _split_material_sections(transcription: str, identifiers: list[str]) -> dict
         body_end = positions[idx + 1][0] if idx + 1 < len(positions) else len(transcription)
         result[ident] = transcription[body_start:body_end].strip()
     return result
+
+
+def _optimize_material_image_for_vision(
+    raw_data: bytes,
+    default_media_type: str,
+) -> tuple[bytes, str]:
+    """Downscale oversized embedded workbook/document images and JPEG-compress opaque rasters for vision calls.
+
+    Preserves full readability of stamps, logos, charts, and labels at up to 1280px long edge while preventing
+    multi-megabyte raw PNG screenshots from consuming 10,000+ vision tokens per image. Falls back untouched if
+    `raw_data` is not a decodable raster image (e.g. synthetic test fixtures).
+    """
+    if not raw_data:
+        return raw_data, default_media_type
+    try:
+        with Image.open(io.BytesIO(raw_data)) as opened:
+            width, height = opened.size
+            if width < 1 or height < 1:
+                return raw_data, default_media_type
+            long_edge = max(width, height)
+            needs_resize = long_edge > MATERIAL_MAX_LONG_EDGE
+            if not needs_resize and len(raw_data) <= 96 * 1024 and default_media_type == "image/jpeg":
+                return raw_data, default_media_type
+            if opened.mode in ("RGBA", "LA") or (opened.mode == "P" and "transparency" in opened.info):
+                rgba = opened.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb = bg
+            else:
+                rgb = opened.convert("RGB")
+            if needs_resize:
+                scale = MATERIAL_MAX_LONG_EDGE / float(long_edge)
+                new_size = (max(1, int(round(width * scale))), max(1, int(round(height * scale))))
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+                rgb = rgb.resize(new_size, resample)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=MATERIAL_JPEG_QUALITY, optimize=True)
+            compressed = buf.getvalue()
+            if needs_resize or len(compressed) < len(raw_data):
+                return compressed, "image/jpeg"
+    except Exception:
+        return raw_data, default_media_type
+    return raw_data, default_media_type
 
 
 async def _resolve_material_cache_identity(visual_cache_identity: Any) -> str | None:
@@ -163,12 +210,16 @@ async def transcribe_material_images(
                 raise _VisualPreparationError(
                     "material_image_missing", "Embedded material image is unavailable",
                 )
-            data = await run_bg_audit(source.read_bytes)
+            raw_data = await run_bg_audit(source.read_bytes)
             identifier = str(item.get("identifier") or f"{item.get('sheet', '')}!{item.get('cell', '')}".strip("!"))
-            img_sha = hashlib.sha256(data).hexdigest()
+            img_sha = hashlib.sha256(raw_data).hexdigest()
+            raw_media_type = str(item.get("media_type") or "image/png")
+            opt_data, opt_media_type = await run_bg_audit(
+                _optimize_material_image_for_vision, raw_data, raw_media_type,
+            )
             payload.append({
-                "data": data,
-                "media_type": str(item.get("media_type") or "image/png"),
+                "data": opt_data,
+                "media_type": opt_media_type,
                 "identifier": identifier,
                 "sha256": img_sha,
                 "raw_item": item,
@@ -177,7 +228,7 @@ async def transcribe_material_images(
             })
             image_records[index].update(
                 source=payload[-1]["source"], sha256=img_sha,
-                bytes=len(data), status="prepared",
+                bytes=len(raw_data), sent_bytes=len(opt_data), status="prepared",
             )
     except asyncio.CancelledError:
         diagnostics = {"category": "cancelled", "type": "CancelledError", "causes": []}
@@ -285,19 +336,32 @@ async def transcribe_material_images(
         _save_json(manifest_path, manifest)
         return transcription
 
-    # Submit ONLY deduplicated uncached representative images
-    submit_items = [entry["raw_item"] for entry in unique_misses]
-    submit_payload = [
-        {key: entry[key] for key in ("data", "media_type", "identifier", "source")}
-        for entry in unique_misses
-    ]
+    # Submit ONLY deduplicated uncached representative images (chunked by MATERIAL_IMAGE_GROUP_SIZE)
     try:
         from audit_project_prompts import build_material_image_prompt
-        prompt = build_material_image_prompt(submit_items)
         for record in image_records:
             record["status"] = "submitted"
         _save_json(manifest_path, manifest)
-        raw_transcription = await submit_visual(prompt, submit_payload)
+        chunk_transcriptions: list[str] = []
+        for start_idx in range(0, len(unique_misses), MATERIAL_IMAGE_GROUP_SIZE):
+            batch_entries = unique_misses[start_idx:start_idx + MATERIAL_IMAGE_GROUP_SIZE]
+            submit_items = [entry["raw_item"] for entry in batch_entries]
+            submit_payload = [
+                {key: entry[key] for key in ("data", "media_type", "identifier", "source")}
+                for entry in batch_entries
+            ]
+            prompt = build_material_image_prompt(submit_items)
+            part_raw = await submit_visual(prompt, submit_payload)
+            chunk_transcriptions.append(part_raw if isinstance(part_raw, str) else "")
+        raw_transcription = (
+            chunk_transcriptions[0]
+            if len(chunk_transcriptions) == 1
+            else "\n\n".join(part.strip() for part in chunk_transcriptions if part.strip())
+        )
+        submit_payload = [
+            {key: entry[key] for key in ("data", "media_type", "identifier", "source")}
+            for entry in unique_misses
+        ]
     except asyncio.CancelledError:
         attempt.update(status="cancelled", diagnostics={
             "category": "cancelled", "type": "CancelledError", "causes": [],
@@ -506,8 +570,10 @@ def _inspect_xref_visual_nature(pdf: Any, xref: int) -> tuple[str, bool]:
     if pil_img is None:
         return f"xref:{xref}", False
     digest = hashlib.sha256(raw_bytes or b"").hexdigest()
-    thumb = pil_img.resize((min(24, max(1, pil_img.width)), min(24, max(1, pil_img.height))))
-    extrema = thumb.getextrema()
+    try:
+        extrema = pil_img.getextrema()
+    except Exception:
+        return digest, False
     # Pure black desensitization boxes or solid single-color bars have near-zero RGB channel spread
     if isinstance(extrema, (list, tuple)) and len(extrema) == 3 and all(
         isinstance(ch, tuple) and len(ch) == 2 for ch in extrema
@@ -533,6 +599,7 @@ def detect_visual_candidate_pages(
     page_placements: dict[int, list[dict[str, Any]]] = {}
     digest_pages: dict[str, set[int]] = {}
     digest_all_margin_small: dict[str, bool] = {}
+    stationary_placement_pages: dict[tuple[str, int, int, int, int], set[int]] = {}
     candidates: set[int] = set()
 
     with _PYMUPDF_LOCK:
@@ -584,12 +651,21 @@ def detect_visual_candidate_pages(
                     area_ratio = (disp_w * disp_h) / page_area
                     in_header_or_footer = (float(bbox.y1) <= ph * 0.16) or (float(bbox.y0) >= ph * 0.86)
                     is_margin_logo_shape = in_header_or_footer and area_ratio < 0.08
+                    pos_key = (
+                        digest,
+                        int(round(float(bbox.x0) / 10.0)),
+                        int(round(float(bbox.y0) / 10.0)),
+                        int(round(float(bbox.x1) / 10.0)),
+                        int(round(float(bbox.y1) / 10.0)),
+                    )
                     placements.append({
                         "digest": digest,
+                        "pos_key": pos_key,
                         "area_ratio": area_ratio,
                         "is_margin_logo_shape": is_margin_logo_shape,
                     })
                     digest_pages.setdefault(digest, set()).add(pno)
+                    stationary_placement_pages.setdefault(pos_key, set()).add(pno)
                     digest_all_margin_small[digest] = (
                         digest_all_margin_small.get(digest, True) and is_margin_logo_shape
                     )
@@ -662,10 +738,18 @@ def detect_visual_candidate_pages(
         if digest_all_margin_small.get(digest, False)
         and (len(pages_with_digest) >= 3 or (page_count >= 2 and len(pages_with_digest) == page_count))
     }
+    recurring_stationary_templates = {
+        pos_key
+        for pos_key, pages_with_pos in stationary_placement_pages.items()
+        if len(pages_with_pos) >= 4 or (page_count >= 3 and len(pages_with_pos) == page_count)
+    }
     for pno, placements in page_placements.items():
         if pno in candidates:
             continue
-        if any(pl["digest"] not in recurring_header_logos for pl in placements):
+        if any(
+            pl["digest"] not in recurring_header_logos and pl["pos_key"] not in recurring_stationary_templates
+            for pl in placements
+        ):
             candidates.add(pno)
 
     return sorted(candidates)
@@ -702,6 +786,14 @@ def _render_pages(
         buf = io.BytesIO()
         pil_image = Image.frombytes("RGB", (width, height), samples)
         if use_jpeg:
+            long_edge = max(width, height)
+            if long_edge > MAX_SELECTIVE_LONG_EDGE:
+                scale = MAX_SELECTIVE_LONG_EDGE / float(long_edge)
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+                pil_image = pil_image.resize(
+                    (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+                    resample,
+                )
             pil_image.save(buf, format="JPEG", quality=JPEG_QUALITY, optimize=True)
             media_type = "image/jpeg"
         else:

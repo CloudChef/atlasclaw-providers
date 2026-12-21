@@ -502,6 +502,61 @@ def build_cross_group_prompt(
     )
 
 
+_DYNAMIC_VISUAL_HINT_RE = re.compile(
+    r"(?:照片|图片|图像|图示|图注|附图|曲线|图谱|截图|签名|签字|手写|印章|签章|公章|专用章|骑缝章|水印|图标|logo|二维码|条码|扫描|样件图|试验图|外观图|比例|变形|拉伸)",
+    re.IGNORECASE,
+)
+_VISUAL_RULE_STRIP_KEYS = frozenset({
+    "source_aliases",
+    "source_position",
+    "source_document_id",
+    "source_document_name",
+    "source_rule_id",
+})
+
+
+def _compact_visual_rule_entry(rule: dict[str, Any]) -> dict[str, Any]:
+    """Strip bulky file-provenance fields from visual-stage rule JSON while retaining full rule semantics."""
+    compact = {k: v for k, v in rule.items() if k not in _VISUAL_RULE_STRIP_KEYS and v not in (None, "", [], {})}
+    if isinstance(compact.get("source_fields"), dict) and compact.get("title") and (
+        compact.get("description") or compact.get("requirement") or compact.get("check")
+    ):
+        compact.pop("source_fields", None)
+    return compact
+
+
+def _select_dynamic_visual_rules(all_rules: list[dict[str, Any]], rules_dir: Path | None) -> list[dict[str, Any]]:
+    """Select visual-relevant rules for dynamic rule packs using execution_plan.json + keyword safety net."""
+    plan_visual_ids: set[str] = set()
+    if rules_dir is not None:
+        for cand in (Path(rules_dir) / "selected" / "execution_plan.json", Path(rules_dir) / "execution_plan.json"):
+            if cand.is_file():
+                try:
+                    plan = json.loads(cand.read_text(encoding="utf-8"))
+                    for entry in (plan.get("rules") or []) if isinstance(plan, dict) else []:
+                        if isinstance(entry, dict) and entry.get("audit_track") == "llm_visual" and entry.get("rule_id"):
+                            plan_visual_ids.add(str(entry["rule_id"]))
+                except (OSError, ValueError):
+                    pass
+                break
+    selected: list[dict[str, Any]] = []
+    for rule in all_rules:
+        rid = str(rule.get("id") or "")
+        if rid in plan_visual_ids:
+            selected.append(rule)
+            continue
+        if (rule.get("check") or {}).get("type") == "visual" or "image" in (rule.get("requires") or []):
+            selected.append(rule)
+            continue
+        blob = json.dumps(
+            {k: rule.get(k) for k in ("title", "name", "module", "description", "requirement", "source_fields")},
+            ensure_ascii=False,
+        )
+        if _DYNAMIC_VISUAL_HINT_RE.search(blob):
+            selected.append(rule)
+    return selected if selected else all_rules
+
+
 def build_visual_prompt(
     page_text: str,
     pages: list[int],
@@ -515,19 +570,21 @@ def build_visual_prompt(
 
     ruleset = load_rules(root=rules_dir)
     dynamic = ruleset.selection_mode == "authorized_documents"
-    visual_rules = list(ruleset.rules.values()) if dynamic else [
-        rule for rule in ruleset.rules.values()
+    raw_rules = list(ruleset.rules.values())
+    visual_rules = _select_dynamic_visual_rules(raw_rules, rules_dir) if dynamic else [
+        rule for rule in raw_rules
         if (rule.get("check") or {}).get("type") == "visual" or "image" in (rule.get("requires") or [])
     ]
     if not visual_rules:
         raise ValueError("No visual rules are enabled")
+    compact_rules = [_compact_visual_rule_entry(rule) for rule in visual_rules]
     resolved = json.dumps(
         {
             "packs": [{key: pack[key] for key in ("pack", "version", "status")} for pack in ruleset.packs],
-            "rules": visual_rules,
+            "rules": compact_rules,
         },
         ensure_ascii=False,
-        separators=(", ", ": "),
+        separators=(",", ":"),
     )
     contract = (REFERENCE_DIR / ("dynamic-visual-review.md" if dynamic else "audit-visual-review.md")).read_text(encoding="utf-8")
     return render_prompt_template(

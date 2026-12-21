@@ -1065,6 +1065,7 @@ export function createDesensitizationController(deps) {
       : '';
     els.desensSignoffProgress.innerHTML = `脱敏确认进度：${escapeHtml(parts.join(' · '))}${bulkAllBtn}`;
     const ready = canConfirmBundle(m, Boolean(els.desensDeclarationCheck?.checked));
+    if (els.desensConfirmOnlyButton) els.desensConfirmOnlyButton.disabled = !ready || wb.busy;
     els.desensConfirmButton.disabled = !ready || wb.busy;
   }
 
@@ -1573,19 +1574,22 @@ export function createDesensitizationController(deps) {
     setTimeout(() => els.managementBody?.querySelector('#desensCustomTermsInput')?.focus(), 0);
   }
 
-  async function submitConfirm({ acknowledgedResidualRisks = false, reusePrior = false } = {}) {
+  async function submitConfirm({ acknowledgedResidualRisks = false, reusePrior = false, startAudit = true } = {}) {
     if (wb.busy || !wb.manifest) return;
     const m = wb.manifest;
     const prog = summarizeBundleProgress(m);
     if (!reusePrior && prog.totalWarnings > 0 && !acknowledgedResidualRisks) {
       const warnItems = (m.items || []).filter(i => !i.excluded && (i.residual_warnings || []).length > 0);
       const listHtml = warnItems.map(i => `<li><strong>${escapeHtml(i.file_name)}</strong>：${(i.residual_warnings || []).slice(0, 5).map(w => `${escapeHtml(w.reason || '')}（<code>${escapeHtml(w.snippet || '')}</code>）`).join('；')}</li>`).join('');
+      const nextHint = startAudit
+        ? '如确认均为非敏感信息，点击「已核实非敏感，确认放行」将正式启动 AI 审核；否则请取消并返回继续脱敏。'
+        : '如确认均为非敏感信息，点击「已核实非敏感，确认放行」将保存脱敏确认（可稍后在列表勾选批量提交审核）；否则请取消并返回继续脱敏。';
       openManagementDialog(
         '确认疑似敏感残留项',
-        `<p>当前仍有 <strong>${prog.totalWarnings}</strong> 处疑似敏感残留告警未清除，请逐项确认是否均为非敏感技术信息：</p><ul class="desens-confirm-warn-list">${listHtml}</ul><p class="muted">如确认均为非敏感信息，点击「已核实非敏感，确认放行」将正式启动 AI 审核；否则请取消并返回继续脱敏。</p>`,
+        `<p>当前仍有 <strong>${prog.totalWarnings}</strong> 处疑似敏感残留告警未清除，请逐项确认是否均为非敏感技术信息：</p><ul class="desens-confirm-warn-list">${listHtml}</ul><p class="muted">${nextHint}</p>`,
         async () => {
           closeManagementDialog();
-          await submitConfirm({ acknowledgedResidualRisks: true, reusePrior });
+          await submitConfirm({ acknowledgedResidualRisks: true, reusePrior, startAudit });
         },
         '已核实非敏感，确认放行',
       );
@@ -1594,8 +1598,10 @@ export function createDesensitizationController(deps) {
 
     wb.busy = true;
     els.desensConfirmButton.disabled = true;
-    els.desensConfirmButton.classList?.add('is-loading');
-    els.desensConfirmButton.textContent = '正在校验并启动 AI 审核…';
+    if (els.desensConfirmOnlyButton) els.desensConfirmOnlyButton.disabled = true;
+    const activeBtn = (!startAudit && els.desensConfirmOnlyButton) ? els.desensConfirmOnlyButton : els.desensConfirmButton;
+    activeBtn.classList?.add('is-loading');
+    activeBtn.textContent = startAudit ? '正在校验并启动 AI 审核…' : '正在保存脱敏确认…';
     try {
       const confirmedItems = (m.items || []).filter(i => !i.excluded).map(i => ({
         item_id: i.item_id,
@@ -1611,15 +1617,27 @@ export function createDesensitizationController(deps) {
           acknowledged_declaration: true,
           acknowledged_residual_risks: acknowledgedResidualRisks || prog.totalWarnings === 0,
           reuse_prior_confirmation: reusePrior,
+          start_audit: startAudit,
         }),
       });
-      showToast('脱敏已人工确认并正式开始 AI 审核', 'success');
-      notifyCore('脱敏已人工确认并正式开始 AI 审核', 'success');
+      const okMsg = startAudit
+        ? '脱敏已人工确认并正式开始 AI 审核'
+        : '已完成脱敏确认，可在列表勾选后批量提交审核';
+      showToast(okMsg, 'success');
+      notifyCore(okMsg, 'success');
       clearPoll();
       const nextId = wb.queue.shift();
       if (nextId) {
         void loadDocuments();
-        await openMaterialSetup(nextId, wb.queue);
+        const nextDoc = typeof findDocument === 'function' ? findDocument(nextId) : null;
+        const nextPrepared = nextDoc && ['preparing', 'awaiting_confirmation'].includes(
+          String(nextDoc.desensitization_status || nextDoc.status || ''),
+        );
+        if (!startAudit || nextPrepared) {
+          await openConfirmWorkbench(nextId, wb.queue);
+        } else {
+          await openMaterialSetup(nextId, wb.queue);
+        }
       } else {
         els.desensitizationConfirmView.hidden = true;
         els.page.classList.remove('is-workbench');
@@ -1633,6 +1651,10 @@ export function createDesensitizationController(deps) {
       wb.busy = false;
       els.desensConfirmButton.classList?.remove('is-loading');
       els.desensConfirmButton.textContent = '确认符合脱敏规范并开始 AI 审核';
+      if (els.desensConfirmOnlyButton) {
+        els.desensConfirmOnlyButton.classList?.remove('is-loading');
+        els.desensConfirmOnlyButton.textContent = '确认脱敏（稍后批量审核）';
+      }
       renderSignoffBar();
     }
   }
@@ -2136,7 +2158,8 @@ export function createDesensitizationController(deps) {
     });
 
     els.desensDeclarationCheck?.addEventListener('change', () => renderSignoffBar());
-    els.desensConfirmButton?.addEventListener('click', () => submitConfirm());
+    els.desensConfirmOnlyButton?.addEventListener('click', () => submitConfirm({ startAudit: false }));
+    els.desensConfirmButton?.addEventListener('click', () => submitConfirm({ startAudit: true }));
 
     els.desensPriorBanner?.addEventListener('click', e => {
       if (e.target.closest('#desensReusePriorBtn')) {
