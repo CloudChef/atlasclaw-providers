@@ -258,14 +258,6 @@ export function createAdminAuditController(deps) {
       const contentActions = [];
       if (doc.has_desensitized_bundle || doc.has_desensitized_pdf) {
         contentActions.push(`<button type="button" class="desens-files-link admin-strong-link" data-admin-open-preview="${escapeHtml(docId)}">查看脱敏内容</button>`);
-        const subLinks = [];
-        if (doc.urls?.desensitized_pdf) {
-          subLinks.push(`<a class="progress-doc-link" href="${escapeHtml(resolveUrl(doc.urls.desensitized_pdf))}" target="_blank" rel="noopener">脱敏PDF ↗</a>`);
-        }
-        if (doc.urls?.desensitized_zip) {
-          subLinks.push(`<a class="progress-doc-link" href="${escapeHtml(resolveUrl(doc.urls.desensitized_zip))}" target="_blank" rel="noopener">脱敏包ZIP</a>`);
-        }
-        if (subLinks.length) contentActions.push(`<span class="admin-sub-links">${subLinks.join(' · ')}</span>`);
       } else {
         contentActions.push('<span class="muted">未生成脱敏件</span>');
       }
@@ -288,9 +280,6 @@ export function createAdminAuditController(deps) {
       const reportLinks = [];
       if (doc.urls?.report_html) {
         reportLinks.push(`<a class="progress-doc-link" href="${escapeHtml(resolveUrl(doc.urls.report_html))}" target="_blank" rel="noopener">审核问题报告 ↗</a>`);
-      }
-      if (doc.urls?.report_docx) {
-        reportLinks.push(`<a class="progress-doc-link" href="${escapeHtml(resolveUrl(doc.urls.report_docx))}" target="_blank" rel="noopener">Word 报告</a>`);
       }
 
       return `
@@ -599,12 +588,9 @@ export function createAdminAuditController(deps) {
     const gs = doc.grade_summary || {};
     const catMap = { report: '主报告', attachment: '补充附件', image: '文档嵌图', standard: '共享标准' };
 
-    const topActions = [
-      doc.urls?.desensitized_pdf ? `<a class="btn btn-sm" href="${escapeHtml(resolveUrl(doc.urls.desensitized_pdf))}" target="_blank" rel="noopener">新窗口打开脱敏 PDF ↗</a>` : '',
-      doc.urls?.desensitized_zip ? `<a class="btn btn-sm" href="${escapeHtml(resolveUrl(doc.urls.desensitized_zip))}" target="_blank" rel="noopener">⬇ 打包下载脱敏包</a>` : '',
-      doc.urls?.report_html ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(resolveUrl(doc.urls.report_html))}" target="_blank" rel="noopener">查看审核问题报告 ↗</a>` : '',
-      doc.urls?.report_docx ? `<a class="btn btn-sm" href="${escapeHtml(resolveUrl(doc.urls.report_docx))}" target="_blank" rel="noopener">⬇ 下载 Word 报告</a>` : '',
-    ].filter(Boolean).join('');
+    const topActions = doc.urls?.report_html
+      ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(resolveUrl(doc.urls.report_html))}" target="_blank" rel="noopener">查看审核问题报告 ↗</a>`
+      : '';
 
     const materialsList = (doc.materials_used || []).length
       ? (doc.materials_used || []).map(name => `<span class="tag-chip">${escapeHtml(name)}</span>`).join('')
@@ -618,7 +604,7 @@ export function createAdminAuditController(deps) {
             <th class="pr-nowrap">材料类别</th>
             <th>脱敏材料名称（点击在线调阅脱敏内容）</th>
             <th class="pr-nowrap">脱敏处理摘要</th>
-            <th class="pr-nowrap">调阅 / 下载</th>
+            <th class="pr-nowrap">在线调阅</th>
           </tr>
         </thead>
         <tbody>
@@ -634,10 +620,7 @@ export function createAdminAuditController(deps) {
               : `<span class="muted">${escapeHtml(it.file_name)}</span>`;
             const rowActions = !canPreview
               ? `<span class="muted">${it.excluded ? '未送审' : '无归档副本'}</span>`
-              : [
-                `<button type="button" class="action receipt-preview-btn${isSelected ? ' is-active' : ''}" data-admin-item-preview="${escapeHtml(iid)}">${isSelected ? '收起内容' : '查看脱敏内容'}</button>`,
-                it.download_url ? `<a class="progress-doc-link" href="${escapeHtml(resolveUrl(it.download_url))}" target="_blank" rel="noopener">下载脱敏件</a>` : '',
-              ].filter(Boolean).join(' · ');
+              : `<button type="button" class="action receipt-preview-btn${isSelected ? ' is-active' : ''}" data-admin-item-preview="${escapeHtml(iid)}">${isSelected ? '收起内容' : '查看脱敏内容'}</button>`;
             return `
               <tr class="${isSelected ? 'is-selected-row' : ''}">
                 <td class="pr-nowrap"><span class="progress-track-badge track-semantic">${escapeHtml(catMap[it.category] || it.category || '材料')}</span></td>
@@ -767,15 +750,7 @@ export function createAdminAuditController(deps) {
       }
       if (adm.previewItemId !== iid) return;
 
-      const headActions = [
-        item.category === 'report' && data.document?.urls?.desensitized_pdf
-          ? `<a class="progress-doc-link" href="${escapeHtml(resolveUrl(data.document.urls.desensitized_pdf))}" target="_blank" rel="noopener">新窗口打开完整脱敏 PDF ↗</a>`
-          : '',
-        item.download_url
-          ? `<a class="progress-doc-link" href="${escapeHtml(resolveUrl(item.download_url))}" target="_blank" rel="noopener">⬇ 下载该脱敏件</a>`
-          : '',
-        '<button type="button" class="action" data-admin-close-inline-preview>收起预览</button>',
-      ].filter(Boolean).join(' · ');
+      const headActions = '<button type="button" class="action" data-admin-close-inline-preview>收起预览</button>';
 
       let pagerHtml = '';
       let stageHtml = '';
@@ -823,7 +798,7 @@ export function createAdminAuditController(deps) {
           stageHtml = `
             <div class="desens-sheet-tabs">${sheets.map((s, idx) => `<button type="button" class="desens-sheet-tab${idx === sIdx ? ' is-active' : ''}" data-admin-preview-sheet="${idx}">${escapeHtml(s.name)}</button>`).join('')}</div>
             <div class="desens-sheet-scroll"><table class="desens-sheet-table"><tbody>${(sh?.rows || []).map(row => `<tr>${row.map(c => `<td class="${String(c).includes('[已脱敏]') ? 'desens-cell-masked' : ''}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
-            ${sh?.truncated ? `<p class="muted" style="font-size:12px;margin:6px 0 0;">仅展示前 120 行（共 ${sh.total_rows} 行），点击「下载该脱敏件」可查看完整工作簿。</p>` : ''}
+            ${sh?.truncated ? `<p class="muted" style="font-size:12px;margin:6px 0 0;">仅展示前 120 行（共 ${sh.total_rows} 行）。</p>` : ''}
           `;
         } else if (j.preview_type === 'docx' && typeof renderDocxSheetHtml === 'function') {
           stageHtml = renderDocxSheetHtml(j, escapeHtml);

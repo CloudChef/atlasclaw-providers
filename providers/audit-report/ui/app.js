@@ -10,8 +10,8 @@ import {
   isEagerPdfPage,
   renderDocxSheetHtml,
   formatStageErrorHint,
-} from './desensitization.js?v=28';
-import { createAdminAuditController } from './admin-audit.js?v=9';
+} from './desensitization.js?v=29';
+import { createAdminAuditController } from './admin-audit.js?v=10';
 
 let desensCtrl = null;
 let adminAuditCtrl = null;
@@ -3857,27 +3857,21 @@ function renderProgressPayload(payload) {
           <div class="progress-prereq-body">
             <div class="progress-desens-bar">
               <span class="muted">以下为启动 AI 审核前已确认锁定的全部送审脱敏副本</span>
-              <a class="progress-doc-link" href="${escapeHtml(`${docBase}/desensitization/download-zip`)}" target="_blank" rel="noopener">⬇ 打包下载全部脱敏文档</a>
             </div>
             <div class="progress-rules-scroll">
               <table class="progress-rules-table">
-                <thead><tr><th class="pr-nowrap">类别</th><th>脱敏文档名称</th><th class="pr-nowrap">脱敏处理</th><th class="pr-nowrap">查看 / 下载</th></tr></thead>
+                <thead><tr><th class="pr-nowrap">类别</th><th>脱敏文档名称</th><th class="pr-nowrap">脱敏处理</th><th class="pr-nowrap">在线查看</th></tr></thead>
                 <tbody>${activeDesensItems.map(it => {
                   const iid = String(it.item_id || '');
                   const catTxt = catLabelMap[it.category] || it.category || '';
                   const redTxt = Number(it.redaction_count || 0) > 0 ? `脱敏 ${Number(it.redaction_count)} 处` : '已脱敏';
-                  const dlUrl = `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download`;
                   const previewUrl = it.category === 'report'
                     ? `${docBase}/desensitized`
                     : (it.category === 'image' ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/preview?mode=desensitized` : '');
                   const previewLink = previewUrl
                     ? `<a class="progress-doc-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener">${it.category === 'report' ? '在线预览' : '预览'}</a>`
                     : (iid ? `<button type="button" class="action progress-doc-link" data-progress-open-receipt="${escapeHtml(docId)}" data-receipt-item="${escapeHtml(iid)}">在线查看</button>` : '');
-                  const links = [
-                    previewLink,
-                    iid ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
-                  ].filter(Boolean).join(' · ');
-                  return `<tr><td class="pr-nowrap"><span class="progress-track-badge track-semantic">${escapeHtml(catTxt)}</span></td><td>${escapeHtml(it.file_name || iid)}</td><td class="pr-nowrap">${escapeHtml(redTxt)}</td><td class="pr-actions">${links || '—'}</td></tr>`;
+                  return `<tr><td class="pr-nowrap"><span class="progress-track-badge track-semantic">${escapeHtml(catTxt)}</span></td><td>${escapeHtml(it.file_name || iid)}</td><td class="pr-nowrap">${escapeHtml(redTxt)}</td><td class="pr-actions">${previewLink || '—'}</td></tr>`;
                 }).join('')}</tbody>
               </table>
             </div>

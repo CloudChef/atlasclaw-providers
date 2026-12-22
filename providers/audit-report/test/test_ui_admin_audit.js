@@ -275,8 +275,9 @@ test('admin audit controller applies serverUrl base_path prefix to all document 
     els,
   });
   await ctrl.loadAdminAudit({ refreshOverview: true });
-  assert.match(els.adminDocRows.innerHTML, /href="\/subpath\/api\/providers\/audit-report\/default\/admin\/audit\/documents\/d1\/download-zip"/);
   assert.match(els.adminDocRows.innerHTML, /href="\/subpath\/api\/providers\/audit-report\/default\/admin\/audit\/documents\/d1\/report\?preview=html"/);
+  assert.doesNotMatch(els.adminDocRows.innerHTML, /download-zip|report\/download|脱敏包ZIP|Word 报告|脱敏PDF/);
+  assert.doesNotMatch(adminSource, /打包下载脱敏包|下载 Word 报告|下载脱敏件|下载该脱敏件|新窗口打开脱敏 PDF/);
 });
 
 test('admin audit renders per-document model call breakdown (total / text / visual) in KPI, table, and event tags', async () => {
