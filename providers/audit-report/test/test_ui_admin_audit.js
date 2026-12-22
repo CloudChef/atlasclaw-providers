@@ -148,15 +148,6 @@ test('createAdminAuditController renders loading state immediately and deduplica
     adminEventTableWrap: { hidden: true, querySelector: () => eventTable },
     adminEventRows: { innerHTML: '' },
     adminEventEmpty: { hidden: true },
-    adminAuditDetailModal: { hidden: true },
-    adminAuditDetailTitle: { textContent: '' },
-    adminAuditDetailSubtitle: { textContent: '' },
-    adminAuditDetailBody: { innerHTML: '' },
-  };
-  let detailClickHandler = null;
-  els.adminAuditView = {
-    querySelectorAll: () => [],
-    addEventListener: (ev, fn) => { if (ev === 'click') detailClickHandler = fn; },
   };
 
   const api = url => {
@@ -243,19 +234,34 @@ test('admin audit controller applies serverUrl base_path prefix to all document 
     adminEventTableWrap: { hidden: true, querySelector: () => ({ classList: { toggle() {} } }) },
     adminEventRows: { innerHTML: '' },
     adminEventEmpty: { hidden: true },
-    adminAuditDetailModal: { hidden: true },
+    adminAuditDetailModal: { hidden: true, addEventListener() {} },
     adminAuditDetailTitle: { textContent: '' },
     adminAuditDetailSubtitle: { textContent: '' },
-    adminAuditDetailBody: { innerHTML: '' },
-  };
-  let detailClickHandler = null;
-  els.adminAuditView = {
-    querySelectorAll: () => [],
-    addEventListener: (ev, fn) => { if (ev === 'click') detailClickHandler = fn; },
+    adminAuditDetailBody: { innerHTML: '', addEventListener() {} },
   };
   const api = url => {
     if (url === '/admin/audit/overview') {
       return Promise.resolve({ summary: { total_documents: 1, active_documents: 1, deleted_documents: 0, total_events: 1, today_events: 1, sensitive_ops_count: 0 }, actors: ['admin'] });
+    }
+    if (url === '/admin/audit/documents/d1') {
+      return Promise.resolve({
+        document: {
+          document_id: 'd1',
+          file_name: '反代子路径报告.pdf',
+          audit_status: 'completed',
+          verdict: '通过',
+          findings_total: 0,
+          model_calls_total: 38,
+          model_calls_text: 34,
+          model_calls_visual: 4,
+          urls: {
+            report_html: '/api/providers/audit-report/default/admin/audit/documents/d1/report?preview=html',
+            report_docx: '/api/providers/audit-report/default/admin/audit/documents/d1/report/download',
+          },
+        },
+        desensitized_items: [],
+        events: [],
+      });
     }
     if (url.startsWith('/admin/audit/documents')) {
       return Promise.resolve({
@@ -279,26 +285,6 @@ test('admin audit controller applies serverUrl base_path prefix to all document 
         }],
       });
     }
-    if (url === '/admin/audit/documents/d1') {
-      return Promise.resolve({
-        document: {
-          document_id: 'd1',
-          file_name: '反代子路径报告.pdf',
-          audit_status: 'completed',
-          verdict: '通过',
-          findings_total: 0,
-          model_calls_total: 38,
-          model_calls_text: 34,
-          model_calls_visual: 4,
-          urls: {
-            report_html: '/api/providers/audit-report/default/admin/audit/documents/d1/report?preview=html',
-            report_docx: '/api/providers/audit-report/default/admin/audit/documents/d1/report/download',
-          },
-        },
-        desensitized_items: [],
-        events: [],
-      });
-    }
     return Promise.resolve({ items: [], total: 0, page: 1 });
   };
   const ctrl = mod.createAdminAuditController({
@@ -312,17 +298,11 @@ test('admin audit controller applies serverUrl base_path prefix to all document 
     fileBadge: () => '',
     els,
   });
-  ctrl.bindAdminAuditEvents();
   await ctrl.loadAdminAudit({ refreshOverview: true });
   assert.doesNotMatch(els.adminDocRows.innerHTML, /report\?preview=html|download-zip|report\/download|审核问题报告|脱敏包ZIP|Word 报告|脱敏PDF|共 38 次/);
   assert.doesNotMatch(adminSource, /打包下载脱敏包|下载 Word 报告|下载脱敏件|下载该脱敏件|新窗口打开脱敏 PDF/);
 
-  detailClickHandler({
-    target: {
-      closest: sel => (sel === '[data-admin-open-detail]' ? { dataset: { adminOpenDetail: 'd1' } } : null),
-    },
-  });
-  await new Promise(r => setTimeout(r, 10));
+  await ctrl.openDocumentDetail('d1');
   assert.match(els.adminAuditDetailBody.innerHTML, /href="\/subpath\/api\/providers\/audit-report\/default\/admin\/audit\/documents\/d1\/report\?preview=html"/);
   assert.match(els.adminAuditDetailBody.innerHTML, /模型调用：<\/span><strong>共 38 次<\/strong>（文本 34 次 · 图像 4 次）/);
 });
