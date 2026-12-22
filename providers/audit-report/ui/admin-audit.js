@@ -46,6 +46,26 @@ export function categoryBadgeClass(category) {
   }[String(category || '')] || 'admin-cat-default';
 }
 
+export function formatModelCallsSummary(doc) {
+  const total = Number(doc?.model_calls_total || 0);
+  const text = Number(doc?.model_calls_text || 0);
+  const visual = Number(doc?.model_calls_visual || 0);
+  const st = String(doc?.audit_status || 'pending');
+  if (total <= 0 && st !== 'completed' && st !== 'running' && st !== 'failed') {
+    return null;
+  }
+  if (total <= 0 && st !== 'completed') {
+    return null;
+  }
+  return {
+    total,
+    text,
+    visual,
+    headline: `共 ${total} 次`,
+    subline: `文本 ${text} · 图像 ${visual}`,
+  };
+}
+
 export function createAdminAuditController(deps) {
   const {
     api, apiBase, serverUrl, escapeHtml, formatTime, formatDurationHuman, showToast, fileBadge, els,
@@ -191,6 +211,11 @@ export function createAdminAuditController(deps) {
         <span class="admin-kpi-sub">通过 ${Number(s.audited_pass || 0)} · 发现问题 ${Number(s.audited_issues || 0)} · 失败 ${Number(s.audited_failed || 0)}</span>
       </div>
       <div class="admin-kpi-card">
+        <span class="admin-kpi-label">AI 模型调用统计</span>
+        <strong class="admin-kpi-value">${Number(s.model_calls_total || 0)} <small>次调用</small></strong>
+        <span class="admin-kpi-sub">文本 ${Number(s.model_calls_text || 0)} 次 · 图像 ${Number(s.model_calls_visual || 0)} 次</span>
+      </div>
+      <div class="admin-kpi-card">
         <span class="admin-kpi-label">全量操作审计流水</span>
         <strong class="admin-kpi-value">${Number(s.total_events || 0)} <small>条记录</small></strong>
         <span class="admin-kpi-sub">今日操作 ${Number(s.today_events || 0)} · 删除/授权变更 ${Number(s.sensitive_ops_count || 0)}</span>
@@ -251,6 +276,11 @@ export function createAdminAuditController(deps) {
         ? `<div>${escapeHtml(auditTimeStr)}</div>${durStr ? `<small class="muted">耗时 ${escapeHtml(durStr)}</small>` : ''}`
         : '<span class="muted">—</span>';
 
+      const mcInfo = formatModelCallsSummary(doc);
+      const modelCallsHtml = mcInfo
+        ? `<div><strong>${escapeHtml(mcInfo.headline)}</strong></div><div class="admin-cell-sub">${escapeHtml(mcInfo.subline)}</div>`
+        : '<span class="muted">—</span>';
+
       const gs = doc.grade_summary || {};
       const gradeLine = doc.audit_status === 'completed' && Number(doc.findings_total || 0) > 0
         ? `<small class="muted">A级 ${Number(gs.A || 0)} · B级 ${Number(gs.B || 0)} · C级 ${Number(gs.C || 0)}</small>`
@@ -285,6 +315,7 @@ export function createAdminAuditController(deps) {
             <div class="admin-stack-links">${contentActions.join('')}</div>
           </td>
           <td class="pr-nowrap">${auditTimeHtml}</td>
+          <td class="pr-nowrap">${modelCallsHtml}</td>
           <td>
             <div><span class="status ${aBadge.cls}">${escapeHtml(aBadge.text)}</span></div>
             ${gradeLine ? `<div>${gradeLine}</div>` : ''}
@@ -312,6 +343,9 @@ export function createAdminAuditController(deps) {
     }
     if (d.verdict) {
       tags.push(`结论：${d.verdict}`);
+    }
+    if (d.model_calls_total != null && Number(d.model_calls_total) > 0) {
+      tags.push(`模型调用：${Number(d.model_calls_total)} 次（文本 ${Number(d.model_calls_text || 0)} / 图像 ${Number(d.model_calls_visual || 0)}）`);
     }
     return tags;
   }
@@ -371,7 +405,7 @@ export function createAdminAuditController(deps) {
 
   function renderLoadingState() {
     if (!adm.overview && els.adminAuditKpis) {
-      els.adminAuditKpis.innerHTML = ['提交文档总数', '脱敏合规统计', 'AI 审核结果统计', '全量操作审计流水']
+      els.adminAuditKpis.innerHTML = ['提交文档总数', '脱敏合规统计', 'AI 审核结果统计', 'AI 模型调用统计', '全量操作审计流水']
         .map(label => `
           <div class="admin-kpi-card">
             <span class="admin-kpi-label">${escapeHtml(label)}</span>
@@ -388,7 +422,7 @@ export function createAdminAuditController(deps) {
       if (els.adminDocEmpty) els.adminDocEmpty.hidden = true;
       const table = els.adminDocTableWrap?.querySelector('table');
       if (table) table.hidden = false;
-      els.adminDocRows.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:28px;"><span class="loading-inline">正在加载文档脱敏与审核台账…</span></td></tr>';
+      els.adminDocRows.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:28px;"><span class="loading-inline">正在加载文档脱敏与审核台账…</span></td></tr>';
     } else if (!isDocs && !adm.eventItems.length && els.adminEventRows) {
       if (els.adminEventEmpty) els.adminEventEmpty.hidden = true;
       const table = els.adminEventTableWrap?.querySelector('table');
@@ -402,7 +436,7 @@ export function createAdminAuditController(deps) {
     const rowsEl = isDocs ? els.adminDocRows : els.adminEventRows;
     const emptyEl = isDocs ? els.adminDocEmpty : els.adminEventEmpty;
     const wrapEl = isDocs ? els.adminDocTableWrap : els.adminEventTableWrap;
-    const colspan = isDocs ? 7 : 6;
+    const colspan = isDocs ? 8 : 6;
     if (emptyEl) emptyEl.hidden = true;
     const table = wrapEl?.querySelector('table');
     if (table) table.hidden = false;
@@ -662,6 +696,7 @@ export function createAdminAuditController(deps) {
           <div><span>审核状态：</span><span class="status ${aBadge.cls}">${escapeHtml(aBadge.text)}</span></div>
           <div><span>开始时间：</span>${escapeHtml(formatTimeWithSeconds(doc.audit_started_at))}</div>
           <div><span>完成时间：</span>${escapeHtml(formatTimeWithSeconds(doc.audit_completed_at))}${doc.audit_duration_seconds != null ? `（耗时 ${escapeHtml(formatDurationHuman(doc.audit_duration_seconds))}）` : ''}</div>
+          <div><span>模型调用：</span>${formatModelCallsSummary(doc) ? `<strong>共 ${Number(doc.model_calls_total || 0)} 次</strong>（文本 ${Number(doc.model_calls_text || 0)} 次 · 图像 ${Number(doc.model_calls_visual || 0)} 次）` : '—'}</div>
           <div><span>问题分级：</span>${doc.audit_status === 'completed' ? `共 ${Number(doc.findings_total || 0)} 项（A级 ${Number(gs.A || 0)} · B级 ${Number(gs.B || 0)} · C级 ${Number(gs.C || 0)}）` : (doc.error_message ? escapeHtml(doc.error_message) : '—')}</div>
         </div>
       </div>
