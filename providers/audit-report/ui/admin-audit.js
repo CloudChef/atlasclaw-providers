@@ -268,19 +268,10 @@ export function createAdminAuditController(deps) {
         ? `<div>${escapeHtml(auditTimeStr)}</div>${durStr ? `<small class="muted">耗时 ${escapeHtml(durStr)}</small>` : ''}`
         : '<span class="muted">—</span>';
 
-      const mcInfo = formatModelCallsSummary(doc);
-      const modelCallsHtml = mcInfo
-        ? `<div><strong>${escapeHtml(mcInfo.headline)}</strong></div><div class="admin-cell-sub">${escapeHtml(mcInfo.subline)}</div>`
-        : '<span class="muted">—</span>';
-
       const gs = doc.grade_summary || {};
       const gradeLine = doc.audit_status === 'completed' && Number(doc.findings_total || 0) > 0
         ? `<small class="muted">A级 ${Number(gs.A || 0)} · B级 ${Number(gs.B || 0)} · C级 ${Number(gs.C || 0)}</small>`
         : (doc.audit_status === 'failed' && doc.error_message ? `<small class="admin-err-hint" title="${escapeHtml(doc.error_message)}">${escapeHtml(doc.error_message.slice(0, 36))}</small>` : '');
-      const reportLinks = [];
-      if (doc.urls?.report_html) {
-        reportLinks.push(`<a class="progress-doc-link" href="${escapeHtml(resolveUrl(doc.urls.report_html))}" target="_blank" rel="noopener">审核问题报告 ↗</a>`);
-      }
 
       return `
         <tr class="${doc.deleted ? 'is-deleted-row' : ''}">
@@ -304,11 +295,9 @@ export function createAdminAuditController(deps) {
             <div class="admin-stack-links">${contentActions.join('')}</div>
           </td>
           <td class="pr-nowrap">${auditTimeHtml}</td>
-          <td class="pr-nowrap">${modelCallsHtml}</td>
           <td>
             <div><span class="status ${aBadge.cls}">${escapeHtml(aBadge.text)}</span></div>
             ${gradeLine ? `<div>${gradeLine}</div>` : ''}
-            ${reportLinks.length ? `<div class="admin-sub-links">${reportLinks.join(' · ')}</div>` : ''}
           </td>
           <td class="pr-nowrap">
             <button type="button" class="action" data-admin-open-detail="${escapeHtml(docId)}">详情与记录</button>
@@ -411,7 +400,7 @@ export function createAdminAuditController(deps) {
       if (els.adminDocEmpty) els.adminDocEmpty.hidden = true;
       const table = els.adminDocTableWrap?.querySelector('table');
       if (table) table.hidden = false;
-      els.adminDocRows.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:28px;"><span class="loading-inline">正在加载文档脱敏与审核台账…</span></td></tr>';
+      els.adminDocRows.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:28px;"><span class="loading-inline">正在加载文档脱敏与审核台账…</span></td></tr>';
     } else if (!isDocs && !adm.eventItems.length && els.adminEventRows) {
       if (els.adminEventEmpty) els.adminEventEmpty.hidden = true;
       const table = els.adminEventTableWrap?.querySelector('table');
@@ -425,7 +414,7 @@ export function createAdminAuditController(deps) {
     const rowsEl = isDocs ? els.adminDocRows : els.adminEventRows;
     const emptyEl = isDocs ? els.adminDocEmpty : els.adminEventEmpty;
     const wrapEl = isDocs ? els.adminDocTableWrap : els.adminEventTableWrap;
-    const colspan = isDocs ? 8 : 6;
+    const colspan = isDocs ? 7 : 6;
     if (emptyEl) emptyEl.hidden = true;
     const table = wrapEl?.querySelector('table');
     if (table) table.hidden = false;
