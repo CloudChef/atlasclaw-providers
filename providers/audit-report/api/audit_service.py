@@ -45,6 +45,9 @@ _LOADED_MTIME_NS = Path(__file__).stat().st_mtime_ns if Path(__file__).is_file()
 
 BATCH_ATTEMPTS = 3
 AUDIT_SKILL_ID = "audit-report:audit-report"
+_STREAM_IDLE_SECONDS = 30.0
+_STREAM_GRACE_SECONDS = 120.0
+_STREAM_RESCHEDULE_SECONDS = 1.0
 _RATE_LIMIT_CLASS_NAMES = frozenset({"ModelRateLimitError", "RateLimitError", "ModelQuotaExceededError"})
 _TRANSIENT_NET_CLASS_NAMES = frozenset({
     "APIConnectionError",
@@ -264,12 +267,37 @@ def max_bucket_concurrent_calls() -> int:
 
 
 def max_model_call_timeout_seconds() -> float:
-    """Hard wall-clock ceiling for a single in-flight LLM stage call so stalled SSE streams never deadlock slots."""
+    """Return the per-attempt timeout. An explicit operator setting is always a hard limit."""
     try:
         val = float(os.environ.get("AUDIT_MODEL_CALL_TIMEOUT_SECONDS", "480"))
         return max(5.0, val)
     except ValueError:
         return 480.0
+
+
+async def _run_model_attempt(runner: Any, kwargs: dict[str, Any], *, track_progress: bool) -> Any:
+    timeout = max_model_call_timeout_seconds()
+    if not track_progress or "AUDIT_MODEL_CALL_TIMEOUT_SECONDS" in os.environ:
+        return await asyncio.wait_for(runner(**kwargs), timeout=timeout)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    hard_limit = deadline + _STREAM_GRACE_SECONDS
+    async with asyncio.timeout_at(deadline) as timer:
+        def on_stream_progress(kind: str = "") -> None:
+            # Older runtimes send untyped events, which may be reasoning only.
+            if kind != "text":
+                return
+            now = loop.time()
+            current = timer.when()
+            next_deadline = min(now + _STREAM_IDLE_SECONDS, hard_limit)
+            if now >= current or next_deadline <= current:
+                return
+            # Coalesce rapid deltas, preserving the first extension and the hard limit.
+            if current == deadline or next_deadline == hard_limit or next_deadline - current >= _STREAM_RESCHEDULE_SECONDS:
+                timer.reschedule(next_deadline)
+
+        return await runner(**kwargs, on_stream_progress=on_stream_progress)
 
 
 async def _resolve_model_bucket_key(context: Any, *, kind: str = "doc") -> str:
@@ -1488,7 +1516,7 @@ async def _run_document_audit_body(
         text_call_bucket_key = await _resolve_model_bucket_key(context, kind="text")
         visual_call_bucket_key = await _resolve_model_bucket_key(context, kind="visual")
 
-        async def timed_model_call(kind: str, runner: Any, kwargs: dict[str, Any]) -> Any:
+        async def timed_model_call(kind: str, runner: Any, kwargs: dict[str, Any], *, track_progress: bool = False) -> Any:
             nonlocal successful_model_calls, failed_model_calls, text_failures, visual_failures
             nonlocal rate_limit_failures, max_retry_after_seconds, saw_payment_required_402
 
@@ -1514,10 +1542,7 @@ async def _run_document_audit_body(
                             call_bucket_key,
                             on_queued=_notify_throttle_queue,
                         ) as call_bucket:
-                            result = await asyncio.wait_for(
-                                runner(**kwargs),
-                                timeout=max_model_call_timeout_seconds(),
-                            )
+                            result = await _run_model_attempt(runner, kwargs, track_progress=track_progress)
                             call_bucket.record_success()
                             if kind != "visual":
                                 _get_audit_scheduler().bucket(model_bucket_key).record_success()
@@ -1602,11 +1627,17 @@ async def _run_document_audit_body(
             }
             if "stream" in runner_params:
                 call_kwargs["stream"] = True
+            stage = audit_workflow.CURRENT_AUDIT_STAGE.get()
             if "reasoning_effort" in runner_params:
-                stage_effort = _stage_reasoning_effort(audit_workflow.CURRENT_AUDIT_STAGE.get())
+                stage_effort = _stage_reasoning_effort(stage)
                 if stage_effort is not None:
                     call_kwargs["reasoning_effort"] = stage_effort
-            answer = await timed_model_call("text", runner, call_kwargs)
+            track_progress = (
+                {"stream", "on_stream_progress"} <= runner_params
+                and stage.startswith("project-review:")
+                and not stage.endswith((":contract-repair", ":evidence-repair"))
+            )
+            answer = await timed_model_call("text", runner, call_kwargs, track_progress=track_progress)
             answer = str(answer or "")
             if not answer.strip():
                 raise ProviderError(
