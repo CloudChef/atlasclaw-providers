@@ -703,3 +703,55 @@ def test_concurrent_admin_audit_queries_coalesce_via_singleflight_and_invalidate
 
     asyncio.run(_run())
 
+
+def test_admin_audit_aggregates_per_document_model_call_counts_and_exports_csv(tmp_path: Path) -> None:
+    async def _run() -> None:
+        admin = _make_context(tmp_path, user_id="admin", display_name="管理员", admin=True)
+        uploaded = await handlers.upload_document(
+            _Request(form={"file": _Upload("模型调用统计测试.pdf", _make_pdf_bytes(["模型调用统计"]))}),
+            admin,
+        )
+        doc_id = uploaded["id"]
+        store = HostDocumentRepository(admin.host)
+        doc = await store.get(doc_id, "admin")
+        doc_dir = admin_audit_service.resolve_owned_document_dir(admin.host, doc, doc_id)
+        run_dir = doc_dir / "runs" / "att-001"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "model-requests.json").write_text(
+            json.dumps({
+                "requests": [
+                    {"kind": "visual", "started_at": "2026-12-22T00:00:00Z", "completed_at": "2026-12-22T00:00:15Z"},
+                    {"kind": "text", "started_at": "2026-12-22T00:00:16Z", "completed_at": "2026-12-22T00:01:00Z"},
+                    {"kind": "text", "started_at": "2026-12-22T00:01:01Z", "completed_at": "2026-12-22T00:01:40Z"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        (run_dir / "verification.json").write_text(
+            json.dumps({"verdict": "不通过", "findings": [{"id": "F-1"}]}),
+            encoding="utf-8",
+        )
+        await store.update(doc_id, status="completed", snapshot_attempt_id="att-001", findings_total=1)
+        admin_audit_service.invalidate_tenant_audit_cache(admin.host)
+
+        ov = await handlers.admin_audit_overview(_Request(), admin)
+        assert ov["summary"]["model_calls_total"] == 3
+        assert ov["summary"]["model_calls_text"] == 2
+        assert ov["summary"]["model_calls_visual"] == 1
+
+        docs = await handlers.admin_list_audit_documents(_Request(), admin)
+        row = next(it for it in docs["items"] if it["document_id"] == doc_id)
+        assert row["model_calls_total"] == 3
+        assert row["model_calls_text"] == 2
+        assert row["model_calls_visual"] == 1
+
+        csv_bytes, _ = await admin_audit_service.export_audit_csv(admin, _Request(), kind="documents")
+        parsed = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8-sig"))))
+        csv_row = next(r for r in parsed if r["文档ID"] == doc_id)
+        assert csv_row["模型调用总次数"] == "3"
+        assert csv_row["文本调用次数"] == "2"
+        assert csv_row["图像调用次数"] == "1"
+
+    asyncio.run(_run())
+
+

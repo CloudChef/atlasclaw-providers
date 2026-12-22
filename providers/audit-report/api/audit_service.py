@@ -1839,6 +1839,9 @@ async def _run_document_audit_body(
             refreshed = await store.get(document_id, str(document.get("user_id") or "")) or document
             gs = summary.get("grade_summary") or {}
             verdict_txt = str(verification.get("verdict") or ("不通过" if summary.get("findings_total") else "通过"))
+            mc_text = sum(1 for r in model_requests if str(r.get("kind") or "text") != "visual")
+            mc_visual = sum(1 for r in model_requests if str(r.get("kind") or "") == "visual")
+            mc_total = mc_text + mc_visual
             await admin_audit_service.record_event(
                 context,
                 category="audit",
@@ -1849,12 +1852,16 @@ async def _run_document_audit_body(
                 document_id=document_id,
                 summary=(
                     f"审核完成「{document.get('file_name')}」：总评 {verdict_txt}，"
-                    f"发现问题 {summary.get('findings_total', 0)} 项（A:{gs.get('A', 0)} / B:{gs.get('B', 0)} / C:{gs.get('C', 0)}）"
+                    f"发现问题 {summary.get('findings_total', 0)} 项（A:{gs.get('A', 0)} / B:{gs.get('B', 0)} / C:{gs.get('C', 0)}），"
+                    f"模型调用 {mc_total} 次（文本 {mc_text} / 图像 {mc_visual}）"
                 ),
                 details={
                     "verdict": verdict_txt,
                     "findings_total": summary.get("findings_total", 0),
                     "grade_summary": gs,
+                    "model_calls_total": mc_total,
+                    "model_calls_text": mc_text,
+                    "model_calls_visual": mc_visual,
                 },
                 document_snapshot=refreshed,
             )

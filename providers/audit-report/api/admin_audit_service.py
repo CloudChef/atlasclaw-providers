@@ -331,6 +331,61 @@ def actor_identity(context: Any, request: Any = None, user_map: dict[str, str] |
     }
 
 
+def _extract_model_call_stats(ver_dir: Path | None, workflow: dict[str, Any]) -> dict[str, int]:
+    """Compute per-document model call counts (total, text, visual, failed) from run artifacts."""
+    text_calls = 0
+    visual_calls = 0
+    failed_calls = 0
+    model_req_data = _read_json_file(ver_dir / "model-requests.json") if ver_dir else {}
+    raw_reqs = model_req_data.get("requests")
+    if isinstance(raw_reqs, list) and raw_reqs:
+        for item in raw_reqs:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "text").strip().lower()
+            if kind == "visual":
+                visual_calls += 1
+            else:
+                text_calls += 1
+            if item.get("error_status") or item.get("failed"):
+                failed_calls += 1
+        return {
+            "total": text_calls + visual_calls,
+            "text": text_calls,
+            "visual": visual_calls,
+            "failed": failed_calls,
+        }
+
+    wf_reqs = workflow.get("requests")
+    if isinstance(wf_reqs, list):
+        for item in wf_reqs:
+            if not isinstance(item, dict):
+                continue
+            text_calls += 1
+            if str(item.get("status") or "").lower() == "failed":
+                failed_calls += 1
+    if ver_dir:
+        vis_json = _read_json_file(ver_dir / "visual" / "visual.json")
+        for grp in vis_json.get("groups") or []:
+            if isinstance(grp, dict) and not grp.get("reused"):
+                visual_calls += 1
+        mvis_json = _read_json_file(ver_dir / "material-visual" / "material-visual.json")
+        if mvis_json and not mvis_json.get("cache_hit"):
+            uncached = [
+                img for img in (mvis_json.get("images") or [])
+                if isinstance(img, dict) and not img.get("cached")
+            ]
+            if uncached:
+                group_sz = max(1, int(mvis_json.get("group_size") or 4))
+                visual_calls += (len(uncached) + group_sz - 1) // group_sz
+    return {
+        "total": text_calls + visual_calls,
+        "text": text_calls,
+        "visual": visual_calls,
+        "failed": failed_calls,
+    }
+
+
 def _inspect_doc_artifacts_sync(
     doc_dir: Path,
     doc_record: dict[str, Any],
@@ -378,6 +433,7 @@ def _inspect_doc_artifacts_sync(
         _stat_mtime_ns(run_dir / "desensitization" / "bundle-manifest.json") if run_dir else 0,
         _stat_mtime_ns(run_dir / "verification.json") if run_dir else 0,
         _stat_mtime_ns(run_dir / "workflow.json") if run_dir else 0,
+        _stat_mtime_ns(run_dir / "model-requests.json") if run_dir else 0,
         _stat_mtime_ns(run_dir / "audit-report.html") if run_dir else 0,
         _stat_mtime_ns(run_dir / "audit-report.docx") if run_dir else 0,
         str(user_map.get(raw_owner_hint) or user_map.get(raw_owner_hint.lower()) or ""),
@@ -452,6 +508,7 @@ def _inspect_doc_artifacts_sync(
     verification = _read_json_file(ver_dir / "verification.json") if ver_dir else {}
     workflow = _read_json_file(ver_dir / "workflow.json") if ver_dir else {}
     lib_snap = _read_json_file(ver_dir / "library" / "audit-library-snapshot.json") if ver_dir else {}
+    call_stats = _extract_model_call_stats(ver_dir, workflow)
 
     materials_used: list[str] = []
     for mat in lib_snap.get("materials") or []:
@@ -541,6 +598,10 @@ def _inspect_doc_artifacts_sync(
         "audit_started_at": audit_started_at,
         "audit_completed_at": audit_completed_at,
         "audit_duration_seconds": round(float(audit_duration), 1) if isinstance(audit_duration, (int, float)) else None,
+        "model_calls_total": call_stats["total"],
+        "model_calls_text": call_stats["text"],
+        "model_calls_visual": call_stats["visual"],
+        "model_calls_failed": call_stats["failed"],
         "verdict": verdict,
         "findings_total": findings_total,
         "findings_review": findings_review,
@@ -749,7 +810,7 @@ def _pack_deleted_doc_zip_sync(host: Any, doc_dir: Path, document: dict[str, Any
                         written_entries += 1
 
                 # 3. Generated HTML/Word audit report & verification metadata
-                for fname in ("audit-report.html", "audit-report.docx", "verification.json", "delivery.json", "workflow.json"):
+                for fname in ("audit-report.html", "audit-report.docx", "verification.json", "delivery.json", "workflow.json", "model-requests.json"):
                     src_f = target_run / fname
                     if src_f.is_file():
                         arc_rep = f"report/{fname}"
@@ -1293,9 +1354,13 @@ async def _sync_tenant_audit_state_uncached(context: Any) -> tuple[dict[str, dic
                     ts_a = str(merged.get("audit_completed_at") or merged.get("updated_at") or _now())
                     if act_code == "audit.completed":
                         gs = merged.get("grade_summary") or {}
+                        mc_tot = int(merged.get("model_calls_total") or 0)
+                        mc_txt = int(merged.get("model_calls_text") or 0)
+                        mc_vis = int(merged.get("model_calls_visual") or 0)
+                        mc_tail = f"，模型调用 {mc_tot} 次（文本 {mc_txt} / 图像 {mc_vis}）" if mc_tot > 0 else ""
                         sum_text = (
                             f"审核完成「{merged['file_name']}」：总评 {merged.get('verdict') or '完成'}，"
-                            f"发现问题 {merged.get('findings_total', 0)} 项（A:{gs.get('A', 0)} / B:{gs.get('B', 0)} / C:{gs.get('C', 0)}）"
+                            f"发现问题 {merged.get('findings_total', 0)} 项（A:{gs.get('A', 0)} / B:{gs.get('B', 0)} / C:{gs.get('C', 0)}）{mc_tail}"
                         )
                     else:
                         sum_text = f"审核失败「{merged['file_name']}」：{merged.get('error_message') or merged.get('error_code') or '执行中断'}"
@@ -1317,6 +1382,9 @@ async def _sync_tenant_audit_state_uncached(context: Any) -> tuple[dict[str, dic
                             "verdict": merged.get("verdict"),
                             "findings_total": merged.get("findings_total", 0),
                             "duration_seconds": merged.get("audit_duration_seconds"),
+                            "model_calls_total": int(merged.get("model_calls_total") or 0),
+                            "model_calls_text": int(merged.get("model_calls_text") or 0),
+                            "model_calls_visual": int(merged.get("model_calls_visual") or 0),
                             "backfilled": True,
                         }}, ensure_ascii=False),
                         "created_at": ts_a,
@@ -1494,6 +1562,9 @@ async def get_audit_overview(context: Any, base_api: str) -> dict[str, Any]:
             "audited_pass": sum(1 for d in docs if d.get("audit_status") == "completed" and d.get("verdict") == "通过" and not d.get("findings_total")),
             "audited_issues": sum(1 for d in docs if d.get("audit_status") == "completed" and (d.get("findings_total", 0) > 0 or d.get("verdict") != "通过")),
             "audited_failed": sum(1 for d in docs if d.get("audit_status") == "failed"),
+            "model_calls_total": sum(int(d.get("model_calls_total") or 0) for d in docs),
+            "model_calls_text": sum(int(d.get("model_calls_text") or 0) for d in docs),
+            "model_calls_visual": sum(int(d.get("model_calls_visual") or 0) for d in docs),
             "total_events": len(events),
             "today_events": sum(1 for e in events if str(e.get("timestamp") or "").startswith(today_str)),
             "sensitive_ops_count": sum(1 for e in events if e.get("category") in {"deletion", "authorization"}),
@@ -2258,8 +2329,9 @@ async def export_audit_csv(
         writer.writerow([
             "文档ID", "文档名称", "提交人", "提交时间", "存续状态", "删除人", "删除时间",
             "是否已脱敏", "脱敏状态", "脱敏确认人", "脱敏确认时间", "脱敏处数", "送审材料份数", "全包校验码(SHA256)",
-            "审核状态", "审核开始时间", "审核完成时间", "审核耗时(秒)", "审核结论",
-            "问题总数", "A级问题", "B级问题", "C级问题", "使用资料清单",
+            "审核状态", "审核开始时间", "审核完成时间", "审核耗时(秒)",
+            "模型调用总次数", "文本调用次数", "图像调用次数",
+            "审核结论", "问题总数", "A级问题", "B级问题", "C级问题", "使用资料清单",
         ])
         des_map = {"confirmed": "已脱敏", "awaiting_confirmation": "待确认脱敏", "preparing": "脱敏处理中", "none": "未脱敏"}
         aud_map = {"completed": "审核完成", "running": "审核中", "failed": "审核失败", "pending": "待审核"}
@@ -2284,6 +2356,9 @@ async def export_audit_csv(
                 _fmt_cn_time(d.get("audit_started_at")),
                 _fmt_cn_time(d.get("audit_completed_at")),
                 d.get("audit_duration_seconds") if d.get("audit_duration_seconds") is not None else "",
+                int(d.get("model_calls_total") or 0),
+                int(d.get("model_calls_text") or 0),
+                int(d.get("model_calls_visual") or 0),
                 d.get("verdict") or "",
                 d.get("findings_total") or 0,
                 gs.get("A", 0),

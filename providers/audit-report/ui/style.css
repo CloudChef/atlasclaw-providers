@@ -1781,9 +1781,14 @@ button.progress-doc-link,
 
 .admin-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 16px;
+}
+@media (max-width: 1180px) {
+  .admin-kpi-grid {
+    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  }
 }
 .admin-kpi-card {
   background: #ffffff;

@@ -279,3 +279,18 @@ test('admin audit controller applies serverUrl base_path prefix to all document 
   assert.match(els.adminDocRows.innerHTML, /href="\/subpath\/api\/providers\/audit-report\/default\/admin\/audit\/documents\/d1\/report\?preview=html"/);
 });
 
+test('admin audit renders per-document model call breakdown (total / text / visual) in KPI, table, and event tags', async () => {
+  const mod = await import('../ui/admin-audit.js');
+  assert.equal(mod.formatModelCallsSummary({ audit_status: 'pending', model_calls_total: 0 }), null);
+  const summary = mod.formatModelCallsSummary({
+    audit_status: 'completed',
+    model_calls_total: 38,
+    model_calls_text: 34,
+    model_calls_visual: 4,
+  });
+  assert.equal(summary.headline, '共 38 次');
+  assert.equal(summary.subline, '文本 34 · 图像 4');
+  assert.match(html, /<th>模型调用<\/th>/);
+});
+
+
