@@ -11,7 +11,7 @@ import {
   renderDocxSheetHtml,
   formatStageErrorHint,
 } from './desensitization.js?v=29';
-import { createAdminAuditController } from './admin-audit.js?v=10';
+import { createAdminAuditController } from './admin-audit.js?v=11';
 
 let desensCtrl = null;
 let adminAuditCtrl = null;
