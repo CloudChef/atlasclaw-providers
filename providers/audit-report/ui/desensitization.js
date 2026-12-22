@@ -803,8 +803,8 @@ export function createDesensitizationController(deps) {
       els.desensPreparingPanel.hidden = true;
       els.desensWorkbenchBody.hidden = false;
       if (els.desensDownloadZip) {
-        els.desensDownloadZip.hidden = false;
-        els.desensDownloadZip.disabled = false;
+        els.desensDownloadZip.hidden = true;
+        els.desensDownloadZip.disabled = true;
       }
       wb.manifest = data;
       if (!wb.selectedItemId || !data.items.some(i => i.item_id === wb.selectedItemId)) {
@@ -995,7 +995,6 @@ export function createDesensitizationController(deps) {
       tools.push(`<button type="button" class="btn btn-sm${wb.showOcrBoxes ? ' is-toggled' : ''}" data-desens-action="toggle-ocr">👁 ${wb.showOcrBoxes ? '隐藏' : '显示'}OCR框 (${ocrCount})</button>`);
     }
     tools.push(`<button type="button" class="btn btn-sm" data-desens-action="add-terms">+ 追加敏感词${(wb.manifest?.custom_terms || []).length ? ` (${wb.manifest.custom_terms.length})` : ''}</button>`);
-    tools.push(`<button type="button" class="btn btn-sm" data-desens-action="download-item">⬇ 下载脱敏件</button>`);
     if (!item.excluded) {
       tools.push(`<button type="button" class="btn btn-sm" data-desens-action="replace-item">⬆ 上传替换版</button>`);
     }
@@ -1300,7 +1299,7 @@ export function createDesensitizationController(deps) {
             ${label ? `<div class="desens-col-label">${escapeHtml(label)}</div>` : ''}
             <div class="desens-sheet-tabs">${tabs}</div>
             <div class="desens-sheet-scroll"><table class="desens-sheet-table"><tbody>${rowsHtml}</tbody></table></div>
-            ${sheet?.truncated ? `<p class="muted" style="font-size:12px;">仅预览前 120 行（共 ${sheet.total_rows} 行），可点击上方「下载脱敏件」查看完整工作簿。</p>` : ''}
+            ${sheet?.truncated ? `<p class="muted" style="font-size:12px;">仅预览前 120 行（共 ${sheet.total_rows} 行）。</p>` : ''}
           </div>
         `;
       }
@@ -1964,7 +1963,7 @@ export function createDesensitizationController(deps) {
       if (!r) throw new Error('未找到脱敏材料记录');
       wb.receiptData = r;
       if (titleEl) titleEl.textContent = `已脱敏送审材料（共 ${Number(r.included_count || 0)} 份）`;
-      els.receiptDownloadZip.hidden = false;
+      els.receiptDownloadZip.hidden = true;
       renderReceiptModalBody();
     } catch (error) {
       els.receiptModalBody.innerHTML = `<p class="error-line">${escapeHtml(error.message)}</p>`;
@@ -1987,21 +1986,19 @@ export function createDesensitizationController(deps) {
       </div>
       <div id="receiptInlinePreview" class="receipt-inline-preview" ${wb.receiptSelectedId ? '' : 'hidden'}></div>
       <table class="result-table receipt-items-table" style="margin-top:12px;">
-        <thead><tr><th class="pr-nowrap">类别</th><th>脱敏材料名称（点击可在线查看）</th><th class="pr-nowrap">脱敏处理</th><th class="pr-nowrap">查看 / 下载</th></tr></thead>
+        <thead><tr><th class="pr-nowrap">类别</th><th>脱敏材料名称（点击可在线查看）</th><th class="pr-nowrap">脱敏处理</th><th class="pr-nowrap">在线查看</th></tr></thead>
         <tbody>
           ${(r.items || []).map(i => {
             const iid = String(i.item_id || '');
             const isSelected = !i.excluded && iid && wb.receiptSelectedId === iid;
             const redCnt = Number(i.redaction_count || 0);
             const redTxt = i.excluded ? '已排除' : (redCnt > 0 ? `脱敏 ${redCnt} 处` : '已脱敏');
-            const dlUrl = iid ? `${docBase}/desensitization/items/${encodeURIComponent(iid)}/download` : '';
             const nameCell = (!i.excluded && iid)
               ? `<button type="button" class="desens-files-link receipt-name-btn" data-receipt-preview="${escapeHtml(iid)}">${escapeHtml(i.file_name)}</button>`
               : `<span class="muted">${escapeHtml(i.file_name)}</span>`;
-            const actions = i.excluded ? '<span class="muted">未送审</span>' : [
-              iid ? `<button type="button" class="action receipt-preview-btn${isSelected ? ' is-active' : ''}" data-receipt-preview="${escapeHtml(iid)}">${isSelected ? '收起预览' : '在线查看'}</button>` : '',
-              dlUrl ? `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">下载</a>` : '',
-            ].filter(Boolean).join(' · ');
+            const actions = i.excluded
+              ? '<span class="muted">未送审</span>'
+              : (iid ? `<button type="button" class="action receipt-preview-btn${isSelected ? ' is-active' : ''}" data-receipt-preview="${escapeHtml(iid)}">${isSelected ? '收起预览' : '在线查看'}</button>` : '');
             return `
               <tr class="${isSelected ? 'is-selected-row' : ''}">
                 <td class="pr-nowrap"><span class="progress-track-badge track-semantic">${escapeHtml(catMap[i.category] || i.category)}</span></td>
@@ -2053,10 +2050,7 @@ export function createDesensitizationController(deps) {
         wb.receiptStructuredCache[cacheKey] = cached;
       }
       if (wb.receiptSelectedId !== iid) return;
-      const headRight = [
-        `<a class="progress-doc-link" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">⬇ 下载该脱敏件</a>`,
-        `<button type="button" class="action" data-receipt-close-preview>关闭预览</button>`,
-      ].filter(Boolean).join(' · ');
+      const headRight = `<button type="button" class="action" data-receipt-close-preview>关闭预览</button>`;
       let pagerHtml = '';
       let bodyHtml = '';
       let isMultiPdf = false;
@@ -2103,7 +2097,7 @@ export function createDesensitizationController(deps) {
           bodyHtml = `
             <div class="desens-sheet-tabs">${sheets.map((s, idx) => `<button type="button" class="desens-sheet-tab${idx === sIdx ? ' is-active' : ''}" data-receipt-sheet="${idx}">${escapeHtml(s.name)}</button>`).join('')}</div>
             <div class="desens-sheet-scroll"><table class="desens-sheet-table"><tbody>${(sh?.rows || []).map(row => `<tr>${row.map(c => `<td class="${String(c).includes('[已脱敏]') ? 'desens-cell-masked' : ''}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
-            ${sh?.truncated ? `<p class="muted" style="font-size:12px;margin:6px 0 0;">仅预览前 120 行（共 ${sh.total_rows} 行），点击「下载该脱敏件」可查看完整工作簿。</p>` : ''}
+            ${sh?.truncated ? `<p class="muted" style="font-size:12px;margin:6px 0 0;">仅预览前 120 行（共 ${sh.total_rows} 行）。</p>` : ''}
           `;
         } else if (j.preview_type === 'docx') {
           bodyHtml = renderDocxSheetHtml(j, escapeHtml);

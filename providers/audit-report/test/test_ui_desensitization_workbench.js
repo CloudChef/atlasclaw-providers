@@ -525,9 +525,9 @@ test('formatTime outputs Chinese YYYY年MM月DD日 HH:mm format and progress mod
   assert.doesNotMatch(htmlOut, /校验码/);
   assert.match(htmlOut, /class="progress-prereq-head"[\s\S]*progress-prereq-tag[\s\S]*progress-prereq-action/);
   assert.match(htmlOut, /查看脱敏文档（2份）/);
-  assert.match(htmlOut, /打包下载全部脱敏文档/);
   assert.match(htmlOut, /\/documents\/doc-99\/desensitized/);
-  assert.match(htmlOut, /\/documents\/doc-99\/desensitization\/items\/std_1\/download/);
+  assert.match(htmlOut, /data-progress-open-receipt="doc-99"/);
+  assert.doesNotMatch(htmlOut, /打包下载全部脱敏文档|\/download\b/);
   assert.match(htmlOut, /脱敏文档内容解析/);
   assert.doesNotMatch(htmlOut, /人工脱敏确认|文档脱敏与内容解析|审核资料与规则准备/);
   // Pre-audit desensitization bar must appear BEFORE <ol class="progress-timeline">
