@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable, Mapping
 from PIL import Image
 import pymupdf
 from _bg_pool import run_bg_audit
+from image_facts import ImageScan, displayed_images, open_image_scan
 
 _PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
@@ -567,71 +568,56 @@ def _read_pdf_page_count(pdf_path: Path) -> int:
             return int(pdf.page_count)
 
 
-def _inspect_xref_visual_nature(pdf: Any, xref: int) -> tuple[str, bool]:
-    """Return `(sha256_digest, is_solid_single_color_patch)` for one embedded PDF image xref."""
-    raw_bytes: bytes | None = None
-    pil_img: Image.Image | None = None
-    if xref > 0:
-        try:
-            extracted = pdf.extract_image(xref)
-            if isinstance(extracted, dict) and isinstance(extracted.get("image"), (bytes, bytearray)):
-                raw_bytes = bytes(extracted["image"])
-                pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        except Exception:
-            pil_img = None
-    if pil_img is None and xref > 0:
-        try:
-            pix = pymupdf.Pixmap(pdf, xref)
-            if pix.n - pix.alpha != 3:
-                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-            raw_bytes = bytes(pix.samples)
-            pil_img = Image.frombytes("RGB", (max(1, pix.width), max(1, pix.height)), raw_bytes)
-        except Exception:
-            return f"xref:{xref}", False
-    if pil_img is None:
-        return f"xref:{xref}", False
-    digest = hashlib.sha256(raw_bytes or b"").hexdigest()
+def _is_solid_patch(image: bytes) -> bool:
+    """Exclude unmasked single-color bars without holding the PDF lock during PIL decoding."""
     try:
-        extrema = pil_img.getextrema()
-    except Exception:
-        return digest, False
-    # Pure black desensitization boxes or solid single-color bars have near-zero RGB channel spread
-    if isinstance(extrema, (list, tuple)) and len(extrema) == 3 and all(
-        isinstance(ch, tuple) and len(ch) == 2 for ch in extrema
-    ):
-        spread = max(int(ch[1]) - int(ch[0]) for ch in extrema)
-        if spread <= 12:
-            return digest, True
-    return digest, False
+        with Image.open(io.BytesIO(image)) as source:
+            return all(high - low <= 12 for low, high in source.convert("RGB").getextrema())
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return False
 
 
 def detect_visual_candidate_pages(
     pdf_path: Path,
     text_pages: Mapping[int, str] | None = None,
+    image_scan: ImageScan | None = None,
 ) -> list[int]:
     """Identify 1-based PDF pages containing meaningful photos, scans, or vector charts.
 
     Filters out pure-black/white desensitization patches, microscopic icons, and recurring
     header/footer template logos so pure-text reports make 0 vision LLM calls and reports
-    with 1-2 photo pages only render and submit those pages.
+    with 1-2 photo pages only render and submit those pages. If supplied, image_scan
+    receives metadata only after all pages have been read successfully.
     """
     pdf_path = Path(pdf_path)
-    xref_cache: dict[int, tuple[str, bool]] = {}
+    solid: dict[str, bool] = {}
+    scanned_pages = {}
     page_placements: dict[int, list[dict[str, Any]]] = {}
     digest_pages: dict[str, set[int]] = {}
     digest_all_margin_small: dict[str, bool] = {}
     stationary_placement_pages: dict[tuple[str, int, int, int, int], set[int]] = {}
     candidates: set[int] = set()
 
-    with _PYMUPDF_LOCK:
-        with pymupdf.open(pdf_path) as pdf:
-            page_count = int(pdf.page_count)
-            page_dims: dict[int, tuple[float, float]] = {}
-            page_vector_boxes: dict[int, list[tuple[tuple[int, int, int, int], int]]] = {}
-            box_page_occurrences: dict[tuple[int, int, int, int], set[int]] = {}
-            for page_idx in range(page_count):
+    digests = {}
+    with open_image_scan(pdf_path) as (pdf, page_count):
+        page_dims: dict[int, tuple[float, float]] = {}
+        page_vector_boxes: dict[int, list[tuple[tuple[int, int, int, int], int]]] = {}
+        box_page_occurrences: dict[tuple[int, int, int, int], set[int]] = {}
+        for page_idx in range(page_count):
+            if page_idx:
+                time.sleep(0)
+            with _PYMUPDF_LOCK:
                 pno = page_idx + 1
                 page = pdf[page_idx]
+            infos = displayed_images(page, digests)
+            for info in infos:
+                raw = info.pop("image")
+                digest = info["sha256"]
+                if not info["masked"] and digest not in solid and min(info["width"], info["height"]) >= 40:
+                    solid[digest] = _is_solid_patch(raw)
+            if image_scan is not None:
+                scanned_pages[pno] = infos
+            with _PYMUPDF_LOCK:
                 rect = page.rect
                 pw = max(1.0, float(rect.width))
                 ph = max(1.0, float(rect.height))
@@ -639,12 +625,8 @@ def detect_visual_candidate_pages(
                 page_area = pw * ph
 
                 placements: list[dict[str, Any]] = []
-                try:
-                    img_infos = page.get_image_info(xrefs=True)
-                except TypeError:
-                    img_infos = page.get_image_info()
-                for info in img_infos:
-                    bbox = pymupdf.Rect(info.get("bbox") or (0, 0, 0, 0)) * page.rotation_matrix
+                for info in infos:
+                    bbox = info["bbox"]
                     disp_w = abs(float(bbox.width))
                     disp_h = abs(float(bbox.height))
                     px_w = int(info.get("width") or 0)
@@ -654,20 +636,8 @@ def detect_visual_candidate_pages(
                         continue
                     if (0 < px_w < 40) or (0 < px_h < 40):
                         continue
-                    xref = int(info.get("xref") or 0)
-                    if xref > 0:
-                        if xref not in xref_cache:
-                            xref_cache[xref] = _inspect_xref_visual_nature(pdf, xref)
-                        digest, is_solid = xref_cache[xref]
-                    else:
-                        raw_digest = info.get("digest")
-                        digest = (
-                            raw_digest.hex()
-                            if isinstance(raw_digest, (bytes, bytearray))
-                            else f"inline:{pno}:{round(bbox.x0, 1)}:{round(bbox.y0, 1)}"
-                        )
-                        is_solid = False
-                    if is_solid:
+                    digest = info["sha256"] or f"inline:{pno}:{info['number']}"
+                    if solid.get(digest):
                         continue
                     area_ratio = (disp_w * disp_h) / page_area
                     in_header_or_footer = (float(bbox.y1) <= ph * 0.16) or (float(bbox.y0) >= ph * 0.86)
@@ -741,17 +711,17 @@ def detect_visual_candidate_pages(
                     if non_ws_chars < 25 and any(pl["area_ratio"] >= 0.15 for pl in placements):
                         candidates.add(pno)
 
-            recurring_vector_watermarks = {
-                bkey
-                for bkey, bpages in box_page_occurrences.items()
-                if len(bpages) >= 3 or (page_count >= 2 and len(bpages) == page_count)
-            }
-            for pno, vec_entries in page_vector_boxes.items():
-                non_watermark_segs = sum(
-                    cnt for bkey, cnt in vec_entries if bkey not in recurring_vector_watermarks
-                )
-                if non_watermark_segs >= 24:
-                    candidates.add(pno)
+    recurring_vector_watermarks = {
+        bkey
+        for bkey, bpages in box_page_occurrences.items()
+        if len(bpages) >= 3 or (page_count >= 2 and len(bpages) == page_count)
+    }
+    for pno, vec_entries in page_vector_boxes.items():
+        non_watermark_segs = sum(
+            cnt for bkey, cnt in vec_entries if bkey not in recurring_vector_watermarks
+        )
+        if non_watermark_segs >= 24:
+            candidates.add(pno)
 
     recurring_header_logos = {
         digest
@@ -773,6 +743,8 @@ def detect_visual_candidate_pages(
         ):
             candidates.add(pno)
 
+    if image_scan is not None:
+        image_scan.update(scanned_pages)
     return sorted(candidates)
 
 
@@ -1333,6 +1305,7 @@ async def _inspect_report_impl(
     only_visual_pages: bool = False,
     group_size: int | None = None,
     image_format: str = "png",
+    image_scan: ImageScan | None = None,
 ) -> list[dict[str, Any]]:
     """Render and submit report pages in bounded groups (selective image-bearing pages or full report)."""
     pdf_path, output_dir = Path(pdf_path), Path(output_dir)
@@ -1363,7 +1336,7 @@ async def _inspect_report_impl(
     manifest_path = output_dir / "visual.json"
     if only_visual_pages:
         try:
-            candidate_pages = await run_bg_audit(detect_visual_candidate_pages, pdf_path, text_pages)
+            candidate_pages = await run_bg_audit(detect_visual_candidate_pages, pdf_path, text_pages, image_scan)
         except Exception:
             # Fail-safe: if local image detection encounters an unexpected PDF structure, inspect all pages
             candidate_pages = list(range(1, page_count + 1))
@@ -1822,6 +1795,7 @@ async def inspect_report(
     only_visual_pages: bool = False,
     group_size: int | None = None,
     image_format: str = "png",
+    image_scan: ImageScan | None = None,
 ) -> list[dict[str, Any]]:
     """Run an exclusive, recoverable visual attempt with preparation diagnostics."""
     output_dir = Path(output_dir)
@@ -1850,6 +1824,7 @@ async def inspect_report(
                 visual_cache_context=visual_cache_context,
                 visual_dpi=visual_dpi,
                 only_visual_pages=only_visual_pages,
+                image_scan=image_scan,
                 group_size=group_size,
                 image_format=image_format,
             )

@@ -13,55 +13,127 @@ import json
 import statistics
 import sys
 import threading
+import time
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 
+ImageScan = dict[int, list[dict[str, Any]]]
 _PYMUPDF_LOCK: threading.RLock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
 
 
-def scan_pdf(pdf_path: str | Path) -> dict[str, Any]:
-    """Return per-image facts, page placements, exact duplicate groups and ratio outliers."""
+@contextmanager
+def open_image_scan(pdf_path: Path):
+    """Serialize document lifetime operations; callers lock each page separately."""
     with _PYMUPDF_LOCK:
-        return _scan_pdf_unlocked(pdf_path)
+        document = pymupdf.open(pdf_path)
+    try:
+        with _PYMUPDF_LOCK:
+            count = document.page_count
+        yield document, count
+    finally:
+        with _PYMUPDF_LOCK:
+            document.close()
 
 
-def _scan_pdf_unlocked(pdf_path: str | Path) -> dict[str, Any]:
-    pdf_path = Path(pdf_path)
-    with pymupdf.open(pdf_path) as document:
-        page_count = document.page_count
-        images: list[dict[str, Any]] = []
-        displayed_boxes: dict[int, list[list[float]]] = {}
-        by_hash: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for page_index in range(page_count):
-            page = document[page_index]
-            boxes = [pymupdf.Rect(item["bbox"]) * page.rotation_matrix for item in page.get_image_info()]
-            if boxes:
-                displayed_boxes[page_index + 1] = [
-                    [round(value, 2) for value in (box.x0, box.y0, box.width, box.height)]
-                    for box in boxes
-                ]
-            for image in page.get_images(full=True):
-                xref = image[0]
+def _image_digest(image: bytes, mask: bytes | None) -> str:
+    digest = hashlib.sha256(image)
+    if mask:
+        digest.update(mask)
+    return digest.hexdigest()
+
+
+def displayed_images(page: pymupdf.Page, digests: dict[int, str | None]) -> list[dict[str, Any]]:
+    """Read only painted image blocks, including their actual masks, in display coordinates."""
+    with _PYMUPDF_LOCK:
+        # Match get_image_info for images crossing the page boundary.
+        blocks = page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_IMAGES, clip=pymupdf.INFINITE_RECT())["blocks"]
+        images = [block for block in blocks if block["type"] == 1]
+        if not images:
+            return []
+        rotation = page.rotation_matrix
+        for info in images:
+            info["bbox"] = pymupdf.Rect(info["bbox"]) * rotation
+        pdf = page.parent
+        resources = page.get_images()
+
+    refs = defaultdict(dict)
+    for xref, smask, width, height, *_ in resources:
+        refs[width, height][xref] = smask
+    for info in images:
+        candidates = refs[info["width"], info["height"]]
+        # Older PyMuPDF versions omit the mask field. Never group ambiguous stamps by base color.
+        if "mask" not in info and any(candidates.values()):
+            if len(candidates) != 1:
+                info.update(xref=0, sha256=None, masked=True)
+                continue
+            with _PYMUPDF_LOCK:
+                mask = pdf.extract_image(next(iter(candidates.values())))["image"]
+        else:
+            mask = info.pop("mask", None)
+        digest = _image_digest(info["image"], mask)
+        info.update(sha256=digest, masked=bool(mask), xref=0)
+        # Even one same-sized resource can be unrelated to an inline image.
+        # Release the lock between resources and hash compressed bytes outside it.
+        for xref, smask in candidates.items():
+            if bool(smask) != bool(mask):
+                continue
+            if xref not in digests:
                 try:
-                    extracted = document.extract_image(xref)
-                except Exception:
-                    continue
-                digest = hashlib.sha256(extracted["image"]).hexdigest()
-                width = int(extracted.get("width") or 0)
-                height = int(extracted.get("height") or 0)
-                record = {
-                    "page": page_index + 1,
-                    "xref": xref,
-                    "width": width,
-                    "height": height,
-                    "ratio": round(width / height, 3) if height else None,
-                    "sha256": digest,
-                }
-                images.append(record)
-                by_hash[digest].append(record)
+                    with _PYMUPDF_LOCK:
+                        raw = pdf.extract_image(xref)["image"]
+                        alpha = pdf.extract_image(smask)["image"] if smask else None
+                    digests[xref] = _image_digest(raw, alpha)
+                except (RuntimeError, ValueError, TypeError):
+                    digests[xref] = None
+            if digests[xref] == digest:
+                info["xref"] = xref
+                break
+    return images
+
+
+def scan_pdf(pdf_path: str | Path, image_scan: ImageScan | None = None) -> dict[str, Any]:
+    """Return image facts, reusing the completed visual scan of this audit when available."""
+    pdf_path = Path(pdf_path)
+    images: list[dict[str, Any]] = []
+    displayed_boxes: dict[int, list[list[float]]] = {}
+    by_hash: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if not image_scan:
+        image_scan = {}
+        digests = {}
+        with open_image_scan(pdf_path) as (document, page_count):
+            for page_index in range(page_count):
+                if page_index:
+                    time.sleep(0)
+                with _PYMUPDF_LOCK:
+                    page = document[page_index]
+                infos = displayed_images(page, digests)
+                for info in infos:
+                    info.pop("image")
+                image_scan[page_index + 1] = infos
+    for pno, infos in image_scan.items():
+        if infos:
+            displayed_boxes[pno] = [
+                [round(value, 2) for value in (box.x0, box.y0, box.width, box.height)]
+                for box in (info["bbox"] for info in infos)
+            ]
+        for info in infos:
+            if not (digest := info["sha256"]):
+                continue
+            width, height = info["width"], info["height"]
+            record = {
+                "page": pno,
+                "xref": info["xref"],
+                "width": width,
+                "height": height,
+                "ratio": round(width / height, 3) if height else None,
+                "sha256": digest,
+            }
+            images.append(record)
+            by_hash[digest].append(record)
 
     duplicate_groups = [
         {"sha256": digest, "pages": [item["page"] for item in items], "count": len(items)}
@@ -79,7 +151,7 @@ def _scan_pdf_unlocked(pdf_path: str | Path) -> dict[str, Any]:
 
     return {
         "pdf": str(pdf_path.resolve()),
-        "page_count": page_count,
+        "page_count": len(image_scan),
         "image_count": len(images),
         "images": images,
         "displayed_boxes": displayed_boxes,

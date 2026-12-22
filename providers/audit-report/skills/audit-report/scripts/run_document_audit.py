@@ -2082,6 +2082,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         for image in (material.get("embedded_images") or [])
         if isinstance(image, dict)
     ]
+    image_scan: dict[int, list[dict[str, Any]]] = {}
     parallel_visual_tasks = bool(embedded_material_images and submit_visual and visual_pdf)
     material_retry = ({"retry_dir": retry_project_run_dir / "material-visual"} if retry_project_run_dir else {})
     parallel_results: list[Any] | None = None
@@ -2103,7 +2104,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             visual_cache_dir=page_cache_dir, read_only_cache=report_visual_cache_dir is not None,
             visual_cache_identity=visual_cache_identity,
             visual_cache_context=visual_cache_context,
-            only_visual_pages=True,
+            only_visual_pages=True, image_scan=image_scan,
             group_size=audit_visual.SELECTIVE_GROUP_SIZE,
             image_format="jpeg",
         ))
@@ -2188,7 +2189,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
                     visual_cache_dir=page_cache_dir, read_only_cache=report_visual_cache_dir is not None,
                     visual_cache_identity=visual_cache_identity,
                     visual_cache_context=visual_cache_context,
-                    only_visual_pages=True,
+                    only_visual_pages=True, image_scan=image_scan,
                     group_size=audit_visual.SELECTIVE_GROUP_SIZE,
                     image_format="jpeg",
                 ))
@@ -2304,7 +2305,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
             )
         else:
             try:
-                facts = await run_bg_audit(image_facts.scan_pdf, visual_pdf)
+                facts = await run_bg_audit(image_facts.scan_pdf, visual_pdf, image_scan)
                 facts_markdown = image_facts.to_markdown(facts)
                 (output_dir / "image-facts.json").write_text(
                     json.dumps(facts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
