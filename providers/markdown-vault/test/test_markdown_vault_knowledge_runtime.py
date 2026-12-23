@@ -963,3 +963,59 @@ def test_vault_read_lock_allows_concurrent_readers(tmp_path: Path, monkeypatch) 
         second.join(2)
 
     assert errors == []
+
+
+@pytest.mark.asyncio
+async def test_knowledge_persists_optional_knowledge_no_and_source_url(tmp_path: Path) -> None:
+    """Verify optional knowledgeNo and sourceUrl persist without replacing knowledgeId."""
+    runtime = _load_runtime()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    config = {"vault_path": str(vault), "instance_name": "testVaultMD"}
+    source_url = "https://cmp.example.com/#/main/knowledge-base/retrieval/publish/knowledge-1"
+    metadata = {
+        **_snapshot([], fingerprint="sha256:with-code-and-url"),
+        "knowledgeNo": "KB20261218000001",
+        "sourceUrl": source_url,
+    }
+
+    created = await runtime.create_document(config, metadata, b"Configure the workflow.", [], None)
+    assert (created["knowledgeId"], created["knowledgeNo"], created["sourceUrl"]) == (
+        "knowledge-1",
+        "KB20261218000001",
+        source_url,
+    )
+    index_text = (vault / "knowledge-1" / "index.md").read_text(encoding="utf-8")
+    assert "knowledge_no: KB20261218000001" in index_text
+    assert f"source_url: {source_url}" in index_text
+    assert "aliases:" in index_text
+
+    fetched = await runtime.get_document(config, "knowledge-1")
+    assert (fetched["knowledgeNo"], fetched["sourceUrl"]) == ("KB20261218000001", source_url)
+
+    queried = await runtime.query_documents(
+        config, query="KB20261218000001", keywords=["KB20261218000001"], limit=5
+    )
+    hit = queried["results"][0]
+    assert (hit["knowledge_no"], hit["source_url"]) == ("KB20261218000001", source_url)
+    assert (hit["citation"]["knowledgeNo"], hit["citation"]["sourceUrl"]) == (
+        "KB20261218000001",
+        source_url,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_url", ["#", "/relative/path", "javascript:alert(1)", "https://"])
+async def test_knowledge_rejects_invalid_source_url(tmp_path: Path, bad_url: str) -> None:
+    """Verify non-HTTP(S) or placeholder sourceUrl values fail validation."""
+    runtime = _load_runtime()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    metadata = {**_snapshot([], fingerprint="sha256:bad-url"), "sourceUrl": bad_url}
+
+    with pytest.raises(runtime.KnowledgeRuntimeError) as error:
+        await runtime.create_document(
+            {"vault_path": str(vault), "instance_name": "testVaultMD"}, metadata, b"Body", [], None
+        )
+
+    assert (error.value.status_code, error.value.code) == (422, "invalid_source_url")

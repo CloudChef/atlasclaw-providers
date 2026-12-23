@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from .config import MarkdownVaultConfig
 from .parser import VaultChunk, VaultDocument, normalize_terms, parse_vault, searchable_markdown_text
@@ -339,6 +340,7 @@ def _trim_results(
                 "text_truncated": text_truncated,
                 "matched_keywords": list(candidate.matched_keywords),
                 "tags": candidate.document.tags,
+                **_result_metadata(candidate.document.properties),
             }
         )
     if len(results) < min(limit, len(candidates)):
@@ -401,3 +403,36 @@ def _snippet(text: str, max_chars: int = SNIPPET_CHARS) -> str:
     if len(compact) <= max_chars:
         return compact
     return compact[: max_chars - 1].rstrip() + "..."
+
+
+def safe_http_url(value: Any, *, max_length: int = 2048) -> str:
+    """Return a validated absolute HTTP(S) URL with a hostname, or an empty string."""
+    if not isinstance(value, str):
+        return ""
+    normalized = value.strip()
+    if (
+        not normalized
+        or len(normalized) > max_length
+        or any(char.isspace() or char in "<>" for char in normalized)
+    ):
+        return ""
+    try:
+        parsed = urlparse(normalized)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return ""
+    return normalized
+
+
+def _result_metadata(properties: Any) -> dict[str, str]:
+    if not isinstance(properties, dict):
+        return {}
+    extra: dict[str, str] = {}
+    knowledge_no = str(properties.get("knowledge_no") or "").strip()
+    if knowledge_no:
+        extra["knowledge_no"] = knowledge_no
+    source_url = safe_http_url(properties.get("source_url"))
+    if source_url:
+        extra["source_url"] = source_url
+    return extra
