@@ -477,3 +477,34 @@ def test_label_modes_peer_metrics_and_detail_helpers():
     hist = asyncio.run(_alert_operation_history(stub, {"id": "a1"}))
     assert detail["failedReason"] == "HTTP 500" and detail["errors"] == ["ERROR refused"]
     assert hist["items"][0]["operation"] == "restart_svc"
+
+
+def test_resource_health_cmp_template_and_grafana_proxy_collection(monkeypatch):
+    import asyncio, httpx
+    from smartcmp_provider.analysis.resource_health import build_scoped_metric_query
+    from smartcmp_provider.services import resource_health as rh
+
+    m = lambda n: {"name": n, "definition": f"${{function}}({n}{{${{label}}}}[${{rangeMin}}m])", "metricLabels": {}}
+    identity = {"node_instance_id": "Comp_1", "deployment_id": "dep-1", "tenant_id": "default"}
+    assert build_scoped_metric_query(m("vmware_vm_overall_cpu_usage"), identity)[0] == 'vmware_vm_overall_cpu_usage{deployment_id="dep-1",node_instance_id="Comp_1",tenant_id="default"}'
+    assert build_scoped_metric_query(m("vmware_vm_overall_cpu_usage"), {})[2]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/series"):
+            return httpx.Response(200, json={"status": "success", "data": [{"__name__": "vmware_vm_mount_points_usage"}, {"__name__": "cloudchef:smartcmp:cpu_usage"}]}, request=req)
+        val, labels = ("3.4", {"mountpoint": "/", "owner_ids": "u-1"}) if "mount_points_usage" in req.url.params.get("query", "") else ("0.5", {"owner_ids": "u-1"})
+        return httpx.Response(200, json={"status": "success", "data": {"resultType": "matrix", "result": [{"metric": labels, "values": [[1700000000, val]]}]}}, request=req)
+
+    class _Viewer:
+        def __init__(self, _c): self._v = httpx.AsyncClient(base_url="https://cmp.example/grafana/api/", transport=httpx.MockTransport(handler))
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): await self._v.aclose()
+        async def query_path(self, _s): return self._v, "datasources/proxy/uid/p/api/v1/query_range", ""
+
+    monkeypatch.setattr(rh, "GrafanaViewerSession", _Viewer)
+    stub = _StubClient({"/alarm-policies/alarm-metric-groups": [{"name": "Global", "metrics": [m("cloudchef:smartcmp:cpu_usage")]}]})
+    obs, active = asyncio.run(rh._collect_via_grafana_viewer(stub, component_type="resource.iaas.machine.instance.vsphere", monitoring_model={"metrics": [m("vmware_vm_mount_points_usage"), m("node_cpu_seconds_total")]}, monitor_payload={"dashboard": {"resourceType": "resource.iaas.machine"}}, identity=identity, window_hours=1))
+    by_name = {o["name"]: o for o in obs}
+    assert {x["name"] for x in active} == set(by_name) == {"vmware_vm_mount_points_usage", "cloudchef:smartcmp:cpu_usage"}
+    assert by_name["cloudchef:smartcmp:cpu_usage"]["current"]["summary"]["latest"] == 0.5 and by_name["cloudchef:smartcmp:cpu_usage"]["current"]["series"] == []
+    assert by_name["vmware_vm_mount_points_usage"]["current"]["series"][0]["labels"] == {"mountpoint": "/"}
