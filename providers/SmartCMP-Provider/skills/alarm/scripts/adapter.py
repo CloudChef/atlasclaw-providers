@@ -266,6 +266,11 @@ async def analyze_resource_health(
                 f"monitoring state is "
                 f"{payload.get('monitoring_state', 'unknown')}."
             ),
+            internal={
+                "object_type": payload["object_type"],
+                "object_name": payload["object_name"],
+                "monitoring_state": payload.get("monitoring_state", "unknown"),
+            },
             request=request,
         )
     except (ValueError, RuntimeError) as error:

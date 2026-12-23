@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -54,6 +55,7 @@ from smartcmp_provider.operations.resources import (
     load_resource_evidence,
     search_resource_summaries,
 )
+from smartcmp_provider.services.alarm_monitoring import GrafanaViewerSession
 from smartcmp_provider.transport.client import SmartCmpClient
 from smartcmp_provider.transport.settings import DEFAULT_TIMEOUT_SECONDS
 
@@ -258,6 +260,30 @@ def collect_resource_health_context(
         return payload
 
     identity = build_resource_identity(resource_id, record, monitor_payload)
+    grafana_result = _run_provider_operation(
+        provider_request,
+        lambda client: _collect_via_grafana_viewer(
+            client,
+            component_type=component_type,
+            monitoring_model=monitoring_model,
+            monitor_payload=monitor_payload,
+            identity=identity,
+            window_hours=window_hours,
+        ),
+    )
+    if grafana_result is not None:
+        observations, active_metrics = grafana_result
+        payload["monitoringModel"] = {
+            **monitoring_model,
+            "activeMetricCount": len(active_metrics),
+            "groups": [],
+            "metrics": [
+                {k: item.get(k, "") for k in ("key", "name", "displayName", "unit")}
+                for item in active_metrics
+            ],
+        }
+        return _finalize_observations(payload, observations)
+
     try:
         monitor_url_payload = _run_provider_operation(
             provider_request,
@@ -291,6 +317,13 @@ def collect_resource_health_context(
         window_hours=window_hours,
         timeout=timeout,
     )
+    return _finalize_observations(payload, observations)
+
+
+def _finalize_observations(
+    payload: dict[str, Any],
+    observations: list[dict[str, Any]],
+) -> dict[str, Any]:
     payload["observations"] = observations
     payload["monitoring_state"] = classify_monitoring_state(observations)
     payload["errors"] = list(
@@ -304,6 +337,166 @@ def collect_resource_health_context(
     if payload["monitoring_state"] != "available":
         payload["missingEvidence"].append("monitoring.completeMetricCoverage")
     return redact_sensitive(payload)
+
+
+def _series_label_candidates(identity: dict[str, str]) -> list[dict[str, str]]:
+    """Build ordered resource-scoped label matchers for active-series discovery."""
+    candidates: list[dict[str, str]] = []
+    for primary, keys in (
+        ("node_instance_id", ("deployment_id", "node_instance_id", "tenant_id")),
+        ("node_instance_id", ("node_instance_id", "tenant_id")),
+        ("external_id", ("cloud_entry_id", "external_id", "tenant_id")),
+        ("external_id", ("external_id", "tenant_id")),
+        ("resource_id", ("resource_id", "tenant_id")),
+    ):
+        if not identity.get(primary):
+            continue
+        candidate = {k: identity[k] for k in keys if identity.get(k)}
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+async def _discover_active_series(
+    viewer: httpx.AsyncClient,
+    series_path: str,
+    identity: dict[str, str],
+    *,
+    current_start: float,
+    baseline_start: float,
+    now: float,
+) -> tuple[set[str] | None, dict[str, str]]:
+    """Return active Prometheus metric names and matching labels for one resource."""
+    candidates = _series_label_candidates(identity)
+    if not candidates:
+        return None, {}
+    saw_success = False
+    for start in (current_start, baseline_start):
+        for labels in candidates:
+            selector = "{" + ",".join(
+                f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in sorted(labels.items())
+            ) + "}"
+            try:
+                response = await viewer.get(
+                    series_path,
+                    params={"match[]": selector, "start": start, "end": now},
+                )
+                response.raise_for_status()
+                data = response.json()
+            except (httpx.HTTPError, ValueError):
+                continue
+            if not isinstance(data, dict) or data.get("status") != "success":
+                continue
+            saw_success = True
+            rows = data.get("data")
+            if not isinstance(rows, list):
+                continue
+            names = {
+                name
+                for row in rows
+                if isinstance(row, dict)
+                and (name := str(row.get("__name__") or "").strip())
+                and not name.startswith("ALERTS")
+            }
+            if names:
+                return names, labels
+    return (set() if saw_success else None), candidates[0]
+
+
+async def _collect_via_grafana_viewer(
+    client: SmartCmpClient,
+    *,
+    component_type: str,
+    monitoring_model: dict[str, Any],
+    monitor_payload: Any,
+    identity: dict[str, str],
+    window_hours: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Query scoped model metrics through CMP's same-origin Grafana Prometheus proxy."""
+    async with GrafanaViewerSession(client) as viewer_session:
+        viewer, query_path, _error = await viewer_session.query_path("prometheus")
+        if viewer is None or not query_path:
+            return None
+
+        current_range, baseline_range = _query_windows(window_hours)
+        active_names, matched_labels = await _discover_active_series(
+            viewer,
+            query_path.removesuffix("/query_range") + "/series",
+            identity,
+            current_start=current_range[0],
+            baseline_start=baseline_range[0],
+            now=current_range[1],
+        )
+
+        metrics = list(monitoring_model.get("metrics") or [])
+        monitor_map = (
+            monitor_payload.get("data")
+            if isinstance(monitor_payload, dict) and isinstance(monitor_payload.get("data"), dict)
+            else monitor_payload if isinstance(monitor_payload, dict) else {}
+        )
+        dashboard = monitor_map.get("dashboard")
+        parent_type = str(dashboard.get("resourceType") or "").strip() if isinstance(dashboard, dict) else ""
+        if active_names and parent_type and parent_type != component_type and component_type.startswith(f"{parent_type}."):
+            missing_active = active_names - {str(item.get("name") or "") for item in metrics}
+            if missing_active:
+                try:
+                    parent_groups = (
+                        await get_alarm_metric_groups(client, AlarmMetricGroupsQuery(component_type=parent_type))
+                    ).payload
+                except (SmartCmpAuthenticationError, SmartCmpPermissionError, SmartCmpRateLimitError):
+                    raise
+                except (SmartCmpError, RuntimeError):
+                    parent_groups = []
+                parent_model = build_effective_monitoring_model(parent_type, parent_groups)
+                metrics.extend(item for item in parent_model["metrics"] if item.get("name") in missing_active)
+
+        if active_names is not None:
+            metrics = [item for item in metrics if item.get("name") in active_names]
+
+        semaphore = asyncio.Semaphore(MAX_QUERY_WORKERS * 2)
+
+        async def fetch_range(query: str, query_range: tuple[float, float, int]) -> dict[str, Any]:
+            response = await viewer.get(
+                query_path,
+                params={"query": query, "start": query_range[0], "end": query_range[1], "step": query_range[2]},
+            )
+            return _parse_prometheus_response(response)
+
+        async def query_one(metric: dict[str, Any]) -> dict[str, Any]:
+            effective = (
+                metric
+                if metric.get("metricLabels") or not matched_labels
+                else {**metric, "metricLabels": {key: "" for key in matched_labels}}
+            )
+            query, _applied, error = build_scoped_metric_query(effective, identity)
+            observation = _metric_error_observation(metric, error)
+            if error:
+                return observation
+            observation["errors"] = []
+            identity_values = list(identity.values())
+            async with semaphore:
+                for field, query_range in (("current", current_range), ("baseline", baseline_range)):
+                    try:
+                        data = await fetch_range(query, query_range)
+                        observation[field] = _compact_prometheus_summary(
+                            summarize_prometheus_payload(
+                                data,
+                                include_points=False,
+                                expected_samples=_expected_samples(query_range),
+                                identity_values=identity_values,
+                            )
+                        )
+                    except (RuntimeError, httpx.HTTPError) as exc:
+                        prefix = "Baseline query failed: " if field == "baseline" else ""
+                        observation["errors"].append(f"{prefix}{_sanitize_metric_error(exc, identity)}")
+                        if field == "current":
+                            return observation
+                    if field == "current":
+                        count = int((observation["current"].get("summary") or {}).get("sampleCount") or 0)
+                        observation["status"] = "ok" if count else "no_data"
+                return observation
+
+        return list(await asyncio.gather(*(query_one(item) for item in metrics))), metrics
 
 
 def query_monitoring_model(
@@ -427,6 +620,34 @@ def classify_monitoring_state(observations: list[dict[str, Any]]) -> str:
     return "unavailable"
 
 
+def _query_windows(
+    window_hours: int,
+) -> tuple[tuple[float, float, int], tuple[float, float, int]]:
+    now = time.time()
+    current_start = now - window_hours * 3600
+    baseline_end = current_start
+    baseline_start = baseline_end - BASELINE_DAYS * 86400
+    current_step = max(int(math.ceil((now - current_start) / 59)), 60)
+    baseline_step = max(int(math.ceil((baseline_end - baseline_start) / 119)), 300)
+    return (current_start, now, current_step), (baseline_start, baseline_end, baseline_step)
+
+
+def _compact_prometheus_summary(bucket: dict[str, Any]) -> dict[str, Any]:
+    """Drop redundant single-series copies and internal metadata labels."""
+    cleaned = [
+        {
+            **item,
+            "labels": {
+                k: v
+                for k, v in (item.get("labels") or {}).items()
+                if v != "[RESOURCE]" and k not in {"__name__", "job", "server_type"}
+            },
+        }
+        for item in (bucket.get("series") or [])
+    ]
+    return {**bucket, "series": [] if len(cleaned) == 1 and not cleaned[0]["labels"] else cleaned}
+
+
 def _query_one_metric(
     metric: dict[str, Any],
     *,
@@ -500,6 +721,19 @@ def _query_one_metric(
     return observation
 
 
+def _parse_prometheus_response(response: Any) -> dict[str, Any]:
+    _reject_redirect(response, "Prometheus query")
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Prometheus returned invalid JSON.") from exc
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        message = payload.get("error") if isinstance(payload, dict) else "invalid response"
+        raise RuntimeError(f"Prometheus query failed: {sanitize_error_text(message)}")
+    return payload
+
+
 def _prometheus_query_range(
     url: str,
     *,
@@ -526,16 +760,7 @@ def _prometheus_query_range(
             },
             headers=headers,
         )
-    _reject_redirect(response, "Prometheus query")
-    response.raise_for_status()
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise RuntimeError("Prometheus returned invalid JSON.") from exc
-    if not isinstance(payload, dict) or payload.get("status") != "success":
-        message = payload.get("error") if isinstance(payload, dict) else "invalid response"
-        raise RuntimeError(f"Prometheus query failed: {sanitize_error_text(message)}")
-    return payload
+    return _parse_prometheus_response(response)
 
 
 def _metric_error_observation(metric: dict[str, Any], error: str) -> dict[str, Any]:

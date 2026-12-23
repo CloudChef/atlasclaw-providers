@@ -45,6 +45,9 @@ _STRONG_RESOURCE_LABELS = {
     "targetname",
 }
 _PROMQL_METRIC_NAME = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
+_CMP_RANGE_TEMPLATE = re.compile(
+    r"\$\{function\}\(\s*([^{}()]+?\{(?:\$\{label\}|[^{}])*\})\s*\[\s*\$\{rangeMin\}[a-zA-Z]?\s*\]\s*\)"
+)
 _PROMQL_SELECTOR = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)\{([^{}]*)\}")
 _PROMQL_IDENTIFIER = re.compile(
     r"(?<![a-zA-Z0-9_:])([a-zA-Z_:][a-zA-Z0-9_:]*)(?![a-zA-Z0-9_:])"
@@ -406,8 +409,17 @@ def build_scoped_metric_query(
         if value:
             applied_labels[str(label)] = value
 
-    rendered = definition
+    rendered = _CMP_RANGE_TEMPLATE.sub(r"\1", definition).strip()
     substituted_labels: set[str] = set()
+    if "${label}" in rendered:
+        applied_labels = applied_labels or _default_resource_labels(identity)
+        if applied_labels:
+            rendered = rendered.replace(
+                "${label}",
+                ",".join(f"{k}={_promql_string(v)}" for k, v in sorted(applied_labels.items())),
+            )
+            substituted_labels.update(applied_labels)
+
     for label, value in applied_labels.items():
         quoted_value = _promql_string(value)
         replacements = (f"{{{{{label}}}}}", f"${{{label}}}")
@@ -677,6 +689,25 @@ def _canonical_label(label: str) -> str:
     return aliases.get(normalized, label)
 
 
+def _default_resource_labels(identity: Mapping[str, str]) -> dict[str, str]:
+    """Select exact resource matchers when a CMP metric template omits metricLabels."""
+    for primary, companions in (
+        ("node_instance_id", ("deployment_id", "tenant_id")),
+        ("external_id", ("cloud_entry_id", "tenant_id")),
+        ("resource_id", ("tenant_id",)),
+    ):
+        value = str(identity.get(primary) or "").strip()
+        if not value:
+            continue
+        labels = {primary: value}
+        for key in companions:
+            companion_value = str(identity.get(key) or "").strip()
+            if companion_value:
+                labels[key] = companion_value
+        return labels
+    return {}
+
+
 def _promql_string(value: str) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
@@ -849,8 +880,8 @@ def _project_series_labels(
 def _looks_like_id_label(label: str) -> bool:
     return bool(
         re.search(
-            r"(?:^(?:id|uid|uuid|guid)$|[_-](?:id|uid|uuid|guid)$|"
-            r"(?:Id|ID|Uid|UID|Uuid|UUID|Guid|GUID)$)",
+            r"(?:^(?:ids?|uid|uuid|guid)$|[_-](?:ids?|uid|uuid|guid)$|"
+            r"(?:Ids?|IDs?|Uid|UID|Uuid|UUID|Guid|GUID)$)",
             label,
         )
     )

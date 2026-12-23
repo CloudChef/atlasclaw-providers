@@ -224,7 +224,7 @@ tool_resource_health_parameters: |
   }
 
 tool_operate_name: "smartcmp_operate_alert"
-tool_operate_description: "Perform validated status operations (mute, resolve, reopen) on one or more SmartCMP alerts. Always pass real SmartCMP alert IDs; resolve numbered result references from prior smartcmp_list_alerts metadata before calling."
+tool_operate_description: "Perform validated status operations (mute, resolve, reopen) on one or more SmartCMP alerts. Always pass real SmartCMP alert IDs; resolve numbered result references from prior smartcmp_list_alerts metadata before calling. Only ALERT_MUTED alerts can be reopened; never offer confirmation or call reopen for ALERT_RESOLVED alerts."
 tool_operate_entrypoint: "scripts/adapter.py:operate_alert"
 tool_operate_groups:
   - cmp
@@ -246,7 +246,7 @@ tool_operate_parameters: |
       "action": {
         "type": "string",
         "enum": ["mute", "resolve", "reopen"],
-        "description": "Status operation to perform on the target alert IDs."
+        "description": "Status operation to perform on the target alert IDs. reopen is only valid for ALERT_MUTED alerts, not ALERT_RESOLVED."
       }
     },
     "required": ["alert_ids", "action"]

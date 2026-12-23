@@ -58,6 +58,14 @@ def test_each_object_domain_returns_current_provider_capability_ids() -> None:
         "smartcmp.alarms.operate",
         "smartcmp.alarms.operate",
     )
+    assert tuple(op.operation_id for op in available_alert_operations({"id": "a1", "status": "ALERT_MUTED"})) == (
+        "analyze",
+        "resolve",
+        "reopen",
+    )
+    assert tuple(op.operation_id for op in available_alert_operations({"id": "a2", "status": "ALERT_RESOLVED"})) == (
+        "analyze",
+    )
     assert _capabilities(
         available_cost_operations(
             {

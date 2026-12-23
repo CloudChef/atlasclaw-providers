@@ -21,7 +21,7 @@ ACTION_STATUS_MAP = {
 ALERT_STATUS_OPERATIONS = {
     "ALERT_FIRING": ("mute", "resolve"),
     "ALERT_MUTED": ("resolve", "reopen"),
-    "ALERT_RESOLVED": ("reopen",),
+    "ALERT_RESOLVED": (),
 }
 DEFAULT_PAGE = 1
 DEFAULT_SIZE = 20
