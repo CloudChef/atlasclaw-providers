@@ -2211,7 +2211,8 @@ function renderBatchStandardsChecklistHtml(standards, preselectedSet) {
   `;
 }
 
-function bindBatchStandardsChecklistEvents(container, readyCount, onChange) {
+function bindBatchStandardsChecklistEvents(body, readyCount, onChange) {
+  const container = body.querySelector('.batch-dialog-root');
   if (!container || typeof container.addEventListener !== 'function') return;
   const updateHeaderAndNotify = () => {
     const allInputs = [...container.querySelectorAll('input[data-batch-std]')];
@@ -2236,7 +2237,7 @@ function bindBatchStandardsChecklistEvents(container, readyCount, onChange) {
     }
   });
   container.addEventListener('change', event => {
-    if (event.target.matches?.('input[data-batch-std], #batchAuditDeclarationCheck, #batchAuditResidualCheck, #batchConfirmDeclarationCheck, #batchConfirmResidualCheck')) {
+    if (event.target.matches?.('input[data-batch-std], #batchAuditDeclarationCheck, #batchAuditResidualCheck')) {
       updateHeaderAndNotify();
     }
   });
