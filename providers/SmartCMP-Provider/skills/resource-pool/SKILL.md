@@ -20,6 +20,7 @@ use_when:
   - User wants to search resource pools by keyword through the SmartCMP directory endpoint
 
 avoid_when:
+  - 用户询问存储扩容/容量使用率统计，或要求生成/导出/下载报表时，不要使用 resource-pool，应交由 report skill 处理。
   - User wants request-flow resource pools for a selected business group and component type (use request skill)
   - User wants to submit or modify a SmartCMP request (use request skill)
 
@@ -27,6 +28,7 @@ related:
   - datasource
   - request
 
+tool_list_avoid_when: [用户需要存储扩容评估或容量使用率统计, 用户需要生成或导出下载报表, 用户需要申请或修改资源]
 tool_list_name: "smartcmp_list_all_resource_pools"
 tool_list_description: "List SmartCMP resource pools from the standalone UI directory endpoint. ONLY for standalone browsing when user explicitly asks to view resource pools (查询资源池 / 列出资源池). NEVER call this tool during request or ticket submission workflows."
 tool_list_entrypoint: "scripts/list_all_resource_pools.py"

@@ -6,6 +6,9 @@ version: "1.0.0"
 
 # === LLM Context Fields (for Skill Discovery) ===
 keywords:
+  - report
+  - statistics
+  - 自定义报表
   - cloud management
   - multi-cloud
   - hybrid cloud
@@ -34,6 +37,7 @@ keywords:
   - CMP
 
 capabilities:
+  - Query cloud statistics and export custom downloadable reports
   - Browse available services, business groups, resource pools, resources, cloud hosts, host details, templates, and other reference data before making a request
   - Submit self-service requests for virtual machines, cloud resources, application environments, or ticket/work order services
   - View pending approvals and approve or reject service requests
@@ -45,6 +49,7 @@ capabilities:
   - Fetch resource details by ID, reuse the shared normalized resource view, and analyze lifecycle, patch, security, and configuration risk
 
 use_when:
+  - User needs interactive statistics or custom report downloads
   - User wants to request a VM, database, application environment, or other service catalog item
   - User wants to submit a ticket or work order for infrastructure or support needs
   - User asks what services, business groups, resource pools, resources, or cloud hosts are available before making a request
@@ -281,6 +286,7 @@ CMP_URL=https://cmp.example.com
 
 | Skill | Type | Description | Key Operations |
 |-------|------|-------------|----------------|
+| `report` | Statistics / Export | Interactive statistics and custom XLSX/CSV/Markdown downloads | `smartcmp_query_statistics`, `smartcmp_export_custom_report` |
 | `business-group` | Directory Query | Standalone listing of all business groups from the CMP UI directory endpoint | `smartcmp_list_all_business_groups` |
 | `resource-pool` | Directory Query | Standalone listing of all resource pools from the CMP UI directory endpoint | `smartcmp_list_all_resource_pools` |
 | `resource` | Directory Query | Standalone listing of all resources or all cloud hosts, plus one-host detail analysis via refresh-status | `smartcmp_list_resources`, `smartcmp_analyze_resource_detail` |
@@ -472,3 +478,14 @@ resource analysis workflows:
 | `[ERROR]` output | Script execution failed | Report to user; do NOT self-debug |
 
 > All scripts output structured data with named metadata blocks such as `##..._START## ... ##..._END##` for programmatic parsing.
+
+### report
+
+统计与导出严格分离。先查询，再按用户选择的维度和列组装 report 对象导出。
+
+```bash
+python skills/report/scripts/query_statistics.py --topic storage_expansion --threshold 80
+python skills/report/scripts/query_statistics.py --topic top_cost_resources --time-range last_month
+```
+
+导出格式、参数和目录要求见 [report Skill](skills/report/SKILL.md)。
