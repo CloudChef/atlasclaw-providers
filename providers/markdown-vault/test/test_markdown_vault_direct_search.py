@@ -234,6 +234,36 @@ def test_runtime_search_script_accepts_keywords_json(tmp_path: Path) -> None:
     assert "Rollback" in payload["results"][0]["text"]
 
 
+def test_direct_search_exposes_knowledge_no_and_valid_source_url_only(tmp_path: Path) -> None:
+    """Verify search returns knowledge_no and safe HTTP(S) source_url while omitting invalid URLs and UUIDs."""
+
+    config = _config(tmp_path)
+    source_url = "https://cmp.example.com/#/main/knowledge-base/retrieval/publish/37f8b989-8585-48ff-b241-b31cc0c8f38e"
+    (config.vault_path / "with-meta.md").write_text(
+        f"---\ntitle: Workflow Guide\nknowledge_id: 37f8b989-8585-48ff-b241-b31cc0c8f38e\n"
+        f"knowledge_no: KB20261218000001\naliases: [KB20261218000001]\nsource_url: {source_url}\n---\n"
+        "# Workflow Guide\nConfigure the workflow diagram first.\n",
+        encoding="utf-8",
+    )
+    (config.vault_path / "legacy-only-uuid.md").write_text(
+        "---\ntitle: Legacy Entry\nknowledge_id: 11111111-2222-3333-4444-555555555555\nsource_url: '#'\n---\n"
+        "# Legacy Entry\nLegacy body content.\n",
+        encoding="utf-8",
+    )
+
+    by_code = search_direct(
+        config, "KB20261218000001", keywords=["KB20261218000001"], limit=3, path_filter=None, tag_filter=None
+    )
+    hit = by_code["results"][0]
+    assert (hit["path"], hit["knowledge_no"], hit["source_url"]) == ("with-meta.md", "KB20261218000001", source_url)
+
+    legacy = search_direct(
+        config, "Legacy Entry", keywords=["Legacy Entry"], limit=3, path_filter=None, tag_filter=None
+    )["results"][0]
+    assert legacy["path"] == "legacy-only-uuid.md"
+    assert "knowledge_no" not in legacy and "source_url" not in legacy
+
+
 @pytest.mark.skipif(
     os.getenv("SMARTCMP_MARKDOWN_VAULT_VALIDATE") != "1",
     reason="SmartCMP local vault validation is opt-in.",

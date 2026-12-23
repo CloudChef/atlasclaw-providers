@@ -20,7 +20,7 @@ from uuid import uuid4
 import yaml
 
 from .vault_runtime.config import build_markdown_vault_config
-from .vault_runtime.direct_search import count_search_work_units, search_direct
+from .vault_runtime.direct_search import count_search_work_units, safe_http_url, search_direct
 from .vault_runtime.parser import _matches_glob
 from .vault_runtime.vault_io import (
     TRANSACTION_DIR_NAME as _TRANSACTION_DIR_NAME,
@@ -496,6 +496,13 @@ def _validate_snapshot(
         raise KnowledgeRuntimeError(422, "invalid_provider", "providerType must be markdown-vault")
 
     knowledge_id = _identifier(metadata.get("knowledgeId"), "knowledgeId")
+    raw_knowledge_no = metadata.get("knowledgeNo")
+    if raw_knowledge_no is not None and not isinstance(raw_knowledge_no, str):
+        raise KnowledgeRuntimeError(422, "invalid_metadata", "knowledgeNo must be a string")
+    knowledge_no = (raw_knowledge_no or "").strip()
+    if len(knowledge_no) > 200:
+        raise KnowledgeRuntimeError(422, "invalid_metadata", "knowledgeNo exceeds 200 characters")
+    source_url = _optional_source_url(metadata.get("sourceUrl"))
     title = str(metadata.get("title") or "").strip()
     if not title:
         raise KnowledgeRuntimeError(422, "invalid_metadata", "title is required")
@@ -593,6 +600,11 @@ def _validate_snapshot(
         raise KnowledgeRuntimeError(422, "unexpected_attachment", f"Unexpected attachment parts: {', '.join(extras)}")
 
     metadata["knowledgeId"] = knowledge_id
+    for key, value in (("knowledgeNo", knowledge_no), ("sourceUrl", source_url)):
+        if value:
+            metadata[key] = value
+        else:
+            metadata.pop(key, None)
     metadata["title"] = title
     metadata["targetPath"] = _target_path(metadata.get("targetPath"))
     metadata["attachments"] = [
@@ -1012,7 +1024,7 @@ async def _write_snapshot(
 
     tags, group_frontmatter = _group_metadata(metadata.get("group"))
     tags = [f"cmp-knowledge/{metadata['knowledgeId']}", *tags]
-    frontmatter = {
+    frontmatter: dict[str, Any] = {
         "title": metadata["title"],
         "source_system": "smartcmp",
         "knowledge_id": metadata["knowledgeId"],
@@ -1022,6 +1034,11 @@ async def _write_snapshot(
         "tags": tags,
         **group_frontmatter,
     }
+    if metadata.get("knowledgeNo"):
+        frontmatter["knowledge_no"] = metadata["knowledgeNo"]
+        frontmatter["aliases"] = [metadata["knowledgeNo"]]
+    if metadata.get("sourceUrl"):
+        frontmatter["source_url"] = metadata["sourceUrl"]
     index_text = _yaml_frontmatter(frontmatter)
     index_text += f"# {metadata['title']}\n\n{content_text.rstrip()}\n"
     if attachment_links:
@@ -1281,7 +1298,7 @@ def _document_response(target: Path, *, created: bool) -> dict[str, Any]:
         markdown = document_markdown_path.read_text(encoding="utf-8")
     except (OSError, json.JSONDecodeError) as exc:
         raise KnowledgeRuntimeError(500, "vault_read_failed", "Knowledge aggregate is incomplete") from exc
-    return {
+    response: dict[str, Any] = {
         "success": True,
         "created": created,
         "knowledgeId": manifest.get("knowledgeId"),
@@ -1294,6 +1311,10 @@ def _document_response(target: Path, *, created: bool) -> dict[str, Any]:
         "attachments": manifest.get("attachments", []),
         "content": markdown,
     }
+    for key in ("knowledgeNo", "sourceUrl"):
+        if manifest.get(key):
+            response[key] = str(manifest[key])
+    return response
 
 
 def _citation_for_result(vault_path: Path, item: dict[str, Any]) -> dict[str, Any] | None:
@@ -1318,6 +1339,9 @@ def _citation_for_result(vault_path: Path, item: dict[str, Any]) -> dict[str, An
             "targetPath": str(manifest.get("targetPath") or ""),
         }
     )
+    for key in ("knowledgeNo", "sourceUrl"):
+        if manifest.get(key):
+            citation[key] = str(manifest[key])
     relative_source = source_path.relative_to(document_root)
     relative_parts = relative_source.parts
     if len(relative_parts) >= 3 and relative_parts[0] == "attachments":
@@ -1529,6 +1553,21 @@ def _identifier(value: Any, name: str) -> str:
         return normalize_identifier(value, name)
     except ValueError as exc:
         raise KnowledgeRuntimeError(422, "invalid_identifier", str(exc)) from exc
+
+
+def _optional_source_url(value: Any) -> str:
+    """Validate an optional absolute HTTP(S) URL for opening the published source document."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise KnowledgeRuntimeError(422, "invalid_source_url", "sourceUrl must be a string")
+    normalized = value.strip()
+    if not normalized:
+        return ""
+    validated = safe_http_url(normalized)
+    if not validated:
+        raise KnowledgeRuntimeError(422, "invalid_source_url", "sourceUrl must be a valid HTTP(S) URL")
+    return validated
 
 
 def _checksum(value: Any, file_id: str) -> str:
