@@ -21,6 +21,9 @@ from _atlasclaw_adapter import (  # noqa: E402
     validate_list_page_size,
 )
 from _cost_object_actions import attach_cost_object_metadata  # noqa: E402
+from _dataset_adapter import execute_dataset  # noqa: E402
+from smartcmp_provider.models.cost import CostListQuery  # noqa: E402
+from smartcmp_provider.services.cost_optimization import summarize_cost_recommendations as summarize_cost_dataset  # noqa: E402
 from smartcmp_provider.domain.resource_resolution import (  # noqa: E402
     parse_resource_directory,
     resolve_single_resource,
@@ -116,6 +119,14 @@ async def list_recommendations(
             ),
             request=request,
         )
+    except (ValueError, RuntimeError) as error:
+        return tool_error(error)
+
+
+async def summarize_cost_recommendations(ctx: RunContext[Any], status: str = "ACTIVED") -> dict[str, Any]:
+    """Summarize recommendations for status; return potential savings, coverage, and ref or an error."""
+    try:
+        return await execute_dataset(ctx, summarize_cost_dataset, CostListQuery(filters={"status": status}))
     except (ValueError, RuntimeError) as error:
         return tool_error(error)
 

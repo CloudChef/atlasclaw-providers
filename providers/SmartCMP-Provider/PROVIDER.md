@@ -21,14 +21,9 @@ keywords:
   - tenant
   - department
   - project
-  - 租户
-  - 部门
-  - 项目
   - resource pool
   - recycle bin
   - permanent removal
-  - 回收站
-  - 永久卸除
   - approval
   - alarm
   - alert
@@ -43,14 +38,12 @@ keywords:
   - form schema
   - form designer
   - Angular form
-  - 表单
-  - 表单设计
   - infrastructure
   - cmp
   - CMP
 
 capabilities:
-  - Browse available services, business-group scopes such as tenant/租户/部门/BU/项目, resource pools, resources, cloud hosts, host details, templates, and other reference data before making a request
+  - Browse available services, business-group scopes such as tenant/department/BU/project, resource pools, resources, cloud hosts, host details, templates, and other reference data before making a request
   - Refresh, start, stop, restart, suspend, tear down, or permanently remove existing cloud resources or deployments after resolving one exact SmartCMP target
   - Submit self-service requests for virtual machines, cloud resources, application environments, or ticket/work order services
   - View pending approvals and approve or reject service requests
@@ -62,6 +55,7 @@ capabilities:
   - Fetch resource details by ID, reuse the shared normalized resource view, and analyze lifecycle, patch, security, and configuration risk
   - View the overall Security compliance posture and policy violations, analyze one Security violation, and explicitly mark its status FIXED without changing the resource
   - Generate, read, normalize, and refine SmartCMP Angular form schema JSON without saving forms to CMP
+  - Query bounded business statistics and optionally export custom XLSX, CSV, or Markdown reports to the authenticated user's workspace
 
 use_when:
   - User wants to request a VM, database, application environment, or other service catalog item
@@ -77,6 +71,7 @@ use_when:
   - User wants to analyze one existing resource by exact name or visible list index for Security risk and associated violations
   - User wants to view Security compliance, list or analyze Security violations, or mark a manually remediated violation FIXED
   - User wants to create, inspect, normalize, or improve a SmartCMP Angular form schema
+  - User wants statistics, storage utilization analysis, resource cost rankings, or downloadable reports
 
 avoid_when:
   - User wants generic issue tracking outside cloud service requests (use Jira provider)
@@ -310,15 +305,17 @@ CMP_URL=https://cmp.example.com
 
 | Skill | Type | Description | Key Operations |
 |-------|------|-------------|----------------|
-| `resource-pool` | Directory Query | Standalone listing of all resource pools from the CMP UI directory endpoint | `smartcmp_list_all_resource_pools` |
+| `resource-pool` | Directory + Capacity | List pools and query normalized capacity ratios, status thresholds, and chainable datasets | `smartcmp_list_all_resource_pools`, `smartcmp_get_resource_pool_usage` |
+| `report` | Builtin Reports + Export | Query native reports and export arbitrary scoped datasets or inline tables | `smartcmp_query_builtin_report`, `smartcmp_export_custom_report` |
+| `billing` | Billing Analysis | Group/rank costs and trends with exact server totals and stable dimension identities | `smartcmp_query_billing_analysis` |
 | `resource` | Query + Analysis + Day2 Operation | List and inspect resources, analyze one resource's Security posture and associated violations, discover current-user operations, browse recycle-bin resources, and execute confirmed resource or permanent-removal operations | `smartcmp_list_all_resource`, `smartcmp_resource_detail`, `smartcmp_analyze_resource_security`, `smartcmp_list_resource_security_violations`, `smartcmp_list_resource_operations`, `smartcmp_operate_resource`, `smartcmp_list_recycled_resources`, `smartcmp_permanently_remove_recycled_resource` |
 | `datasource` | Data Query | Read-only business-group, application, component, template and image directories | `smartcmp_list_all_business_groups`, `smartcmp_list_applications`, `smartcmp_list_components`, `smartcmp_query_logical_templates`, `smartcmp_query_images` |
 | `request` | Provisioning | Cloud resource provisioning requests that select a logical template, then follow the generated instruction's physical-template or cloud-image branch | `smartcmp_list_services`, `smartcmp_get_request_catalog`, `smartcmp_list_logical_templates`, `smartcmp_list_physical_templates`, `smartcmp_list_images`, `smartcmp_submit_request`, `smartcmp_get_request_status` |
 | `approval` | Workflow | Approval workflow management | `smartcmp_list_pending`, `smartcmp_get_request_detail`, `smartcmp_analyze_approval_request`, `smartcmp_approve`, `smartcmp_reject` |
-| `alarm` | Monitoring | Alarm workflows plus component-model-driven resource health evidence | `smartcmp_list_alerts`, `smartcmp_analyze_alert`, `analyze_resource_health`, `smartcmp_operate_alert` |
+| `alarm` | Monitoring | Alarm workflows plus component-model-driven resource health evidence | `smartcmp_list_alerts`, `smartcmp_summarize_alerts`, `smartcmp_analyze_alert`, `analyze_resource_health`, `smartcmp_operate_alert` |
 | `preapproval-agent` | Agent | Autonomous approval pre-review | Webhook-triggered, policy-based decisions |
 | `request-decomposition-agent` | Agent | Transform natural-language requirements into request drafts | NL parsing, multi-skill orchestration |
-| `cost-optimization` | Optimization | Analyze savings opportunities and execute platform-native fixes | `smartcmp_list_cost_recommendations`, `smartcmp_analyze_cost_recommendation`, `smartcmp_analyze_resource_cost`, `smartcmp_execute_cost_optimization`, `smartcmp_track_cost_optimization` |
+| `cost-optimization` | Optimization | Analyze savings opportunities and execute platform-native fixes | `smartcmp_summarize_cost_recommendations`, `smartcmp_list_cost_recommendations`, `smartcmp_analyze_cost_recommendation`, `smartcmp_analyze_resource_cost`, `smartcmp_execute_cost_optimization`, `smartcmp_track_cost_optimization` |
 | `security-compliance` | Analysis + Status Handling | View the Security posture and violations, analyze one violation, and explicitly mark its status FIXED without remediating the resource | `smartcmp_get_security_overview`, `smartcmp_list_security_violations`, `smartcmp_analyze_security_violation`, `smartcmp_mark_security_violation_fixed` |
 | `form-designer` | Form Design | Generate, read, normalize, and refine SmartCMP Angular form schema JSON without saving CMP forms | `smartcmp_read_current_form_schema`, `smartcmp_read_form_schema`, `smartcmp_design_form_schema` |
 
@@ -327,10 +324,54 @@ CMP_URL=https://cmp.example.com
 The names below are AtlasClaw Tools. Their `SKILL.md` entrypoints use
 `file.py:method`; handler files are not standalone CLI commands.
 
+#### report
+
+Reporting has three independent layers: builtin SmartCMP reports, atomic data-domain queries,
+and a general exporter. Query tools return summaries, previews, coverage, and opaque dataset_ref
+values. The exporter never performs domain queries. All new query/export tools use
+`result_mode: llm` and `capability_class: provider:smartcmp`.
+
+`smartcmp_query_builtin_report` accepts only overview_resource, overview_all_resource,
+expired_resource, ippool, vsphere_storage, cost_center_charge, and public_cloud_account_cost.
+The last two accept endpoint-specific IDs and startDate/endDate. Single all-empty placeholder
+rows are removed; valid zero values are retained.
+
+Use `smartcmp_export_custom_report` with title, output_format (xlsx/csv/md), optional filename
+and summary, plus dataset_refs and/or inline sections. References can specify sheet_name.
+XLSX and Markdown preserve per-sheet source_tool, as_of, coverage, query parameters, units,
+and partial-data warnings. CSV permits one table and preserves provenance in a companion
+metadata file. XLSX requires `smartcmp-provider[report]`. Filenames are validated, formula
+cells are neutralized, and existing files are never overwritten.
+
+Snapshots live internally under the trusted user's work directory in `.smartcmp_datasets`.
+Only random `ds_<uuid4_hex>` references are exposed. Reads verify user_id, tenant_id,
+instance_name, session_key, and a 30-minute lifetime. Missing scope, missing/expired refs,
+and mismatches fail explicitly without re-querying. The store caps snapshots at 10,000 rows
+and 8 MiB and lazily cleans expired files. Filesystem paths and arbitrary URLs are never refs.
+
+#### billing
+
+Use `smartcmp_query_billing_analysis` for TOP_SPEND, COST_AGGREGATE, or COST_TREND.
+The default is top 10 by externalId for last month; top_number is capped at 100.
+Supported dimensions are externalId, externalName, resourceId, businessGroupId, projectId,
+cloudEntryId, ownerId, and chargeModelType. Named UTC periods and inclusive custom dates,
+DAY/WEEK/MONTH intervals, and business-group/project/cloud-entry/owner filters are supported.
+
+The operation POSTs `/bills/analysis-chart-data` directly. Rows are keyed by dimension and
+raw group key, with date buckets for trends. Permission-filtered batch directory lookup
+resolves business groups, projects, and owners; missing/conflicting labels retain cost and
+raw keys with unresolved/ambiguous status. Server totalAmount is preserved exactly; a top-N
+chart total is not represented as a full-ledger total. Chain dataset_ref into the exporter.
+
 #### resource-pool
 
+Use `smartcmp_get_resource_pool_usage` for `/stats/resource-bundles/usage`. Ratios stay in
+0..1; invalid/zero/unlimited storage totals are unknown. Sort by storage/cpu/memory/server
+and classify using percentage thresholds (80 warning, 90 critical by default).
+The response includes status counts, preview, coverage, and dataset_ref.
+
 List all resource pools directly from the CMP UI directory endpoint. Use this
-when the user says "查询可用的资源池", "查询资源池", or "列出所有的资源池" and does
+when the user asks to list or search resource pools and does
 not want to enter the request workflow.
 
 Use `smartcmp_list_all_resource_pools`, optionally with `query_value`.
@@ -341,10 +382,7 @@ List all resources or all cloud hosts directly from the CMP UI list endpoint,
 inspect one cloud host by resource ID with the `/nodes/{id}/view` evidence view, and
 list or execute explicitly supported operations on existing resources or their
 recycled deployments.
-Use this when the user says "查看我的云资源", "查看所有资源", "查看我的云主机",
-"查看所有云主机", "查看某个云主机详情", "分析某个云主机属性",
-"查看可执行操作", "执行资源操作", "云资源开机", "云资源关机", "启动云主机",
-"停止云主机", "卸除资源", or "从回收站永久卸除资源".
+Use this for resource and VM browsing, details, available operations, confirmed lifecycle actions, and permanent recycle-bin removal.
 
 Use `smartcmp_list_all_resource`, `smartcmp_resource_detail`,
 `smartcmp_analyze_resource_security`,
@@ -397,7 +435,7 @@ permanent removal completed.
 
 Query reference data (read-only). Use for business-group scopes, applications,
 components, templates, and images. Treat SmartCMP `business group` as the same scope users may
-call tenant, 租户, 部门, BU, Department, 项目, or Project. Standalone
+call tenant, BU, Department, or Project. Standalone
 resource-pool queries still belong to `resource-pool`, and list-style resource
 browsing belongs to `resource`.
 
@@ -428,6 +466,11 @@ Use `smartcmp_list_pending`, `smartcmp_get_request_detail`,
 
 #### alarm
 
+`smartcmp_summarize_alerts` defaults to unresolved firing/muted alerts without a lookback
+cutoff. Only explicit days adds a time filter. It paginates up to 20 x 50 rows and counts
+distinct affected entities by (targetEntityType, targetEntityId), separately reporting missing
+identity. Severity breakdown, coverage, and dataset_ref support follow-up export.
+
 Inspect and analyze alarm alerts, collect component-specific monitoring
 evidence for LLM resource health analysis, and optionally operate on alert
 status when appropriate. Resource health analysis does not require an alert and
@@ -444,6 +487,11 @@ hard-coded metric list. The handler emits facts and time-series statistics; the
 AtlasClaw LLM supplies the `healthy`, `abnormal`, or `indeterminate` judgment.
 
 #### cost-optimization
+
+`smartcmp_summarize_cost_recommendations` collects at most 20 x 50 rows with page 0 as the
+first page. It reports counts, known potential monthly savings, annualized savings (x12),
+unknown-saving counts, and policy/type breakdown. Partial collection is explicit and
+recommendation savings may overlap. Pass dataset_ref to the general exporter.
 
 Analyze optimization recommendations from discovery through remediation
 tracking. The analysis layer can explain common public-cloud best practices for

@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+report = ["openpyxl>=3.1.5"]
 dev = [
     "pytest>=8,<10",
     "pytest-asyncio>=0.24,<2",

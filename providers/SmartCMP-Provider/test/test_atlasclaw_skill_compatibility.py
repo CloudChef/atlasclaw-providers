@@ -21,6 +21,8 @@ PROVIDER_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_ROOT = PROVIDER_ROOT / "skills"
 BOOTSTRAP_PATH = SKILLS_ROOT / "shared" / "scripts" / "_provider_bootstrap.py"
 EXPECTED_SKILL_PATHS = {
+    "billing/SKILL.md",
+    "report/SKILL.md",
     "alarm/SKILL.md",
     "approval/SKILL.md",
     "component-script-designer/SKILL.md",
@@ -37,6 +39,12 @@ EXPECTED_SKILL_PATHS = {
     "security-compliance/SKILL.md",
 }
 EXPECTED_TOOL_NAMES = {
+    "smartcmp_query_builtin_report",
+    "smartcmp_export_custom_report",
+    "smartcmp_query_billing_analysis",
+    "smartcmp_get_resource_pool_usage",
+    "smartcmp_summarize_alerts",
+    "smartcmp_summarize_cost_recommendations",
     "analyze_resource_health",
     "smartcmp_analyze_alert",
     "smartcmp_analyze_approval_request",

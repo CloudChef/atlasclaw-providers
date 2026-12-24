@@ -151,6 +151,7 @@ def normalize_resource_summary(item: dict[str, Any]) -> dict[str, Any]:
         "monitorEnabled": item.get("monitorEnabled"),
         "externalId": item.get("externalId", ""),
         "nodeInstanceId": item.get("nodeInstanceId", ""),
+        **{key: item[key] for key in ("type", "cloudEntryType") if key in item},
     }
 
 

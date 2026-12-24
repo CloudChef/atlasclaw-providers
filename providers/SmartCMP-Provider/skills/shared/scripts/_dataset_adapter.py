@@ -1,0 +1,94 @@
+"""AtlasClaw scope binding and compact dataset projection for reporting tools."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from _atlasclaw_adapter import RunContext, execute_with_request, tool_result
+from smartcmp_provider.domain.reports import _display, _label, _markdown_cell, is_reserved_basename
+from smartcmp_provider.services.dataset_store import DatasetScope, DatasetStore
+
+
+def trusted_work_dir(ctx: RunContext[Any]) -> Path:
+    deps = getattr(ctx, "deps", None)
+    manager = getattr(deps, "session_manager", None)
+    workspace_path = getattr(manager, "workspace_path", None)
+    user_id = getattr(getattr(deps, "user_info", None), "user_id", None)
+    if not isinstance(workspace_path, (str, Path)) or not str(workspace_path).strip():
+        raise ValueError("A trusted session manager workspace path is required for report export.")
+    if (
+        not isinstance(user_id, str) or not user_id.strip() or user_id != user_id.strip()
+        or user_id.casefold() in ("anonymous", "atlasclaw-user", ".")
+        or any(token in user_id for token in ("/", "\\", "..", ":", "\x00", '<', '>', '"', '|', '?', '*'))
+        or any(ord(char) < 32 for char in user_id) or user_id.endswith((".", " "))
+        or is_reserved_basename(user_id)
+    ):
+        raise ValueError("A trusted, non-anonymous user ID without path components is required.")
+    workspace = Path(workspace_path).absolute()
+    if ".." in workspace.parts:
+        raise ValueError("The workspace path must not contain parent traversal.")
+    # Reject links before resolution so an existing redirect cannot become trusted.
+    for path in (*reversed(workspace.parents), workspace):
+        if path.is_symlink() or (path.exists() and getattr(path.lstat(), "st_file_attributes", 0) & 0x400):
+            raise ValueError("The workspace must not contain symbolic links or reparse points.")
+    root = workspace.resolve()
+    current = workspace
+    for part in ("users", user_id, "work_dir"):
+        current = current / part
+        if current.is_symlink() or (current.exists() and getattr(current.lstat(), "st_file_attributes", 0) & 0x400):
+            raise ValueError("The report workspace must not contain symbolic links or reparse points.")
+        if not current.resolve().is_relative_to(root):
+            raise ValueError("The report directory must remain inside the trusted workspace.")
+        current.mkdir(parents=False, exist_ok=True)
+        if current.is_symlink() or getattr(current.lstat(), "st_file_attributes", 0) & 0x400:
+            raise ValueError("The report workspace must not contain symbolic links or reparse points.")
+        if not current.resolve().is_relative_to(root):
+            raise ValueError("The report directory must remain inside the trusted workspace.")
+    return current
+
+
+
+def dataset_store(ctx: RunContext[Any]) -> DatasetStore:
+    """Bind trusted runtime scope to storage; missing identity or session raises ValueError."""
+    deps = getattr(ctx, "deps", None)
+    info = getattr(deps, "user_info", None)
+    extra = getattr(deps, "extra", None)
+    if not isinstance(extra, dict):
+        raise ValueError("Dataset scope requires a selected provider instance.")
+    scope = DatasetScope(user_id=getattr(info, "user_id", None), tenant_id=getattr(info, "tenant_id", None),
+                         instance_name=extra.get("provider_instance_name"),
+                         session_key=getattr(deps, "session_key", None))
+    try:
+        return DatasetStore(trusted_work_dir(ctx), scope)
+    except OSError:
+        raise ValueError("Dataset workspace is unavailable.") from None
+
+
+async def execute_dataset(ctx: RunContext[Any], operation: Any, query: Any) -> dict[str, Any]:
+    """Execute a query, persist its snapshot, and return summary/preview/ref; failures propagate."""
+    store = dataset_store(ctx)
+    dataset, request = await execute_with_request(ctx, operation, query)
+    if request.context.instance.name != store.scope.instance_name:
+        raise ValueError("Dataset instance scope mismatch.")
+    reference = store.save(dataset)
+    data = dataset.model_dump(mode="json")
+    summary = dict(data["summary"])
+    for key, value in list(summary.items()):
+        if isinstance(value, list) and len(value) > 10:
+            summary[key] = value[:10]
+            summary[key + "_preview_omitted"] = len(value) - 10
+    preview = [{key: (_display(value)[:300] if isinstance(value, (str, dict, list)) else value)
+                for key, value in row.items()} for row in data["rows"][:10]]
+    payload = {"dataset_ref": reference, "summary": summary, "preview": preview,
+               "coverage": data["coverage"], "unit": dataset.unit, "currency": dataset.currency}
+    coverage = dataset.coverage
+    lines = [f"{dataset.title}: {coverage.fetched} rows; coverage {'complete' if coverage.complete else 'partial'}.",
+             coverage.reason or "", f"Dataset reference: `{reference}`.", ""]
+    lines.extend(f"- {_label(key)}: {_markdown_cell(value)}" for key, value in summary.items())
+    if preview:
+        lines.extend(["", "| " + " | ".join(_markdown_cell(_label(key)) for key in dataset.columns) + " |",
+                      "| " + " | ".join("---" for _ in dataset.columns) + " |"])
+        lines.extend("| " + " | ".join(_markdown_cell(row.get(key)) for key in dataset.columns) + " |" for row in preview)
+    text = "\n".join(lines)
+    return tool_result(payload, summary=text, internal={"dataset_ref": reference, "coverage": data["coverage"]}, request=request)

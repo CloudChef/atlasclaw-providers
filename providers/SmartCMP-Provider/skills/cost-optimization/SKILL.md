@@ -46,12 +46,13 @@ related:
   - security-compliance
 
 tool_list_name: "smartcmp_list_cost_recommendations"
-tool_list_description: "List SmartCMP cost optimization recommendations with optional related policy counts."
+tool_list_description: "List cost recommendations. Chain returned IDs into recommendation analysis; use smartcmp_summarize_cost_recommendations for coverage and dataset_ref exports."
 tool_list_entrypoint: "scripts/adapter.py:list_recommendations"
 tool_list_groups:
   - cmp
   - finops
 tool_list_capability_class: "provider:smartcmp"
+tool_list_result_mode: "llm"
 tool_list_priority: 100
 tool_list_parameters: |
   {
@@ -70,12 +71,13 @@ tool_list_parameters: |
     }
   }
 tool_analyze_name: "smartcmp_analyze_cost_recommendation"
-tool_analyze_description: "Analyze one SmartCMP cost optimization recommendation with multi-dimensional insights, datasource-enriched resource context, risk assessment, saving priority, and best practice guidance."
+tool_analyze_description: "Analyze a verified recommendation ID with resource context and savings evidence. Chain IDs from list results; use smartcmp_summarize_cost_recommendations for dataset_ref exports."
 tool_analyze_entrypoint: "scripts/adapter.py:analyze_recommendation"
 tool_analyze_groups:
   - cmp
   - finops
 tool_analyze_capability_class: "provider:smartcmp"
+tool_analyze_result_mode: "llm"
 tool_analyze_priority: 120
 tool_analyze_parameters: |
   {
@@ -89,7 +91,7 @@ tool_analyze_parameters: |
     "required": ["violation_id"]
   }
 tool_resource_analyze_name: "smartcmp_analyze_resource_cost"
-tool_resource_analyze_description: "Collect read-only SmartCMP cost evidence for one resource, correlate enabled applicable cost policies, latest resource executions, and active violations, then use the LLM to distinguish platform-confirmed findings from model-only optimization potential. Prefer resource_name or a visible resource_index with recent smartcmp_list_all_resource metadata; resource_id is an internal compatibility input only. Never claim that COMPLIANCE without explicit complete evidence means the resource has no optimization opportunity, never invent a saving amount, and never remediate from model-only evidence."
+tool_resource_analyze_description: "Collect cost evidence for one exact resource. Chain resource IDs from directory results; distinguish confirmed findings from inferred potential. Use smartcmp_summarize_cost_recommendations for dataset_ref exports."
 tool_resource_analyze_entrypoint: "scripts/adapter.py:analyze_resource_cost"
 tool_resource_analyze_groups:
   - cmp
@@ -140,12 +142,13 @@ tool_execute_parameters: |
     "required": ["violation_id"]
   }
 tool_track_name: "smartcmp_track_cost_optimization"
-tool_track_description: "Track SmartCMP cost optimization remediation progress."
+tool_track_description: "Track remediation progress for a verified recommendation ID. Chain the ID from prior optimization results; this status query does not create a dataset_ref."
 tool_track_entrypoint: "scripts/adapter.py:track_execution"
 tool_track_groups:
   - cmp
   - finops
 tool_track_capability_class: "provider:smartcmp"
+tool_track_result_mode: "llm"
 tool_track_priority: 130
 tool_track_parameters: |
   {
@@ -157,6 +160,28 @@ tool_track_parameters: |
       }
     },
     "required": ["violation_id"]
+  }
+
+tool_summary_name: "smartcmp_summarize_cost_recommendations"
+tool_summary_description: "Summarize recommendation counts and potential monthly/annual savings. Returns coverage and dataset_ref for chaining into smartcmp_export_custom_report."
+tool_summary_entrypoint: "scripts/adapter.py:summarize_cost_recommendations"
+tool_summary_groups:
+  - cmp
+  - report
+tool_summary_capability_class: "provider:smartcmp"
+tool_summary_priority: 125
+tool_summary_result_mode: "llm"
+tool_summary_parameters: |
+  {
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": "string",
+        "default": "ACTIVED"
+      }
+    },
+    "required": [],
+    "additionalProperties": false
   }
 ---
 
@@ -233,3 +258,13 @@ recommendation includes `resourceId`.
   downstream recommendations.
 - If resource lookup is unavailable, continue with policy/violation analysis as
   a best-effort degradation path.
+
+## Recommendation summaries
+
+Use `smartcmp_summarize_cost_recommendations` for bounded recommendation counts and potential savings. The default status is ACTIVED. Fetch at most 20 pages of 50 rows, starting at page 0, within 75 seconds. Monthly savings are summed only when known; annual potential is monthly times 12. Policy/type breakdowns retain unknown-value counts. Savings are potential and may overlap across recommendations; they are not realized savings. Export all collected rows via dataset_ref and disclose partial coverage.
+
+## Detailed query guidance
+
+### Resource Analyze guidance
+
+Collect read-only SmartCMP cost evidence for one resource, correlate enabled applicable cost policies, latest resource executions, and active violations, then use the LLM to distinguish platform-confirmed findings from model-only optimization potential. Prefer resource_name or a visible resource_index with recent smartcmp_list_all_resource metadata; resource_id is an internal compatibility input only. Never claim that COMPLIANCE without explicit complete evidence means the resource has no optimization opportunity, never invent a saving amount, and never remediate from model-only evidence.
