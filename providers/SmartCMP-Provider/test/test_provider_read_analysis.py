@@ -153,7 +153,8 @@ def test_directory_operations_preserve_explicit_paths_and_filters():
         ),
         (
             "GET",
-            "https://cmp.example.com/platform-api/groups?businessGroupIds=bg-1",
+            "https://cmp.example.com/platform-api/groups?query&page=1&size=50"
+            "&businessGroupIds=bg-1",
         ),
         (
             "GET",
@@ -161,6 +162,28 @@ def test_directory_operations_preserve_explicit_paths_and_filters():
             "resourceType=resource.vm",
         ),
     ]
+
+
+def test_list_applications_supports_global_and_bg_name_queries():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if "/business-groups/" in request.url.path:
+            rows = [] if request.url.params.get("queryValue") == "Missing" else [{"id": "bg-1", "name": "MyBG"}]
+            return httpx.Response(200, json={"content": rows, "totalElements": len(rows)}, request=request)
+        return httpx.Response(200, json={"content": [{"id": "app-1", "name": "App-A"}], "totalElements": 1}, request=request)
+
+    async def invoke():
+        async with SmartCmpClient(make_request(), transport=httpx.MockTransport(handler)) as client:
+            assert (await list_applications(client, ApplicationListQuery())).total == 1
+            assert (await list_applications(client, ApplicationListQuery(business_group_name="MyBG"))).total == 1
+            with pytest.raises(SmartCmpValidationError, match="No accessible business group"):
+                await list_applications(client, ApplicationListQuery(business_group_name="Missing"))
+
+    asyncio.run(invoke())
+    assert seen[0].endswith("/groups?query&page=1&size=50")
+    assert seen[2].endswith("/groups?query&page=1&size=50&businessGroupIds=bg-1")
 
 
 def test_component_singleton_is_compact_instead_of_becoming_an_empty_list():

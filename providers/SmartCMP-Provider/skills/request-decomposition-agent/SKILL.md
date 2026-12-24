@@ -4,6 +4,81 @@ description: "Request decomposition agent. Split broad natural-language infrastr
 provider_type: "smartcmp"
 instance_required: "true"
 
+tool_list_services_name: "smartcmp_decompose_list_services"
+tool_list_services_read_only: true
+tool_list_services_description: "List available SmartCMP service catalogs so the request decomposition agent can match each decomposed sub-request to a catalog UUID."
+tool_list_services_entrypoint: "../request/scripts/adapter.py:list_services"
+tool_list_services_groups:
+  - cmp
+  - request
+tool_list_services_capability_class: "provider:smartcmp"
+tool_list_services_priority: 100
+tool_list_services_result_mode: "llm"
+tool_list_services_parameters: |
+  {
+    "type": "object",
+    "properties": {
+      "keyword": {
+        "type": "string",
+        "description": "Optional keyword to filter service catalogs."
+      }
+    }
+  }
+
+tool_catalog_detail_name: "smartcmp_decompose_get_request_catalog"
+tool_catalog_detail_read_only: true
+tool_catalog_detail_description: "Load normalized request-field instructions for one catalog selected from smartcmp_decompose_list_services using its catalog metadata UUID."
+tool_catalog_detail_entrypoint: "../request/scripts/adapter.py:get_request_catalog"
+tool_catalog_detail_groups:
+  - cmp
+  - request
+tool_catalog_detail_capability_class: "provider:smartcmp"
+tool_catalog_detail_priority: 105
+tool_catalog_detail_result_mode: "llm"
+tool_catalog_detail_cli_positional:
+  - catalog_id
+tool_catalog_detail_parameters: |
+  {
+    "type": "object",
+    "properties": {
+      "catalog_id": {
+        "type": "string",
+        "description": "REQUIRED. Selected catalog UUID from smartcmp_decompose_list_services metadata."
+      }
+    },
+    "required": ["catalog_id"]
+  }
+
+tool_submit_name: "smartcmp_decompose_submit_request"
+tool_submit_description: "Submit one decomposed child request to SmartCMP when submission_mode=submit is authorized by an authenticated webhook dispatch. Never call this tool in interactive chat draft mode or when key required fields are unresolved."
+tool_submit_entrypoint: "../request/scripts/adapter.py:submit"
+tool_submit_groups:
+  - cmp
+  - request
+  - mutation
+tool_submit_capability_class: "provider:smartcmp"
+tool_submit_priority: 160
+tool_submit_result_mode: "llm"
+tool_submit_cli_positional: []
+tool_submit_cli_flag_overrides:
+  json_body: "--json"
+tool_submit_parameters: |
+  {
+    "type": "object",
+    "properties": {
+      "json_body": {
+        "type": "string",
+        "description": "REQUIRED. Complete unmasked SmartCMP request JSON string for one decomposed child request."
+      },
+      "resource_bundle_selections": {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "description": "Optional trace-bound pool evidence keyed by resourceSpecs[].node."
+      }
+    },
+    "required": ["json_body"]
+  }
+
 # === LLM Context Fields ===
 triggers:
   - infrastructure request
@@ -108,20 +183,20 @@ creator of the submitted child requests.
 | `submission_mode` | string | No | `draft` (default), `review_required`, or `submit` |
 
 **Validation Rules:**
-- If `request_text` is empty -> **Stop immediately**
-- If `agent_identity` != `agent-request-orchestrator` -> **Stop immediately**
+- If `request_text` (or the user request in chat) is empty -> **Stop immediately**
+- In webhook-driven dispatch, if `agent_identity` != `agent-request-orchestrator` -> **Stop immediately** (interactive chat turns do not pass `agent_identity` and default to `submission_mode=draft`)
 - If `submission_mode=submit` outside an authenticated webhook dispatch (neither a robot profile nor an authenticated user access token webhook) -> **Stop before submitting**
 
 ## Orchestrated Skills
 
-This agent accesses SmartCMP only through the provider tools selected by
+This agent accesses SmartCMP only through its declared provider tools selected by
 AtlasClaw runtime:
 
 | Skill | Purpose |
 |-------|---------|
-| `smartcmp_list_services` | List available service catalogs |
-| `smartcmp_get_request_catalog` | Load the selected catalog's request fields |
-| `smartcmp_submit_request` | Submit assembled requests when the mode allows it |
+| `smartcmp_decompose_list_services` | List available service catalogs |
+| `smartcmp_decompose_get_request_catalog` | Load the selected catalog's request fields |
+| `smartcmp_decompose_submit_request` | Submit assembled requests when the mode allows it |
 
 ## Workflow
 
@@ -137,9 +212,9 @@ AtlasClaw runtime:
 3. Split into sub-requests
    - One per CMP-executable unit
 4. Match to CMP catalog
-   - Use smartcmp_list_services to find suitable entries
+   - Use smartcmp_decompose_list_services to find suitable entries
 5. Fetch target schema
-   - Use the selected catalog UUID with smartcmp_get_request_catalog
+   - Use the selected catalog UUID with smartcmp_decompose_get_request_catalog
    - Use the returned detail metadata to determine required fields
 6. Build request payloads
    - Resolved parameters
@@ -148,7 +223,7 @@ AtlasClaw runtime:
 7. Execute based on mode
    - draft -> Return candidates, stop
    - review_required -> Create artifacts for human adjustment
-   - submit -> Submit child requests using the selected robot/admin credential
+   - submit -> Submit child requests via smartcmp_decompose_submit_request using the selected authorized credential
 8. Return decomposition plan
 ```
 

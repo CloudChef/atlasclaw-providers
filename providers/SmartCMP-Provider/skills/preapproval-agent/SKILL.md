@@ -232,7 +232,7 @@ This agent does NOT access the platform directly. It orchestrates:
 | Skill | Purpose |
 |-------|---------|
 | `smartcmp_preapproval_get_request_detail` | Fetch pending approval details |
-| `smartcmp_preapproval_get_catalog_detail` | Fetch the service catalog/card Markdown by `catalogId` |
+| `smartcmp_preapproval_get_catalog_detail` | Fetch the service catalog/card Markdown by `request.catalog_id` |
 | `smartcmp_preapproval_analyze_request` | Run the shared read-only pre-approval evaluator |
 | `smartcmp_preapproval_approve` | Execute approval with reason |
 | `smartcmp_preapproval_reject` | Execute rejection with reason |
@@ -245,7 +245,8 @@ This agent does NOT access the platform directly. It orchestrates:
    └── Verify request_id exists
          ↓
 2. Fetch Approval Context
-   └── smartcmp_preapproval_get_request_detail → Verify request_id
+   ├── smartcmp_preapproval_get_request_detail → Verify request_id and read request.catalog_id
+   └── smartcmp_preapproval_get_catalog_detail → Fetch catalog/card Markdown by request.catalog_id
          ↓
 3. Build Review Summary
    ├── Service/request name
@@ -278,7 +279,7 @@ The analysis result is advisory. This agent is the only component in this workfl
 
 ## Catalog Policy Override
 
-For every pending approval, fetch the service catalog/card by the `catalogId` returned from approval metadata. If `catalogId` is missing, fail closed and do not approve.
+For every pending approval, fetch the service catalog/card using `request.catalog_id` returned from approval detail. If `request.catalog_id` is missing, fail closed and do not approve.
 
 If the catalog Markdown contains `# Pre Approval Instructions`, that section is the authoritative approval policy for this request. Also accept `# Preapproval Instructions` and `# Pre-Approval Instructions` as heading variants.
 

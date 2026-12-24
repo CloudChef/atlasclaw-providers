@@ -19,6 +19,7 @@ from smartcmp_provider.models.views import (
 )
 from smartcmp_provider.domain.approval_context import (
     available_approval_operations,
+    extract_catalog_id,
     get_approver_info,
 )
 from smartcmp_provider.domain.approval_validation import request_ids_from_item
@@ -135,6 +136,7 @@ def project_approval_item(
     return ApprovalRequestEvidence(
         request_id=visible_request_id,
         name=_text(item.get("name")),
+        catalog_id=extract_catalog_id(item),
         catalog_name=_text(item.get("catalogName")),
         description=_text(item.get("description")),
         state=_text(activity.get("state") or item.get("state")),

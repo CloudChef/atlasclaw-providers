@@ -81,19 +81,26 @@ async def list_all_business_groups(
 
 async def list_applications(
     ctx: RunContext[Any],
-    business_group_id: str,
+    business_group_id: str | None = None,
+    business_group_name: str | None = None,
 ) -> dict[str, Any]:
-    """List applications for one explicit SmartCMP business group."""
+    """List applications visible to the current principal or one business group."""
 
     try:
         result, request = await execute_with_request(
             ctx,
             list_applications_operation,
-            ApplicationListQuery(business_group_id=business_group_id),
+            ApplicationListQuery(
+                business_group_id=business_group_id or "",
+                business_group_name=business_group_name or "",
+            ),
         )
         return tool_result(
             result,
-            summary=f"Found {result.total or len(result.items)} applications.",
+            summary=_format_application_output(
+                result.items,
+                total=result.total if result.total is not None else len(result.items),
+            ),
             internal=list_workflow_internal(
                 result.items,
                 fields=("id", "name"),
@@ -103,6 +110,18 @@ async def list_applications(
         )
     except (ValueError, RuntimeError) as error:
         return tool_error(error)
+
+
+def _format_application_output(items: tuple[dict[str, Any], ...], *, total: int) -> str:
+    """Render visible application names and IDs for ``tool_only_ok``."""
+
+    if not items:
+        return f"Found {total} applications."
+    rows = [
+        f"{index}. {str(item.get('name') or '-').strip()} (`{str(item.get('id') or '-').strip()}`)"
+        for index, item in enumerate(items, start=1)
+    ]
+    return f"Found {total} applications:\n" + "\n".join(rows)
 
 
 async def list_components(

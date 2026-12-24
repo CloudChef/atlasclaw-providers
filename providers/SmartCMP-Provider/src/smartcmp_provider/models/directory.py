@@ -25,11 +25,12 @@ class DirectorySearchQuery(BaseModel):
 
 
 class ApplicationListQuery(BaseModel):
-    """Select applications visible within one business group."""
+    """Select visible applications globally or within one business group."""
 
     model_config = ConfigDict(frozen=True)
 
-    business_group_id: str = Field(min_length=1)
+    business_group_id: str = ""
+    business_group_name: str = ""
 
 
 class ComponentListQuery(BaseModel):
