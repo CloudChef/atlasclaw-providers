@@ -1117,21 +1117,24 @@ def _requires_comparison(block: str, finding_id: str, *, selected_rules: bool) -
 
 
 def deliver_report(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path,
-                   *, selected_rules: bool = False, retry_run_dir: Path | None = None) -> dict[str, Any]:
+                   *, selected_rules: bool = False, retry_run_dir: Path | None = None,
+                   automatic_page_pair: bool = False) -> dict[str, Any]:
     return _deliver_report_unlocked(
         markdown_path, desensitized_pdf, output_path,
-        selected_rules=selected_rules, retry_run_dir=retry_run_dir,
+        selected_rules=selected_rules, retry_run_dir=retry_run_dir, automatic_page_pair=automatic_page_pair,
     )
 
 
 def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | Path, output_path: str | Path,
-                             *, selected_rules: bool = False, retry_run_dir: Path | None = None) -> dict[str, Any]:
+                             *, selected_rules: bool = False, retry_run_dir: Path | None = None,
+                             automatic_page_pair: bool = False) -> dict[str, Any]:
     """Generate screenshots, publication-safe HTML, and PDF or editable DOCX locally.
 
     Args:
         markdown_path: Path to the untouched Markdown returned by the model.
         desensitized_pdf: PDF used for evidence capture.
         output_path: PDF for historical callers or DOCX for new audits; sibling Markdown/HTML are created.
+        automatic_page_pair: DOCX header/footer uses fields for both page and total.
         retry_run_dir: Prior frozen run with a revalidated project index, if resuming incomplete items.
 
     Returns:
@@ -1190,6 +1193,7 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
                 _, quote = resolve_context(reference.group(1), visited)
         return page_intervals, quote
 
+    from audit_operators import _FOOTER_PAGE_RE
     from evidence_publication import (
         _parse_dispositions,
         _starts_with,
@@ -1553,6 +1557,11 @@ def _deliver_report_unlocked(markdown_path: str | Path, desensitized_pdf: str | 
                     comparison_errors, page, normalized_area, issue_capture_areas,
                 )
                 appendix_refs[f"evidence/{finding_id}.png"] = primary_capture["reference"] if primary_capture else ""
+            # A highlighted converter-generated counter is not proof of an error in Word.
+            if (evidence_verified and automatic_page_pair and _FOOTER_PAGE_RE.search(quote or "")
+                    and re.search(r"页码|总页数|总页码|第\s*\d+\s*页\s*共|page (?:number|count)", heading[0], re.I)):
+                evidence_verified = False
+                verification_reason = _evidence_verification_reason("automatic_pagination")
             block = re.sub(
                 rf"(?m)^!\[[^\n]*\]\(evidence/{re.escape(finding_id)}(?:-p[1-9]\d*|-compare[1-9]\d*-p[1-9]\d*)?\.png\)\s*$",
                 "", block,

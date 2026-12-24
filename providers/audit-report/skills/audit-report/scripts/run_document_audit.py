@@ -28,7 +28,7 @@ import httpx
 from dotenv import dotenv_values
 
 from _bg_pool import run_bg_audit
-from audit_preparation import file_digest, prepare_report, prepare_visual_pdf, report_text
+from audit_preparation import file_digest, has_automatic_page_pair, prepare_report, prepare_visual_pdf, report_text
 from review_reason import ensure_specific_review_reason, normalize_review_detail_reasons
 from rule_tables import find_rule_tables, split_cells
 
@@ -1103,6 +1103,7 @@ async def render_saved_report(
         result = await run_bg_audit(
             deliver_report, markdown_path, source_pdf, output_docx,
             selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
+            **({"automatic_page_pair": True} if (source_metadata or {}).get("automatic_page_pair") else {}),
         )
     except Exception as exc:  # noqa: BLE001 - report regeneration remains explicitly reviewable
         result = {"report_file": None, "report_docx": None, "report_format": "docx",
@@ -2610,6 +2611,7 @@ async def audit_prepared(pdf_path: Path, material_paths: list[Path], output_dir:
         result = await run_bg_audit(
             deliver_report, render_source, pdf_path, output_docx,
             selected_rules=getattr(active_rules, "selection_mode", "builtin") == "authorized_documents",
+            **({"automatic_page_pair": True} if (source_metadata or {}).get("automatic_page_pair") else {}),
             **({"retry_run_dir": retry_project_run_dir}
                if retry_project_run_dir and not failed_materials and workflow_state.get("index", {}).get("reused") else {}),
         )
@@ -2853,7 +2855,7 @@ async def run_cli(args: argparse.Namespace) -> None:
                 "source_format", "conversion_renderer", "pagination_matches_source",
                 "pagination_basis", "source_page_count", "prepared_page_count",
                 "has_automatic_numbering", "has_page_number_fields",
-            )},
+            )} | {"automatic_page_pair": await run_bg_audit(has_automatic_page_pair, args.report)},
         )
     finally:
         await shared_client.aclose()

@@ -227,33 +227,42 @@ def build_ledger_index(material: dict[str, Any]) -> dict[str, Any]:
 
 
 def _op_page_continuity(pages: dict[int, list[tuple[int, str]]], page_count: int) -> dict[str, Any]:
-    declared: list[dict[str, Any]] = []
+    matched = 0
     anomalies: list[str] = []
+    previous = None
     for pno in range(1, page_count + 1):
-        found = None
         for line_no, text in pages.get(pno, []):
-            m = _FOOTER_PAGE_RE.search(text)
-            if m:
-                cur = int(m.group(1) or m.group(3))
-                tot = int(m.group(2) or m.group(4))
-                found = {"page": pno, "line_no": line_no, "declared_page": cur, "declared_total": tot}
-                if cur != pno or tot != page_count:
-                    anomalies.append(f"Page {pno} (L{line_no}): 页脚声明第{cur}页/共{tot}页，实际为物理第{pno}页/共{page_count}页")
+            match = _FOOTER_PAGE_RE.search(text)
+            if match:
                 break
-        if found:
-            declared.append(found)
         else:
-            anomalies.append(f"Page {pno}: 未识别到页脚页码标记")
+            if previous and previous[0] < previous[1]:
+                anomalies.append(f"Page {pno}: 编号段内未识别到页码")
+            continue
+        matched += 1
+        cur = int(match[1] or match[3])
+        tot = int(match[2] or match[4])
+        # Covers may be unnumbered and a completed section may restart at one.
+        restart = cur == 1 and (previous is None or previous[0] == previous[1])
+        continuous = (cur, tot) == (previous[0] + 1, previous[1]) if previous else cur == pno
+        if not 1 <= cur <= tot or not (restart or continuous):
+            anomalies.append(f"Page {pno} (L{line_no}): 标注第{cur}页/共{tot}页，需核对编号范围或连续性")
+        previous = (cur, tot)
+    if previous and previous[0] < previous[1]:
+        anomalies.append(f"最后识别到第{previous[0]}页/共{previous[1]}页，编号段可能不完整")
+    summary = f"物理共 {page_count} 页，识别到 {matched} 页印刷页码。"
+    if anomalies:
+        summary += "以下仅为审核 PDF 中的待核对现象：" + "；".join(anomalies[:5])
+    elif matched < page_count:
+        summary += "未标号或未识别页不能据此判定缺页或全篇连续。"
+    else:
+        summary += "印刷页码连续一致。"
     return {
         "operator": "page_continuity_check",
         "physical_pages": page_count,
-        "matched_pages": len(declared),
+        "matched_pages": matched,
         "anomalies": anomalies,
-        "summary": (
-            f"物理共 {page_count} 页，{len(declared)} 页页脚连续一致，无缺页/总页数不符。"
-            if not anomalies
-            else f"物理共 {page_count} 页，发现 {len(anomalies)} 处页码异常：" + "；".join(anomalies[:5])
-        ),
+        "summary": summary,
     }
 
 

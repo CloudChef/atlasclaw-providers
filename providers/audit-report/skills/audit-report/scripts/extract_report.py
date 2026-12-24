@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -533,6 +534,323 @@ def _prepare_docx_for_libreoffice(path: Path, stage_dir: Path) -> Path:
         return path
 
 
+_PAGE_PAIR = re.compile(r"第(\d+)页[,，/]?共(\d+)页|Page(?:No\.?)?[:：.]?(\d+)(?:of|/)(\d+)", re.I)
+
+
+_PAGE_ONLY = re.compile(r"(?:Page(?:No\.?)?[:：.]?|第|-)?(\d+)(?:页|-)?", re.I)
+
+
+def _running_content(body, headers):
+    """Identify repeating Word text before relaxing the PDF margin heuristic."""
+    w = WORD_NS
+
+    def lines(element):
+        for paragraph in element.iter(w + "p"):
+            value = "".join("".join(t.text or "" for t in paragraph.iter(w + "t")).split())
+            if value:
+                yield value
+
+    table_labels = set()
+    for row in body.iter(w + "tr"):
+        flag = row.find(f"{w}trPr/{w}tblHeader")
+        if flag is not None and flag.get(w + "val") not in {"0", "false", "off"}:
+            table_labels.update(lines(row))
+    header_labels = {line for part in headers for line in lines(part)}
+    has_logo = any(part.find(".//" + w + tag) is not None for part in headers for tag in ("drawing", "pict"))
+    return table_labels, header_labels, has_logo
+
+
+def _pagination_signature(pdf: Path, running=(frozenset(), frozenset(), False)):
+    """Check line multiplicity and picture content, allowing rows to cross pages."""
+    from collections import Counter
+
+    text, margins, images, counters = Counter(), {}, [], []
+    page_labels = {}
+    table_labels, header_labels, has_logo = running
+    lock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
+    with lock, load_pymupdf().open(pdf) as document:
+        for page in document:
+            pair = None
+            height = page.rect.height
+            for block in page.get_text("blocks"):
+                # Use the block centre: a multi-line header can extend below the first body row of a different form.
+                centre = (block[1] + block[3]) / 2
+                edge = centre <= height * .12 or centre >= height * .90
+                for line in block[4].splitlines():
+                    value = "".join(line.split())
+                    in_header = centre <= height * .22 and value in header_labels
+                    in_table = centre <= height * .25 and value in table_labels
+                    if edge or in_header:
+                        match = _PAGE_PAIR.search(value)
+                        if match:
+                            pair = (int(match[1] or match[3]), int(match[2] or match[4]))
+                            value = _PAGE_PAIR.sub("", value)
+                        # A bare number might be a measurement. Require the full sequence at a fixed height.
+                        single = _PAGE_ONLY.fullmatch(value)
+                        if single and int(single[1]) == page.number + 1:
+                            style = (round(block[1]), re.sub(r"\d+", "#", value))
+                            page_labels.setdefault(style, {})[page.number] = value
+                    if edge or in_header or in_table:
+                        # Only collapse repeated running text at the same position across pages.
+                        key = (round(block[0]), round(block[1]), value)
+                        if margins.setdefault(key, page.number) != page.number:
+                            continue
+                    if value:
+                        text[value] += 1
+            counters.append(pair)
+            for image in page.get_image_info(hashes=True):
+                digest = image["digest"]
+                x, y, _, bottom = image["bbox"]
+                tall_logo = has_logo and y <= height * .12 and bottom <= height * .22
+                if bottom <= height * .12 or y >= height * .90 or tall_logo:
+                    if margins.setdefault((round(x), round(y), digest), page.number) != page.number:
+                        continue
+                images.append(digest)
+    for labels in page_labels.values():
+        if len(labels) == len(counters) > 1:
+            text.subtract(labels.values())
+    return counters, text, sorted(images)
+
+
+def page_fields(root):
+    """Join runs within a field only. Never rewrite an instruction nested in a formula."""
+    w = WORD_NS
+    stack = []
+    for node in root.iter():
+        if node.tag == w + "fldChar":
+            kind = node.get(w + "fldCharType")
+            if kind == "begin":
+                stack.append([])
+            elif kind in ("separate", "end") and stack:
+                if len(stack) == 1 and stack[0]:
+                    yield "".join(n.text or "" for n in stack[0]).strip().upper(), stack[0]
+                if kind == "end":
+                    stack.pop()
+                else:
+                    stack[-1] = None
+        elif node.tag == w + "instrText":
+            if not stack:
+                yield (node.text or "").strip().upper(), [node]
+            elif stack[-1] is not None:
+                stack[-1].append(node)
+        elif node.tag == w + "fldSimple" and not stack:
+            yield node.get(w + "instr", "").strip().upper(), [node]
+
+
+def page_field_names(root) -> set[str]:
+    return {code.split()[0] for code, _ in page_fields(root) if code}
+
+
+def _section_fields(body, xml):
+    """Only replace SECTIONPAGES in a private final section that restarts at one."""
+    from lxml import etree
+
+    w = WORD_NS
+    section = body.find(w + "sectPr")
+    if section is None or len(body) < 2:
+        return {}
+    last = body[-2]
+    if last.tag == w + "tbl":
+        last = last.xpath("(.//w:p)[last()]", namespaces={"w": w[1:-1]})
+        last = last[0] if last else None
+    if last is None or last.tag != w + "p":
+        return {}
+    numbering = section.find(w + "pgNumType")
+    if numbering is None or numbering.get(w + "start") != "1":
+        return {}
+    parts = {e.get("Id"): e.get("Target") for e in xml("word/_rels/document.xml.rels")}
+    refs = list(body.iter(w + "headerReference", w + "footerReference"))
+    fields = {}
+    for ref in refs:
+        name = parts.get(ref.get(REL_ATTR_NS + "id")) or ""
+        if ref.getparent() != section or not re.fullmatch(r"(?:header|footer)\d+\.xml", name):
+            continue
+        if any(other.getparent() != section and parts.get(other.get(REL_ATTR_NS + "id")) == name for other in refs):
+            continue
+        part = xml("word/" + name)
+        if "PAGE" not in page_field_names(part):
+            continue
+        for code, nodes in page_fields(part):
+            if not re.fullmatch(r"SECTIONPAGES(?:\s+\\\*\s+MERGEFORMAT)?", code):
+                continue
+            replacement = " PAGEREF AtlasAuditSectionEnd \\* MERGEFORMAT "
+            if nodes[0].tag == w + "fldSimple":
+                nodes[0].set(w + "instr", replacement)
+            else:
+                nodes[0].text = replacement
+                for node in nodes[1:]:
+                    node.text = ""
+            fields["word/" + name] = part
+    if not fields or any(e.get(w + "name") == "AtlasAuditSectionEnd" for e in body.iter(w + "bookmarkStart")):
+        return {}
+
+    # PAGEREF follows the last printed page of a section starting at 1, unlike cached SECTIONPAGES.
+    bookmark = str(1 + max((int(e.get(w + "id")) for e in body.iter(w + "bookmarkStart")), default=0))
+    etree.SubElement(last, w + "bookmarkStart", {w + "id": bookmark, w + "name": "AtlasAuditSectionEnd"})
+    etree.SubElement(last, w + "bookmarkEnd", {w + "id": bookmark})
+    return fields
+
+
+def _relax_layout(body, scale, section_fields):
+    """Relax minimums on a disposable copy. Keep explicit breaks and fixed heights."""
+    from lxml import etree
+
+    w = WORD_NS
+    sections = list(body.iter(w + "sectPr"))
+    restart = len(sections) > 1 and sections[-1].find(f"{w}pgNumType[@{w}start='1']") is not None
+    # Keep the independently numbered body on its original grid. In a continuous
+    # photo table, changing the grid can shift every subsequent illustration.
+    illustrated = body.find(".//" + w + "drawing") is not None
+    if len(sections) > 1 or not illustrated:
+        for grid in list(body.iter(w + "docGrid")):
+            if restart and not section_fields and grid.getparent() == sections[-1]:
+                continue
+            if grid.get(w + "type") == "lines":
+                grid.getparent().remove(grid)
+        # Blank cell paragraphs in nested forms can push the signature row onto a new sheet.
+        # Leave photo captions, automatic numbering, and explicit spacing intact.
+        paragraphs = body.findall(w + "p")
+        if not illustrated and not restart and not section_fields and scale < .95:
+            for table in body.findall(w + "tbl"):
+                if table.find(".//" + w + "tbl") is not None:
+                    paragraphs.extend(table.iter(w + "p"))
+        blanks = {p for p in paragraphs if all(e.tag == w + "pPr" for e in p)
+                  and not any(e.tag in (w + "sectPr", w + "pageBreakBefore", w + "numPr") for e in p.iter())}
+        for p in blanks:
+            if section_fields and p.getprevious() not in blanks and p.getnext() not in blanks:
+                continue
+            pp = p.find(w + "pPr")
+            if pp is None:
+                pp = etree.SubElement(p, w + "pPr")
+            spacing = pp.find(w + "spacing")
+            if spacing is None:
+                spacing = etree.SubElement(pp, w + "spacing")
+            if spacing.get(w + "lineRule", "auto") == "auto":
+                spacing.set(w + "lineRule", "exact")
+                spacing.set(w + "line", "100")
+    if restart or section_fields:
+        return False
+    adjustable = False
+    for row in body.iter(w + "trHeight"):
+        if row.get(w + "hRule", "atLeast") == "atLeast" and row.get(w + "val"):
+            adjustable = True
+            row.set(w + "val", str(round(int(row.get(w + "val")) * scale)))
+    # Do not strand a full-width table heading at the foot of the preceding page.
+    for table in body.findall(w + "tbl"):
+        for row in table.findall(w + "tr"):
+            following = row.getnext()
+            if following is None or len(following.findall(w + "tc")) < 2:
+                continue
+            if len(row.findall(w + "tc")) != 1 or row.find(".//" + w + "drawing") is not None:
+                continue
+            if row.find(".//" + w + "tbl") is None:
+                for pp in row.iter(w + "pPr"):
+                    if pp.find(w + "keepNext") is None:
+                        etree.SubElement(pp, w + "keepNext")
+    return adjustable
+
+
+def _valid_page_sequence(pages, section_fields, *, document_total=False):
+    previous = None
+    start = 0
+    for index, pair in enumerate(pages, 1):
+        if not pair:
+            if previous and previous[0] < previous[1]:
+                return False
+            continue
+        n, total = pair
+        if not 0 < n <= total:
+            return False
+        if n == 1 and (not previous or previous[0] == previous[1]):
+            start = index
+        elif previous:
+            if pair != (previous[0] + 1, previous[1]):
+                return False
+        elif n != index:
+            return False
+        previous = pair
+
+    if section_fields:
+        return bool(start and pages[-1] and previous[0] == previous[1])
+    if not previous or previous[0] == previous[1]:
+        return True
+    # PAGE may restart after a cover while NUMPAGES still counts the whole document.
+    return bool(document_total and start > 1 and pages[-1] and previous == (len(pages) - start + 1, len(pages)))
+
+
+def _try_section_pagination(source: Path, baseline: Path, stage: Path, render) -> None:
+    """Only accept a verified reflow. The stored DOCX page count can be stale."""
+    from lxml import etree
+
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    with zipfile.ZipFile(source) as archive:
+        def xml(name):
+            if archive.getinfo(name).file_size > _MAX_OOXML_XML_BYTES:
+                raise ValueError("Oversized pagination metadata")
+            return etree.fromstring(archive.read(name), parser)
+
+        if "docProps/app.xml" not in archive.namelist():
+            return
+        expected = int(xml("docProps/app.xml").findtext(APP_NS + "Pages") or 0)
+        if expected < 1:
+            return
+        lock = sys.__dict__.setdefault("_atlasclaw_pymupdf_rlock", threading.RLock())
+        with lock, load_pymupdf().open(baseline) as pdf:
+            actual = len(pdf)
+        if actual < expected:
+            return
+        # LIMS templates often retain the page count of an empty form.
+        limit = 1 if expected == 1 else max(2, (expected + 3) // 4)
+        overflow = 0 < actual - expected <= limit
+        headers = [xml(name) for name in archive.namelist() if re.fullmatch(r"word/(?:header|footer)\d+\.xml", name)]
+        names = {name for part in headers for name in page_field_names(part)}
+        if not overflow and "SECTIONPAGES" not in names:
+            return
+        body = xml("word/document.xml").find(WORD_NS + "body")
+        running = _running_content(body, headers)
+        pages, text, images = _pagination_signature(baseline, running)
+        fix_section = pages[-1] and pages[-1][0] != pages[-1][1]
+        if not overflow and not fix_section:
+            return
+
+        # Try a small reduction first. At most one stronger trial, only for adjustable rows.
+        for scale in (.95, .75):
+            if scale < .95:
+                body = xml("word/document.xml").find(WORD_NS + "body")
+            fields = _section_fields(body, xml) if fix_section and "word/_rels/document.xml.rels" in archive.namelist() else {}
+            section_fields = bool(fields)
+            if not overflow and not section_fields:
+                return
+            # A separate cover and a restarted section can each spill. Use the
+            # single field-repair pass for modest combined drift, never a second trial.
+            reflow = overflow or (section_fields and 0 < actual - expected <= min(3, expected // 2))
+            target = expected if reflow else actual
+            adjustable = reflow and _relax_layout(body, scale, section_fields)
+            trial_doc = stage / "reflow" / "section.docx"
+            trial_doc.parent.mkdir(exist_ok=True)
+            fields["word/document.xml"] = body.getparent()
+            with zipfile.ZipFile(trial_doc, "w", compression=zipfile.ZIP_DEFLATED) as out:
+                for entry in archive.infolist():
+                    if entry.filename in fields:
+                        out.writestr(entry.filename, etree.tostring(fields[entry.filename], encoding="UTF-8", xml_declaration=True))
+                    else:
+                        with archive.open(entry) as src, out.open(entry.filename, "w") as dst:
+                            shutil.copyfileobj(src, dst, length=65536)
+            with tempfile.TemporaryDirectory(prefix=".lo-reflow-", dir=baseline.parent) as trial:
+                candidate, _ = render(trial_doc, Path(trial) / "section.pdf")
+                if not candidate:
+                    return
+                new_pages, new_text, new_images = _pagination_signature(candidate, running)
+                if len(new_pages) == target and text == new_text and images == new_images:
+                    if any(pages) and (not any(new_pages) or (all(pages) and not all(new_pages))):
+                        return
+                    if _valid_page_sequence(new_pages, section_fields, document_total="NUMPAGES" in names):
+                        _replace_with_retry(candidate, baseline)
+                    return
+                if len(new_pages) <= target or not adjustable:
+                    return
+
+
 def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, str]:
     """Convert with LibreOffice (plus OOXML fast-path and xlrd fallback). Returns (output, note)."""
     outdir.mkdir(parents=True, exist_ok=True)
@@ -558,7 +876,8 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
 
     _sweep_stale_lo_temp_dirs()
 
-    def _run_soffice(src_input: Path) -> tuple[Path | None, str]:
+    def _run_soffice(src_input: Path, output: Path) -> tuple[Path | None, str]:
+        outdir = output.parent
         profile = tempfile.mkdtemp(prefix="lo-profile-")
         try:
             # Configure temporary LibreOffice profile to default CJK runs to Simplified Chinese (zh-CN)
@@ -649,7 +968,13 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
     stage_dir = tempfile.mkdtemp(prefix="lo-stage-")
     try:
         effective_input = _prepare_docx_for_libreoffice(path, Path(stage_dir))
-        converted, note = _run_soffice(effective_input)
+        converted, note = _run_soffice(effective_input, output)
+        if converted is not None and target_base == "pdf" and path.suffix.lower() in {".docx", ".doc", ".wps"}:
+            try:
+                if is_ooxml_package(effective_input, "word/"):
+                    _try_section_pagination(effective_input, converted, Path(stage_dir), _run_soffice)
+            except Exception as exc:
+                print(f"LibreOffice pagination check skipped ({type(exc).__name__})", file=sys.stderr)
         if converted is not None:
             return converted, note
 
@@ -665,7 +990,7 @@ def convert_office(path: Path, outdir: Path, target: str) -> tuple[Path | None, 
             alias_ext = ".doc" if ext == ".wps" else ".xls"
             alias_input = Path(stage_dir) / f"{path.stem}{alias_ext}"
             shutil.copy2(path, alias_input)
-            converted, alias_note = _run_soffice(alias_input)
+            converted, alias_note = _run_soffice(alias_input, output)
             if converted is not None:
                 return converted, alias_note
             note = alias_note or note
