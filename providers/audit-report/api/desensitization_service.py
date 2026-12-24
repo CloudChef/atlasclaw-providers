@@ -4253,9 +4253,20 @@ async def try_reuse_confirmed_desensitization_and_start_audit(
         prior_prep_dir = Path(str(prior_receipt.get("preparation_dir") or ""))
         prior_prep = _read_json(prior_prep_dir / "preparation.json") if str(prior_prep_dir) else {}
         prior_replaced = bool((prior_report_item or {}).get("replaced_by_user"))
+        # A confirmed mask or OCR override is tied to the original page coordinates.
+        manual_boxes = list((prior_report_item or {}).get("manual_boxes") or [])
+        if not manual_boxes:
+            for entry in prior_receipt.get("manual_redactions") or []:
+                if isinstance(entry, dict) and entry.get("item_id") == "report_main":
+                    manual_boxes = list(entry.get("boxes") or [])
+        disabled_ids = list((prior_report_item or {}).get("disabled_box_ids") or [])
+        if not disabled_ids:
+            for entry in prior_receipt.get("ocr_overrides") or []:
+                if isinstance(entry, dict) and entry.get("item_id") == "report_main":
+                    disabled_ids = list(entry.get("disabled_box_ids") or [])
         needs_layout_upgrade = (
             file_path.suffix.lower() in WORD_DOCUMENT_SUFFIXES
-            and not prior_replaced
+            and not prior_replaced and not manual_boxes and not disabled_ids
             and bool(prior_prep)
             and int(prior_prep.get("preparation_version") or 0) < audit_preparation.PREPARATION_VERSION
         )
@@ -4305,29 +4316,17 @@ async def try_reuse_confirmed_desensitization_and_start_audit(
                 "residual_warnings": list(base_item.get("residual_warnings") or []),
                 "ocr_boxes": list(base_item.get("ocr_boxes") or []),
                 "ocr_status": str(base_item.get("ocr_status") or "not_applicable"),
-                "disabled_box_ids": list(base_item.get("disabled_box_ids") or []),
-                "manual_boxes": list(base_item.get("manual_boxes") or []),
+                "disabled_box_ids": disabled_ids,
+                "manual_boxes": manual_boxes,
                 "diff_preview": [],
             }
         else:
-            manual_boxes = list((prior_report_item or {}).get("manual_boxes") or [])
-            if not manual_boxes:
-                for entry in prior_receipt.get("manual_redactions") or []:
-                    if isinstance(entry, dict) and entry.get("item_id") == "report_main":
-                        manual_boxes = list(entry.get("boxes") or [])
-            disabled_ids = list((prior_report_item or {}).get("disabled_box_ids") or [])
-            if not disabled_ids:
-                for entry in prior_receipt.get("ocr_overrides") or []:
-                    if isinstance(entry, dict) and entry.get("item_id") == "report_main":
-                        disabled_ids = list(entry.get("disabled_box_ids") or [])
             report_item, sig_p = _prepare_main_report_item_sync(
                 doc_root,
                 file_path,
                 str(document.get("file_name") or file_path.name),
                 report_dir,
                 custom_terms=prior_terms or None,
-                manual_boxes=manual_boxes or None,
-                disabled_box_ids=disabled_ids or None,
                 ocr_cache_dir=doc_ocr_cache,
                 source_sha256=str(document.get("sha256") or ""),
             )

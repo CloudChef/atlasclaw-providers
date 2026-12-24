@@ -1146,6 +1146,15 @@ async def start_report_regeneration(
     await asyncio.sleep(0)
 
 
+async def _automatic_page_pair(document: dict[str, Any]) -> bool:
+    source = document.get("file_path")
+    if not source:
+        return False
+    from audit_preparation import has_automatic_page_pair
+
+    return await run_in_bg_audit(has_automatic_page_pair, source)
+
+
 async def _run_saved_report_regeneration(
     context: Any, store: HostDocumentRepository, document: dict[str, Any],
     source_attempt: Path, new_attempt: Path, prepared_pdf: Path,
@@ -1176,6 +1185,7 @@ async def _run_saved_report_regeneration(
         rules_dir=rules_dir,
         source_metadata={
             "file_name": document.get("file_name"),
+            "automatic_page_pair": await _automatic_page_pair(document),
             "report_no": resolved_report_no,
             "size": document.get("size"),
             "sha256": document.get("sha256"),
@@ -1758,6 +1768,7 @@ async def _run_document_audit_body(
             **extra_audit_kwargs,
             source_metadata={
                 "file_name": document.get("file_name"),
+                "automatic_page_pair": await _automatic_page_pair(document),
                 "report_no": resolved_report_no,
                 "size": document.get("size"),
                 "sha256": document.get("sha256"),

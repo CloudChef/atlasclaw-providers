@@ -25,6 +25,7 @@
   "verification_multiple_pages": "问题引用多个页面，待复核。",
   "verification_image_area_missing": "图像问题未提供有效证据区域，待复核。",
   "verification_unmarked": "未能在问题页对实际问题区域完成红框标注，待复核。",
+  "automatic_pagination": "DOCX 页眉或页脚含自动页码和总页数字段，转换时可能重排或沿用缓存值。截图仅能证明转换结果，请核对 Word/WPS 原件。",
   "verification_capture_failed": "问题页截图未能生成，待复核。",
   "verification_text_not_found": "问题原文未能在所引问题页精确定位，待复核。",
   "verification_text_incomplete": "模型引用的原文未在所引问题页完整定位，系统无法完成红框核验；不代表资料未上传，待重新定位取证。",

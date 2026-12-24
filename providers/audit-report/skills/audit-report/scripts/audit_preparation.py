@@ -40,8 +40,8 @@ def _get_visual_cache_lock(cache_dir: Path) -> threading.Lock:
             _VISUAL_CACHE_LOCKS[key] = lock
         return lock
 
-PREPARATION_VERSION = 18
-VISUAL_SOURCE_VERSION = 3
+PREPARATION_VERSION = 22
+VISUAL_SOURCE_VERSION = 7
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 CONVERTIBLE_WORD_SUFFIXES = frozenset({".docx", ".doc", ".wps"})
 SUPPORTED_REPORT_SUFFIXES = frozenset({".pdf", ".docx", ".doc", ".wps"})
@@ -274,6 +274,25 @@ def file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+def has_automatic_page_pair(source: str | Path | None) -> bool:
+    """Check header/footer fields even when reusing an older prepared PDF."""
+    if not source or Path(source).suffix.lower() not in CONVERTIBLE_WORD_SUFFIXES:
+        return False
+    from extract_report import page_field_names
+
+    try:
+        with zipfile.ZipFile(source) as archive:
+            for name in archive.namelist():
+                if not re.fullmatch(r"word/(?:header|footer)\d+\.xml", name):
+                    continue
+                fields = page_field_names(ET.fromstring(archive.read(name)))
+                if "PAGE" in fields and fields & {"SECTIONPAGES", "NUMPAGES"}:
+                    return True
+    except (OSError, zipfile.BadZipFile, ET.ParseError):
+        return False
+    return False
+
+
 def _docx_pagination_features(source: Path) -> dict[str, bool | None]:
     """Detect structural numbering and page fields without extracting source text."""
     unknown = {"has_automatic_numbering": None, "has_page_number_fields": None}
@@ -318,6 +337,8 @@ def _docx_pagination_features(source: Path) -> dict[str, bool | None]:
                 if has_numbering:
                     break
 
+            from extract_report import page_field_names
+
             has_page_fields = False
             for name in names:
                 if name != "word/document.xml" and not re.fullmatch(
@@ -325,12 +346,7 @@ def _docx_pagination_features(source: Path) -> dict[str, bool | None]:
                 ):
                     continue
                 root = ET.fromstring(archive.read(name))
-                instructions = [node.text or "" for node in root.findall(f".//{WORD_NS}instrText")]
-                instructions.extend(
-                    node.get(f"{WORD_NS}instr", "") for node in root.findall(f".//{WORD_NS}fldSimple")
-                )
-                if any(re.search(r"\b(?:PAGE|NUMPAGES|SECTIONPAGES)\b", item, re.IGNORECASE)
-                       for item in instructions):
+                if page_field_names(root) & {"PAGE", "NUMPAGES", "SECTIONPAGES"}:
                     has_page_fields = True
                     break
     except (OSError, zipfile.BadZipFile, ET.ParseError):
@@ -357,9 +373,8 @@ def prepare_report(
 
     A valid prior preparation in the same directory can be reused when no custom
     redaction overrides are requested. For DOCX inputs on the in-process path,
-    convert the original DOCX to PDF once (reusing ``visual_cache_dir`` when supplied)
-    and apply in-place PDF redaction so text review and visual review share identical
-    pagination without running LibreOffice or Word twice.
+    convert the original DOCX to PDF (reusing ``visual_cache_dir`` when supplied)
+    and redact that PDF so text and visual review share identical pagination.
     """
     source, output_dir = Path(source).resolve(), Path(output_dir).resolve()
     if source.suffix.lower() not in SUPPORTED_REPORT_SUFFIXES or not source.is_file():
