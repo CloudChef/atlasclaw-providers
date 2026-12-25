@@ -24,6 +24,8 @@ from _atlasclaw_adapter import (  # noqa: E402
     validate_list_page_size,
 )
 from _alarm_object_actions import attach_alert_object_metadata  # noqa: E402
+from _dataset_adapter import execute_dataset  # noqa: E402
+from smartcmp_provider.services.alarms import summarize_alerts as summarize_alert_dataset  # noqa: E402
 from smartcmp_provider.domain.alarms import build_list_params  # noqa: E402
 from smartcmp_provider.domain.resource_resolution import (  # noqa: E402
     parse_resource_directory,
@@ -196,6 +198,15 @@ async def list_alerts(
             ),
             request=request,
         )
+    except (ValueError, RuntimeError) as error:
+        return tool_error(error)
+
+
+async def summarize_alerts(ctx: RunContext[Any], days: int | None = None,
+                          statuses: list[str] | None = None) -> dict[str, Any]:
+    """Summarize alerts with optional days/statuses; return coverage and dataset_ref or a tool error."""
+    try:
+        return await execute_dataset(ctx, summarize_alert_dataset, {"days": days, "statuses": statuses})
     except (ValueError, RuntimeError) as error:
         return tool_error(error)
 

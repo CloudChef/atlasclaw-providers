@@ -20,6 +20,9 @@ from _atlasclaw_adapter import (  # noqa: E402
     validate_list_page_size,
 )
 from smartcmp_provider.models.directory import DirectorySearchQuery  # noqa: E402
+from _dataset_adapter import execute_dataset  # noqa: E402
+from smartcmp_provider.models.resource_pools import ResourcePoolUsageQuery  # noqa: E402
+from smartcmp_provider.services.resource_pools import get_resource_pool_usage as query_usage  # noqa: E402
 from smartcmp_provider.operations.directory import (  # noqa: E402
     list_resource_pool_directory,
 )
@@ -61,5 +64,16 @@ async def list_resource_pools(
             ),
             request=request,
         )
+    except (ValueError, RuntimeError) as error:
+        return tool_error(error)
+
+
+async def get_resource_pool_usage(ctx: RunContext[Any], sort_by: str | None = None,
+                                  warning_threshold: float = 80, critical_threshold: float = 90) -> dict[str, Any]:
+    """Query capacity with metric/threshold inputs; return status, preview, and ref or a tool error."""
+    try:
+        query = ResourcePoolUsageQuery(sort_by=sort_by, warning_threshold=warning_threshold,
+                                       critical_threshold=critical_threshold)
+        return await execute_dataset(ctx, query_usage, query)
     except (ValueError, RuntimeError) as error:
         return tool_error(error)

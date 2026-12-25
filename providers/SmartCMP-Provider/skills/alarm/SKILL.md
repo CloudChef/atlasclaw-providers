@@ -48,12 +48,7 @@ examples:
   - "Analyze alert ALM-1001"
   - "Mute alert ALM-1001"
   - "Resolve alerts ALM-1001 and ALM-1002"
-  - "查看我的告警"
-  - "查看告警"
-  - "分析告警 ALM-1001"
-  - "静默告警 ALM-1001"
   - "Analyze resource health for aws-rds-prod"
-  - "检查 vm-01 当前运行是否正常"
 
 related:
   - approval
@@ -62,7 +57,7 @@ related:
   - security-compliance
 
 tool_list_name: "smartcmp_list_alerts"
-tool_list_description: "List SmartCMP triggered alerts with optional filters through the CMP comprehensive-query mapping GET /alarm-alert?query. General mode preserves its status, time, level, deployment, entity, node, target, type, category, keyword, and paging filters. For comprehensive single-resource analysis, pass resource_name, resource_index with resource_directory_json, or internal resource_id and use resource_alert_scope=current_and_recent. Resource mode resolves one exact SmartCMP Resource.id, queries current ALERT_FIRING/ALERT_MUTED alerts without a time limit plus currently ALERT_RESOLVED alerts whose triggerAt is within the requested lookback, through the exact targetEntityId API filter. The CMP search API does not filter this query by resolveAt. The provider verifies the returned targetEntityId and emits association coverage. It does not associate alerts by resource name, nodeInstanceId, or entityInstanceId. Report incomplete association as partial or indeterminate according to the coverage block, never as proof that the resource has no alert."
+tool_list_description: "List alerts with optional filters or exact-resource evidence. Chain returned alert IDs into analysis; use smartcmp_summarize_alerts for dataset_ref exports. Current unresolved resource alerts have no time cutoff."
 tool_list_entrypoint: "scripts/adapter.py:list_alerts"
 tool_list_groups:
   - cmp
@@ -156,7 +151,7 @@ tool_list_parameters: |
   }
 
 tool_analyze_name: "smartcmp_analyze_alert"
-tool_analyze_description: "Analyze one SmartCMP alert to assess current recovery status, likely root cause, rule validity, related-resource impact, correlated recent operations and execution logs, and actionable next steps. Lead with the conclusion, expand only relevant evidence sections, and never change alert status without explicit user confirmation. Always pass a real SmartCMP alertId as alert_id. If the user refers to a numbered result from a prior alert list, resolve that display index from the previous smartcmp_list_alerts metadata and pass that item's alertId, not the display index."
+tool_analyze_description: "Analyze a verified alert ID for recovery, causes, impact, and next steps. Chain IDs from smartcmp_list_alerts; use smartcmp_summarize_alerts for dataset_ref exports. Do not change status automatically."
 tool_analyze_entrypoint: "scripts/adapter.py:analyze_alert"
 tool_analyze_groups:
   - cmp
@@ -184,7 +179,7 @@ tool_analyze_parameters: |
   }
 
 tool_resource_health_name: "analyze_resource_health"
-tool_resource_health_description: "Collect resource facts and real Prometheus time-series evidence using the exact monitoring model defined for the resource componentType, then use the LLM to determine healthy, abnormal, or indeterminate. Use this for resource health or runtime-normality questions, including VM, database, software, hardware, and virtualization resources. Do not substitute generic VM metrics, do not use alert rules or absence of alerts as health evidence, and do not expose internal resource IDs. Prefer resource_name or a visible resource_index resolved from recent smartcmp_list_all_resource metadata. After the tool returns, explain the health conclusion with metric evidence, confidence, missing evidence, and recommended next steps; never execute remediation automatically."
+tool_resource_health_description: "Collect exact-resource monitoring evidence for an LLM health judgment. Chain resource IDs from directory results; use domain summary tools for dataset_ref exports. Explain missing evidence and never remediate automatically."
 tool_resource_health_entrypoint: "scripts/adapter.py:analyze_resource_health"
 tool_resource_health_groups:
   - cmp
@@ -224,7 +219,7 @@ tool_resource_health_parameters: |
   }
 
 tool_operate_name: "smartcmp_operate_alert"
-tool_operate_description: "Perform validated status operations (mute, resolve, reopen) on one or more SmartCMP alerts. Always pass real SmartCMP alert IDs; resolve numbered result references from prior smartcmp_list_alerts metadata before calling. Only ALERT_MUTED alerts can be reopened; never offer confirmation or call reopen for ALERT_RESOLVED alerts."
+tool_operate_description: "Apply confirmed mute, resolve, or reopen actions to verified alert IDs. Chain IDs from prior list metadata; reopen is allowed only for muted alerts."
 tool_operate_entrypoint: "scripts/adapter.py:operate_alert"
 tool_operate_groups:
   - cmp
@@ -250,6 +245,47 @@ tool_operate_parameters: |
       }
     },
     "required": ["alert_ids", "action"]
+  }
+
+tool_summary_name: "smartcmp_summarize_alerts"
+tool_summary_description: "Summarize unresolved alerts and distinct affected entities with bounded pagination. Returns coverage and dataset_ref for chaining into smartcmp_export_custom_report."
+tool_summary_entrypoint: "scripts/adapter.py:summarize_alerts"
+tool_summary_groups:
+  - cmp
+  - report
+tool_summary_capability_class: "provider:smartcmp"
+tool_summary_priority: 125
+tool_summary_result_mode: "llm"
+tool_summary_parameters: |
+  {
+    "type": "object",
+    "properties": {
+      "days": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 1,
+        "default": null
+      },
+      "statuses": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string",
+          "enum": [
+            "ALERT_FIRING",
+            "ALERT_MUTED",
+            "ALERT_RESOLVED"
+          ]
+        },
+        "default": null
+      }
+    },
+    "required": [],
+    "additionalProperties": false
   }
 ---
 
@@ -319,3 +355,25 @@ contract above.
 - Read `##RESOURCE_ALERT_COVERAGE_START##` before concluding that no alert was observed. `partial` or `indeterminate` association means the alert dimension is unknown.
 - If the same alert is observed as current and resolved across the two requests, preserve both observations and treat the lifecycle race as `partial` evidence.
 - Absence of a matched alert is not monitoring-health evidence and must not be used to upgrade an `indeterminate` health conclusion.
+
+## Alert summaries
+
+Use `smartcmp_summarize_alerts` for current unresolved alerts (ALERT_FIRING and ALERT_MUTED). No lookback cutoff is applied unless days is supplied. The summary fetches at most 20 pages of 50 records in 75 seconds and reports partial coverage explicitly. Distinct entities use (targetEntityType, targetEntityId); missing identities are counted separately. Use dataset_ref to export the collected alert rows.
+
+## Detailed query guidance
+
+### List guidance
+
+List SmartCMP triggered alerts with optional filters through the CMP comprehensive-query mapping GET /alarm-alert?query. General mode preserves its status, time, level, deployment, entity, node, target, type, category, keyword, and paging filters. For comprehensive single-resource analysis, pass resource_name, resource_index with resource_directory_json, or internal resource_id and use resource_alert_scope=current_and_recent. Resource mode resolves one exact SmartCMP Resource.id, queries current ALERT_FIRING/ALERT_MUTED alerts without a time limit plus currently ALERT_RESOLVED alerts whose triggerAt is within the requested lookback, through the exact targetEntityId API filter. The CMP search API does not filter this query by resolveAt. The provider verifies the returned targetEntityId and emits association coverage. It does not associate alerts by resource name, nodeInstanceId, or entityInstanceId. Report incomplete association as partial or indeterminate according to the coverage block, never as proof that the resource has no alert.
+
+### Analyze guidance
+
+Analyze one SmartCMP alert to assess current recovery status, likely root cause, rule validity, related-resource impact, correlated recent operations and execution logs, and actionable next steps. Lead with the conclusion, expand only relevant evidence sections, and never change alert status without explicit user confirmation. Always pass a real SmartCMP alertId as alert_id. If the user refers to a numbered result from a prior alert list, resolve that display index from the previous smartcmp_list_alerts metadata and pass that item's alertId, not the display index.
+
+### Resource Health guidance
+
+Collect resource facts and real Prometheus time-series evidence using the exact monitoring model defined for the resource componentType, then use the LLM to determine healthy, abnormal, or indeterminate. Use this for resource health or runtime-normality questions, including VM, database, software, hardware, and virtualization resources. Do not substitute generic VM metrics, do not use alert rules or absence of alerts as health evidence, and do not expose internal resource IDs. Prefer resource_name or a visible resource_index resolved from recent smartcmp_list_all_resource metadata. After the tool returns, explain the health conclusion with metric evidence, confidence, missing evidence, and recommended next steps; never execute remediation automatically.
+
+### Operate guidance
+
+Perform validated status operations (mute, resolve, reopen) on one or more SmartCMP alerts. Always pass real SmartCMP alert IDs; resolve numbered result references from prior smartcmp_list_alerts metadata before calling. Only ALERT_MUTED alerts can be reopened; never offer confirmation or call reopen for ALERT_RESOLVED alerts.
