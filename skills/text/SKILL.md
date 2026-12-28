@@ -1,6 +1,6 @@
 ---
 name: text
-description: Use this skill when the user wants to create, generate, save, export, download, convert, format, clean, or localize plain text, TXT, Markdown/MD, or HTML file deliverables. This skill produces text-family artifacts such as .txt, .text, .md, .markdown, or .html files and exposes the final file for download.
+description: "Create, convert, clean, or localize HTML, TXT, or Markdown files with text utilities. For one-shot downloadable Excel, CSV, JSON, MD, or TXT files from chat data, prefer file-export."
 license: MIT-0
 source: https://clawhub.ai/ivangdavila/text
 artifact_types:
@@ -102,7 +102,8 @@ avoid_when:
   - User wants a PDF file; use the PDF skill.
   - User wants a DOCX/Word document; use the DOCX or word-docx skill.
   - User wants a PPT/PPTX slide deck; use the PPTX skill.
-  - User wants an XLS/XLSX/CSV/TSV spreadsheet deliverable; use the XLSX skill.
+  - User wants an XLS/XLSX/CSV/TSV spreadsheet deliverable; use the file-export or XLSX skill.
+  - User wants structured multi-format file export with automatic workspace download links (XLSX, CSV, Markdown, TXT, JSON) from inline tables or summaries; prefer the file-export skill.
   - User wants provider-specific workflows, tickets, approvals, or resource operations rather than a text file.
 ---
 

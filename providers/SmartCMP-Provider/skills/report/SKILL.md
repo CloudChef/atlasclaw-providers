@@ -28,11 +28,13 @@ use_when:
   - User requests billing or cost totals, rankings, breakdowns, or trends
   - User requests storage expansion or resource pool capacity and usage analysis
   - User requests alert or potential savings summaries
-  - User requests builtin reports or any single-sheet or multi-sheet report export
+  - User requests SmartCMP builtin reports or single-sheet/multi-sheet SmartCMP report exports with dataset_ref or extra_columns
 avoid_when:
   - User requests resource mutations or remediation execution
   - User requests simple single-item CRUD or directory lookups
+  - User requests general non-SmartCMP file generation or download from conversation notes or non-SmartCMP tables (use file-export skill)
 related:
+  - file-export
   - resource-pool
   - alarm
   - cost-optimization

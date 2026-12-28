@@ -9,6 +9,7 @@ description = "SmartCMP Provider implementation shared by AtlasClaw Skills and M
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "atlasclaw-file-export>=1.0.0,<2",
     "httpx>=0.28.1,<1",
     "pydantic>=2,<3",
     "PyYAML>=6,<7",
