@@ -305,17 +305,16 @@ CMP_URL=https://cmp.example.com
 
 | Skill | Type | Description | Key Operations |
 |-------|------|-------------|----------------|
-| `resource-pool` | Directory + Capacity | List pools and query normalized capacity ratios, status thresholds, and chainable datasets | `smartcmp_list_all_resource_pools`, `smartcmp_get_resource_pool_usage` |
-| `report` | Builtin Reports + Export | Query native reports and export arbitrary scoped datasets or inline tables | `smartcmp_query_builtin_report`, `smartcmp_export_custom_report` |
-| `billing` | Billing Analysis | Group/rank costs and trends with exact server totals and stable dimension identities | `smartcmp_query_billing_analysis` |
+| `resource-pool` | Directory | List and search standalone resource pools | `smartcmp_list_all_resource_pools` |
+| `report` | Analytics + Export | Billing rankings, breakdowns and trends, capacity, alerts, savings, builtin reports, and XLSX/CSV/MD exports | `smartcmp_query_billing_analysis`, `smartcmp_get_resource_pool_usage`, `smartcmp_summarize_alerts`, `smartcmp_summarize_cost_recommendations`, `smartcmp_query_builtin_report`, `smartcmp_export_custom_report` |
 | `resource` | Query + Analysis + Day2 Operation | List and inspect resources, analyze one resource's Security posture and associated violations, discover current-user operations, browse recycle-bin resources, and execute confirmed resource or permanent-removal operations | `smartcmp_list_all_resource`, `smartcmp_resource_detail`, `smartcmp_analyze_resource_security`, `smartcmp_list_resource_security_violations`, `smartcmp_list_resource_operations`, `smartcmp_operate_resource`, `smartcmp_list_recycled_resources`, `smartcmp_permanently_remove_recycled_resource` |
 | `datasource` | Data Query | Read-only business-group, application, component, template and image directories | `smartcmp_list_all_business_groups`, `smartcmp_list_applications`, `smartcmp_list_components`, `smartcmp_query_logical_templates`, `smartcmp_query_images` |
 | `request` | Provisioning | Cloud resource provisioning requests that select a logical template, then follow the generated instruction's physical-template or cloud-image branch | `smartcmp_list_services`, `smartcmp_get_request_catalog`, `smartcmp_list_logical_templates`, `smartcmp_list_physical_templates`, `smartcmp_list_images`, `smartcmp_submit_request`, `smartcmp_get_request_status` |
 | `approval` | Workflow | Approval workflow management | `smartcmp_list_pending`, `smartcmp_get_request_detail`, `smartcmp_analyze_approval_request`, `smartcmp_approve`, `smartcmp_reject` |
-| `alarm` | Monitoring | Alarm workflows plus component-model-driven resource health evidence | `smartcmp_list_alerts`, `smartcmp_summarize_alerts`, `smartcmp_analyze_alert`, `analyze_resource_health`, `smartcmp_operate_alert` |
+| `alarm` | Monitoring | Alarm workflows plus component-model-driven resource health evidence | `smartcmp_list_alerts`, `smartcmp_analyze_alert`, `analyze_resource_health`, `smartcmp_operate_alert` |
 | `preapproval-agent` | Agent | Autonomous approval pre-review | Webhook-triggered, policy-based decisions |
 | `request-decomposition-agent` | Agent | Transform natural-language requirements into request drafts | NL parsing, multi-skill orchestration |
-| `cost-optimization` | Optimization | Analyze savings opportunities and execute platform-native fixes | `smartcmp_summarize_cost_recommendations`, `smartcmp_list_cost_recommendations`, `smartcmp_analyze_cost_recommendation`, `smartcmp_analyze_resource_cost`, `smartcmp_execute_cost_optimization`, `smartcmp_track_cost_optimization` |
+| `cost-optimization` | Optimization | Analyze savings opportunities and execute platform-native fixes | `smartcmp_list_cost_recommendations`, `smartcmp_analyze_cost_recommendation`, `smartcmp_analyze_resource_cost`, `smartcmp_execute_cost_optimization`, `smartcmp_track_cost_optimization` |
 | `security-compliance` | Analysis + Status Handling | View the Security posture and violations, analyze one violation, and explicitly mark its status FIXED without remediating the resource | `smartcmp_get_security_overview`, `smartcmp_list_security_violations`, `smartcmp_analyze_security_violation`, `smartcmp_mark_security_violation_fixed` |
 | `form-designer` | Form Design | Generate, read, normalize, and refine SmartCMP Angular form schema JSON without saving CMP forms | `smartcmp_read_current_form_schema`, `smartcmp_read_form_schema`, `smartcmp_design_form_schema` |
 
@@ -326,6 +325,15 @@ The names below are AtlasClaw Tools. Their `SKILL.md` entrypoints use
 
 #### report
 
+Reply in the user's language without exposing dataset references or raw English tool summaries.
+Preview tables omit empty columns and show at most eight columns, prioritizing business fields.
+`Available columns:` lists every raw key; stored snapshots remain unchanged. Select business
+`columns` and always supply `column_labels` as an object mapping keys to readable headers in
+the user's language for exports. Use underscore period enums and externalId for all cloud
+resources; resourceId covers CMP-managed resources only.
+
+All six read-only analytics and export tools are declared in `skills/report/SKILL.md` and handled by
+`skills/report/scripts/adapter.py`. Underlying domain modules remain independent and intact.
 Reporting has three independent layers: builtin SmartCMP reports, atomic data-domain queries,
 and a general exporter. Query tools return summaries, previews, coverage, and opaque dataset_ref
 values. The exporter never performs domain queries. All new query/export tools use
@@ -349,10 +357,10 @@ instance_name, session_key, and a 30-minute lifetime. Missing scope, missing/exp
 and mismatches fail explicitly without re-querying. The store caps snapshots at 10,000 rows
 and 8 MiB and lazily cleans expired files. Filesystem paths and arbitrary URLs are never refs.
 
-#### billing
+##### Billing analysis
 
 Use `smartcmp_query_billing_analysis` for TOP_SPEND, COST_AGGREGATE, or COST_TREND.
-The default is top 10 by externalId for last month; top_number is capped at 100.
+The default is COST_AGGREGATE by externalId for last_month; top_number defaults to 10 for TOP_SPEND and is capped at 100.
 Supported dimensions are externalId, externalName, resourceId, businessGroupId, projectId,
 cloudEntryId, ownerId, and chargeModelType. Named UTC periods and inclusive custom dates,
 DAY/WEEK/MONTH intervals, and business-group/project/cloud-entry/owner filters are supported.
@@ -363,12 +371,14 @@ resolves business groups, projects, and owners; missing/conflicting labels retai
 raw keys with unresolved/ambiguous status. Server totalAmount is preserved exactly; a top-N
 chart total is not represented as a full-ledger total. Chain dataset_ref into the exporter.
 
-#### resource-pool
+##### Capacity analysis
 
 Use `smartcmp_get_resource_pool_usage` for `/stats/resource-bundles/usage`. Ratios stay in
 0..1; invalid/zero/unlimited storage totals are unknown. Sort by storage/cpu/memory/server
 and classify using percentage thresholds (80 warning, 90 critical by default).
 The response includes status counts, preview, coverage, and dataset_ref.
+
+#### resource-pool
 
 List all resource pools directly from the CMP UI directory endpoint. Use this
 when the user asks to list or search resource pools and does
@@ -466,7 +476,7 @@ Use `smartcmp_list_pending`, `smartcmp_get_request_detail`,
 
 #### alarm
 
-`smartcmp_summarize_alerts` defaults to unresolved firing/muted alerts without a lookback
+The report skill's `smartcmp_summarize_alerts` defaults to unresolved firing/muted alerts without a lookback
 cutoff. Only explicit days adds a time filter. It paginates up to 20 x 50 rows and counts
 distinct affected entities by (targetEntityType, targetEntityId), separately reporting missing
 identity. Severity breakdown, coverage, and dataset_ref support follow-up export.
@@ -488,7 +498,7 @@ AtlasClaw LLM supplies the `healthy`, `abnormal`, or `indeterminate` judgment.
 
 #### cost-optimization
 
-`smartcmp_summarize_cost_recommendations` collects at most 20 x 50 rows with page 0 as the
+The report skill's `smartcmp_summarize_cost_recommendations` collects at most 20 x 50 rows with page 0 as the
 first page. It reports counts, known potential monthly savings, annualized savings (x12),
 unknown-saving counts, and policy/type breakdown. Partial collection is explicit and
 recommendation savings may overlap. Pass dataset_ref to the general exporter.

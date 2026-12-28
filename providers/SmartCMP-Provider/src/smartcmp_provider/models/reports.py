@@ -55,6 +55,7 @@ class ArithmeticColumn(BaseModel):
     left: str
     right: str
     type: Literal["decimal", "integer", "percentage"] = "decimal"
+    label: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def default_ratio_type(self) -> "ArithmeticColumn":
@@ -73,6 +74,7 @@ class MapColumn(BaseModel):
     source: str
     mapping: dict[str, str]
     default: str = ""
+    label: str | None = Field(default=None, min_length=1)
 
 
 class ConstantColumn(BaseModel):
@@ -82,6 +84,7 @@ class ConstantColumn(BaseModel):
     name: str = Field(min_length=1)
     op: Literal["constant"]
     value: str
+    label: str | None = Field(default=None, min_length=1)
 
 
 class DatasetReportReference(BaseModel):
@@ -101,6 +104,7 @@ class CustomReportSheet(BaseModel):
     name: str
     columns: list[str] = Field(min_length=1, max_length=50)
     column_types: dict[str, Literal["text", "integer", "decimal", "percentage"]] = Field(default_factory=dict)
+    raw_columns: dict[str, str] | None = None
     rows: list[list[Any] | dict[str, Any]] = Field(default_factory=list, max_length=10000)
     summary_metrics: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -112,6 +116,7 @@ class CustomReportSpec(BaseModel):
     title: str
     subtitle: str = ""
     filters_summary: str = ""
+    language: Literal["en", "zh"] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     sheets: list[CustomReportSheet] = Field(min_length=1, max_length=10)
 

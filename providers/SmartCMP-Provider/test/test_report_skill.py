@@ -223,10 +223,13 @@ async def test_adapter_csv_multi_ref_rejected_before_read(tmp_path, report_adapt
     assert not result["success"] and "exactly one" in result["error"]
 
 
-@pytest.mark.parametrize("skill", ["report", "billing", "resource-pool", "alarm", "cost-optimization"])
+@pytest.mark.parametrize("skill", ["report", "resource-pool", "alarm", "cost-optimization"])
 def test_skill_schemas_and_new_tools_use_llm_provider_capability(skill):
     """Validate JSON schemas and LLM data-chaining metadata for every new query/export tool."""
     text = (ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+    node = yaml.compose(text.split("---", 2)[1])
+    keys = [key.value for key, _ in node.value]
+    assert len(keys) == len(set(keys))
     metadata = yaml.safe_load(text.split("---", 2)[1])
     new_names = {"smartcmp_query_builtin_report", "smartcmp_export_custom_report", "smartcmp_query_billing_analysis",
                  "smartcmp_get_resource_pool_usage", "smartcmp_summarize_alerts", "smartcmp_summarize_cost_recommendations"}
@@ -243,7 +246,11 @@ def test_skill_schemas_and_new_tools_use_llm_provider_capability(skill):
             assert metadata[f"{prefix}_capability_class"] == "provider:smartcmp"
             description = metadata[f"{prefix}_description"]
             assert len(description) <= 260 and "dataset_ref" in description
-    assert seen
+    assert seen == (new_names if skill == "report" else set())
+    if skill == "report":
+        assert {key for key in metadata if key.endswith("_name") and key.startswith("tool_")} == {
+            f"tool_{prefix}_name" for prefix in ("billing", "capacity", "alerts", "savings", "builtin", "export")
+        }
     assert "smartcmp_query_statistics" not in text
     if skill == "resource-pool":
         assert metadata["tool_list_result_mode"] == "llm"
@@ -308,12 +315,12 @@ def test_billing_skill_and_model_category_contracts_match():
     """Make the default distribution and explicit ranking/trend categories discoverable."""
     from smartcmp_provider.models.billing import BillingQuery
 
-    text = (ROOT / "skills/billing/SKILL.md").read_text(encoding="utf-8")
+    text = (ROOT / "skills/report/SKILL.md").read_text(encoding="utf-8")
     metadata = yaml.safe_load(text.split("---", 2)[1])
-    category = json.loads(metadata["tool_query_parameters"])["properties"]["category"]
+    category = json.loads(metadata["tool_billing_parameters"])["properties"]["category"]
     model_category = BillingQuery.model_json_schema()["properties"]["category"]
     assert category["default"] == model_category["default"] == "COST_AGGREGATE"
-    for description in (category["description"], model_category["description"], metadata["tool_query_description"]):
+    for description in (category["description"], model_category["description"], metadata["tool_billing_description"]):
         assert all(term in description for term in ("COST_AGGREGATE", "TOP_SPEND", "COST_TREND", "DAY", "WEEK", "MONTH"))
 
 
@@ -356,7 +363,7 @@ def test_invalid_column_selection_and_labels(transform_source, options):
 
 
 def test_all_declarative_operations_and_default_types(transform_source):
-    """Compute from raw values with Decimal precision, preserving append order and types."""
+    """Compute from raw values with Decimal precision, keeping un-named id and append order/types."""
     store, ref = transform_source
     extras = [{"name": op, "op": op, "left": "left", "right": "right"} for op in ("diff", "sum", "ratio")]
     extras += [{"name": "state", "op": "map", "source": "status", "mapping": {"ok": "Healthy"}},
@@ -367,6 +374,22 @@ def test_all_declarative_operations_and_default_types(transform_source):
         "diff": Decimal("0.2"), "sum": Decimal("0.4"), "ratio": Decimal("3"), "state": "Healthy", "note": "Reviewed"}
     assert {key: sheet.column_types[key] for key in ("diff", "sum", "ratio", "state", "note")} == {
         "diff": "decimal", "sum": "decimal", "ratio": "percentage", "state": "text", "note": "text"}
+
+
+def test_default_export_omits_technical_id_columns_unless_explicitly_requested():
+    """Omit internal IDs and superseded keys by default while allowing explicit columns or column_labels."""
+    dataset = make_dataset(
+        "Resources", "query",
+        [{"id": "u1", "name": "vm-1", "updatedBy": "u-admin", "updatedByName": "Admin", "cloudEntryId": "ce-1", "cloudEntryName": "Aliyun"}],
+        query_params={}, total=1, complete=True,
+    )
+    store = SimpleNamespace(read=lambda ref: dataset)
+    default_sheet = reports.compose_report("Report", [{"dataset_ref": "ref"}], [], store).sheets[0]
+    assert default_sheet.columns == ["name", "updatedByName", "cloudEntryName"]
+    labeled_sheet = reports.compose_report("Report", [{"dataset_ref": "ref", "column_labels": {"id": "ID"}}], [], store).sheets[0]
+    assert labeled_sheet.columns == ["ID", "name", "updatedByName", "cloudEntryName"]
+    explicit_sheet = reports.compose_report("Report", [{"dataset_ref": "ref", "columns": ["id", "name"]}], [], store).sheets[0]
+    assert explicit_sheet.columns == ["id", "name"]
 
 
 @pytest.mark.parametrize("extra", [
@@ -604,7 +627,7 @@ def test_extra_definitions_are_validated_for_empty_datasets():
 
 
 def test_column_limit_accepts_exactly_fifty_outputs(transform_source):
-    """Allow exactly fifty raw and derived columns in default append order."""
+    """Allow exactly fifty readable raw and derived columns in default append order."""
     store, ref = transform_source
     sheet = reports.compose_report("Report", [{"dataset_ref": ref, "extra_columns": [
         {"name": f"extra_{index}", "op": "constant", "value": "x"} for index in range(46)]}], [], store).sheets[0]
@@ -614,10 +637,11 @@ def test_column_limit_accepts_exactly_fifty_outputs(transform_source):
 @pytest.mark.parametrize("options,valid", [
     ({"columns": ["amount"], "column_labels": {"amount": "Amount"}}, True),
     ({"columns": []}, False), ({"columns": ["amount", "amount"]}, False),
-    ({"extra_columns": [{"name": "note", "op": "constant", "value": "Reviewed"}]}, True),
+    ({"extra_columns": [{"name": "note", "op": "constant", "value": "Reviewed", "label": "Review Note"}]}, True),
+    ({"extra_columns": [{"name": "note", "op": "constant", "value": "Reviewed", "label": ""}]}, False),
     ({"extra_columns": [{"name": "note", "op": "constant", "value": "Reviewed", "unknown": True}]}, False),
-    ({"extra_columns": [{"name": "share", "op": "ratio", "left": "used", "right": "total"}]}, True),
-    ({"extra_columns": [{"name": "label", "op": "map", "source": "status", "mapping": {"ok": "Healthy"}}]}, True),
+    ({"extra_columns": [{"name": "share", "op": "ratio", "left": "used", "right": "total", "label": "Usage Share"}]}, True),
+    ({"extra_columns": [{"name": "label", "op": "map", "source": "status", "mapping": {"ok": "Healthy"}, "label": "Health"}]}, True),
 ])
 def test_export_schema_describes_column_contract(options, valid):
     """Expose the implemented transformation contract in the tool's public JSON schema."""
@@ -625,3 +649,166 @@ def test_export_schema_describes_column_contract(options, valid):
     schema = json.loads(metadata["tool_export_parameters"])
     validator = validator_for(schema)(schema)
     assert validator.is_valid({"title": "Report", "dataset_refs": [{"dataset_ref": "ref", **options}]}) is valid
+
+
+def test_extra_column_inline_label_and_conflict_validation(transform_source):
+    """Apply optional inline extra_columns labels and reject blanks, collisions, and conflicts."""
+    store, ref = transform_source
+    extras = [
+        {"name": "avail", "op": "diff", "left": "left", "right": "right", "label": "Available (GB)"},
+        {"name": "advice", "op": "map", "source": "status", "mapping": {"ok": "Healthy"}, "label": "Advice"},
+        {"name": "note", "op": "constant", "value": "Checked", "label": "Note"},
+    ]
+    sheet = reports.compose_report("Report", [{
+        "dataset_ref": ref,
+        "columns": ["status"],
+        "column_labels": {"status": "State", "advice": "Advice"},
+        "extra_columns": extras,
+    }], [], store).sheets[0]
+    assert sheet.columns == ["State", "Available (GB)", "Advice", "Note"]
+    assert sheet.rows == [{"State": "ok", "Available (GB)": Decimal("0.2"), "Advice": "Healthy", "Note": "Checked"}]
+    assert sheet.column_types == {"State": "text", "Available (GB)": "decimal", "Advice": "text", "Note": "text"}
+
+    for bad_options in (
+        {"column_labels": {"avail": "Other"}, "extra_columns": [extras[0]]},
+        {"extra_columns": [{"name": "note", "op": "constant", "value": "x", "label": "   "}]},
+        {"extra_columns": [{"name": "note", "op": "constant", "value": "x", "label": "\x01"}]},
+        {"extra_columns": [{"name": "note", "op": "constant", "value": "x", "label": ""}]},
+        {"extra_columns": [{"name": "note", "op": "constant", "value": "x", "label": 123}]},
+        {"columns": ["left"], "column_labels": {"left": "Dup"}, "extra_columns": [
+            {"name": "note", "op": "constant", "value": "x", "label": "Dup"}]},
+    ):
+        with pytest.raises(ValueError):
+            reports.compose_report("Report", [{"dataset_ref": ref, **bad_options}], [], store)
+
+
+def test_chinese_report_localizes_intro_audit_cells_and_default_filename(tmp_path):
+    """Localize XLSX/CSV intro, audit sheet, status enums, component types, and title-derived filenames for Chinese reports."""
+    dataset = make_dataset(
+        "Resources", "smartcmp_query_builtin_report",
+        [
+            {"name": "vm-1", "status": "started", "componentType": "resource.iaas.machine.instance.vsphere"},
+            {"name": "host-1", "status": "lost", "componentType": "resource.iaas.machine.physical_machine.host.sangforcloud_host"},
+        ],
+        query_params={}, total=2, complete=True,
+        summary={"row_count": 2, "category": "COST_AGGREGATE"},
+    )
+    store = DatasetStore(tmp_path, DatasetScope("u", "t", "i", "s"))
+    ref = store.save(dataset)
+    spec = reports.compose_report(
+        "全部云资源总览",
+        [{"dataset_ref": ref, "sheet_name": "资源总览",
+          "column_labels": {"name": "资源名称", "status": "资源状态", "componentType": "资源类型"}}],
+        [],
+        store,
+        "共 2 条记录",
+    )
+    result = reports.export_custom_report(spec, tmp_path, format="xlsx")
+    assert result.filename == "全部云资源总览.xlsx"
+    workbook = load_workbook(result.path)
+    try:
+        assert workbook.sheetnames == ["资源总览", "报表元数据"]
+        ws = workbook["资源总览"]
+        header = int(ws.freeze_panes[1:]) - 1
+        intro = {row[0]: row[1] for row in ws.iter_rows(max_row=header - 1, values_only=True) if row[0]}
+        assert intro["标题"] == "全部云资源总览"
+        assert intro["说明"] == "共 2 条记录"
+        assert "数据时间" in intro and "数据覆盖" in intro and "完整" in intro["数据覆盖"]
+        assert "关键指标 / 记录数" in intro and intro["关键指标 / 记录数"] == "2"
+        assert "Title" not in intro and "Source" not in intro and "Coverage" not in intro
+        assert ws.cell(header + 1, 2).value == "运行中"
+        assert ws.cell(header + 1, 3).value == "vSphere 云主机"
+        assert ws.cell(header + 2, 2).value == "失联"
+        assert ws.cell(header + 2, 3).value == "深信服 物理主机"
+        audit = workbook["报表元数据"]
+        assert [cell.value for cell in audit[1]] == ["工作表", "字段", "内容"]
+    finally:
+        workbook.close()
+
+
+def test_default_export_retains_unresolved_id_and_safe_filename_strips_double_dots(tmp_path):
+    """Keep ID column when any row lacks a resolved companion name; strip '..' from title-derived filenames."""
+    dataset = make_dataset(
+        "Accounts", "query",
+        [
+            {"cloudEntryId": "ce-1", "cloudEntryName": "Account A", "amount": 1},
+            {"cloudEntryId": "ce-2", "cloudEntryName": None, "amount": 2},
+        ],
+        query_params={}, total=2, complete=True,
+    )
+    store = DatasetStore(tmp_path, DatasetScope("u", "t", "i", "s"))
+    spec = reports.compose_report("Costs Jan..Mar", [store.save(dataset)], [], store)
+    assert spec.sheets[0].columns == ["cloudEntryId", "cloudEntryName", "amount"]
+    exported = reports.export_custom_report(spec, tmp_path, format="xlsx")
+    assert ".." not in exported.filename and exported.filename.endswith(".xlsx")
+
+
+def test_localization_respects_raw_columns_and_explicit_language(tmp_path):
+    """Localize only explicit status/componentType raw columns; keep English reports English despite CJK proper nouns."""
+    dataset = make_dataset(
+        "Items", "query",
+        [{"name": "ALERT_FIRING", "estate": "started", "status": "running", "componentType": "resource.iaas.machine.instance.vsphere"}],
+        query_params={}, total=1, complete=True,
+    )
+    store = DatasetStore(tmp_path, DatasetScope("u", "t", "i", "s"))
+    ref = store.save(dataset)
+    # Chinese report with renamed status column ("运行情况") still localizes raw status, leaves name/estate/extra untouched
+    zh_spec = reports.compose_report(
+        "资源状态报表",
+        [{"dataset_ref": ref, "sheet_name": "明细",
+          "column_labels": {"name": "名称", "estate": "资产域", "status": "运行情况", "componentType": "类型"},
+          "extra_columns": [{"name": "tag", "op": "constant", "value": "ALERT_FIRING", "label": "标签"}]}],
+        [], store,
+    )
+    zh_xlsx = reports.export_custom_report(zh_spec, tmp_path, format="xlsx")
+    wb = load_workbook(zh_xlsx.path)
+    try:
+        ws = wb["明细"]
+        hdr = int(ws.freeze_panes[1:]) - 1
+        row = [c.value for c in ws[hdr + 1]]
+        assert row == ["ALERT_FIRING", "started", "运行中", "vSphere 云主机", "ALERT_FIRING"]
+    finally:
+        wb.close()
+    zh_md = reports.export_custom_report(zh_spec, tmp_path, format="md")
+    md_text = Path(zh_md.path).read_text(encoding="utf-8")
+    assert "| ALERT_FIRING | started | 运行中 | vSphere 云主机 | ALERT_FIRING |" in md_text
+
+    # Derived-only extra column named "status" with value "running" must NOT be localized in XLSX/CSV/MD
+    derived_only = make_dataset("Raw", "query", [{"x": "1"}], query_params={}, total=1, complete=True)
+    dref = store.save(derived_only)
+    dspec = reports.compose_report(
+        "派生状态报表",
+        [{"dataset_ref": dref, "sheet_name": "派生", "columns": ["status"],
+          "extra_columns": [{"name": "status", "op": "constant", "value": "running"}]}],
+        [], store,
+    )
+    assert dspec.sheets[0].raw_columns == {}
+    d_xlsx = reports.export_custom_report(dspec, tmp_path, format="xlsx")
+    wb3 = load_workbook(d_xlsx.path)
+    try:
+        ws3 = wb3["派生"]
+        hdr3 = int(ws3.freeze_panes[1:]) - 1
+        assert ws3.cell(hdr3 + 1, 1).value == "running"
+    finally:
+        wb3.close()
+    d_csv = reports.export_custom_report(dspec, tmp_path, format="csv")
+    assert "running" in Path(d_csv.path).read_text(encoding="utf-8-sig")
+    d_md = reports.export_custom_report(dspec, tmp_path, format="md")
+    assert "| running |" in Path(d_md.path).read_text(encoding="utf-8")
+
+    # English report with a Chinese proper noun in title stays English
+    en_spec = reports.compose_report(
+        "Resources for 上海",
+        [{"dataset_ref": ref, "sheet_name": "Data",
+          "column_labels": {"name": "Name", "estate": "Estate", "status": "Status", "componentType": "Type"}}],
+        [], store,
+    )
+    en_xlsx = reports.export_custom_report(en_spec, tmp_path, format="xlsx")
+    wb2 = load_workbook(en_xlsx.path)
+    try:
+        assert wb2.sheetnames == ["Data", "Metadata"]
+        ws2 = wb2["Data"]
+        hdr2 = int(ws2.freeze_panes[1:]) - 1
+        assert ws2.cell(hdr2 + 1, 3).value == "running"
+    finally:
+        wb2.close()

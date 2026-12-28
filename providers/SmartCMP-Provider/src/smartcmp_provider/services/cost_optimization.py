@@ -10,6 +10,7 @@ from smartcmp_provider.models.cost import CostListQuery
 from smartcmp_provider.models.datasets import Dataset, make_dataset
 from smartcmp_provider.operations.cost import get_currency_evidence, list_cost_violations
 from smartcmp_provider.services.dataset_collection import collect_pages
+from smartcmp_provider.services.entity_enrichment import enrich_dataset_entity_names
 from smartcmp_provider.transport.client import SmartCmpClient
 
 
@@ -24,10 +25,16 @@ async def summarize_cost_recommendations(client: SmartCmpClient, query: CostList
     monthly = Decimal(0)
     unknown = 0
     breakdown: dict[tuple[str, str], dict[str, Any]] = {}
+    policy_names_by_id: dict[str, set[str | None]] = {}
     for row in rows:
-        key = (str(row.get("policyId") or row.get("policyName") or "unknown"),
-               str(row.get("savingOperationType") or "unknown"))
-        group = breakdown.setdefault(key, {"policy": key[0], "type": key[1], "count": 0,
+        raw_policy_id = row.get("policyId")
+        policy_id = str(raw_policy_id).strip() if raw_policy_id not in (None, "") and str(raw_policy_id).strip() else "unknown"
+        op_type = str(row.get("savingOperationType") or "unknown")
+        key = (policy_id, op_type)
+        raw_name = row.get("policyName")
+        normalized_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else None
+        policy_names_by_id.setdefault(policy_id, set()).add(normalized_name)
+        group = breakdown.setdefault(key, {"policy": policy_id, "type": op_type, "count": 0,
                                            "monthly_saving": Decimal(0), "unknown_saving_count": 0})
         group["count"] += 1
         try:
@@ -40,6 +47,14 @@ async def summarize_cost_recommendations(client: SmartCmpClient, query: CostList
         else:
             monthly += amount
             group["monthly_saving"] += amount
+    for (policy_id, _), group in breakdown.items():
+        if policy_id == "unknown":
+            continue
+        names = policy_names_by_id.get(policy_id, set())
+        if len(names) == 1:
+            sole_name = next(iter(names))
+            if sole_name is not None:
+                group["policy"] = sole_name
     summary = {"recommendation_count": len(rows), "total_recommendations": total,
                "potential_monthly_savings": monthly, "potential_annual_savings": monthly * 12,
                "annual_savings_basis": "Monthly savings multiplied by 12; potential, not realized savings.",
@@ -51,9 +66,10 @@ async def summarize_cost_recommendations(client: SmartCmpClient, query: CostList
         raise
     except SmartCmpError:
         currency = None
-    return make_dataset("Cost recommendation summary", "smartcmp_summarize_cost_recommendations", rows,
-                        query_params=filters, total=total, complete=complete, reason=reason, summary=summary,
-                        currency=currency, column_types={"monthlySaving": "decimal", "monthly_saving": "decimal",
-                            "potential_monthly_savings": "decimal", "potential_annual_savings": "decimal",
-                            "count": "integer", "recommendation_count": "integer",
-                            "total_recommendations": "integer", "unknown_saving_count": "integer"})
+    dataset = make_dataset("Cost recommendation summary", "smartcmp_summarize_cost_recommendations", rows,
+                           query_params=filters, total=total, complete=complete, reason=reason, summary=summary,
+                           currency=currency, column_types={"monthlySaving": "decimal", "monthly_saving": "decimal",
+                               "potential_monthly_savings": "decimal", "potential_annual_savings": "decimal",
+                               "count": "integer", "recommendation_count": "integer",
+                               "total_recommendations": "integer", "unknown_saving_count": "integer"})
+    return await enrich_dataset_entity_names(client, dataset)

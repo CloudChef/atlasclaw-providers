@@ -1,39 +1,287 @@
 ---
 name: "report"
-description: "Query whitelisted SmartCMP builtin reports and export dataset_refs or inline tables as styled XLSX, single-table CSV, or Markdown."
+description: "SmartCMP analytics: billing and cost rankings, breakdowns and trends; resource pool capacity and storage expansion; alert and cost-optimization summaries; builtin reports and custom XLSX/CSV/MD exports."
 provider_type: "smartcmp"
 instance_required: "true"
 triggers:
+  - statistics report
+  - billing analysis
+  - top spend
+  - storage expansion
+  - resource pool capacity
   - builtin report
-  - export report
   - custom report
-  - excel report
-  - 内置报表
-  - 导出报表
+  - export excel
+  - 统计报表
   - 自定义报表
+  - 导出报表
   - 导出Excel
+  - 费用分析
+  - 成本排行
+  - 账单统计
+  - 存储扩容
+  - 资源池容量
+  - 告警统计
+  - 降本统计
+  - 内置报表
 use_when:
-  - User requests a native SmartCMP builtin report
-  - User requests a downloadable file from existing dataset references or supplied tables
+  - User requests billing or cost totals, rankings, breakdowns, or trends
+  - User requests storage expansion or resource pool capacity and usage analysis
+  - User requests alert or potential savings summaries
+  - User requests builtin reports or any single-sheet or multi-sheet report export
 avoid_when:
-  - User needs atomic billing, capacity, alert, or savings evidence (query the corresponding data-domain skill first)
-  - User wants to modify infrastructure
+  - User requests resource mutations or remediation execution
+  - User requests simple single-item CRUD or directory lookups
 related:
-  - billing
   - resource-pool
   - alarm
   - cost-optimization
+  - resource
 
-tool_query_name: "smartcmp_query_builtin_report"
-tool_query_description: "Query a whitelisted builtin report. Returns summary, preview, coverage, and dataset_ref for data chaining into smartcmp_export_custom_report."
-tool_query_entrypoint: "scripts/adapter.py:query_builtin_report"
-tool_query_groups:
+tool_billing_name: "smartcmp_query_billing_analysis"
+tool_billing_description: "Query billing COST_AGGREGATE breakdowns, TOP_SPEND rankings, or COST_TREND over DAY, WEEK, MONTH; return dataset_ref. Default externalId covers all cloud resources; resourceId covers CMP-managed resources only."
+tool_billing_entrypoint: "scripts/adapter.py:query_billing_analysis"
+tool_billing_groups:
   - cmp
   - report
-tool_query_capability_class: "provider:smartcmp"
-tool_query_priority: 125
-tool_query_result_mode: "llm"
-tool_query_parameters: |
+tool_billing_capability_class: "provider:smartcmp"
+tool_billing_priority: 125
+tool_billing_result_mode: "llm"
+tool_billing_parameters: |
+  {
+    "type": "object",
+    "properties": {
+      "category": {
+        "type": "string",
+        "enum": [
+          "TOP_SPEND",
+          "COST_AGGREGATE",
+          "COST_TREND"
+        ],
+        "default": "COST_AGGREGATE",
+        "description": "COST_AGGREGATE: complete grouped distribution or breakdown by business group, project, cloud account, or owner. TOP_SPEND: Top-N ranked leaderboard only. COST_TREND: time-series trend over DAY, WEEK, or MONTH."
+      },
+      "group_field": {
+        "type": "string",
+        "enum": [
+          "externalId",
+          "externalName",
+          "resourceId",
+          "businessGroupId",
+          "projectId",
+          "cloudEntryId",
+          "ownerId",
+          "chargeModelType"
+        ],
+        "default": "externalId",
+        "description": "Exact dimension key: externalId (all cloud resources, default), resourceId (CMP-managed resources only), businessGroupId (business group), projectId (project), cloudEntryId (cloud account), ownerId (owner), externalName (resource name), chargeModelType (charge model)."
+      },
+      "period": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          "last_month",
+          "this_month",
+          "last_7_days",
+          "last_30_days",
+          "custom",
+          null
+        ],
+        "default": null
+      },
+      "start_date": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null
+      },
+      "end_date": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null
+      },
+      "top_number": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "default": 10
+      },
+      "time_interval": {
+        "type": "string",
+        "enum": [
+          "DAY",
+          "WEEK",
+          "MONTH"
+        ],
+        "default": "DAY"
+      },
+      "business_group_ids": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "default": null
+      },
+      "project_ids": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "default": null
+      },
+      "cloud_entry_ids": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "default": null
+      },
+      "owner_ids": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "default": null
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  }
+
+tool_capacity_name: "smartcmp_get_resource_pool_usage"
+tool_capacity_description: "Query pool capacity ratios and status thresholds. Returns summary, preview, coverage, and dataset_ref for chaining into smartcmp_export_custom_report."
+tool_capacity_entrypoint: "scripts/adapter.py:get_resource_pool_usage"
+tool_capacity_groups:
+  - cmp
+  - report
+tool_capacity_capability_class: "provider:smartcmp"
+tool_capacity_priority: 125
+tool_capacity_result_mode: "llm"
+tool_capacity_parameters: |
+  {
+    "type": "object",
+    "properties": {
+      "sort_by": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          "storage",
+          "cpu",
+          "memory",
+          "server",
+          null
+        ],
+        "default": null
+      },
+      "warning_threshold": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 100,
+        "default": 80
+      },
+      "critical_threshold": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 100,
+        "default": 90
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  }
+
+tool_alerts_name: "smartcmp_summarize_alerts"
+tool_alerts_description: "Summarize unresolved alerts and distinct affected entities with bounded pagination. Returns coverage and dataset_ref for chaining into smartcmp_export_custom_report."
+tool_alerts_entrypoint: "scripts/adapter.py:summarize_alerts"
+tool_alerts_groups:
+  - cmp
+  - report
+tool_alerts_capability_class: "provider:smartcmp"
+tool_alerts_priority: 125
+tool_alerts_result_mode: "llm"
+tool_alerts_parameters: |
+  {
+    "type": "object",
+    "properties": {
+      "days": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 1,
+        "default": null
+      },
+      "statuses": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "items": {
+          "type": "string",
+          "enum": [
+            "ALERT_FIRING",
+            "ALERT_MUTED",
+            "ALERT_RESOLVED"
+          ]
+        },
+        "default": null
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  }
+
+tool_savings_name: "smartcmp_summarize_cost_recommendations"
+tool_savings_description: "Summarize recommendation counts and potential monthly/annual savings. Returns coverage and dataset_ref for chaining into smartcmp_export_custom_report."
+tool_savings_entrypoint: "scripts/adapter.py:summarize_cost_recommendations"
+tool_savings_groups:
+  - cmp
+  - report
+tool_savings_capability_class: "provider:smartcmp"
+tool_savings_priority: 125
+tool_savings_result_mode: "llm"
+tool_savings_parameters: |
+  {
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": "string",
+        "default": "ACTIVED"
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  }
+
+tool_builtin_name: "smartcmp_query_builtin_report"
+tool_builtin_description: "Query a whitelisted builtin report. Returns summary, preview, coverage, and dataset_ref for data chaining into smartcmp_export_custom_report."
+tool_builtin_entrypoint: "scripts/adapter.py:query_builtin_report"
+tool_builtin_groups:
+  - cmp
+  - report
+tool_builtin_capability_class: "provider:smartcmp"
+tool_builtin_priority: 125
+tool_builtin_result_mode: "llm"
+tool_builtin_parameters: |
   {
     "type": "object",
     "properties": {
@@ -96,7 +344,8 @@ tool_export_parameters: |
           "string",
           "null"
         ],
-        "default": null
+        "default": null,
+        "description": "Optional basename in the user's language (for Chinese requests, use a concise Chinese filename such as '上月费用分布.xlsx', NEVER English kebab-case slugs; omit to auto-generate from title)."
       },
       "summary": {
         "type": [
@@ -134,7 +383,7 @@ tool_export_parameters: |
                   "minItems": 1,
                   "maxItems": 50,
                   "uniqueItems": true,
-                  "description": "Select and order raw or extra columns; omit to include all raw columns followed by extra columns."
+                  "description": "Select and order raw or extra columns; omit to export readable business columns (omitting technical ID columns) followed by extra columns."
                 },
                 "column_labels": {
                   "type": "object",
@@ -190,12 +439,17 @@ tool_export_parameters: |
                       "value": {
                         "type": "string",
                         "description": "Static string value (constant only)."
+                      },
+                      "label": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional display header for this derived column (equivalent to column_labels[name])."
                       }
                     },
                     "required": ["name", "op"],
                     "additionalProperties": false
                   },
-                  "description": "Declarative derived columns from raw dataset columns. Shapes: {name, op:'diff'|'sum'|'ratio', left, right, type?}, {name, op:'map', source, mapping, default?}, or {name, op:'constant', value}."
+                  "description": "Declarative derived columns from raw dataset columns. Shapes: {name, op:'diff'|'sum'|'ratio', left, right, type?, label?}, {name, op:'map', source, mapping, default?, label?}, or {name, op:'constant', value, label?}."
                 }
               },
               "required": [
@@ -263,13 +517,21 @@ tool_export_parameters: |
   }
 ---
 
-# General reports and export
+# Analytics and report exports
+
+## Language and readable presentation
+
+1. **Response language**: Always reply strictly in the user's language. Never expose raw `ds_...` dataset references, raw English tool summaries, raw English status enums (`started`, `stopped`, `lost`, `failed`, `initialized`, `normal`, `warning`, `critical`, `unknown`, `Unknown`), or internal dot-notation types (`resource.iaas.machine.instance.vsphere`). Translate every business status and type into natural user-language wording (e.g., for Chinese: `运行中`, `已关机`, `失联`, `失败`, `正常`, `未知`, `vSphere 云主机`).
+2. **Table language**: Keep chat tables, Excel `title`, `summary`, `sheet_name`, column headers, and inline cell values consistently in the user's language. Always display human-readable names (`display_name`, `*Name`) as primary columns and omit internal UUIDs, raw technical IDs, and redundant identifier columns (`id`, `group_key`, `group_field`, `name_status`, `externalId`, `ownerIds`, `cloudEntryId`, `groupId`, `businessGroupId`, `resourceBundleId`, `updatedBy` when `updatedByName` exists) unless the user explicitly asks for IDs. Do not show raw ID columns side-by-side with readable name columns by default. ALWAYS pass `column_labels` as a JSON object/dict, for example `{"raw_col": "Readable Header"}`, NEVER a list. Label every exported column in the user's language even when translated headers were not explicitly requested. Percentage columns are automatically formatted as `%` in Excel, so do not add `(0-1)` suffixes to percentage headers. Use the preview's `Available columns:` line for exact raw keys in `columns`, `column_labels`, and `extra_columns`. For inline sections, supply readable headers directly.
+3. **Export filename language**: ALWAYS match `filename` to the user's language (for Chinese requests, either omit `filename` so the exporter automatically derives a safe Chinese filename from `title`, or pass a concise Chinese filename such as `上月云账号费用分布.xlsx`; NEVER invent English kebab-case filenames like `last-month-cost.xlsx` for Chinese requests).
+
+Use exact underscore period enums: `last_month`, `this_month`, `last_7_days`, `last_30_days`, or `custom`; never spaced values such as "last month". Use `group_field: "externalId"` (default) for all cloud resources and `group_field: "resourceId"` for CMP-managed resources only. When `category` is `TOP_SPEND`, `totalAmount` in the summary is the all-resource chart total, NOT the sum of only the Top-N rows — never label `totalAmount` as the sum of the Top-N table.
 
 ## Three layers
 
 1. Use `smartcmp_query_builtin_report` for native reports.
 2. Use `smartcmp_query_billing_analysis`, `smartcmp_get_resource_pool_usage`, `smartcmp_summarize_alerts`, or `smartcmp_summarize_cost_recommendations` for atomic domain evidence.
-3. Use `smartcmp_export_custom_report` only when a file is requested. Pass dataset references, optionally assigning sheet names and column presentation, and/or inline table sections. The exporter contains no domain query logic.
+3. Use `smartcmp_export_custom_report` only when a file is requested. Call it at most once per requested file; once an export succeeds, do not re-export merely to rephrase summary text or tweak wording. Pass dataset references, optionally assigning sheet names and column presentation, and/or inline table sections. For `extra_columns`, always pass flat objects (never nest under `"diff"`): `{"name": "free", "label": "Free", "op": "diff", "left": "total", "right": "used"}`, `{"name": "note", "label": "Advice", "op": "map", "source": "status", "mapping": {"normal": "OK"}, "default": "Check"}`, or `{"name": "tag", "label": "Tag", "op": "constant", "value": "v1"}`. For `sections`, each sheet requires `"name"`, `"columns"`, and `"rows"`. The exporter contains no domain query logic.
 
 ## Builtin reports
 
@@ -290,36 +552,3 @@ A single all-empty placeholder row is removed. Zero-valued records are retained.
 Queries return a short preview and an opaque `dataset_ref`. The snapshot contains all retained rows, source_tool, query_params, coverage, as_of, unit, and currency. Preview size does not limit the exported dataset.
 
 References expire after 30 minutes and bind user_id, tenant_id, instance_name, and session_key. Never substitute a path/URL, reuse another session's reference, or silently re-query a missing/expired reference. Explain the error and explicitly query again when needed. Snapshots are capped at 10,000 rows and 8 MiB; oversized results fail and must be narrowed.
-
-```json
-{
-  "title": "Operations report",
-  "output_format": "xlsx",
-  "dataset_refs": [
-    {"dataset_ref": "ds_<opaque_id>", "sheet_name": "Capacity"},
-    {"dataset_ref": "ds_<another_id>", "sheet_name": "Alerts"}
-  ]
-}
-```
-
-For user-facing exports, use `column_labels` for human-readable headers in the user's language. Use `columns` to hide internal IDs when unnecessary and to set the output order. Use `extra_columns` when users request derived or annotated columns.
-
-A dataset reference may be a string or an object with required `dataset_ref` and optional `sheet_name`, `columns`, `column_labels`, and `extra_columns`:
-
-- `columns` must be a nonempty list of unique raw or extra column names. Unknown names fail validation.
-- `column_labels` maps known raw or extra column names to nonblank labels. Empty or duplicate display headers after spreadsheet sanitization and control-character cleanup fail validation.
-- Arithmetic extra columns use `name`, `op` (`diff`, `sum`, or `ratio`), `left`, `right`, and optional `type` (`decimal`, `integer`, or `percentage`). Operands reference raw columns only. Calculations use Decimal, never eval or exec. Boolean, NaN, and infinite operands are rejected; null or nonnumeric operands and division by zero yield empty cells. Ratios retain fractional values (for example, 0.25 for 25%) and default to `percentage`; diff and sum default to `decimal`.
-- Map extra columns use `name`, `op: "map"`, `source`, `mapping` (string keys and string values), and optional string `default`. Nonnull values use `str(value)` for lookup. Null yields the default or an empty cell. Unmatched values retain the original value unless a default is supplied.
-- Constant extra columns use `name`, `op: "constant"`, and string `value` for a static annotation.
-
-Extra definitions reject unknown fields, duplicate names, raw-name collisions, and references to other extra columns. Extras are computed from raw rows before selection. Without `columns`, all raw columns are followed by extras in definition order. The selected output may have at most 50 columns. Labels are applied last, with rows and numeric display types kept aligned. Stored datasets are unchanged.
-
-Inline sections use `name`, `columns`, `rows`, and optional `summary_metrics`. They can accompany dataset sheets. At least one table is required; at most ten sheets are supported.
-
-## Output
-
-- XLSX uses styled sheets, frozen headers, filters, and formula-injection protection. Business sheets have a compact source, coverage, and unit introduction, a prominent partial-coverage warning, and up to four scalar key metrics. Verbose metadata and remaining metrics go into one trailing `Metadata` audit sheet (with a unique name if needed); long audit values are split across rows. The reported sheet count includes business sheets only. Requires `smartcmp-provider[report]`.
-- CSV accepts exactly one table and uses UTF-8 BOM. Source metadata is written as a companion `<actual_filename>.metadata.json` file and described in the tool summary.
-- Markdown includes each sheet's metadata, summary, and table.
-- Filenames must be safe basenames. Exports stay in the trusted authenticated user's workspace and never overwrite existing files.
-- After export, provide concise conclusions in the user's language and a clickable `[filename](workspace://filename)` link. Disclose partial coverage and unknown units/currencies.

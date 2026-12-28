@@ -20,6 +20,7 @@ use_when:
   - User wants to search resource pools by keyword through the SmartCMP directory endpoint
 
 avoid_when:
+  - User requests capacity, storage expansion, or usage reports (use report skill)
   - User wants request-flow resource pools for a selected business group and component type (use request skill)
   - User wants to submit or modify a SmartCMP request (use request skill)
 
@@ -63,49 +64,6 @@ tool_list_parameters: |
     }
   }
 
-tool_usage_name: "smartcmp_get_resource_pool_usage"
-tool_usage_description: "Query pool capacity ratios and status thresholds. Returns summary, preview, coverage, and dataset_ref for chaining into smartcmp_export_custom_report."
-tool_usage_entrypoint: "scripts/adapter.py:get_resource_pool_usage"
-tool_usage_groups:
-  - cmp
-  - report
-tool_usage_capability_class: "provider:smartcmp"
-tool_usage_priority: 125
-tool_usage_result_mode: "llm"
-tool_usage_parameters: |
-  {
-    "type": "object",
-    "properties": {
-      "sort_by": {
-        "type": [
-          "string",
-          "null"
-        ],
-        "enum": [
-          "storage",
-          "cpu",
-          "memory",
-          "server",
-          null
-        ],
-        "default": null
-      },
-      "warning_threshold": {
-        "type": "number",
-        "minimum": 0,
-        "maximum": 100,
-        "default": 80
-      },
-      "critical_threshold": {
-        "type": "number",
-        "minimum": 0,
-        "maximum": 100,
-        "default": 90
-      }
-    },
-    "required": [],
-    "additionalProperties": false
-  }
 ---
 
 # resource-pool
@@ -132,8 +90,8 @@ Provide a precise, read-only skill for direct resource-pool browsing.
 ## Handler
 
 `scripts/adapter.py:list_resource_pools` converts the optional Tool query and
-calls the SmartCMP Provider directory operation. The same adapter also exposes the atomic capacity query.
+calls the SmartCMP Provider directory operation. Use the report skill for capacity analysis.
 
 ## Capacity data
 
-Use `smartcmp_get_resource_pool_usage` for storage, CPU, memory, or server utilization. Native percentages are 0..1 ratios; thresholds are percentages (defaults: warning 80, critical 90). Unknown/zero/unlimited storage totals produce unknown storage ratios. Status uses the selected sort metric (storage by default). Preserve cloudEntryName and storage units. Export via dataset_ref, not preview rows. This is read-only capacity analysis.
+Use the report skill's `smartcmp_get_resource_pool_usage` for storage, CPU, memory, or server utilization. Native percentages are 0..1 ratios; thresholds are percentages (defaults: warning 80, critical 90). Unknown/zero/unlimited storage totals produce unknown storage ratios. Status uses the selected sort metric (storage by default). Preserve cloudEntryName and storage units. Export via dataset_ref, not preview rows. This is read-only capacity analysis.

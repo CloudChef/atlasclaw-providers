@@ -11,11 +11,26 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import quote
 
-from smartcmp_provider.domain.reports import XML_ILLEGAL_CHARACTERS, _display, _label, _markdown_cell, is_reserved_basename, sanitize_spreadsheet_cell
+from smartcmp_provider.domain.reports import (
+    XML_ILLEGAL_CHARACTERS,
+    _display,
+    _label,
+    _markdown_cell,
+    default_readable_columns,
+    detect_zh_report,
+    display_width,
+    is_reserved_basename,
+    is_technical_intro_metric,
+    localize_metric_label,
+    localize_table_cell,
+    safe_title_stem,
+    sanitize_spreadsheet_cell,
+)
 from smartcmp_provider.models.datasets import Dataset, make_dataset
 from smartcmp_provider.models.reports import BuiltinReportQuery, CustomReportSheet, CustomReportSpec, DatasetReportReference, ExportedReportResult, ReportFormat
 from smartcmp_provider.operations.reports import fetch_builtin_report
 from smartcmp_provider.services.dataset_store import DatasetStore
+from smartcmp_provider.services.entity_enrichment import enrich_dataset_entity_names
 from smartcmp_provider.transport.client import SmartCmpClient
 
 
@@ -26,13 +41,15 @@ async def query_builtin_report(client: SmartCmpClient, query: BuiltinReportQuery
     if len(rows) == 1 and all(value is None or (isinstance(value, str) and not value.strip())
                               for key, value in rows[0].items() if key != "reportDate"):
         rows = []
-    return make_dataset(query.report_id.value.replace("_", " ").title(),
-                        "smartcmp_query_builtin_report", rows, query_params=query.model_dump(mode="json"),
-                        total=len(rows), complete=True, columns=columns, summary={"row_count": len(rows)})
+    dataset = make_dataset(query.report_id.value.replace("_", " ").title(),
+                           "smartcmp_query_builtin_report", rows, query_params=query.model_dump(mode="json"),
+                           total=len(rows), complete=True, columns=columns, summary={"row_count": len(rows)})
+    return await enrich_dataset_entity_names(client, dataset)
 
 
 def compose_report(title: str, dataset_refs: list[str | dict[str, Any]], sections: list[dict[str, Any]],
-                   store: DatasetStore | None, summary: str | None = None) -> CustomReportSpec:
+                   store: DatasetStore | None, summary: str | None = None,
+                   *, language: str | None = None) -> CustomReportSpec:
     """Resolve refs and inline sections into sheets; invalid refs or tables raise ValueError."""
     sheets = []
     for reference in dataset_refs:
@@ -41,17 +58,17 @@ def compose_report(title: str, dataset_refs: list[str | dict[str, Any]], section
         if store is None:
             raise ValueError("A scoped dataset store is required.")
         dataset = store.read(options.dataset_ref)
-        columns, rows, column_types = _transform_dataset(dataset, options)
+        columns, rows, column_types, raw_columns = _transform_dataset(dataset, options)
         metadata = {"source_tool": dataset.source_tool, "as_of": dataset.coverage.as_of.isoformat(),
                     "coverage": dataset.coverage.model_dump(mode="json"), "query_params": dataset.query_params,
                     "unit": dataset.unit, "currency": dataset.currency}
         if not dataset.coverage.complete:
             metadata["warning"] = "Partial source coverage: " + (dataset.coverage.reason or "Not all source rows were fetched.")
         sheets.append(CustomReportSheet(name=options.sheet_name or dataset.title, columns=columns,
-                                        column_types=column_types,
+                                        column_types=column_types, raw_columns=raw_columns,
                                         rows=rows, summary_metrics=dataset.summary, metadata=metadata))
     sheets.extend(CustomReportSheet.model_validate(section) for section in sections)
-    return CustomReportSpec(title=title, subtitle=summary or "", sheets=sheets)
+    return CustomReportSpec(title=title, subtitle=summary or "", language=language, sheets=sheets)
 
 
 def _operand(value: Any) -> Decimal | None:
@@ -68,7 +85,7 @@ def _operand(value: Any) -> Decimal | None:
     return number
 
 
-def _transform_dataset(dataset: Dataset, options: DatasetReportReference) -> tuple[list[str], list[dict[str, Any]], dict[str, str]]:
+def _transform_dataset(dataset: Dataset, options: DatasetReportReference) -> tuple[list[str], list[dict[str, Any]], dict[str, str], dict[str, str]]:
     raw = set(dataset.columns)
     available = list(dataset.columns)
     types = dict(dataset.column_types)
@@ -80,13 +97,23 @@ def _transform_dataset(dataset: Dataset, options: DatasetReportReference) -> tup
             raise ValueError("Extra columns may reference raw dataset columns only.")
         available.append(extra.name)
         types[extra.name] = extra.type if extra.op in ("diff", "sum", "ratio") else "text"
-    columns = options.columns if "columns" in options.model_fields_set else available
+    if "columns" in options.model_fields_set:
+        columns = options.columns
+    else:
+        extra_names = {extra.name for extra in options.extra_columns}
+        columns = default_readable_columns(available, keep=set(options.column_labels) | extra_names, rows=dataset.rows)
     if len(set(columns)) != len(columns) or set(columns) - set(available):
         raise ValueError("Selected columns must be unique known column names.")
     columns = [*columns, *(extra.name for extra in options.extra_columns if extra.name not in columns)]
     if set(options.column_labels) - set(available):
         raise ValueError("Column labels must reference known column names.")
-    if any(not XML_ILLEGAL_CHARACTERS.sub("", label).strip() for label in options.column_labels.values()):
+    effective_labels = dict(options.column_labels)
+    for extra in options.extra_columns:
+        if extra.label is not None:
+            if extra.name in effective_labels and effective_labels[extra.name] != extra.label:
+                raise ValueError("Conflicting display labels specified for extra column.")
+            effective_labels[extra.name] = extra.label
+    if any(not XML_ILLEGAL_CHARACTERS.sub("", label).strip() for label in effective_labels.values()):
         raise ValueError("Column labels must not be blank.")
     rows = []
     for raw_row in dataset.rows:
@@ -108,12 +135,13 @@ def _transform_dataset(dataset: Dataset, options: DatasetReportReference) -> tup
         rows.append(row)
     if len(columns) > 50:
         raise ValueError("A report supports at most 50 output columns.")
-    labels = [options.column_labels.get(column, column) for column in columns]
+    labels = [effective_labels.get(column, column) for column in columns]
     headers = [sanitize_spreadsheet_cell(label) for label in labels]
     if any(not XML_ILLEGAL_CHARACTERS.sub("", label).strip() for label in labels) or len(set(headers)) != len(headers):
         raise ValueError("Display headers must be nonblank and unique after sanitization.")
+    raw_columns = {header: column for column, header in zip(columns, headers) if column in raw}
     return headers, [{header: row.get(column) for column, header in zip(columns, headers)} for row in rows], {
-        header: types[column] for column, header in zip(columns, headers) if column in types}
+        header: types[column] for column, header in zip(columns, headers) if column in types}, raw_columns
 
 
 def _metadata_rows(values: dict[str, Any], prefix: str = "") -> list[list[Any]]:
@@ -137,15 +165,86 @@ def _sheet_rows(sheet: CustomReportSheet) -> list[list[Any]]:
     return rows
 
 
-def _intro_metrics(sheet: CustomReportSheet) -> dict[str, Any]:
+def _is_zh_report(spec: CustomReportSpec) -> bool:
+    if spec.language is not None:
+        return spec.language == "zh"
+    headers = [column for sheet in spec.sheets for column in sheet.columns]
+    return detect_zh_report(spec.title, headers)
+
+
+def _display_localized(value: Any, *, is_zh: bool) -> str:
+    if not is_zh:
+        return _display(value)
+    if value is None:
+        return "未知"
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    return _display(value)
+
+
+def _format_as_of(as_of: Any, *, is_zh: bool) -> str:
+    text = str(as_of or "").strip()
+    if not text:
+        return "未知" if is_zh else "Unknown"
+    if is_zh and "T" in text:
+        date_part, _, time_part = text.partition("T")
+        time_clean = time_part.split(".", 1)[0].replace("+00:00", "").replace("Z", "")
+        return f"{date_part} {time_clean} (UTC)"
+    return text
+
+
+def _localize_unit_zh(unit: str) -> str:
+    if "percentage" in unit.lower() and "storage" in unit.lower():
+        return "百分比（%）；存储沿用源单位"
+    if "percentage" in unit.lower():
+        return "百分比（%）"
+    if "ratio" in unit.lower():
+        return "比例"
+    return unit
+
+
+def _intro_metrics(sheet: CustomReportSheet, *, is_zh: bool = False) -> dict[str, Any]:
     return dict(list((key, value) for key, value in sheet.summary_metrics.items()
-                     if not isinstance(value, (dict, list, tuple)))[:4])
+                     if not isinstance(value, (dict, list, tuple))
+                     and (not is_zh or not is_technical_intro_metric(key)))[:4])
 
 
-def _report_intro(spec: CustomReportSpec, sheet: CustomReportSheet) -> list[list[Any]]:
+def _report_intro(spec: CustomReportSpec, sheet: CustomReportSheet, *, is_zh: bool = False) -> list[list[Any]]:
     metadata = {**spec.metadata, **sheet.metadata}
     coverage = metadata.get("coverage", {})
     fetched, total = coverage.get("fetched"), coverage.get("total")
+    if is_zh:
+        if coverage:
+            status = "完整" if coverage.get("complete") else "部分"
+            count = f"共 {fetched}/{total} 条" if total is not None else f"已获取 {fetched} 条"
+            coverage_text = f"{status}（{count}）"
+            reason = str(coverage.get("reason") or "")
+            if "TOP_SPEND" in reason:
+                coverage_text += " - 仅含成本排名前 N 项，总费用为全量汇总口径"
+            elif "page" in reason.lower() or "limit" in reason.lower():
+                coverage_text += " - 已达到分页抓取上限，可能未覆盖全部记录"
+            elif reason:
+                coverage_text += " - " + reason
+        else:
+            coverage_text = "未提供"
+        rows = [["标题", spec.title]]
+        if spec.subtitle:
+            rows.append(["说明", spec.subtitle])
+        rows.extend([["数据时间", _format_as_of(metadata.get("as_of"), is_zh=True)],
+                     ["数据覆盖", coverage_text]])
+        unit_parts = []
+        if metadata.get("currency"):
+            unit_parts.append(str(metadata["currency"]))
+        if metadata.get("unit"):
+            unit_parts.append(_localize_unit_zh(str(metadata["unit"])))
+        if unit_parts:
+            rows.append(["币种 / 单位", " / ".join(unit_parts)])
+        if metadata.get("warning") or (coverage and not coverage.get("complete")):
+            rows.append(["提示", "当前工作表为部分数据覆盖（如 Top N 排行或分页上限），请结合口径解读。"])
+        rows.extend([["关键指标 / " + localize_metric_label(key, is_zh=True), _display_localized(value, is_zh=True)]
+                     for key, value in _intro_metrics(sheet, is_zh=True).items()])
+        return rows
+
     if coverage:
         status = "Complete" if coverage.get("complete") else "Partial"
         count = f"{fetched}/{total}" if total is not None else f"{fetched} fetched"
@@ -168,12 +267,14 @@ def _report_intro(spec: CustomReportSpec, sheet: CustomReportSheet) -> list[list
     return rows
 
 
-def _audit_rows(spec: CustomReportSpec, sheet: CustomReportSheet, name: str) -> list[list[str]]:
+def _audit_rows(spec: CustomReportSpec, sheet: CustomReportSheet, name: str, *, is_zh: bool = False) -> list[list[str]]:
     metadata = {**spec.metadata, **sheet.metadata}
     # Retain structured coverage in the audit even though the intro summarizes it.
+    omitted_meta = {"as_of", "unit", "currency", "warning"} if is_zh else {"source_tool", "as_of", "unit", "currency", "warning"}
     details = {key: value for key, value in metadata.items()
-               if key not in {"source_tool", "as_of", "unit", "currency", "warning"} and value is not None and value != {}}
-    remaining = {key: value for key, value in sheet.summary_metrics.items() if key not in _intro_metrics(sheet)}
+               if key not in omitted_meta and value is not None and value != {}}
+    shown = _intro_metrics(sheet, is_zh=is_zh)
+    remaining = {key: value for key, value in sheet.summary_metrics.items() if key not in shown}
     if remaining:
         details["summary_metrics"] = remaining
     if spec.filters_summary:
@@ -194,6 +295,7 @@ def _write_xlsx(spec: CustomReportSpec, stream: Any) -> None:
     except ImportError as exc:
         raise RuntimeError("openpyxl is required for XLSX export. Install smartcmp-provider[report].") from exc
 
+    is_zh = _is_zh_report(spec)
     workbook = Workbook()
     workbook.remove(workbook.active)
     names: set[str] = set()
@@ -209,11 +311,11 @@ def _write_xlsx(spec: CustomReportSpec, stream: Any) -> None:
                 suffix += 1
             names.add(name.casefold())
             worksheet = workbook.create_sheet(name)
-            audit_rows.extend(_audit_rows(spec, sheet, name))
-            for values in _report_intro(spec, sheet):
+            audit_rows.extend(_audit_rows(spec, sheet, name, is_zh=is_zh))
+            for values in _report_intro(spec, sheet, is_zh=is_zh):
                 worksheet.append([sanitize_spreadsheet_cell(value) for value in values])
                 worksheet.cell(worksheet.max_row, 1).font = Font(bold=True)
-                if values[0] == "Warning":
+                if values[0] in ("Warning", "提示"):
                     for cell in worksheet[worksheet.max_row]:
                         cell.font = Font(bold=True, color="9C0006")
                         cell.fill = PatternFill("solid", fgColor="FFC7CE")
@@ -238,13 +340,16 @@ def _write_xlsx(spec: CustomReportSpec, stream: Any) -> None:
                         else:
                             if number.is_finite():
                                 value = int(number) if column_type == "integer" and number == number.to_integral_value() else number
+                    else:
+                        raw_col = sheet.raw_columns.get(column, "") if sheet.raw_columns is not None else column
+                        value = localize_table_cell(value, raw_col, is_zh=is_zh)
                     converted.append(sanitize_spreadsheet_cell(value))
                 worksheet.append(converted)
             worksheet.freeze_panes = f"A{header_row + 1}"
             worksheet.auto_filter.ref = f"A{header_row}:{get_column_letter(len(sheet.columns))}{worksheet.max_row}"
             for column in worksheet.columns:
-                width = max(len(str(cell.value or "")) for cell in column)
-                worksheet.column_dimensions[column[0].column_letter].width = min(60, max(12, width + 2))
+                width = max(display_width(str(cell.value or "")) for cell in column)
+                worksheet.column_dimensions[column[0].column_letter].width = min(60, max(12, width + 3))
                 for cell in column:
                     column_type = sheet.column_types.get(sheet.columns[cell.column - 1]) if cell.row > header_row and cell.column <= len(sheet.columns) else None
                     if column_type in ("decimal", "integer", "percentage"):
@@ -255,13 +360,23 @@ def _write_xlsx(spec: CustomReportSpec, stream: Any) -> None:
                         cell.number_format = "#,##0"
             worksheet.sheet_view.showGridLines = False
         if audit_rows:
-            name = "Metadata" if "metadata" not in names else "Report Metadata"
-            suffix = 2
-            while name.casefold() in names:
-                name = f"Report Metadata_{suffix}"
-                suffix += 1
+            if is_zh:
+                base_audit = "报表元数据"
+                name = base_audit if base_audit.casefold() not in names else f"{base_audit}_2"
+                suffix = 2
+                while name.casefold() in names:
+                    name = f"{base_audit}_{suffix}"
+                    suffix += 1
+                audit_headers = ["工作表", "字段", "内容"]
+            else:
+                name = "Metadata" if "metadata" not in names else "Report Metadata"
+                suffix = 2
+                while name.casefold() in names:
+                    name = f"Report Metadata_{suffix}"
+                    suffix += 1
+                audit_headers = ["Sheet", "Field", "Value"]
             audit = workbook.create_sheet(name)
-            audit.append(["Sheet", "Field", "Value"])
+            audit.append(audit_headers)
             for row in audit_rows:
                 audit.append([sanitize_spreadsheet_cell(value) for value in row])
             audit.freeze_panes = "A2"
@@ -272,15 +387,24 @@ def _write_xlsx(spec: CustomReportSpec, stream: Any) -> None:
 
 
 def _export_markdown(spec: CustomReportSpec) -> str:
+    is_zh = _is_zh_report(spec)
     lines = [f"# {_markdown_cell(spec.title)}", "", _markdown_cell(spec.subtitle), "",
-             f"**Filters:** {_markdown_cell(spec.filters_summary)}", "", "## Report metadata", ""]
+             f"**{'筛选条件' if is_zh else 'Filters'}:** {_markdown_cell(spec.filters_summary)}", "",
+             f"## {'报表元数据' if is_zh else 'Report metadata'}", ""]
     lines.extend(f"- **{_markdown_cell(label)}:** {_markdown_cell(value)}" for label, value in _metadata_rows(spec.metadata))
     for sheet in spec.sheets:
-        lines.extend(["", f"## {_markdown_cell(sheet.name)}", "", "### Key metrics", ""])
+        lines.extend(["", f"## {_markdown_cell(sheet.name)}", "", f"### {'关键指标' if is_zh else 'Key metrics'}", ""])
         lines.extend(f"- **{_markdown_cell(label)}:** {_markdown_cell(value)}" for label, value in _metadata_rows(sheet.metadata))
-        lines.extend(f"- **{_markdown_cell(label)}:** {_markdown_cell(value)}" for label, value in _metadata_rows(sheet.summary_metrics))
-        lines.extend(["", "### Details", "", "| " + " | ".join(_markdown_cell(column) for column in sheet.columns) + " |", "| " + " | ".join("---" for _ in sheet.columns) + " |"])
-        lines.extend("| " + " | ".join(_markdown_cell(value) for value in row) + " |" for row in _sheet_rows(sheet))
+        lines.extend(f"- **{_markdown_cell(localize_metric_label(str(k), is_zh=is_zh))}:** {_markdown_cell(_display_localized(v, is_zh=is_zh))}"
+                     for k, v in sheet.summary_metrics.items())
+        lines.extend(["", f"### {'明细' if is_zh else 'Details'}", "",
+                      "| " + " | ".join(_markdown_cell(column) for column in sheet.columns) + " |",
+                      "| " + " | ".join("---" for _ in sheet.columns) + " |"])
+        lines.extend(
+            "| " + " | ".join(_markdown_cell(localize_table_cell(value, sheet.raw_columns.get(col, "") if sheet.raw_columns is not None else col, is_zh=is_zh))
+                              for col, value in zip(sheet.columns, row)) + " |"
+            for row in _sheet_rows(sheet)
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -313,7 +437,12 @@ def export_custom_report(
     format = ReportFormat(format)
     if format == ReportFormat.CSV and len(spec.sheets) != 1:
         raise ValueError("CSV export requires exactly one sheet.")
-    filename = output_filename if output_filename is not None else f"report.{format.value}"
+    is_zh = _is_zh_report(spec)
+    if output_filename is not None:
+        filename = output_filename
+    else:
+        stem = safe_title_stem(spec.title, fallback="报表" if is_zh else "report")
+        filename = f"{stem}.{format.value}"
     if not filename.strip() or any(token in filename for token in ("/", "\\", "..", ":", "<", ">", '"', "|", "?", "*")) or any(ord(char) < 32 for char in filename) or Path(filename).is_absolute() or PureWindowsPath(filename).is_absolute() or is_reserved_basename(filename) or filename.endswith((".", " ")):
         raise ValueError("The report filename must be a safe basename without path components.")
     suffix = f".{format.value}"
@@ -356,7 +485,12 @@ def export_custom_report(
                     sheet = spec.sheets[0]
                     writer.writerow([sanitize_spreadsheet_cell(column) for column in sheet.columns])
                     for row in _sheet_rows(sheet):
-                        writer.writerow([sanitize_spreadsheet_cell(value) for value in row])
+                        writer.writerow([
+                            sanitize_spreadsheet_cell(
+                                localize_table_cell(value, sheet.raw_columns.get(col, "") if sheet.raw_columns is not None else col, is_zh=is_zh)
+                            )
+                            for col, value in zip(sheet.columns, row)
+                        ])
                     wrapper.flush()
                 finally:
                     wrapper.detach()

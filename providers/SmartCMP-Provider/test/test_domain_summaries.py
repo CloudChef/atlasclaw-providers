@@ -176,3 +176,33 @@ async def test_cost_currency_errors(monkeypatch, error_type):
     else:
         result = await cost_optimization.summarize_cost_recommendations(None, CostListQuery())
         assert result.currency is None
+
+
+@pytest.mark.asyncio
+async def test_cost_breakdown_groups_by_policy_id_without_merging_same_names(monkeypatch):
+    """Group strictly by policyId; cross-op conflicts or missing names fall back to policyId."""
+    operation = AsyncMock(return_value=SimpleNamespace(total=7, items=[
+        {"id": "1", "policyId": "p1", "policyName": "Idle VM", "savingOperationType": "stop", "monthlySaving": "10"},
+        {"id": "2", "policyId": "p2", "policyName": "Idle VM", "savingOperationType": "stop", "monthlySaving": "20"},
+        {"id": "3", "policyId": "p3", "policyName": "NameA", "savingOperationType": "stop", "monthlySaving": "5"},
+        {"id": "4", "policyId": "p3", "policyName": "NameB", "savingOperationType": "resize", "monthlySaving": "5"},
+        {"id": "5", "policyId": "p4", "policyName": "Valid", "savingOperationType": "stop", "monthlySaving": "3"},
+        {"id": "6", "policyId": "p4", "policyName": None, "savingOperationType": "stop", "monthlySaving": "2"},
+        {"id": "7", "policyId": "p5", "policyName": "Exact", "savingOperationType": "stop", "monthlySaving": "1"},
+        {"id": "8", "policyId": "p5", "policyName": " Exact ", "savingOperationType": "stop", "monthlySaving": "1"},
+        {"id": "9", "policyId": None, "policyName": "NoId", "savingOperationType": "stop", "monthlySaving": "1"},
+    ]))
+    monkeypatch.setattr(cost_optimization, "list_cost_violations", operation)
+    monkeypatch.setattr(cost_optimization, "get_currency_evidence",
+                        AsyncMock(return_value=CurrencyEvidenceResult(code="CNY", symbol="¥")))
+    result = await cost_optimization.summarize_cost_recommendations(None, CostListQuery())
+    breakdown = result.summary["breakdown"]
+    assert [(b["policy"], b["type"], b["count"], b["monthly_saving"]) for b in breakdown] == [
+        ("Idle VM", "stop", 1, Decimal("10")),
+        ("Idle VM", "stop", 1, Decimal("20")),
+        ("p3", "stop", 1, Decimal("5")),
+        ("p3", "resize", 1, Decimal("5")),
+        ("p4", "stop", 2, Decimal("5")),
+        ("p5", "stop", 2, Decimal("2")),
+        ("unknown", "stop", 1, Decimal("1")),
+    ]

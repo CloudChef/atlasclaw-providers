@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -17,22 +16,70 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("skill,handler,arguments", [
-    ("billing", "query_billing_analysis", {"group_field": "ownerId", "top_number": 5}),
-    ("resource-pool", "get_resource_pool_usage", {"sort_by": "storage"}),
-    ("alarm", "summarize_alerts", {"days": None}),
-    ("cost-optimization", "summarize_cost_recommendations", {"status": "ACTIVED"}),
+@pytest.mark.parametrize("case", ["empty_columns", "business_first", "ids_only", "empty_rows", "preview_only"])
+async def test_preview_readability_preserves_snapshot(tmp_path, monkeypatch, isolated_provider_import_state, case):
+    """Filter and limit only Markdown columns while preserving all raw snapshot values."""
+    spec = importlib.util.spec_from_file_location("preview_report_adapter", ROOT / "skills/report/scripts/adapter.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    import _dataset_adapter
+    from smartcmp_provider.domain.reports import _label, _markdown_cell
+
+    ids = ["id", "ownerIds", "cloudEntryId", "groupId", "businessGroupId", "resourceBundleId",
+           "group_field", "name_status", "owner_id", "owner_ids"]
+    if case == "empty_columns":
+        rows = [{"resourceBundleId": None, "resourceBundleName": " \t", "count": 0, "ratio": 0.0,
+                 "enabled": False, "name": "Pool"},
+                {"resourceBundleId": " ", "resourceBundleName": None, "count": 0, "ratio": 0.0,
+                 "enabled": False, "name": "Pool"}]
+        expected = ["count", "ratio", "enabled", "name"]
+    elif case == "business_first":
+        rows = [{**dict.fromkeys(ids, "internal"), **{f"metric_{i}": i for i in range(10)}}]
+        expected = [f"metric_{i}" for i in range(8)]
+    elif case == "ids_only":
+        rows = [dict.fromkeys(ids, "internal")]
+        expected = ids[:8]
+    elif case == "preview_only":
+        rows = [{"name": "Pool", "late": None} for _ in range(10)] + [{"name": "Last", "late": "Kept"}]
+        expected = ["name"]
+    else:
+        rows, expected = [], []
+    columns = list(rows[0]) if rows else ["name", "count"]
+    dataset = make_dataset("Preview", "query", rows, columns=columns, query_params={},
+                           total=len(rows), complete=True)
+    original = dataset.model_dump(mode="json")
+    ctx = SimpleNamespace(deps=SimpleNamespace(user_info=SimpleNamespace(user_id="user", tenant_id="tenant"),
+        session_key="session", extra={"provider_instance_name": "instance"},
+        session_manager=SimpleNamespace(workspace_path=tmp_path)))
+    request = SimpleNamespace(context=SimpleNamespace(instance=SimpleNamespace(name="instance"), trace_id="trace"))
+    monkeypatch.setattr(_dataset_adapter, "execute_with_request", AsyncMock(return_value=(dataset, request)))
+    result = await _dataset_adapter.execute_dataset(ctx, None, None)
+    assert "Available columns: " + ", ".join(columns) in result["output"]
+    table = [line for line in result["output"].splitlines() if line.startswith("| ")]
+    if expected:
+        assert table[0] == "| " + " | ".join(_markdown_cell(_label(key)) for key in expected) + " |"
+        assert len(table[0].split("|")) - 2 <= 8
+        assert table[2] == "| " + " | ".join(_markdown_cell(rows[0][key]) for key in expected) + " |"
+    else:
+        assert not table
+    assert result["preview"] == rows[:10]
+    assert _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"]).model_dump(mode="json") == original
+    assert dataset.model_dump(mode="json") == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handler,arguments", [
+    ("query_billing_analysis", {"group_field": "ownerId", "top_number": 5}),
+    ("get_resource_pool_usage", {"sort_by": "storage"}),
+    ("summarize_alerts", {"days": None}),
+    ("summarize_cost_recommendations", {"status": "ACTIVED"}),
+    ("query_builtin_report", {"report_id": "ippool"}),
 ])
 async def test_domain_adapter_persists_snapshot_and_returns_only_preview(
-    tmp_path, monkeypatch, isolated_provider_import_state, skill, handler, arguments,
+    tmp_path, monkeypatch, isolated_provider_import_state, handler, arguments,
 ):
     """All query adapters bind trusted scope and return a ten-row preview with a complete ref."""
-    # Runtime object-action helpers are needed only by existing handlers in these modules.
-    helper_name = {"alarm": "_alarm_object_actions", "cost-optimization": "_cost_object_actions"}.get(skill)
-    if helper_name:
-        attribute = "attach_alert_object_metadata" if skill == "alarm" else "attach_cost_object_metadata"
-        monkeypatch.setitem(sys.modules, helper_name, SimpleNamespace(**{attribute: lambda value, **kwargs: value}))
-    spec = importlib.util.spec_from_file_location("dataset_test_" + skill.replace("-", "_"), ROOT / "skills" / skill / "scripts/adapter.py")
+    spec = importlib.util.spec_from_file_location("dataset_test_report", ROOT / "skills/report/scripts/adapter.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     import _dataset_adapter
@@ -52,7 +99,7 @@ async def test_domain_adapter_persists_snapshot_and_returns_only_preview(
     snapshot = _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"])
     assert len(snapshot.rows) == 15
     assert snapshot.column_types == {"Row": "integer"}
-    if skill == "billing":
+    if handler == "query_billing_analysis":
         assert operation.await_args.args[2].category == "COST_AGGREGATE"
     internal = json.loads(result["_internal"])
     assert internal["dataset_ref"] == result["dataset_ref"]
@@ -92,3 +139,134 @@ async def test_report_adapter_transforms_dataset_and_returns_validation_errors(
                     {"extra_columns": [{"name": "bad", "op": "constant", "value": "x", "unknown": True}]}):
         rejected = await module.export_custom_report(ctx, "Invalid", dataset_refs=[{"dataset_ref": ref, **invalid}])
         assert not rejected["success"] and rejected["error"]
+
+
+@pytest.mark.asyncio
+async def test_preview_formats_percentage_columns_without_mutating_snapshot(
+    tmp_path, monkeypatch, isolated_provider_import_state,
+):
+    """Render percentage-typed preview cells as percentages while preserving raw stored ratios."""
+    spec = importlib.util.spec_from_file_location("pct_preview_adapter", ROOT / "skills/report/scripts/adapter.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    import _dataset_adapter
+
+    rows = [
+        {"name": "PoolA", "ratio": 0.7773645445927222, "count": 10},
+        {"name": "PoolB", "ratio": 0.0, "count": 0},
+        {"name": "PoolC", "ratio": None, "count": 1},
+    ]
+    dataset = make_dataset(
+        "Usage", "query", rows, columns=["name", "ratio", "count"], query_params={},
+        total=3, complete=True, column_types={"ratio": "percentage", "count": "integer"},
+    )
+    ctx = SimpleNamespace(deps=SimpleNamespace(
+        user_info=SimpleNamespace(user_id="user", tenant_id="tenant"),
+        session_key="session", extra={"provider_instance_name": "instance"},
+        session_manager=SimpleNamespace(workspace_path=tmp_path),
+    ))
+    request = SimpleNamespace(context=SimpleNamespace(instance=SimpleNamespace(name="instance"), trace_id="trace"))
+    monkeypatch.setattr(_dataset_adapter, "execute_with_request", AsyncMock(return_value=(dataset, request)))
+    result = await _dataset_adapter.execute_dataset(ctx, None, None)
+    table = [line for line in result["output"].splitlines() if line.startswith("| ")]
+    assert table[2] == "| PoolA | 77.74% | 10 |"
+    assert table[3] == "| PoolB | 0.00% | 0 |"
+    assert table[4] == "| PoolC | Unknown | 1 |"
+    assert result["preview"][0]["ratio"] == 0.7773645445927222
+    assert _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"]).rows[0]["ratio"] == 0.7773645445927222
+
+
+@pytest.mark.asyncio
+async def test_preview_omits_technical_and_superseded_id_columns(
+    tmp_path, monkeypatch, isolated_provider_import_state,
+):
+    """Hide raw IDs and columns superseded by *Name in preview while retaining them in the snapshot."""
+    spec = importlib.util.spec_from_file_location("id_hide_adapter", ROOT / "skills/report/scripts/adapter.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    import _dataset_adapter
+
+    rows = [{
+        "group_field": "externalId",
+        "group_key": "i-123",
+        "display_name": "prod-web-01",
+        "name_status": "resolved",
+        "updatedBy": "uuid-admin",
+        "updatedByName": "Admin",
+        "totalAmount": 99.5,
+    }]
+    dataset = make_dataset("Billing", "query", rows, query_params={}, total=1, complete=True)
+    ctx = SimpleNamespace(deps=SimpleNamespace(
+        user_info=SimpleNamespace(user_id="user", tenant_id="tenant"),
+        session_key="session", extra={"provider_instance_name": "instance"},
+        session_manager=SimpleNamespace(workspace_path=tmp_path),
+    ))
+    request = SimpleNamespace(context=SimpleNamespace(instance=SimpleNamespace(name="instance"), trace_id="trace"))
+    monkeypatch.setattr(_dataset_adapter, "execute_with_request", AsyncMock(return_value=(dataset, request)))
+    result = await _dataset_adapter.execute_dataset(ctx, None, None)
+    table = [line for line in result["output"].splitlines() if line.startswith("| ")]
+    assert table[0] == "| Display name | Updated by name | Total amount |"
+    assert table[2] == "| prod-web-01 | Admin | 99.5 |"
+    assert "group_key" in _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"]).columns
+
+
+@pytest.mark.asyncio
+async def test_enrich_dataset_entity_names_resolves_missing_and_skips_populated():
+    """Populate missing companion *Name columns generically without extra calls when already populated."""
+    from smartcmp_provider.services.entity_enrichment import enrich_dataset_entity_names
+
+    already_named = make_dataset(
+        "Named", "query",
+        [{"cloudEntryId": "ce-1", "cloudEntryName": "Aliyun"}],
+        query_params={}, total=1, complete=True,
+    )
+    noop_client = SimpleNamespace(request_json=AsyncMock())
+    unchanged = await enrich_dataset_entity_names(noop_client, already_named)
+    assert unchanged.rows == already_named.rows
+    noop_client.request_json.assert_not_awaited()
+
+    unnamed = make_dataset(
+        "Alerts", "query",
+        [{"id": "a1", "cloudEntryId": "ce-1", "ownerIds": "u1,u2", "severity": "HIGH"}],
+        query_params={}, total=1, complete=True,
+    )
+    client = SimpleNamespace(request_json=AsyncMock(side_effect=[
+        [{"id": "ce-1", "name": "Aliyun-Prod"}],
+        [{"id": "u1", "name": "Alice"}, {"id": "u2", "name": "Bob"}],
+    ]))
+    enriched = await enrich_dataset_entity_names(client, unnamed)
+    assert enriched.columns == ["id", "cloudEntryId", "cloudEntryName", "ownerIds", "ownerName", "severity"]
+    assert enriched.rows[0]["cloudEntryName"] == "Aliyun-Prod"
+    assert enriched.rows[0]["ownerName"] == "Alice, Bob"
+
+
+@pytest.mark.asyncio
+async def test_enrich_dataset_respects_50_column_cap_and_timeout(tmp_path):
+    """Never exceed Dataset's 50-column limit and degrade gracefully on directory timeout."""
+    from smartcmp_provider.services.entity_enrichment import enrich_dataset_entity_names
+    from smartcmp_provider.services.dataset_store import DatasetScope, DatasetStore
+
+    # 49 -> 50 columns succeeds and round-trips through DatasetStore
+    row49 = {"cloudEntryId": "ce-1", **{f"c{i}": i for i in range(48)}}
+    ds49 = make_dataset("Wide49", "query", [row49], query_params={}, total=1, complete=True)
+    c49 = SimpleNamespace(request_json=AsyncMock(return_value=[{"id": "ce-1", "name": "Aliyun"}]))
+    out49 = await enrich_dataset_entity_names(c49, ds49)
+    assert len(out49.columns) == 50 and "cloudEntryName" in out49.columns
+    store = DatasetStore(tmp_path, DatasetScope("u", "t", "i", "s"))
+    assert len(store.read(store.save(out49)).columns) == 50
+
+    # 50 -> stays 50 (no invalid 51-column snapshot!)
+    row50 = {"cloudEntryId": "ce-1", **{f"c{i}": i for i in range(49)}}
+    ds50 = make_dataset("Wide50", "query", [row50], query_params={}, total=1, complete=True)
+    c50 = SimpleNamespace(request_json=AsyncMock(return_value=[{"id": "ce-1", "name": "Aliyun"}]))
+    out50 = await enrich_dataset_entity_names(c50, ds50)
+    assert len(out50.columns) == 50 and "cloudEntryName" not in out50.columns
+    assert len(store.read(store.save(out50)).columns) == 50
+
+    # Timeout degrades cleanly while keeping original data
+    async def slow_get(*args, **kwargs):
+        raise TimeoutError()
+
+    ds_to = make_dataset("Slow", "query", [{"cloudEntryId": "ce-1", "val": 1}], query_params={}, total=1, complete=True)
+    out_to = await enrich_dataset_entity_names(SimpleNamespace(request_json=slow_get), ds_to, timeout_seconds=0.1)
+    assert out_to.rows == ds_to.rows and "cloudEntryName" not in out_to.columns

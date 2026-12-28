@@ -10,6 +10,7 @@ from smartcmp_provider.models.alarms import AlarmListQuery
 from smartcmp_provider.models.datasets import Dataset, make_dataset
 from smartcmp_provider.operations.alarms import list_alarms
 from smartcmp_provider.services.dataset_collection import collect_pages
+from smartcmp_provider.services.entity_enrichment import enrich_dataset_entity_names
 from smartcmp_provider.transport.client import SmartCmpClient
 
 
@@ -38,6 +39,7 @@ async def summarize_alerts(client: SmartCmpClient, query: dict[str, Any]) -> Dat
     summary = {"alert_count": len(rows), "total_alert_count": total,
                "distinct_affected_entity_count": len(entities), "unknown_entity_alert_count": unknown,
                "severity_breakdown": dict(Counter(str(row["level"] if row.get("level") is not None else row.get("severity") or "unknown") for row in rows))}
-    return make_dataset("Alert summary", "smartcmp_summarize_alerts", rows,
-                        query_params={"days": days, "statuses": statuses}, total=total, complete=complete,
-                        reason=reason, summary=summary)
+    dataset = make_dataset("Alert summary", "smartcmp_summarize_alerts", rows,
+                           query_params={"days": days, "statuses": statuses}, total=total, complete=complete,
+                           reason=reason, summary=summary)
+    return await enrich_dataset_entity_names(client, dataset)

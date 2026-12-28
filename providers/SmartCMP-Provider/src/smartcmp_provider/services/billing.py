@@ -19,7 +19,9 @@ async def query_billing_analysis(client: SmartCmpClient, query: BillingQuery) ->
     total_grouped_items = len(rows)
     if query.category == "TOP_SPEND":
         rows = rows[:query.top_number]
-    names = await lookup_billing_names(client, query.group_field, [row["group_key"] for row in rows])
+    names = await lookup_billing_names(
+        client, query.group_field, [row["group_key"] for row in rows], bill_body=body
+    )
     rows = enrich_billing_names(rows, names)
     currency = payload.get("currency")
     if not currency:
@@ -31,7 +33,9 @@ async def query_billing_analysis(client: SmartCmpClient, query: BillingQuery) ->
         except SmartCmpError:
             currency = None
     complete = query.category != "TOP_SPEND"
-    reason = None if complete else "TOP_SPEND is limited by top_number; totalAmount is the server chart total, not a full-ledger total."
+    reason = None if complete else (
+        "TOP_SPEND returns only the top N rows; totalAmount is the server chart total across all grouped items, not the sum of only the top N rows."
+    )
     return make_dataset("Billing analysis", "smartcmp_query_billing_analysis", rows,
                         query_params={**query.model_dump(mode="json"), "request": body},
                         total=len(rows) if complete else None, complete=complete, reason=reason,

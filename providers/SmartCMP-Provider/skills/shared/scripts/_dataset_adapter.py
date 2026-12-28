@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from _atlasclaw_adapter import RunContext, execute_with_request, tool_result
-from smartcmp_provider.domain.reports import _display, _label, _markdown_cell, is_reserved_basename
+from smartcmp_provider.domain.reports import _display, _label, _markdown_cell, default_readable_columns, is_reserved_basename, is_technical_id_column
 from smartcmp_provider.services.dataset_store import DatasetScope, DatasetStore
 
 
@@ -65,6 +66,19 @@ def dataset_store(ctx: RunContext[Any]) -> DatasetStore:
         raise ValueError("Dataset workspace is unavailable.") from None
 
 
+def _preview_cell(value: Any, column_type: str | None) -> str:
+    """Format a Markdown preview cell without mutating the underlying dataset value."""
+    if column_type == "percentage" and value is not None and not isinstance(value, bool):
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation:
+            pass
+        else:
+            if number.is_finite():
+                return f"{number * Decimal('100'):.2f}%"
+    return _markdown_cell(value)
+
+
 async def execute_dataset(ctx: RunContext[Any], operation: Any, query: Any) -> dict[str, Any]:
     """Execute a query, persist its snapshot, and return summary/preview/ref; failures propagate."""
     store = dataset_store(ctx)
@@ -84,11 +98,32 @@ async def execute_dataset(ctx: RunContext[Any], operation: Any, query: Any) -> d
                "coverage": data["coverage"], "unit": dataset.unit, "currency": dataset.currency}
     coverage = dataset.coverage
     lines = [f"{dataset.title}: {coverage.fetched} rows; coverage {'complete' if coverage.complete else 'partial'}.",
-             coverage.reason or "", f"Dataset reference: `{reference}`.", ""]
+             coverage.reason or "", f"Dataset reference: `{reference}`.",
+             "Available columns: " + ", ".join(dataset.columns), ""]
     lines.extend(f"- {_label(key)}: {_markdown_cell(value)}" for key, value in summary.items())
     if preview:
-        lines.extend(["", "| " + " | ".join(_markdown_cell(_label(key)) for key in dataset.columns) + " |",
-                      "| " + " | ".join("---" for _ in dataset.columns) + " |"])
-        lines.extend("| " + " | ".join(_markdown_cell(row.get(key)) for key in dataset.columns) + " |" for row in preview)
+        non_empty = [key for key in dataset.columns if any(
+            row.get(key) is not None and not (isinstance(row.get(key), str) and not row[key].strip())
+            for row in data["rows"][:10]
+        )]
+        non_empty_set = set(non_empty)
+        business = [key for key in non_empty if not is_technical_id_column(key, non_empty_set)]
+        if business:
+            needed_ids = [
+                key for key in default_readable_columns(non_empty, rows=dataset.rows)
+                if key not in business
+            ]
+            columns = (business + needed_ids)[:8]
+        else:
+            columns = non_empty[:8]
+    else:
+        columns = []
+    if columns:
+        lines.extend(["", "| " + " | ".join(_markdown_cell(_label(key)) for key in columns) + " |",
+                      "| " + " | ".join("---" for _ in columns) + " |"])
+        lines.extend(
+            "| " + " | ".join(_preview_cell(row.get(key), dataset.column_types.get(key)) for key in columns) + " |"
+            for row in preview
+        )
     text = "\n".join(lines)
     return tool_result(payload, summary=text, internal={"dataset_ref": reference, "coverage": data["coverage"]}, request=request)

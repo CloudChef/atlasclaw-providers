@@ -37,6 +37,7 @@ use_when:
   - User wants to determine whether one resource is operating normally from its component monitoring model and current metric evidence
 
 avoid_when:
+  - User requests full alert summaries or report exports (use report skill)
   - User wants approval actions (use approval skill)
   - User wants resource requests (use request skill)
   - User only wants standalone reference data browsing without alarm analysis (use datasource skill)
@@ -247,46 +248,6 @@ tool_operate_parameters: |
     "required": ["alert_ids", "action"]
   }
 
-tool_summary_name: "smartcmp_summarize_alerts"
-tool_summary_description: "Summarize unresolved alerts and distinct affected entities with bounded pagination. Returns coverage and dataset_ref for chaining into smartcmp_export_custom_report."
-tool_summary_entrypoint: "scripts/adapter.py:summarize_alerts"
-tool_summary_groups:
-  - cmp
-  - report
-tool_summary_capability_class: "provider:smartcmp"
-tool_summary_priority: 125
-tool_summary_result_mode: "llm"
-tool_summary_parameters: |
-  {
-    "type": "object",
-    "properties": {
-      "days": {
-        "type": [
-          "integer",
-          "null"
-        ],
-        "minimum": 1,
-        "default": null
-      },
-      "statuses": {
-        "type": [
-          "array",
-          "null"
-        ],
-        "items": {
-          "type": "string",
-          "enum": [
-            "ALERT_FIRING",
-            "ALERT_MUTED",
-            "ALERT_RESOLVED"
-          ]
-        },
-        "default": null
-      }
-    },
-    "required": [],
-    "additionalProperties": false
-  }
 ---
 
 # alarm
@@ -358,7 +319,7 @@ contract above.
 
 ## Alert summaries
 
-Use `smartcmp_summarize_alerts` for current unresolved alerts (ALERT_FIRING and ALERT_MUTED). No lookback cutoff is applied unless days is supplied. The summary fetches at most 20 pages of 50 records in 75 seconds and reports partial coverage explicitly. Distinct entities use (targetEntityType, targetEntityId); missing identities are counted separately. Use dataset_ref to export the collected alert rows.
+Use the report skill's `smartcmp_summarize_alerts` for current unresolved alerts (ALERT_FIRING and ALERT_MUTED). No lookback cutoff is applied unless days is supplied. The summary fetches at most 20 pages of 50 records in 75 seconds and reports partial coverage explicitly. Distinct entities use (targetEntityType, targetEntityId); missing identities are counted separately. Use dataset_ref to export the collected alert rows.
 
 ## Detailed query guidance
 

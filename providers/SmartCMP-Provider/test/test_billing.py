@@ -121,12 +121,16 @@ async def test_top_spend_slices_sorted_groups_before_resource_lookup(group_field
     assert [call.kwargs["params"]["queryValue"] for call in calls] == ["a", "b"]
     assert all(call.args == ("GET", "/nodes/search") for call in calls)
     store = DatasetStore(tmp_path, DatasetScope("user", "tenant", "instance", "session"))
-    spec = compose_report("Billing", [store.save(result)], [], store)
+    ref = store.save(result)
+    spec = compose_report("Billing", [ref], [], store)
     exported = export_custom_report(spec, tmp_path, format="csv")
     with Path(exported.path).open(encoding="utf-8-sig", newline="") as stream:
         exported_rows = list(csv.DictReader(stream))
     assert exported.row_count == 2
+    # Two distinct group_keys share display_name="Shared", so default export keeps group_key to preserve identity.
+    assert list(exported_rows[0]) == ["group_key", "display_name", "totalAmount"]
     assert [row["group_key"] for row in exported_rows] == ["a", "b"]
+    assert [row["display_name"] for row in exported_rows] == ["Shared", "Shared"]
     assert [Decimal(row["totalAmount"]) for row in exported_rows] == [Decimal("3.3"), Decimal("3")]
 
 
@@ -201,11 +205,12 @@ async def test_resource_enrichment_is_bounded_without_dropping_rows(category):
     client = SimpleNamespace(request_json=AsyncMock(side_effect=[
         {"totalAmount": "60", "currency": "USD", "billChartItems": items},
         *([[]] * 50),
+        {"content": []},
     ]))
     result = await query_billing_analysis(client, BillingQuery(category=category, top_number=60))
     assert len(result.rows) == result.summary["total_grouped_items"] == 60
     assert sum(row["totalAmount"] for row in result.rows) == Decimal("60")
-    assert client.request_json.await_count == 51
+    assert client.request_json.await_count == 52
     assert result.coverage.complete == (category != "TOP_SPEND")
 
 
@@ -273,10 +278,13 @@ async def test_currency_error_handling(monkeypatch, error_type):
 @pytest.mark.parametrize("error_type", [SmartCmpAuthenticationError, SmartCmpPermissionError, SmartCmpUpstreamError])
 async def test_name_lookup_error_handling(group_field, error_type):
     """Every added directory propagates authentication failures while optional errors preserve costs."""
-    client = SimpleNamespace(request_json=AsyncMock(side_effect=[
+    effects = [
         {"totalAmount": "1", "currency": "USD", "billChartItems": [{"legend": "a", "totalAmount": "1"}]},
         error_type("Directory unavailable."),
-    ]))
+    ]
+    if group_field == "externalId" and error_type is not SmartCmpAuthenticationError:
+        effects.append(error_type("Aggregate bill lookup unavailable."))
+    client = SimpleNamespace(request_json=AsyncMock(side_effect=effects))
     if error_type is SmartCmpAuthenticationError:
         with pytest.raises(SmartCmpAuthenticationError):
             await query_billing_analysis(client, BillingQuery(group_field=group_field))
@@ -284,6 +292,90 @@ async def test_name_lookup_error_handling(group_field, error_type):
         result = await query_billing_analysis(client, BillingQuery(group_field=group_field))
         assert result.rows[0]["name_status"] == "unresolved"
         assert result.rows[0]["totalAmount"] == Decimal("1")
+
+
+@pytest.mark.asyncio
+async def test_external_id_falls_back_to_aggregate_bills_for_public_cloud_names():
+    """Resolve unmanaged public-cloud externalIds in one batched aggregate-bill lookup."""
+    client = SimpleNamespace(request_json=AsyncMock(side_effect=[
+        {"totalAmount": "100", "currency": "CNY", "billChartItems": [
+            {"legend": "vm-managed", "totalAmount": "50"},
+            {"legend": "i-bp1abc", "totalAmount": "30"},
+            {"legend": "d-bp1disk", "totalAmount": "15"},
+            {"legend": "dup-ext", "totalAmount": "5"},
+        ]},
+        {"content": [{"externalId": "vm-managed", "name": "Managed VM"}]},
+        {"content": []},
+        {"content": []},
+        {"content": []},
+        {"content": [
+            {"externalId": "i-bp1abc", "externalName": "jumpbox-ecs", "businessCodeName": "云服务器 ECS"},
+            {"externalId": "d-bp1disk", "externalName": "d-bp1disk", "businessCodeName": "块存储"},
+            {"externalId": "dup-ext", "externalName": "NameA"},
+            {"externalId": "dup-ext", "externalName": "NameB"},
+        ]},
+    ]))
+    result = await query_billing_analysis(client, BillingQuery(category="TOP_SPEND", group_field="externalId", top_number=10))
+    by_key = {row["group_key"]: row for row in result.rows}
+    assert by_key["vm-managed"]["display_name"] == "Managed VM"
+    assert by_key["i-bp1abc"]["display_name"] == "jumpbox-ecs"
+    assert by_key["d-bp1disk"]["display_name"] == "块存储 (d-bp1disk)"
+    assert by_key["dup-ext"]["name_status"] == "ambiguous"
+    assert by_key["dup-ext"]["display_name"] == "dup-ext"
+    last_call = client.request_json.await_args_list[-1]
+    assert last_call.args == ("POST", "/bills/aggregate/search")
+    assert last_call.kwargs["json_body"] == {"externalIds": ["i-bp1abc", "d-bp1disk", "dup-ext"]}
+
+
+@pytest.mark.asyncio
+async def test_cloud_entry_lookup_fetches_all_pages():
+    """Paginate Spring-paged directory endpoints so cloud accounts beyond page 0 still resolve."""
+    client = SimpleNamespace(request_json=AsyncMock(side_effect=[
+        {"totalAmount": "10", "currency": "CNY", "billChartItems": [
+            {"legend": "ce-page0", "totalAmount": "4"},
+            {"legend": "ce-page1", "totalAmount": "6"},
+        ]},
+        {"content": [{"id": "ce-page0", "name": "Cloud-0"}], "totalPages": 2, "totalElements": 2, "last": False},
+        {"content": [{"id": "ce-page1", "name": "Cloud-1"}], "totalPages": 2, "totalElements": 2, "last": True},
+    ]))
+    result = await query_billing_analysis(client, BillingQuery(group_field="cloudEntryId"))
+    by_key = {row["group_key"]: row for row in result.rows}
+    assert by_key["ce-page0"]["display_name"] == "Cloud-0"
+    assert by_key["ce-page1"]["display_name"] == "Cloud-1"
+    assert client.request_json.await_args_list[1].kwargs["params"] == {"page": 0, "size": 200}
+    assert client.request_json.await_args_list[2].kwargs["params"] == {"page": 1, "size": 200}
+
+
+@pytest.mark.asyncio
+async def test_aggregate_bill_fallback_detects_cross_page_conflicts_and_skips_truncated():
+    """Paginate aggregate-bill fallback completely; detect cross-page ambiguity and skip truncated responses."""
+    # Cross-page conflict: page 0 has NameA, page 1 has NameB -> ambiguous
+    client = SimpleNamespace(request_json=AsyncMock(side_effect=[
+        {"totalAmount": "10", "currency": "CNY", "billChartItems": [{"legend": "ext-1", "totalAmount": "10"}]},
+        {"content": []},
+        {"content": [{"externalId": "ext-1", "externalName": "NameA"}], "totalPages": 2, "last": False},
+        {"content": [{"externalId": "ext-1", "externalName": "NameB"}], "totalPages": 2, "last": True},
+    ]))
+    result = await query_billing_analysis(
+        client,
+        BillingQuery(category="TOP_SPEND", group_field="externalId", business_group_ids=["bg-1"]),
+    )
+    assert result.rows[0]["name_status"] == "ambiguous"
+    assert client.request_json.await_args_list[2].kwargs["params"]["businessGroupIds"] == "bg-1"
+
+    # Truncated beyond max_pages (5) -> refuse false uniqueness, leave unresolved
+    truncated_pages = [
+        {"content": [{"externalId": "ext-2", "externalName": "OnlySeenEarly"}], "totalPages": 10, "last": False}
+        for _ in range(5)
+    ]
+    client2 = SimpleNamespace(request_json=AsyncMock(side_effect=[
+        {"totalAmount": "10", "currency": "CNY", "billChartItems": [{"legend": "ext-2", "totalAmount": "10"}]},
+        {"content": []},
+        *truncated_pages,
+    ]))
+    result2 = await query_billing_analysis(client2, BillingQuery(category="TOP_SPEND", group_field="externalId"))
+    assert result2.rows[0]["name_status"] == "unresolved"
+    assert result2.rows[0]["display_name"] == "ext-2"
 
 
 @pytest.mark.asyncio

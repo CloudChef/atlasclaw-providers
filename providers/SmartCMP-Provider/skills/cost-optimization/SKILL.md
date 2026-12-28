@@ -33,6 +33,7 @@ use_when:
   - User wants to track cost optimization remediation progress
 
 avoid_when:
+  - User requests full savings summaries or report exports (use report skill)
   - User wants to provision new resources (use request skill)
   - User only wants standalone read-only resource browsing without optimization analysis (use datasource skill)
   - User wants approval workflow actions (use approval skill)
@@ -162,27 +163,6 @@ tool_track_parameters: |
     "required": ["violation_id"]
   }
 
-tool_summary_name: "smartcmp_summarize_cost_recommendations"
-tool_summary_description: "Summarize recommendation counts and potential monthly/annual savings. Returns coverage and dataset_ref for chaining into smartcmp_export_custom_report."
-tool_summary_entrypoint: "scripts/adapter.py:summarize_cost_recommendations"
-tool_summary_groups:
-  - cmp
-  - report
-tool_summary_capability_class: "provider:smartcmp"
-tool_summary_priority: 125
-tool_summary_result_mode: "llm"
-tool_summary_parameters: |
-  {
-    "type": "object",
-    "properties": {
-      "status": {
-        "type": "string",
-        "default": "ACTIVED"
-      }
-    },
-    "required": [],
-    "additionalProperties": false
-  }
 ---
 
 # cost-optimization
@@ -261,7 +241,7 @@ recommendation includes `resourceId`.
 
 ## Recommendation summaries
 
-Use `smartcmp_summarize_cost_recommendations` for bounded recommendation counts and potential savings. The default status is ACTIVED. Fetch at most 20 pages of 50 rows, starting at page 0, within 75 seconds. Monthly savings are summed only when known; annual potential is monthly times 12. Policy/type breakdowns retain unknown-value counts. Savings are potential and may overlap across recommendations; they are not realized savings. Export all collected rows via dataset_ref and disclose partial coverage.
+Use the report skill's `smartcmp_summarize_cost_recommendations` for bounded recommendation counts and potential savings. The default status is ACTIVED. Fetch at most 20 pages of 50 rows, starting at page 0, within 75 seconds. Monthly savings are summed only when known; annual potential is monthly times 12. Policy/type breakdowns retain unknown-value counts. Savings are potential and may overlap across recommendations; they are not realized savings. Export all collected rows via dataset_ref and disclose partial coverage.
 
 ## Detailed query guidance
 

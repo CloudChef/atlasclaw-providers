@@ -21,7 +21,6 @@ PROVIDER_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_ROOT = PROVIDER_ROOT / "skills"
 BOOTSTRAP_PATH = SKILLS_ROOT / "shared" / "scripts" / "_provider_bootstrap.py"
 EXPECTED_SKILL_PATHS = {
-    "billing/SKILL.md",
     "report/SKILL.md",
     "alarm/SKILL.md",
     "approval/SKILL.md",
