@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from smartcmp_provider.services.resource_pools import get_resource_pool_usage as
 from smartcmp_provider.services.alarms import summarize_alerts as summarize_alert_dataset
 from smartcmp_provider.models.cost import CostListQuery
 from smartcmp_provider.services.cost_optimization import summarize_cost_recommendations as summarize_cost_dataset
-from smartcmp_provider.models.reports import BuiltinReportQuery, ReportFormat
+from smartcmp_provider.models.reports import BuiltinReportQuery, CustomReportSpec, ExportedReportResult, ReportFormat
 from smartcmp_provider.services.reports import compose_report, query_builtin_report as query_builtin
 from smartcmp_provider.services.reports import export_custom_report as export_report
 
@@ -44,10 +45,16 @@ async def export_custom_report(ctx: RunContext[Any], title: str, output_format: 
             raise ValueError("CSV export requires exactly one table or dataset reference.")
         if len(refs) + len(tables) > 10:
             raise ValueError("A report supports at most 10 sheets.")
-        spec = compose_report(title, refs, tables, dataset_store(ctx) if refs else None, summary)
-        exported = export_report(spec, trusted_work_dir(ctx), format=ReportFormat(output_format), output_filename=filename)
+        def generate() -> tuple[CustomReportSpec, ExportedReportResult]:
+            spec = compose_report(title, refs, tables, dataset_store(ctx) if refs else None, summary)
+            exported = export_report(spec, trusted_work_dir(ctx), format=ReportFormat(output_format), output_filename=filename)
+            return spec, exported
+
+        spec, exported = await asyncio.to_thread(generate)
         warnings = [sheet.metadata["warning"] for sheet in spec.sheets if "warning" in sheet.metadata]
-        return tool_result({"download_path": exported.filename}, summary=exported.summary + " " + " ".join(warnings))
+        download_path = [exported.filename, exported.metadata_filename] if exported.metadata_filename else exported.filename
+        summary = exported.summary if not warnings else f"{exported.summary} {' '.join(warnings)}"
+        return tool_result({"download_path": download_path}, summary=summary)
     except (ValueError, RuntimeError) as error:
         message = str(error)
         if "extra_columns" in message:
@@ -107,6 +114,7 @@ async def summarize_alerts(ctx: RunContext[Any], days: int | None = None,
 async def summarize_cost_recommendations(ctx: RunContext[Any], status: str = "ACTIVED") -> dict[str, Any]:
     """Summarize recommendations for status; return potential savings, coverage, and ref or an error."""
     try:
-        return await execute_dataset(ctx, summarize_cost_dataset, CostListQuery(filters={"status": status}))
+        filters = {"status": status.strip()} if status and status.strip() else {}
+        return await execute_dataset(ctx, summarize_cost_dataset, CostListQuery(filters=filters))
     except (ValueError, RuntimeError) as error:
         return tool_error(error)

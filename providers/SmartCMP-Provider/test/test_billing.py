@@ -1,5 +1,6 @@
 """Billing request contracts, stable grouping, exact totals, and lookup degradation."""
 
+import asyncio
 import csv
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -391,3 +392,78 @@ async def test_default_aggregate_keeps_complete_distribution():
     assert len(result.rows) == result.coverage.total == 2
     assert result.coverage.complete
     assert result.column_types == {"totalAmount": "decimal"}
+
+
+@pytest.mark.asyncio
+async def test_lookup_shared_deadline_covers_queue_and_aggregate_pages(monkeypatch):
+    """Queued lookups and aggregate pages consume one deadline without resetting it."""
+    from smartcmp_provider.operations import billing
+
+    clock = [100.0]
+    timeouts = []
+    monkeypatch.setattr(billing, "monotonic", lambda: clock[0])
+
+    async def wait_for(awaitable, timeout):
+        timeouts.append(timeout)
+        return await awaitable
+
+    async def request(method, path, **kwargs):
+        clock[0] += 1
+        return [] if path == "/nodes/search" else {"content": [{"externalId": "0"}], "last": False}
+
+    monkeypatch.setattr(billing.asyncio, "wait_for", wait_for)
+    client = SimpleNamespace(request_json=AsyncMock(side_effect=request))
+    assert await lookup_billing_names(client, "externalId", [str(i) for i in range(7)],
+                                      bill_body={"requestStartTime": 1}, timeout_seconds=9) == []
+    assert timeouts == list(range(9, 0, -1))
+    assert [call.args[1] for call in client.request_json.await_args_list] == [
+        *(["/nodes/search"] * 7), *(["/bills/aggregate/search"] * 2)]
+
+
+@pytest.mark.asyncio
+async def test_lookup_bounds_concurrency():
+    """Allow at most five simultaneous requests while eventually resolving every key."""
+    active = peak = 0
+
+    async def request(method, path, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0)
+            key = kwargs["params"]["queryValue"]
+            return [{"id": key, "name": f"Name {key}"}]
+        finally:
+            active -= 1
+
+    keys = [str(i) for i in range(12)]
+    names = await lookup_billing_names(SimpleNamespace(request_json=request), "resourceId", keys)
+    assert [item["id"] for item in names] == keys
+    assert 1 < peak <= 5 and active == 0
+
+
+@pytest.mark.asyncio
+async def test_lookup_authentication_failure_cancels_siblings():
+    """Authentication failure waits for cancellation of every in-flight sibling request."""
+    started, cancelled = set(), set()
+    ready = asyncio.Event()
+
+    async def request(method, path, **kwargs):
+        key = kwargs["params"]["queryValue"]
+        started.add(key)
+        if len(started) == 5:
+            ready.set()
+        if key == "0":
+            await ready.wait()
+            raise SmartCmpAuthenticationError("Expired credentials")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.add(key)
+            raise
+
+    with pytest.raises(SmartCmpAuthenticationError, match="Expired credentials"):
+        await asyncio.wait_for(lookup_billing_names(
+            SimpleNamespace(request_json=request), "resourceId", [str(i) for i in range(10)]), timeout=1)
+    assert len(started) >= 5
+    assert cancelled == started - {"0"}

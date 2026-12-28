@@ -16,7 +16,7 @@ from jsonschema.validators import validator_for
 
 from smartcmp_provider.domain.reports import sanitize_spreadsheet_cell
 from smartcmp_provider.models.datasets import make_dataset
-from smartcmp_provider.models.reports import BuiltinReportId, BuiltinReportQuery, CustomReportSheet, CustomReportSpec
+from smartcmp_provider.models.reports import BuiltinReportId, BuiltinReportQuery, CustomReportSheet, CustomReportSpec, ReportFormat
 from smartcmp_provider.operations.reports import BUILTIN_ENDPOINTS
 from smartcmp_provider.services import reports
 from smartcmp_provider.services.dataset_store import DatasetScope, DatasetStore
@@ -253,7 +253,7 @@ def test_skill_schemas_and_new_tools_use_llm_provider_capability(skill):
         }
     assert "smartcmp_query_statistics" not in text
     if skill == "resource-pool":
-        assert metadata["tool_list_result_mode"] == "llm"
+        assert metadata["tool_list_result_mode"] == "tool_only_ok"
 
 
 @pytest.mark.asyncio
@@ -351,12 +351,10 @@ def test_selected_labels_types_and_snapshot_integrity(transform_source):
     {"column_labels": {"missing": "Unknown"}}, {"column_labels": {"left": " "}},
     {"column_labels": {"left": "\x01"}}, {"column_labels": {"left": "\x01\t"}}, {"column_labels": {"left": "status"}},
     {"column_labels": {"left": "A\x01", "right": "A"}},
-    {"column_labels": {"left": "=A", "right": "'=A"}},
-    {"column_labels": {"left": "a" * 4001, "right": "a" * 4000}},
     {"column_labels": {"left": 2}}, {"sheet_name": 1},
 ])
 def test_invalid_column_selection_and_labels(transform_source, options):
-    """Reject invalid input and display-header collisions after cleanup and truncation."""
+    """Reject invalid input and display-header collisions after XML cleanup."""
     store, ref = transform_source
     with pytest.raises(ValueError):
         reports.compose_report("Report", [{"dataset_ref": ref, **options}], [], store)
@@ -526,14 +524,55 @@ def test_invalid_selection_still_rejected_with_extras(transform_source, columns)
             {"name": "note", "op": "constant", "value": "Reviewed"}]}], [], store)
 
 
-@pytest.mark.parametrize("raw_label,extra_label", [("A\x01", "A"), ("=A", "'=A"), ("a" * 4001, "a" * 4000)])
-def test_auto_appended_headers_must_be_unique_after_sanitization(transform_source, raw_label, extra_label):
-    """Check sanitized header collisions against appended columns as well as selected columns."""
+@pytest.mark.parametrize("raw_label,extra_label", [("=A", "'=A"), ("a" * 4001, "a" * 4000)])
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("format", [ReportFormat.XLSX, ReportFormat.CSV])
+def test_headers_must_be_unique_after_spreadsheet_sanitization(transform_source, tmp_path, raw_label, extra_label, append, format):
+    """Reject formula/truncation collisions at spreadsheet export, including appended headers."""
+    store, ref = transform_source
+    other = "note" if append else "right"
+    options = {"columns": ["left"] if append else ["left", "right"],
+               "column_labels": {"left": raw_label, other: extra_label}}
+    if append:
+        options["extra_columns"] = [{"name": "note", "op": "constant", "value": "Reviewed"}]
+    spec = reports.compose_report("Report", [{"dataset_ref": ref, **options}], [], store)
+    with pytest.raises(ValueError, match="unique after sanitization"):
+        reports.export_custom_report(spec, tmp_path, format=format)
+
+
+def test_auto_appended_headers_reject_xml_collision(transform_source):
+    """Reject XML-cleaned duplicate headers during composition."""
     store, ref = transform_source
     with pytest.raises(ValueError, match="unique after sanitization"):
         reports.compose_report("Report", [{"dataset_ref": ref, "columns": ["left"],
-            "column_labels": {"left": raw_label, "note": extra_label}, "extra_columns": [
+            "column_labels": {"left": "A\x01", "note": "A"}, "extra_columns": [
                 {"name": "note", "op": "constant", "value": "Reviewed"}]}], [], store)
+
+
+@pytest.mark.parametrize("label", ["+/- Delta", "- Delta"])
+def test_markdown_preserves_formula_like_headers(transform_source, tmp_path, label):
+    """Markdown headers retain leading signs without spreadsheet escaping."""
+    store, ref = transform_source
+    spec = reports.compose_report("Report", [{"dataset_ref": ref, "columns": ["left"],
+        "column_labels": {"left": label}}], [], store)
+    result = reports.export_custom_report(spec, tmp_path, format=ReportFormat.MD)
+    text = Path(result.path).read_text(encoding="utf-8")
+    assert f"| {label} |" in text
+    assert f"'{label}" not in text
+
+
+@pytest.mark.parametrize("format", [ReportFormat.XLSX, ReportFormat.CSV])
+def test_wide_raw_dataset_persists_and_exports_projection(tmp_path, format):
+    """Preserve all 55 raw columns while exporting a valid 50-column projection."""
+    dataset = make_dataset("Wide", "query", [{f"c{i}": i for i in range(55)}],
+                           query_params={}, total=1, complete=True)
+    store = DatasetStore(tmp_path, DatasetScope("u", "t", "i", "s"))
+    ref = store.save(dataset)
+    assert store.read(ref) == dataset and len(dataset.columns) == 55
+    spec = reports.compose_report("Wide", [{"dataset_ref": ref, "columns": dataset.columns[:50]}], [], store)
+    assert len(spec.sheets[0].columns) == 50
+    result = reports.export_custom_report(spec, tmp_path, format=format)
+    assert result.row_count == 1 and Path(result.path).is_file()
 
 
 @pytest.mark.parametrize("format", ["xlsx", "csv"])

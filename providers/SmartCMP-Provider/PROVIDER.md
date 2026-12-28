@@ -21,9 +21,14 @@ keywords:
   - tenant
   - department
   - project
+  - 租户
+  - 部门
+  - 项目
   - resource pool
   - recycle bin
   - permanent removal
+  - 回收站
+  - 永久卸除
   - approval
   - alarm
   - alert
@@ -38,12 +43,14 @@ keywords:
   - form schema
   - form designer
   - Angular form
+  - 表单
+  - 表单设计
   - infrastructure
   - cmp
   - CMP
 
 capabilities:
-  - Browse available services, business-group scopes such as tenant/department/BU/project, resource pools, resources, cloud hosts, host details, templates, and other reference data before making a request
+  - Browse available services, business-group scopes such as tenant/租户/部门/BU/项目, resource pools, resources, cloud hosts, host details, templates, and other reference data before making a request
   - Refresh, start, stop, restart, suspend, tear down, or permanently remove existing cloud resources or deployments after resolving one exact SmartCMP target
   - Submit self-service requests for virtual machines, cloud resources, application environments, or ticket/work order services
   - View pending approvals and approve or reject service requests
@@ -83,6 +90,9 @@ avoid_when:
 Cloud management platform provider for self-service resource requests, approvals, alarms, cost optimization, resource Security analysis, and Security compliance violations across hybrid cloud environments.
 
 ## Quick Start
+
+For standalone installation with report support, first run `pip install -e skills/file-export[xlsx]` from the repository root.
+Then run `pip install -e "providers/SmartCMP-Provider[report]"`.
 
 1. Configure authentication (choose one):
    - **Option 1**: Extract session cookie from SmartCMP web console (see [Cookie Extraction](#cookie-extraction))
@@ -381,7 +391,7 @@ The response includes status counts, preview, coverage, and dataset_ref.
 #### resource-pool
 
 List all resource pools directly from the CMP UI directory endpoint. Use this
-when the user asks to list or search resource pools and does
+when the user says "查询可用的资源池", "查询资源池", or "列出所有的资源池" and does
 not want to enter the request workflow.
 
 Use `smartcmp_list_all_resource_pools`, optionally with `query_value`.
@@ -392,7 +402,10 @@ List all resources or all cloud hosts directly from the CMP UI list endpoint,
 inspect one cloud host by resource ID with the `/nodes/{id}/view` evidence view, and
 list or execute explicitly supported operations on existing resources or their
 recycled deployments.
-Use this for resource and VM browsing, details, available operations, confirmed lifecycle actions, and permanent recycle-bin removal.
+Use this when the user says "查看我的云资源", "查看所有资源", "查看我的云主机",
+"查看所有云主机", "查看某个云主机详情", "分析某个云主机属性",
+"查看可执行操作", "执行资源操作", "云资源开机", "云资源关机", "启动云主机",
+"停止云主机", "卸除资源", or "从回收站永久卸除资源".
 
 Use `smartcmp_list_all_resource`, `smartcmp_resource_detail`,
 `smartcmp_analyze_resource_security`,
@@ -445,7 +458,7 @@ permanent removal completed.
 
 Query reference data (read-only). Use for business-group scopes, applications,
 components, templates, and images. Treat SmartCMP `business group` as the same scope users may
-call tenant, BU, Department, or Project. Standalone
+call tenant, 租户, 部门, BU, Department, 项目, or Project. Standalone
 resource-pool queries still belong to `resource-pool`, and list-style resource
 browsing belongs to `resource`.
 

@@ -98,23 +98,26 @@ async def fetch_directory_items(
             return collected[:max_items], False
         if not isinstance(payload, dict):
             return collected, True
+        total_pages = payload.get("totalPages")
+        total_elements = payload.get("totalElements")
+        if not page_items:
+            incomplete = (payload.get("last") is False
+                          or (isinstance(total_pages, int) and not isinstance(total_pages, bool) and page + 1 < total_pages)
+                          or (isinstance(total_elements, int) and not isinstance(total_elements, bool) and len(collected) < total_elements))
+            return collected, not incomplete
         if payload.get("last") is True:
             return collected, True
-        total_pages = payload.get("totalPages")
-        if isinstance(total_pages, int):
+        if isinstance(total_pages, int) and not isinstance(total_pages, bool):
             if page + 1 >= total_pages:
                 return collected, True
             continue
-        total_elements = payload.get("totalElements")
-        if isinstance(total_elements, int):
+        if isinstance(total_elements, int) and not isinstance(total_elements, bool):
             if len(collected) >= total_elements:
                 return collected, True
             continue
         if payload.get("last") is False:
             continue
         if len(page_items) < page_size:
-            return collected, True
-        if not page_items:
             return collected, True
     return collected, False
 
@@ -151,6 +154,11 @@ async def enrich_dataset_entity_names(
     for _, _, endpoint in needed:
         if endpoint in directory_cache:
             continue
+        if len(dataset.columns) >= MAX_DATASET_COLUMNS and all(
+            name_col not in col_set for _, name_col, needed_endpoint in needed if needed_endpoint == endpoint
+        ):
+            directory_cache[endpoint] = {}
+            continue
         if monotonic() >= deadline:
             directory_cache[endpoint] = {}
             continue
@@ -177,7 +185,7 @@ async def enrich_dataset_entity_names(
             continue
         needs_new_column = name_col not in col_set and name_col not in added_names
         if needs_new_column and len(new_columns) >= MAX_DATASET_COLUMNS:
-            # Never exceed Dataset's 50-column contract; preserve original ID column intact.
+            # Do not add columns beyond the enrichment limit; preserve original IDs.
             continue
         resolved_any = False
         for row in enriched_rows:

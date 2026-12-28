@@ -36,6 +36,7 @@ async def _lookup_bill_external_names(
     page_size: int = 500,
     max_pages: int = 5,
     timeout_seconds: float = 10.0,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve unmanaged/public-cloud externalId names from complete bounded aggregate-bill pages."""
     if not unresolved_keys or not bill_body:
@@ -56,7 +57,7 @@ async def _lookup_bill_external_names(
         if values:
             base_params[dst_key] = ",".join(str(v) for v in values)
 
-    deadline = monotonic() + timeout_seconds
+    deadline = deadline if deadline is not None else monotonic() + timeout_seconds
     collected: list[dict[str, Any]] = []
     complete = False
     for page in range(max_pages):
@@ -83,17 +84,22 @@ async def _lookup_bill_external_names(
         if not isinstance(payload, dict):
             complete = True
             break
+        total_pages = payload.get("totalPages")
+        total_elements = payload.get("totalElements")
+        if not page_items:
+            complete = not (payload.get("last") is False
+                            or (isinstance(total_pages, int) and not isinstance(total_pages, bool) and page + 1 < total_pages)
+                            or (isinstance(total_elements, int) and not isinstance(total_elements, bool) and len(collected) < total_elements))
+            break
         if payload.get("last") is True:
             complete = True
             break
-        total_pages = payload.get("totalPages")
-        if isinstance(total_pages, int):
+        if isinstance(total_pages, int) and not isinstance(total_pages, bool):
             if page + 1 >= total_pages:
                 complete = True
                 break
             continue
-        total_elements = payload.get("totalElements")
-        if isinstance(total_elements, int):
+        if isinstance(total_elements, int) and not isinstance(total_elements, bool):
             if len(collected) >= total_elements:
                 complete = True
                 break
@@ -140,11 +146,13 @@ async def _lookup_bill_external_names(
 
 async def lookup_billing_names(client: SmartCmpClient, group_field: str,
                                keys: list[str | None] | None = None,
-                               *, bill_body: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                               *, bill_body: dict[str, Any] | None = None,
+                               timeout_seconds: float = 10.0) -> list[dict[str, Any]]:
     """Read visible names for a dimension and up to 50 distinct resource keys.
 
-    Return id/name records; failed optional reads are skipped and authentication errors propagate.
+    Return id/name records within timeout_seconds across all phases; authentication and cancellation propagate.
     """
+    deadline = monotonic() + timeout_seconds
     path = DIMENSIONS[group_field]["lookup"]
     if path is None:
         return []
@@ -153,33 +161,49 @@ async def lookup_billing_names(client: SmartCmpClient, group_field: str,
         match_field = "externalId" if group_field == "externalId" else "id"
         unique_keys = list(dict.fromkeys(key for key in (keys or []) if key not in (None, "")))[:50]
         resolved_keys: set[str] = set()
-        for key in unique_keys:
-            try:
-                payload = await client.request_json("GET", path, params={
-                    "queryValue": key, "page": 0, "size": 100, "category": "-1",
-                    "sort": "createdDate,desc", "relation": "AND", "fullMatch": "false",
-                })
-            except SmartCmpAuthenticationError:
-                raise
-            except SmartCmpError:
-                continue
+        semaphore = asyncio.Semaphore(5)
+
+        async def lookup_key(key: str) -> list[dict[str, Any]]:
+            async with semaphore:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return []
+                try:
+                    payload = await asyncio.wait_for(client.request_json("GET", path, params={
+                        "queryValue": key, "page": 0, "size": 100, "category": "-1",
+                        "sort": "createdDate,desc", "relation": "AND", "fullMatch": "false",
+                    }), timeout=remaining)
+                except SmartCmpAuthenticationError:
+                    raise
+                except (SmartCmpError, TimeoutError):
+                    return []
             items = extract_items(payload)
             if isinstance(payload, dict) and (payload.get("totalElements", len(items)) > len(items)
                                               or payload.get("totalPages", 1) > 1
                                               or payload.get("last") is False):
                 # Later pages may contain conflicting names for the same key.
-                continue
-            matched = [{"id": key, "name": item.get("name")} for item in items
-                       if item.get(match_field) == key and item.get("name") not in (None, "")]
+                return []
+            return [{"id": key, "name": item.get("name")} for item in items
+                    if item.get(match_field) == key and item.get("name") not in (None, "")]
+
+        tasks = [asyncio.create_task(lookup_key(key)) for key in unique_keys]
+        try:
+            results = await asyncio.gather(*tasks)
+        except (SmartCmpAuthenticationError, asyncio.CancelledError):
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        for key, matched in zip(unique_keys, results):
             if matched:
                 resolved_keys.add(key)
                 names.extend(matched)
         if group_field == "externalId":
             unresolved = [key for key in unique_keys if key not in resolved_keys]
-            names.extend(await _lookup_bill_external_names(client, unresolved, bill_body))
+            names.extend(await _lookup_bill_external_names(client, unresolved, bill_body, deadline=deadline))
         return names
     try:
-        items, complete = await fetch_directory_items(client, path)
+        items, complete = await fetch_directory_items(client, path, deadline=deadline)
         return items if complete else []
     except SmartCmpAuthenticationError:
         raise

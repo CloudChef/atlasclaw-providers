@@ -5,10 +5,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import importlib.util
 import json
+import os
 import sys
+import shutil
+import subprocess
+from urllib.parse import quote
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -233,14 +238,14 @@ def test_json_string_content_rejects_non_finite_constants(tmp_path, token, templ
 @pytest.mark.parametrize("summary", [None, "Weekly summary"])
 def test_handler_xlsx_compact_intro(tmp_path, language, summary):
     """Omit absent metadata and keep one separator before the styled, filtered table."""
-    result = _load_handler().export_file_handler(
+    result = asyncio.run(_load_handler().export_file_handler(
         _make_ctx(tmp_path),
         title="Tasks",
         output_format="xlsx",
         language=language,
         summary=summary,
         sheets=[{"name": "Tasks", "columns": ["Name", "Status"], "rows": [["Export", "Done"]]}],
-    )
+    ))
     assert result["success"] is True
     workbook = load_workbook(tmp_path / "users" / "alice" / "work_dir" / result["download_path"])
     try:
@@ -337,12 +342,12 @@ def test_handler_strict_work_dir_and_download_contract(tmp_path):
 
     # Valid export returns relative download_path and workspace:// link without leaking host paths
     ctx = _make_ctx(tmp_path, user_id="alice")
-    res = handler.export_file_handler(
+    res = asyncio.run(handler.export_file_handler(
         ctx,
         title="周报汇总",
         output_format="xlsx",
         sheets=[{"name": "进度", "columns": ["事项", "状态"], "rows": [["重构", "已完成"]]}],
-    )
+    ))
     assert res["success"] is True
     assert res["download_path"] == "周报汇总.xlsx"
     assert res["artifact_path"] == "周报汇总.xlsx"
@@ -351,34 +356,331 @@ def test_handler_strict_work_dir_and_download_contract(tmp_path):
     assert (tmp_path / "users" / "alice" / "work_dir" / "周报汇总.xlsx").is_file()
 
     # Explicit JSON null content works via handler sentinel
-    null_res = handler.export_file_handler(ctx, title="NullDoc", output_format="json", content=None)
+    null_res = asyncio.run(handler.export_file_handler(ctx, title="NullDoc", output_format="json", content=None))
     assert null_res["success"] is True
     assert json.loads((tmp_path / "users" / "alice" / "work_dir" / null_res["download_path"]).read_text(encoding="utf-8")) is None
 
     # Anonymous or missing user_id rejected even if extra.work_dir is present (no fallback!)
     bad_ctx = _make_ctx(tmp_path, user_id="anonymous", extra={"work_dir": str(tmp_path / "other")})
-    rejected = handler.export_file_handler(bad_ctx, title="NoAuth", output_format="txt", content="x")
+    rejected = asyncio.run(handler.export_file_handler(bad_ctx, title="NoAuth", output_format="txt", content="x"))
     assert rejected["success"] is False
     assert str(tmp_path) not in json.dumps(rejected)
 
     # Conflicting extra.work_dir rejected
     conflict_ctx = _make_ctx(tmp_path, user_id="alice", extra={"work_dir": str(tmp_path / "users" / "bob" / "work_dir")})
-    conflict = handler.export_file_handler(conflict_ctx, title="Conflict", output_format="txt", content="x")
+    conflict = asyncio.run(handler.export_file_handler(conflict_ctx, title="Conflict", output_format="txt", content="x"))
     assert conflict["success"] is False and "conflicts" in conflict["error"]
 
 
-def test_smartcmp_declares_shared_package_and_imports_without_sibling_fallback():
-    """Verify SmartCMP-Provider declares atlasclaw-file-export and imports the installed module cleanly."""
-    import tomllib
+def test_installed_engine_import_without_sibling_fallback(tmp_path):
+    """Load the provider adapter in isolation using a temporary installed package copy."""
+    installed = tmp_path / "site-packages"
+    shutil.copytree(ENGINE_SRC / "atlasclaw_file_export", installed / "atlasclaw_file_export",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    adapter = tmp_path / "isolated" / "provider" / "src" / "smartcmp_provider" / "_file_export_engine.py"
+    adapter.parent.mkdir(parents=True)
+    original = SKILL_ROOT.parents[1] / "providers" / "SmartCMP-Provider" / "src" / "smartcmp_provider" / "_file_export_engine.py"
+    shutil.copyfile(original, adapter)
+    code = """
+import importlib.util
+import sys
+from pathlib import Path
+installed, adapter, source = sys.argv[1:]
+assert source not in sys.path
+sys.path.insert(0, installed)
+spec = importlib.util.spec_from_file_location("_file_export_engine", adapter)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+import atlasclaw_file_export.engine as engine
+assert Path(engine.__file__).is_relative_to(Path(installed))
+assert module._engine is engine
+assert module.export_file is engine.export_file
+assert source not in sys.path
+assert not hasattr(module, "_sibling_src")
+"""
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(installed), str(adapter), str(ENGINE_SRC)],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
 
-    provider_root = SKILL_ROOT.parents[1] / "providers" / "SmartCMP-Provider"
-    pyproject = tomllib.loads((provider_root / "pyproject.toml").read_text(encoding="utf-8"))
-    deps = pyproject["project"]["dependencies"]
-    assert any(dep.startswith("atlasclaw-file-export") for dep in deps)
 
-    import atlasclaw_file_export.engine as shared_engine
-    import smartcmp_provider._file_export_engine as provider_loader
+@pytest.mark.parametrize("user_id", ["alice@example.com", "auth0|123", "oidc:sub"])
+def test_quoted_identity_and_matching_work_dir(tmp_path, user_id):
+    """Use Core-compatible percent encoding for runtime user directories."""
+    expected = tmp_path / "users" / quote(user_id, safe="-._~") / "work_dir"
+    ctx = _make_ctx(tmp_path, user_id=user_id, extra={"work_dir": str(expected)})
+    result = asyncio.run(_load_handler().export_file_handler(ctx, title="Identity", output_format="txt", content="ok"))
+    assert result["success"] is True
+    assert (expected / result["download_path"]).read_text(encoding="utf-8") == "ok"
 
-    assert provider_loader._engine is shared_engine
-    assert provider_loader.export_file is shared_engine.export_file
-    assert provider_loader.sanitize_spreadsheet_cell is shared_engine.sanitize_spreadsheet_cell
+
+@pytest.mark.parametrize("user_id", [None, 123, "", " alice", "alice ", "alice.", "anonymous", "atlasclaw-user",
+                                     ".", "..", "a..b", "a/b", "a\\b", "a\x00b", "a\x7fb", "CON"])
+def test_invalid_identity_does_not_create_directories(tmp_path, user_id):
+    """Reject invalid identities before filesystem mutation."""
+    with pytest.raises(ValueError):
+        _load_handler().trusted_work_dir(_make_ctx(tmp_path, user_id=user_id))
+    assert not (tmp_path / "users").exists()
+
+
+def test_conflicting_extra_rejected_before_mkdir(tmp_path):
+    """Validate runtime work_dir and raw traversal before creating user directories."""
+    handler = _load_handler()
+    for extra in (tmp_path / "other", tmp_path / "users" / "alice" / ".." / "alice" / "work_dir"):
+        with pytest.raises(ValueError):
+            handler.trusted_work_dir(_make_ctx(tmp_path, extra={"work_dir": str(extra)}))
+        assert not (tmp_path / "users").exists()
+    with pytest.raises(ValueError, match="parent traversal"):
+        handler.trusted_work_dir(_make_ctx(tmp_path / ".." / tmp_path.name))
+
+
+@pytest.mark.parametrize("fmt", ["xlsx", "csv", "md", "txt", "json"])
+def test_nullable_content_with_sheets_and_csv_paths(tmp_path, fmt):
+    """Treat nullable content as absent with sheets and expose both CSV artifacts."""
+    result = asyncio.run(_load_handler().export_file_handler(
+        _make_ctx(tmp_path), title="Nullable", output_format=fmt, content=None,
+        sheets=[{"name": "Items", "columns": ["Name"], "rows": [["one"]]}],
+    ))
+    assert result["success"] is True
+    expected = ["Nullable.csv", "Nullable.csv.metadata.json"] if fmt == "csv" else f"Nullable.{fmt}"
+    assert result["download_path"] == result["artifact_path"] == expected
+    for name in expected if isinstance(expected, list) else [expected]:
+        assert (tmp_path / "users" / "alice" / "work_dir" / name).is_file()
+
+
+@pytest.mark.parametrize("fmt", [ExportFormat.XLSX, ExportFormat.CSV])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), Decimal("NaN"),
+                                Decimal("Infinity"), Decimal("-Infinity")])
+@pytest.mark.parametrize("nested", [False, True])
+def test_tabular_non_finite_rejected_before_output(tmp_path, fmt, bad, nested):
+    """Reject non-finite cells recursively before stringification and file creation."""
+    value = {"values": [bad]} if nested else bad
+    spec = ExportSpec(title="Finite", sheets=[ExportSheet(name="S", columns=["Value"], rows=[[value]])])
+    with pytest.raises(ValueError, match="NaN|Infinity|non-finite"):
+        export_file(spec, tmp_path, format=fmt)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("fmt", [ExportFormat.XLSX, ExportFormat.CSV])
+def test_plain_nan_string_allowed(tmp_path, fmt):
+    """Keep ordinary NaN strings as text even with numeric column hints."""
+    spec = ExportSpec(title="Text", sheets=[ExportSheet(name="S", columns=["Value"],
+                      column_types={"Value": "decimal"}, rows=[["NaN"]])])
+    result = export_file(spec, tmp_path, format=fmt)
+    if fmt == ExportFormat.XLSX:
+        workbook = load_workbook(result.path)
+        try:
+            assert workbook["S"].cell(9, 1).value == "NaN"
+        finally:
+            workbook.close()
+    else:
+        with Path(result.path).open(encoding="utf-8-sig", newline="") as stream:
+            assert list(csv.reader(stream))[-1] == ["NaN"]
+
+
+@pytest.mark.parametrize("fmt", [ExportFormat.XLSX, ExportFormat.CSV])
+@pytest.mark.parametrize("columns", [["=A", "'=A"], ["x" * 4000 + "a", "x" * 4000 + "b"], ["\x01"], [" "]])
+def test_sanitized_header_collisions_and_blanks(tmp_path, fmt, columns):
+    """Reject headers that become blank or duplicate after spreadsheet sanitization."""
+    with pytest.raises(ValueError, match="Display headers must be nonblank and unique after sanitization"):
+        export_file(ExportSpec(title="Headers", sheets=[ExportSheet(name="S", columns=columns)]), tmp_path, format=fmt)
+    assert not list(tmp_path.iterdir())
+
+
+def test_markdown_headers_preserve_delta(tmp_path):
+    """Keep Markdown headers independent from spreadsheet formula sanitization."""
+    result = export_file(ExportSpec(title="Delta", sheets=[ExportSheet(name="S", columns=["+/- Delta"])]),
+                         tmp_path, format=ExportFormat.MD)
+    assert "| +/- Delta |" in Path(result.path).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("fmt", [ExportFormat.XLSX, ExportFormat.CSV])
+def test_tabular_cell_budget_precedes_workbook(tmp_path, monkeypatch, fmt):
+    """Reject too many cells before any workbook or output file allocation."""
+    import openpyxl
+
+    def unexpected_workbook():
+        pytest.fail("Workbook must not be constructed for oversized input")
+
+    monkeypatch.setattr(openpyxl, "Workbook", unexpected_workbook)
+    sheet = ExportSheet(name="S", columns=[f"C{i}" for i in range(50)], rows=[[0] * 50] * 4000)
+    with pytest.raises(ValueError, match="cell limit"):
+        export_file(ExportSpec(title="Cells", sheets=[sheet]), tmp_path, format=fmt)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("fmt", [ExportFormat.XLSX, ExportFormat.CSV])
+@pytest.mark.parametrize("field", ["title", "subtitle", "headers", "summary_metrics", "metadata", "cells"])
+def test_tabular_byte_budget_before_serialization(tmp_path, monkeypatch, fmt, field):
+    """Bound all tabular inputs before display conversion or workbook construction."""
+    import atlasclaw_file_export.engine as engine
+    import openpyxl
+
+    monkeypatch.setattr(engine, "MAX_CONTENT_BYTES", 1024)
+    def unexpected_workbook():
+        pytest.fail("Workbook must not be constructed for oversized input")
+    monkeypatch.setattr(openpyxl, "Workbook", unexpected_workbook)
+    large = "x" * 1025
+    sheet = ExportSheet(name="S", columns=[large if field == "headers" else "Value"],
+                        rows=[[{"nested": [large]} if field == "cells" else "ok"]],
+                        summary_metrics={"metric": large} if field == "summary_metrics" else {},
+                        metadata={"source": large} if field == "metadata" else {})
+    spec = ExportSpec(title=large if field == "title" else "Bytes", subtitle=large if field == "subtitle" else "", sheets=[sheet])
+    with pytest.raises(ValueError, match="byte limit"):
+        export_file(spec, tmp_path, format=fmt, output_filename=f"bounded.{fmt.value}")
+    assert not list(tmp_path.iterdir())
+
+
+def test_csv_companion_shares_byte_budget(tmp_path, monkeypatch):
+    """Include companion metadata in the same budget as the CSV table."""
+    import atlasclaw_file_export.engine as engine
+
+    monkeypatch.setattr(engine, "MAX_CONTENT_BYTES", 1024)
+    spec = ExportSpec(title="Bytes", sheets=[ExportSheet(name="S", columns=["Value"], metadata={"source": "x" * 600})])
+    with pytest.raises(ValueError, match="byte limit"):
+        export_file(spec, tmp_path, format=ExportFormat.CSV)
+
+
+@pytest.mark.parametrize("filename", [" leading.xlsx", "trailing.xlsx ", ".xlsx", ".hidden.xlsx", "~tilde.xlsx",
+                                      "x" * 251 + ".xlsx", "\u4e2d" * 84 + ".xlsx", "\ud800.xlsx"])
+def test_filename_boundaries(tmp_path, filename):
+    """Reject hidden, ambiguous, oversized, and invalid UTF-8 basenames."""
+    with pytest.raises(ValueError):
+        export_file(ExportSpec(title="Safe", sheets=[ExportSheet(name="S", columns=["A"])]),
+                    tmp_path, output_filename=filename)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("fmt", [ExportFormat.XLSX, ExportFormat.CSV])
+def test_filename_suffix_headroom(tmp_path, fmt, monkeypatch):
+    """Reserve room for collision suffixes, extensions, and CSV companions."""
+    limit = 255 - len("_999") - len(f".{fmt.value}") - (len(".metadata.json") if fmt == ExportFormat.CSV else 0)
+    spec = ExportSpec(title="Safe", sheets=[ExportSheet(name="S", columns=["A"])])
+    with pytest.raises(ValueError, match="255 UTF-8 byte limit"):
+        export_file(spec, tmp_path, format=fmt, output_filename="x" * (limit + 1))
+    if os.name == "nt" and len(str(tmp_path)) + limit >= 250:
+        # Stop at open after validating the exact ASCII boundary, without creating a long path.
+        def stop_open(path, mode):
+            assert path.name == "x" * limit + f".{fmt.value}"
+            assert mode == "xb"
+            raise OSError("Validated filename boundary")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", stop_open)
+            with pytest.raises(OSError, match="Validated filename boundary"):
+                export_file(spec, tmp_path, format=fmt, output_filename="x" * limit)
+        return
+    # Multibyte characters exercise the byte boundary without hitting Windows MAX_PATH.
+    basename = "中" * (limit // 3) + "x" * (limit % 3)
+    result = export_file(spec, tmp_path, format=fmt, output_filename=basename)
+    assert result.filename == basename + f".{fmt.value}"
+
+
+@pytest.mark.parametrize("title,language,is_zh", [("\u62a5\u8868", None, True), ("Report", None, False),
+                                                 ("Report", "zh", True), ("\u62a5\u8868", "en", False)])
+@pytest.mark.parametrize("fmt", [ExportFormat.CSV, ExportFormat.TXT])
+def test_localized_summary(tmp_path, title, language, is_zh, fmt):
+    """Honor explicit summary language overrides before structural auto-detection."""
+    spec = ExportSpec(title=title, language=language,
+                      sheets=[ExportSheet(name="S", columns=["A"])] if fmt == ExportFormat.CSV else [],
+                      content="hello" if fmt == ExportFormat.TXT else None, content_provided=fmt == ExportFormat.TXT)
+    result = export_file(spec, tmp_path, format=fmt)
+    assert result.summary.startswith("\u5df2\u5bfc\u51fa" if is_zh else "Exported")
+    assert f"[{result.filename}](workspace://{quote(result.filename)})" in result.summary
+    if fmt == ExportFormat.CSV:
+        label = "\u5143\u6570\u636e" if is_zh else "metadata"
+        assert f"[{label}](workspace://{quote(result.metadata_filename)})" in result.summary
+
+
+def _symlink_or_skip(link, target, *, directory=True):
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as error:
+        pytest.skip(f"Symlink creation is unavailable: {error}")
+
+
+def test_symlinked_workspace_ancestor_allowed(tmp_path):
+    """Allow trusted workspace ancestors to pass through symlinked mounts."""
+    real = tmp_path / "real"
+    workspace = real / "workspace"
+    workspace.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    _symlink_or_skip(alias, real)
+    ctx = _make_ctx(alias / "workspace", extra={"work_dir": str(alias / "workspace" / "users" / "alice" / "work_dir")})
+    result = asyncio.run(_load_handler().export_file_handler(ctx, title="Mounted", output_format="txt", content="ok"))
+    assert result["success"] is True
+    # Exercise the engine's lexical output boundary directly as well.
+    export_file(ExportSpec(title="Direct", content="ok", content_provided=True),
+                alias / "workspace" / "users" / "alice" / "work_dir", format=ExportFormat.TXT)
+
+
+@pytest.mark.parametrize("segment", ["users", "work_dir", "file", "companion", "output_dir"])
+def test_symlinks_inside_export_boundary_rejected(tmp_path, segment):
+    """Reject interior links including dangling companion links before collision handling."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    work_dir = workspace / "users" / "alice" / "work_dir"
+    if segment == "users":
+        _symlink_or_skip(workspace / "users", target)
+    elif segment in ("work_dir", "output_dir"):
+        work_dir.parent.mkdir(parents=True)
+        _symlink_or_skip(work_dir, target)
+    else:
+        work_dir.mkdir(parents=True)
+        name = "Report.csv.metadata.json" if segment == "companion" else "Report.csv"
+        _symlink_or_skip(work_dir / name, target / "missing", directory=False)
+    if segment in ("users", "work_dir"):
+        with pytest.raises(ValueError, match="symbolic links"):
+            _load_handler().trusted_work_dir(_make_ctx(workspace))
+    else:
+        with pytest.raises(ValueError, match="symbolic links"):
+            export_file(ExportSpec(title="Report", sheets=[ExportSheet(name="S", columns=["A"])]),
+                        work_dir, format=ExportFormat.CSV)
+    assert not list(target.iterdir())
+
+
+def test_handler_offloads_filesystem_and_export(tmp_path, monkeypatch):
+    """Run both workspace resolution and export outside the event-loop thread."""
+    import threading
+
+    handler = _load_handler()
+    main_thread = threading.get_ident()
+    seen = []
+    original_work_dir, original_export = handler.trusted_work_dir, handler.export_file
+    def work_dir(ctx):
+        seen.append(threading.get_ident())
+        return original_work_dir(ctx)
+    def generate(*args, **kwargs):
+        seen.append(threading.get_ident())
+        return original_export(*args, **kwargs)
+    monkeypatch.setattr(handler, "trusted_work_dir", work_dir)
+    monkeypatch.setattr(handler, "export_file", generate)
+    result = asyncio.run(handler.export_file_handler(_make_ctx(tmp_path), title="Thread", output_format="txt", content="ok"))
+    assert result["success"] is True
+    assert len(seen) == 2 and all(thread != main_thread for thread in seen)
+
+
+def test_cell_budget_accumulates_across_sheets_and_allows_limit(tmp_path, monkeypatch):
+    """Count headers and data across sheets, accepting exactly the configured limit."""
+    import atlasclaw_file_export.engine as engine
+
+    monkeypatch.setattr(engine, "MAX_TOTAL_CELLS", 6)
+    sheet = ExportSheet(name="S", columns=["Value"], rows=[[1], [2]])
+    result = export_file(ExportSpec(title="Boundary", sheets=[sheet, sheet]), tmp_path)
+    assert result.row_count == 4
+    with pytest.raises(ValueError, match="cell limit"):
+        export_file(ExportSpec(title="Over", sheets=[sheet, sheet, sheet]), tmp_path)
+    assert not (tmp_path / "Over.xlsx").exists()
+
+
+def test_byte_budget_accumulates_across_fields(tmp_path, monkeypatch):
+    """Combine individually small fields in one UTF-8 byte budget."""
+    import atlasclaw_file_export.engine as engine
+
+    monkeypatch.setattr(engine, "MAX_CONTENT_BYTES", 1024)
+    spec = ExportSpec(title="x" * 400, subtitle="x" * 400, metadata={"source": "x" * 400},
+                      sheets=[ExportSheet(name="S", columns=["Value"])])
+    with pytest.raises(ValueError, match="byte limit"):
+        export_file(spec, tmp_path)
+    assert not list(tmp_path.iterdir())

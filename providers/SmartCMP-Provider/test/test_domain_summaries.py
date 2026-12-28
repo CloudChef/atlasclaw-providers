@@ -206,3 +206,71 @@ async def test_cost_breakdown_groups_by_policy_id_without_merging_same_names(mon
         ("p5", "stop", 2, Decimal("2")),
         ("unknown", "stop", 1, Decimal("1")),
     ]
+
+
+def test_pool_overallocation_and_exact_warning_boundary():
+    """Keep overallocated ratios and compare exact decimal percentage boundaries."""
+    summary, rows = normalize_pool_usage([
+        {"id": "boundary", "storageUsed": Decimal("57"), "storageTotal": Decimal("100")},
+        {"id": "over", "storageUsed": 120, "storageTotal": 100},
+    ], ResourcePoolUsageQuery(sort_by="storage", warning_threshold=57))
+    assert [(row["id"], row["storageUsedPercentage"], row["status"]) for row in rows] == [
+        ("over", 1.2, "critical"), ("boundary", 0.57, "warning")]
+    assert summary["critical"] == summary["warning"] == 1
+
+
+@pytest.mark.asyncio
+async def test_alert_summary_strips_operations_without_mutating_source(monkeypatch):
+    """Remove operational payloads from snapshots while preserving upstream dictionaries."""
+    from copy import deepcopy
+
+    items = [{"id": "alert", "level": 1, "available_operations": [{"name": "delete"}]}]
+    original = deepcopy(items)
+    monkeypatch.setattr(alarms, "list_alarms", AsyncMock(return_value=SimpleNamespace(total=1, items=items)))
+    result = await alarms.summarize_alerts(None, {})
+    assert "available_operations" not in result.columns
+    assert all("available_operations" not in row for row in result.rows)
+    assert items == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["totalPages", "totalElements"])
+@pytest.mark.parametrize("value", [False, True])
+async def test_directory_ignores_boolean_pagination(field, value):
+    """Boolean totals cannot terminate a directory scan before its final page."""
+    from smartcmp_provider.services.entity_enrichment import fetch_directory_items
+
+    client = SimpleNamespace(request_json=AsyncMock(side_effect=[
+        {"content": [{"id": "first"}], field: value, "last": False},
+        {"content": [{"id": "second"}], "last": True},
+    ]))
+    items, complete = await fetch_directory_items(client, "/cloudentries")
+    assert complete and [item["id"] for item in items] == ["first", "second"]
+    assert [call.kwargs["params"]["page"] for call in client.request_json.await_args_list] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_empty_nonfinal_directory_page_is_incomplete():
+    """An empty page explicitly marked nonfinal cannot establish complete coverage."""
+    from smartcmp_provider.services.entity_enrichment import fetch_directory_items
+
+    client = SimpleNamespace(request_json=AsyncMock(return_value={"content": [], "last": False}))
+    assert await fetch_directory_items(client, "/cloudentries") == ([], False)
+    client.request_json.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_enrichment_at_column_cap_fills_existing_name_only():
+    """Skip a new-column directory but still fill an existing blank companion name."""
+    from smartcmp_provider.models.datasets import make_dataset
+    from smartcmp_provider.services.entity_enrichment import enrich_dataset_entity_names
+
+    row = {"cloudEntryId": "cloud", "ownerId": "owner", "ownerName": " ",
+           **{f"c{i}": i for i in range(47)}}
+    dataset = make_dataset("Wide", "query", [row], query_params={}, total=1, complete=True)
+    client = SimpleNamespace(request_json=AsyncMock(return_value=[{"id": "owner", "name": "Alice"}]))
+    result = await enrich_dataset_entity_names(client, dataset)
+    assert len(result.columns) == 50 and "cloudEntryName" not in result.columns
+    assert result.rows[0]["ownerName"] == "Alice"
+    assert dataset.rows[0]["ownerName"] == " "
+    client.request_json.assert_awaited_once_with("GET", "/stats/reports/queryUsers")

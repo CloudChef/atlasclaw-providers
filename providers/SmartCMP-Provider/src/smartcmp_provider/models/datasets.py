@@ -27,7 +27,7 @@ class Dataset(BaseModel):
     coverage: DatasetCoverage
     unit: str | None = None
     currency: str | None = None
-    columns: list[str] = Field(min_length=1, max_length=50)
+    columns: list[str] = Field(min_length=1)
     column_types: dict[str, Literal["text", "integer", "decimal", "percentage"]] = Field(default_factory=dict)
     rows: list[dict[str, Any]] = Field(max_length=10000)
     summary: dict[str, Any] = Field(default_factory=dict)

@@ -49,7 +49,12 @@ examples:
   - "Analyze alert ALM-1001"
   - "Mute alert ALM-1001"
   - "Resolve alerts ALM-1001 and ALM-1002"
+  - "查看我的告警"
+  - "查看告警"
+  - "分析告警 ALM-1001"
+  - "静默告警 ALM-1001"
   - "Analyze resource health for aws-rds-prod"
+  - "检查 vm-01 当前运行是否正常"
 
 related:
   - approval

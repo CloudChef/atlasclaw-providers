@@ -125,6 +125,7 @@ class ExportedReportResult(BaseModel):
     """Describe an exclusively created report artifact."""
 
     filename: str
+    metadata_filename: str | None = None
     path: str
     format: ReportFormat
     sheet_count: int

@@ -36,7 +36,7 @@ tool_list_groups:
   - datasource
 tool_list_capability_class: "provider:smartcmp"
 tool_list_priority: 95
-tool_list_result_mode: "llm"
+tool_list_result_mode: "tool_only_ok"
 tool_list_avoid_when:
   - User requests storage expansion analysis or capacity utilization statistics (use smartcmp_get_resource_pool_usage)
   - User requests report generation, custom reports, or downloadable exports (use report skill)

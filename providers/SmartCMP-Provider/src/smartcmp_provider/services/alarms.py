@@ -28,6 +28,7 @@ async def summarize_alerts(client: SmartCmpClient, query: dict[str, Any]) -> Dat
         return await list_alarms(client, AlarmListQuery(filters={**params, "page": page}))
 
     rows, total, complete, reason = await collect_pages(fetch, start_page=1)
+    rows = [{key: value for key, value in row.items() if key != "available_operations"} for row in rows]
     entities = set()
     unknown = 0
     for row in rows:

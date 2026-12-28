@@ -21,7 +21,6 @@ from smartcmp_provider.domain.reports import (
     localize_coverage_reason_zh,
     localize_table_cell,
     localize_unit_zh,
-    sanitize_spreadsheet_cell,
 )
 from smartcmp_provider.models.datasets import Dataset, make_dataset
 from smartcmp_provider.models.reports import (
@@ -184,8 +183,8 @@ def _transform_dataset(
     if len(columns) > 50:
         raise ValueError("A report supports at most 50 output columns.")
     labels = [effective_labels.get(column, column) for column in columns]
-    headers = [sanitize_spreadsheet_cell(label) for label in labels]
-    if any(not XML_ILLEGAL_CHARACTERS.sub("", label).strip() for label in labels) or len(set(headers)) != len(headers):
+    headers = [XML_ILLEGAL_CHARACTERS.sub("", label) for label in labels]
+    if any(not header.strip() for header in headers) or len(set(headers)) != len(headers):
         raise ValueError("Display headers must be nonblank and unique after sanitization.")
     raw_columns = {header: column for column, header in zip(columns, headers) if column in raw}
     return (
@@ -287,6 +286,7 @@ def export_custom_report(
     )
     return ExportedReportResult(
         filename=result.filename,
+        metadata_filename=result.metadata_filename,
         path=result.path,
         format=report_format,
         sheet_count=result.sheet_count,

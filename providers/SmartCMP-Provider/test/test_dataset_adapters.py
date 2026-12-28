@@ -6,7 +6,8 @@ import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import quote
 
 import pytest
 
@@ -73,6 +74,7 @@ async def test_preview_readability_preserves_snapshot(tmp_path, monkeypatch, iso
     ("get_resource_pool_usage", {"sort_by": "storage"}),
     ("summarize_alerts", {"days": None}),
     ("summarize_cost_recommendations", {"status": "ACTIVED"}),
+    ("summarize_cost_recommendations", {"status": ""}),
     ("query_builtin_report", {"report_id": "ippool"}),
 ])
 async def test_domain_adapter_persists_snapshot_and_returns_only_preview(
@@ -101,6 +103,8 @@ async def test_domain_adapter_persists_snapshot_and_returns_only_preview(
     assert snapshot.column_types == {"Row": "integer"}
     if handler == "query_billing_analysis":
         assert operation.await_args.args[2].category == "COST_AGGREGATE"
+    if handler == "summarize_cost_recommendations" and arguments["status"] == "":
+        assert "status" not in operation.await_args.args[2].filters
     internal = json.loads(result["_internal"])
     assert internal["dataset_ref"] == result["dataset_ref"]
     assert internal["provider_instance_ref"] == "smartcmp.instance"
@@ -132,9 +136,13 @@ async def test_report_adapter_transforms_dataset_and_returns_validation_errors(
             {"name": "note", "op": "constant", "value": "Checked"}]}
     result = await module.export_custom_report(ctx, "Usage report", output_format="csv", dataset_refs=[options])
     assert result["success"]
-    path = tmp_path / "users/user/work_dir" / result["download_path"]
+    csv_name, metadata_name = result["download_path"]
+    assert result["download_path"] == [csv_name, csv_name + ".metadata.json"]
+    assert all(Path(name).name == name for name in result["download_path"])
+    assert result["output"] == result["output"].rstrip()
+    path = tmp_path / "users/user/work_dir" / csv_name
     assert path.read_text(encoding="utf-8-sig").splitlines() == ["Usage,Review", "0.25,Checked"]
-    assert Path(str(path) + ".metadata.json").exists()
+    assert (path.parent / metadata_name).is_file()
     for invalid in ({"columns": []}, {"column_labels": {"used": "total"}},
                     {"extra_columns": [{"name": "bad", "op": "constant", "value": "x", "unknown": True}]}):
         rejected = await module.export_custom_report(ctx, "Invalid", dataset_refs=[{"dataset_ref": ref, **invalid}])
@@ -270,3 +278,41 @@ async def test_enrich_dataset_respects_50_column_cap_and_timeout(tmp_path):
     ds_to = make_dataset("Slow", "query", [{"cloudEntryId": "ce-1", "val": 1}], query_params={}, total=1, complete=True)
     out_to = await enrich_dataset_entity_names(SimpleNamespace(request_json=slow_get), ds_to, timeout_seconds=0.1)
     assert out_to.rows == ds_to.rows and "cloudEntryName" not in out_to.columns
+
+
+def test_trusted_work_dir_rejects_trailing_dot(tmp_path, isolated_provider_import_state):
+    """Reject trailing dots before Windows can collapse distinct user directories."""
+    spec = importlib.util.spec_from_file_location("trailing_dot_report_adapter", ROOT / "skills/report/scripts/adapter.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    import _dataset_adapter
+
+    ctx = SimpleNamespace(deps=SimpleNamespace(user_info=SimpleNamespace(user_id="alice."),
+        session_manager=SimpleNamespace(workspace_path=tmp_path)))
+    with pytest.raises(ValueError, match="user ID"):
+        _dataset_adapter.trusted_work_dir(ctx)
+    assert not (tmp_path / "users").exists()
+
+
+@pytest.mark.parametrize("user_id", ["alice@example.com", "auth0|123"])
+def test_trusted_work_dir_quotes_identity_and_rejects_conflict_before_mkdir(
+    tmp_path, monkeypatch, isolated_provider_import_state, user_id,
+):
+    """Match Core identity quoting and reject conflicting paths before filesystem writes."""
+    spec = importlib.util.spec_from_file_location("identity_report_adapter", ROOT / "skills/report/scripts/adapter.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    import _dataset_adapter
+
+    ctx = SimpleNamespace(deps=SimpleNamespace(user_info=SimpleNamespace(user_id=user_id),
+        session_manager=SimpleNamespace(workspace_path=tmp_path), extra={"work_dir": str(tmp_path / "wrong")}))
+    with monkeypatch.context() as patch:
+        mkdir = Mock(side_effect=AssertionError("mkdir must not run"))
+        patch.setattr(Path, "mkdir", mkdir)
+        with pytest.raises(ValueError, match="conflicts"):
+            _dataset_adapter.trusted_work_dir(ctx)
+        mkdir.assert_not_called()
+    ctx.deps.extra = {}
+    expected = tmp_path.resolve() / "users" / quote(user_id, safe="-._~") / "work_dir"
+    assert _dataset_adapter.trusted_work_dir(ctx) == expected
+    assert expected.is_dir()

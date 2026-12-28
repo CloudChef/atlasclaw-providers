@@ -30,6 +30,7 @@ _LATIN_WORD_PATTERN = re.compile(r"[A-Za-z]{2,}")
 _FILENAME_UNSAFE = re.compile(r'[/\\:*?"<>|\x00-\x1f]+')
 _CONSECUTIVE_DOTS = re.compile(r"\.{2,}")
 MAX_CONTENT_BYTES = 8 * 1024 * 1024
+MAX_TOTAL_CELLS = 200_000
 
 
 class ExportFormat(str, Enum):
@@ -366,7 +367,7 @@ def _write_xlsx(spec: ExportSpec, stream: Any, *, is_zh: bool) -> None:
                 while worksheet.max_row < 6:
                     worksheet.append([""])
             worksheet.append([])
-            worksheet.append([sanitize_spreadsheet_cell(column) for column in sheet.columns])
+            worksheet.append(_display_headers(sheet))
             header_row = worksheet.max_row
             for cell in worksheet[header_row]:
                 cell.font = Font(bold=True, color="FFFFFF")
@@ -540,10 +541,68 @@ def _export_json(spec: ExportSpec) -> str:
         raise ValueError(f"Invalid JSON export payload: {exc}") from None
 
 
-def _reject_links(path: Path) -> None:
+def _reject_links(path: Path, *, stop_at: Path | None = None) -> None:
+    boundary = stop_at if stop_at is not None else path
+    path.relative_to(boundary)
     for candidate in (path, *path.parents):
         if candidate.is_symlink() or (candidate.exists() and getattr(candidate.lstat(), "st_file_attributes", 0) & 0x400):
             raise ValueError("Report output paths must not contain symbolic links or reparse points.")
+        if candidate == boundary:
+            break
+
+
+def _display_headers(sheet: ExportSheet) -> list[str]:
+    headers = [sanitize_spreadsheet_cell(column) for column in sheet.columns]
+    if any(not header.strip() for header in headers) or len(set(headers)) != len(headers):
+        raise ValueError("Display headers must be nonblank and unique after sanitization.")
+    return headers
+
+
+def _validate_tabular_budget(spec: ExportSpec, format: ExportFormat) -> None:
+    cells = sum((len(sheet.rows) + 1) * len(sheet.columns) for sheet in spec.sheets)
+    if cells > MAX_TOTAL_CELLS:
+        raise ValueError(f"Export content exceeds the {MAX_TOTAL_CELLS} cell limit.")
+    remaining = MAX_CONTENT_BYTES
+
+    def consume(size: int) -> None:
+        nonlocal remaining
+        remaining -= size
+        if remaining < 0:
+            raise ValueError(f"Export content exceeds the {MAX_CONTENT_BYTES} byte limit.")
+
+    def measure(value: Any) -> None:
+        # Count serialized input incrementally, before display truncation or workbook allocation.
+        if isinstance(value, dict):
+            consume(2)
+            for key, child in value.items():
+                measure(key)
+                consume(2)
+                measure(child)
+        elif isinstance(value, (list, tuple)):
+            consume(2)
+            for child in value:
+                measure(child)
+                consume(1)
+        else:
+            _check_finite_json(value)
+            text = value if isinstance(value, str) else str(value)
+            consume(2)
+            for offset in range(0, len(text), 4096):
+                consume(len(json.dumps(text[offset:offset + 4096], ensure_ascii=False).encode("utf-8", errors="surrogatepass")) - 2)
+
+    measure([spec.title, spec.subtitle, spec.filters_summary, spec.metadata])
+    for sheet in spec.sheets:
+        measure([sheet.name, sheet.columns, sheet.summary_metrics, sheet.metadata,
+                 sheet.metric_labels, sheet.coverage_reason_override, sheet.unit_override, sheet.warning_override])
+        for row in sheet.rows:
+            values = [row.get(column) for column in sheet.columns] if isinstance(row, dict) else row
+            if len(values) != len(sheet.columns):
+                raise ValueError(f"Row width does not match the columns in sheet '{sheet.name}'.")
+            measure(values)
+        if format == ExportFormat.CSV:
+            measure({"title": spec.title, "summary": spec.subtitle, "source": sheet.metadata,
+                     "summary_metrics": sheet.summary_metrics})
+            consume(4)  # UTF-8 BOM and companion trailing overhead.
 
 
 def _validate_spec_for_format(spec: ExportSpec, format: ExportFormat) -> None:
@@ -587,6 +646,8 @@ def export_file(
     """
     format = ExportFormat(format)
     _validate_spec_for_format(spec, format)
+    if spec.sheets:
+        _validate_tabular_budget(spec, format)
     is_zh = _is_zh_spec(spec)
 
     if output_filename is not None:
@@ -596,6 +657,8 @@ def export_file(
         filename = f"{stem}.{format.value}"
     if (
         not filename.strip()
+        or filename != filename.strip()
+        or filename.startswith((".", "~"))
         or any(token in filename for token in ("/", "\\", "..", ":", "<", ">", '"', "|", "?", "*"))
         or any(ord(char) < 32 for char in filename)
         or Path(filename).is_absolute()
@@ -610,8 +673,16 @@ def export_file(
     elif Path(filename).suffix.lower() != suffix:
         raise ValueError("The filename extension must match the report format.")
 
-    for sheet in spec.sheets:
-        _sheet_rows(sheet)
+    try:
+        filename_bytes = (filename + "_999" + (".metadata.json" if format == ExportFormat.CSV else "")).encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("The report filename must be a safe basename with valid UTF-8.") from None
+    if len(filename_bytes) > 255:
+        raise ValueError("The report filename exceeds the 255 UTF-8 byte limit including suffix headroom.")
+
+    if format in (ExportFormat.XLSX, ExportFormat.CSV):
+        for sheet in spec.sheets:
+            _display_headers(sheet)
 
     encoded_payload: bytes | None = None
     if format == ExportFormat.MD:
@@ -634,7 +705,9 @@ def export_file(
     stem = path.stem
     counter = 2
     while True:
-        _reject_links(path)
+        _reject_links(path, stop_at=directory)
+        if format == ExportFormat.CSV:
+            _reject_links(path.with_name(path.name + ".metadata.json"), stop_at=directory)
         if format == ExportFormat.CSV and path.with_name(path.name + ".metadata.json").exists():
             path = directory / f"{stem}_{counter}{suffix}"
             counter += 1
@@ -656,14 +729,14 @@ def export_file(
                 try:
                     writer = csv.writer(wrapper)
                     sheet = spec.sheets[0]
-                    writer.writerow([sanitize_spreadsheet_cell(column) for column in sheet.columns])
+                    writer.writerow(_display_headers(sheet))
                     for row in _sheet_rows(sheet):
                         writer.writerow([sanitize_spreadsheet_cell(value) for value in row])
                     wrapper.flush()
                 finally:
                     wrapper.detach()
                 companion = path.with_name(path.name + ".metadata.json")
-                _reject_links(companion)
+                _reject_links(companion, stop_at=directory)
                 with companion.open("x", encoding="utf-8") as metadata_stream:
                     metadata_path = companion
                     json.dump(
@@ -699,6 +772,13 @@ def export_file(
         summary = (
             f"Exported {byte_size} bytes as {format.value.upper()}. "
             f"Download [{download_label}](workspace://{quote(path.name)})."
+        )
+    if is_zh:
+        description = f"已导出 {len(spec.sheets)} 个工作表中的 {row_count} 行数据" if spec.sheets else f"已导出 {byte_size} 字节"
+        summary = (
+            f"{description}，格式为 {format.value.upper()}。"
+            f"下载 [{download_label}](workspace://{quote(path.name)})。"
+            + (f" 来源元数据：[元数据](workspace://{quote(metadata_path.name)})。" if metadata_path else "")
         )
     return ExportedFileResult(
         filename=path.name,
