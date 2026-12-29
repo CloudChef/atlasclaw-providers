@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atlasclaw-file-export"
+version = "1.0.0"
+description = "Provider-agnostic file generation and workspace download engine for AtlasClaw skills"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2,<3",
+]
+
+[project.optional-dependencies]
+xlsx = ["openpyxl>=3.1.5"]
+dev = [
+    "openpyxl>=3.1.5",
+    "pytest>=8,<10",
+    "PyYAML>=6,<7",
+    "jsonschema>=4,<5",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

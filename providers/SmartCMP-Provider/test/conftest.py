@@ -27,6 +27,7 @@ _ADAPTER_HELPER_MODULES = {
     "_approval_specs",
     "_approval_validation",
     "_common",
+    "_dataset_adapter",
     "_object_actions_common",
     "_preapproval_analysis",
     "_provider_bootstrap",
