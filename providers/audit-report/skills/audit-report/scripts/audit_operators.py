@@ -78,6 +78,15 @@ _TEMPLATE_DOC_NO_RE = re.compile(r"^GDTS-RD-", re.I)
 _SAMPLE_NO_RE = re.compile(r"\b(\d{6,8}[A-Z]?-\d{3,6}(?:~\d{3,6})?)\b")
 _DATE_VALUE_RE = re.compile(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?")
 _DATE_RANGE_SEP_RE = re.compile(r"^\s*(?:~|～|至|到|—|–|-)\s*$")
+_DATE_EMPTY_RE = re.compile(r"N\s*[/／]?\s*A|不\s*适\s*用|无|[/／]|[-—–]+", re.I)
+_DATE_SUBJECT = (
+    r"(?:samples?\s+)?(?:production|manufactur(?:e|ing)|pack(?:ing|aging)|submission|receipt|received|"
+    r"receiving|arrival|pretreatment|test(?:ing|ed)?|analysis|report|issue|issuance|release)"
+)
+_DATE_CAPTION_RE = re.compile(
+    rf"\b(?:{_DATE_SUBJECT}(?:(?:\s*/\s*|\s+){_DATE_SUBJECT})?\s+date|"
+    rf"date\s+(?:of\s+)?{_DATE_SUBJECT}|test(?:ing)?\s+period|date)\b\s*[:：]?", re.I
+)
 _DATE_LABELS = (
     ("生产日期", 1),
     ("包装日期", 2),
@@ -475,19 +484,29 @@ def _extract_date_ranges_with_spans(text: str) -> list[tuple[int, int, date, dat
     return out
 
 
-def _is_standalone_date_line(text: str) -> bool:
-    """Return True if a line contains only date/range token(s) and whitespace."""
-    raw = str(text or "")
-    spans = _extract_date_ranges_with_spans(raw)
-    if not spans:
-        return False
-    pieces: list[str] = []
+def _date_cells(text: str, columns: int = 1) -> list[tuple[int, int, date, date, bool] | None]:
+    """Count empty cells, treating an intervening slash as a separator only in a complete row."""
+    spans = _extract_date_ranges_with_spans(text)
+    cells = []
+    slashes = set()
     cursor = 0
-    for start_col, end_col, *_ in spans:
-        pieces.append(raw[cursor:start_col])
-        cursor = end_col
-    pieces.append(raw[cursor:])
-    return not "".join(pieces).strip()
+    for span in [*spans, None]:
+        gap = text[cursor:span[0] if span else None].strip()
+        if gap:
+            if _DATE_EMPTY_RE.sub("", gap).strip():
+                return []
+            for token in _DATE_EMPTY_RE.finditer(gap):
+                if token.group() in {"/", "／"}:
+                    slashes.add(len(cells))
+                cells.append(None)
+        if span:
+            cells.append(span)
+            cursor = span[1]
+    # N/A and other explicit placeholders count as columns, even between separators.
+    if slashes and len(cells) - len(slashes) == columns:
+        if all(0 < i < len(cells) - 1 and i - 1 not in slashes for i in slashes):
+            return [cell for i, cell in enumerate(cells) if i not in slashes]
+    return cells
 
 
 def _find_line_date_labels(
@@ -528,6 +547,7 @@ def _op_date_chain_check(pages: dict[int, list[tuple[int, str]]]) -> dict[str, A
     extracted: list[dict[str, Any]] = []
     seen_entries: set[tuple[str, int, int, str, str]] = set()
     claimed_spans: set[tuple[int, int, int]] = set()
+    ambiguous_rows: list[str] = []
 
     def _record(label: str, order: int, pno: int, dt_line: int, span_start: int, start_dt: date, end_dt: date, is_range: bool) -> None:
         claimed_spans.add((pno, dt_line, span_start))
@@ -548,15 +568,44 @@ def _op_date_chain_check(pages: dict[int, list[tuple[int, str]]]) -> dict[str, A
         })
 
     for pno, page_lines in sorted(pages.items()):
-        for idx, (line_no, text) in enumerate(page_lines):
-            line_labels = _find_line_date_labels(page_lines, idx)
-            if not line_labels:
+        # Keep source line numbers while examining adjacent non-empty PDF rows.
+        page_lines = [(ln, text) for ln, text in page_lines if text.strip()]
+        labels = {i: found for i in range(len(page_lines)) if (found := _find_line_date_labels(page_lines, i))}
+        # Resolve alternating value/label rows from the end. A trailing value belongs
+        # to the label above it; an unrelated N/A must not hide that value.
+        above = {}
+        for idx in reversed(labels):
+            if not idx or len(labels[idx]) != 1:
                 continue
+            _, _, label, _, end = labels[idx][0]
+            if not page_lines[end][1].rstrip(" \t:：").endswith(label[-1]):
+                continue
+            below = page_lines[end + 1][1] if end + 1 < len(page_lines) else ""
+            if end + 2 not in above and (_date_cells(below) or _DATE_CAPTION_RE.match(below.lstrip())):
+                continue
+            prev = _date_cells(page_lines[idx - 1][1])
+            if len(prev) == 1:
+                above[idx] = prev[0]
+
+        for idx, line_labels in labels.items():
+            line_no, text = page_lines[idx]
             line_dates = _extract_date_ranges_with_spans(text)
             unbound: list[tuple[int, int, str, int, int]] = []
-            # Pass 1: same-line values right after each label (bounded by next label on same line)
+            # Same-line values stop at the next label.
             for pos, (col, end_col, label, order, label_end_idx) in enumerate(line_labels):
                 next_col = line_labels[pos + 1][0] if pos + 1 < len(line_labels) else len(text)
+                tail = text[end_col:next_col].strip()
+                if label_end_idx > idx:
+                    wrap_line_no, wrap_text = page_lines[label_end_idx]
+                    if label_end_idx in labels:
+                        wrap_text = wrap_text[:labels[label_end_idx][0][0]]
+                    tail = wrap_text.partition(label[-1])[2].strip()
+                if _DATE_EMPTY_RE.fullmatch(tail.lstrip(":：").strip()):
+                    # A bare slash joins headings only on a header row or before a translation.
+                    header = pos + 1 < len(line_labels) and not line_dates and not text[line_labels[-1][1]:].strip()
+                    following = page_lines[label_end_idx + 1][1] if label_end_idx + 1 < len(page_lines) else ""
+                    if tail not in {"/", "／"} or not (header or _DATE_CAPTION_RE.match(following.lstrip())):
+                        continue
                 bound = False
                 for d_start, d_end, s_dt, e_dt, is_rng in line_dates:
                     if d_start < end_col or d_start >= next_col:
@@ -566,8 +615,7 @@ def _op_date_chain_check(pages: dict[int, list[tuple[int, str]]]) -> dict[str, A
                     _record(label, order, pno, line_no, d_start, s_dt, e_dt, is_rng)
                     bound = True
                     break
-                if not bound and label_end_idx > idx and label_end_idx < len(page_lines):
-                    wrap_line_no, wrap_text = page_lines[label_end_idx]
+                if not bound and label_end_idx > idx:
                     for d_start, _d_end, s_dt, e_dt, is_rng in _extract_date_ranges_with_spans(wrap_text):
                         if (pno, wrap_line_no, d_start) in claimed_spans:
                             continue
@@ -577,59 +625,41 @@ def _op_date_chain_check(pages: dict[int, list[tuple[int, str]]]) -> dict[str, A
                 if not bound:
                     unbound.append((col, end_col, label, order, label_end_idx))
 
-            # Pass 2: unclaimed standalone date line immediately above single label-only row
-            # (handles Word/PDF templates where value renders 1 line above label, e.g. GDTS-RD-038-07)
-            if len(unbound) == 1 and len(line_labels) == 1 and not line_dates and idx > 0:
-                prev_line_no, prev_text = page_lines[idx - 1]
-                if _is_standalone_date_line(prev_text):
-                    prev_unclaimed = [
-                        d for d in _extract_date_ranges_with_spans(prev_text)
-                        if (pno, prev_line_no, d[0]) not in claimed_spans
-                    ]
-                    if prev_unclaimed:
-                        _, _, label, order, _ = unbound[0]
-                        d_start, _, s_dt, e_dt, is_rng = prev_unclaimed[0]
-                        _record(label, order, pno, prev_line_no, d_start, s_dt, e_dt, is_rng)
-                        unbound = []
+            if not unbound:
+                continue
+            cells = []
+            if idx in above:
+                prev_line_no = page_lines[idx - 1][0]
+                span = above[idx]
+                # An empty row can establish layout, but cannot supply a date.
+                if span and (pno, prev_line_no, span[0]) not in claimed_spans:
+                    cells.append((prev_line_no, span))
 
-            # Pass 3: scan up to 3 subsequent lines (handles bilingual vertical & 2-col table rows)
-            if unbound:
-                scan_base = max(item[4] for item in unbound)
-                remaining = list(unbound)
-                for offset in range(1, 4):
-                    nxt_idx = scan_base + offset
-                    if nxt_idx >= len(page_lines) or not remaining:
-                        break
-                    nxt_line_no, nxt_text = page_lines[nxt_idx]
-                    if _find_line_date_labels(page_lines, nxt_idx):
-                        break
-                    nxt_unclaimed = [
-                        d for d in _extract_date_ranges_with_spans(nxt_text)
-                        if (pno, nxt_line_no, d[0]) not in claimed_spans
-                    ]
-                    if not nxt_unclaimed:
-                        continue
-                    if len(remaining) > 1 and len(nxt_unclaimed) >= len(remaining):
-                        for (_, _, label, order, _), (d_start, _, s_dt, e_dt, is_rng) in zip(remaining, nxt_unclaimed):
-                            _record(label, order, pno, nxt_line_no, d_start, s_dt, e_dt, is_rng)
-                        remaining = []
-                        break
-                    still_remaining: list[tuple[int, int, str, int, int]] = []
-                    used_local: set[int] = set()
-                    for item in remaining:
-                        col, _, label, order, _ = item
-                        candidates = [
-                            (abs(d[0] - col), k, d)
-                            for k, d in enumerate(nxt_unclaimed)
-                            if k not in used_local
-                        ]
-                        if candidates and (len(remaining) == 1 or min(candidates)[0] <= 45):
-                            _, k, (d_start, _, s_dt, e_dt, is_rng) = min(candidates)
-                            used_local.add(k)
-                            _record(label, order, pno, nxt_line_no, d_start, s_dt, e_dt, is_rng)
-                        else:
-                            still_remaining.append(item)
-                    remaining = still_remaining
+            # Preserve column order, stopping at the next field even when dates are missing.
+            scan_base = max(item[4] for item in unbound)
+            for nxt_idx in range(scan_base + 1, min(scan_base + 4, len(page_lines))):
+                if len(cells) >= len(unbound) or nxt_idx in labels:
+                    break
+                # In a value-first sequence, the next row belongs to the next label.
+                if idx in above and nxt_idx + 1 in above:
+                    break
+                nxt_line_no, nxt_text = page_lines[nxt_idx]
+                nxt_text = _DATE_CAPTION_RE.sub("", nxt_text).strip()
+                if not nxt_text and not cells:
+                    continue
+                values = _date_cells(nxt_text, len(unbound) - len(cells))
+                if not values:
+                    break
+                cells.extend((nxt_line_no, span) for span in values)
+
+            # Do not let the next label reuse an ambiguous row or an empty cell.
+            claimed_spans.update((pno, ln, span[0] if span else 0) for ln, span in cells)
+            if cells and len(cells) != len(unbound):
+                ambiguous_rows.append(f"Page {pno} L{line_no}")
+                continue
+            for (_, _, label, order, _), (value_line, span) in zip(unbound, cells):
+                if span:
+                    _record(label, order, pno, value_line, span[0], *span[2:])
 
     # Classify cover/report-level test dates vs project-level test dates
     non_test_pages = {item["page"] for item in extracted if item["order"] != 6}
@@ -692,14 +722,6 @@ def _op_date_chain_check(pages: dict[int, list[tuple[int, str]]]) -> dict[str, A
                 f"分项「检测日期」越出封面总检测日期(Page {cover['page']} L{cover['line_no']}:{cover_range_str})范围："
                 + ", ".join(out_of_bounds)
             )
-        else:
-            min_proj_start = min(p["date"] for p in project_test_dates)
-            max_proj_end = max(p["end_date"] for p in project_test_dates)
-            if min_proj_start > cover["date"] or max_proj_end < cover["end_date"]:
-                conflicts.append(
-                    f"封面总检测日期(Page {cover['page']} L{cover['line_no']}:{cover_range_str})"
-                    f"与已检出分项检测日期实际跨度({min_proj_start}~{max_proj_end})起止不一致"
-                )
 
     # Detect chronological inversions (checks both start and end dates against later chain nodes)
     inversions: list[str] = []
@@ -747,6 +769,8 @@ def _op_date_chain_check(pages: dict[int, list[tuple[int, str]]]) -> dict[str, A
     overlaps = list(dict.fromkeys(overlaps))
     all_anomalies = conflicts + inversions + overlaps
     has_project_dates = bool(project_test_dates)
+    if ambiguous_rows:
+        all_anomalies.insert(0, f"日期列与取值数量不一致，无法确定对应关系，请核对原表（{'、'.join(ambiguous_rows[:8])}）。")
     if all_anomalies:
         summary = "；".join(all_anomalies[:8])
     elif not has_project_dates and not extracted:
