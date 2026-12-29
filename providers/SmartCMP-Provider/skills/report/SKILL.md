@@ -49,6 +49,7 @@ tool_billing_groups:
 tool_billing_capability_class: "provider:smartcmp"
 tool_billing_priority: 125
 tool_billing_result_mode: "llm"
+tool_billing_read_only: true
 tool_billing_parameters: |
   {
     "type": "object",
@@ -176,6 +177,7 @@ tool_capacity_groups:
 tool_capacity_capability_class: "provider:smartcmp"
 tool_capacity_priority: 125
 tool_capacity_result_mode: "llm"
+tool_capacity_read_only: true
 tool_capacity_parameters: |
   {
     "type": "object",
@@ -220,6 +222,7 @@ tool_alerts_groups:
 tool_alerts_capability_class: "provider:smartcmp"
 tool_alerts_priority: 125
 tool_alerts_result_mode: "llm"
+tool_alerts_read_only: true
 tool_alerts_parameters: |
   {
     "type": "object",
@@ -261,6 +264,7 @@ tool_savings_groups:
 tool_savings_capability_class: "provider:smartcmp"
 tool_savings_priority: 125
 tool_savings_result_mode: "llm"
+tool_savings_read_only: true
 tool_savings_parameters: |
   {
     "type": "object",
@@ -283,6 +287,7 @@ tool_builtin_groups:
 tool_builtin_capability_class: "provider:smartcmp"
 tool_builtin_priority: 125
 tool_builtin_result_mode: "llm"
+tool_builtin_read_only: true
 tool_builtin_parameters: |
   {
     "type": "object",

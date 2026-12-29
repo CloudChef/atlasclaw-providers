@@ -63,7 +63,10 @@ async def test_preview_readability_preserves_snapshot(tmp_path, monkeypatch, iso
         assert table[2] == "| " + " | ".join(_markdown_cell(rows[0][key]) for key in expected) + " |"
     else:
         assert not table
-    assert result["preview"] == rows[:10]
+    assert "preview" not in result
+    assert "summary" not in result
+    assert "coverage" not in result
+    assert json.loads(result["_internal"])["coverage"] == dataset.coverage.model_dump(mode="json")
     assert _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"]).model_dump(mode="json") == original
     assert dataset.model_dump(mode="json") == original
 
@@ -95,8 +98,11 @@ async def test_domain_adapter_persists_snapshot_and_returns_only_preview(
     monkeypatch.setattr(_dataset_adapter, "execute_with_request", operation)
     result = await getattr(module, handler)(ctx, **arguments)
     assert result["success"]
-    assert len(result["preview"]) == 10
-    assert result["coverage"]["fetched"] == 15
+    assert "preview" not in result
+    assert "summary" not in result
+    assert "coverage" not in result
+    assert json.loads(result["_internal"])["coverage"] == dataset.coverage.model_dump(mode="json")
+    assert len([line for line in result["output"].splitlines() if line.startswith("| ")]) == 12
     assert str(tmp_path) not in json.dumps(result)
     snapshot = _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"])
     assert len(snapshot.rows) == 15
@@ -113,6 +119,33 @@ async def test_domain_adapter_persists_snapshot_and_returns_only_preview(
     rejected = await getattr(module, handler)(ctx, **arguments)
     assert not rejected["success"] and "session_key" in rejected["error"]
     operation.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("currency,unit", [("USD|<coin>", "GB\n/hour"), ("", ""), (None, None)])
+async def test_preview_currency_and_unit(tmp_path, monkeypatch, isolated_provider_import_state, currency, unit):
+    """Show escaped non-empty currency and unit only in the compact output, retaining snapshot metadata."""
+    spec = importlib.util.spec_from_file_location("unit_report_adapter", ROOT / "skills/report/scripts/adapter.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    import _dataset_adapter
+    from smartcmp_provider.domain.reports import _markdown_cell
+
+    dataset = make_dataset("Usage", "query", [{"name": "Pool"}], query_params={}, total=1,
+                           complete=True, currency=currency, unit=unit)
+    ctx = SimpleNamespace(deps=SimpleNamespace(user_info=SimpleNamespace(user_id="user", tenant_id="tenant"),
+        session_key="session", extra={"provider_instance_name": "instance"},
+        session_manager=SimpleNamespace(workspace_path=tmp_path)))
+    request = SimpleNamespace(context=SimpleNamespace(instance=SimpleNamespace(name="instance"), trace_id="trace"))
+    monkeypatch.setattr(_dataset_adapter, "execute_with_request", AsyncMock(return_value=(dataset, request)))
+    result = await _dataset_adapter.execute_dataset(ctx, None, None)
+    for label, value in (("Currency", currency), ("Unit", unit)):
+        if value:
+            assert f"- {label}: {_markdown_cell(value)}" in result["output"].splitlines()
+        else:
+            assert f"- {label}:" not in result["output"]
+        assert label.lower() not in result
+    assert _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"]) == dataset
 
 
 @pytest.mark.asyncio
@@ -180,7 +213,10 @@ async def test_preview_formats_percentage_columns_without_mutating_snapshot(
     assert table[2] == "| PoolA | 77.74% | 10 |"
     assert table[3] == "| PoolB | 0.00% | 0 |"
     assert table[4] == "| PoolC | Unknown | 1 |"
-    assert result["preview"][0]["ratio"] == 0.7773645445927222
+    assert "preview" not in result
+    assert "summary" not in result
+    assert "coverage" not in result
+    assert json.loads(result["_internal"])["coverage"] == dataset.coverage.model_dump(mode="json")
     assert _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"]).rows[0]["ratio"] == 0.7773645445927222
 
 
@@ -215,7 +251,15 @@ async def test_preview_omits_technical_and_superseded_id_columns(
     table = [line for line in result["output"].splitlines() if line.startswith("| ")]
     assert table[0] == "| Display name | Updated by name | Total amount |"
     assert table[2] == "| prod-web-01 | Admin | 99.5 |"
-    assert "group_key" in _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"]).columns
+    assert "preview" not in result
+    assert "summary" not in result
+    assert "coverage" not in result
+    assert json.loads(result["_internal"])["coverage"] == dataset.coverage.model_dump(mode="json")
+    assert "uuid-admin" not in json.dumps(result)
+    assert "i-123" not in json.dumps(result)
+    snapshot = _dataset_adapter.dataset_store(ctx).read(result["dataset_ref"])
+    assert "group_key" in snapshot.columns
+    assert snapshot.rows == rows
 
 
 @pytest.mark.asyncio

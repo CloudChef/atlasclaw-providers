@@ -118,13 +118,16 @@ async def execute_dataset(ctx: RunContext[Any], operation: Any, query: Any) -> d
             summary[key + "_preview_omitted"] = len(value) - 10
     preview = [{key: (_display(value)[:300] if isinstance(value, (str, dict, list)) else value)
                 for key, value in row.items()} for row in data["rows"][:10]]
-    payload = {"dataset_ref": reference, "summary": summary, "preview": preview,
-               "coverage": data["coverage"], "unit": dataset.unit, "currency": dataset.currency}
+    payload = {"dataset_ref": reference}
     coverage = dataset.coverage
     lines = [f"{dataset.title}: {coverage.fetched} rows; coverage {'complete' if coverage.complete else 'partial'}.",
              coverage.reason or "", f"Dataset reference: `{reference}`.",
              "Available columns: " + ", ".join(dataset.columns), ""]
     lines.extend(f"- {_label(key)}: {_markdown_cell(value)}" for key, value in summary.items())
+    if dataset.currency:
+        lines.append(f"- Currency: {_markdown_cell(dataset.currency)}")
+    if dataset.unit:
+        lines.append(f"- Unit: {_markdown_cell(dataset.unit)}")
     if preview:
         non_empty = [key for key in dataset.columns if any(
             row.get(key) is not None and not (isinstance(row.get(key), str) and not row[key].strip())

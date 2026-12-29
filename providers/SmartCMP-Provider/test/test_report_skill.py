@@ -203,7 +203,8 @@ async def test_adapter_query_export_chain_without_requery(tmp_path, report_adapt
     operation = AsyncMock(return_value=(dataset, request))
     monkeypatch.setattr(_dataset_adapter, "execute_with_request", operation)
     result = await report_adapter.query_builtin_report(ctx, "ippool")
-    assert result["success"] and len(result["preview"]) == 10
+    assert result["success"] and "preview" not in result
+    assert len([line for line in result["output"].splitlines() if line.startswith("| ")]) == 12
     ref = result["dataset_ref"]
     exported = await report_adapter.export_custom_report(ctx, title="Combined", dataset_refs=[ref], output_format="md")
     assert exported["success"] and "workspace://" in exported["output"]
@@ -248,6 +249,9 @@ def test_skill_schemas_and_new_tools_use_llm_provider_capability(skill):
             assert len(description) <= 260 and "dataset_ref" in description
     assert seen == (new_names if skill == "report" else set())
     if skill == "report":
+        for prefix in ("billing", "capacity", "alerts", "savings", "builtin"):
+            assert metadata[f"tool_{prefix}_read_only"] is True
+        assert metadata.get("tool_export_read_only") is not True
         assert {key for key in metadata if key.endswith("_name") and key.startswith("tool_")} == {
             f"tool_{prefix}_name" for prefix in ("billing", "capacity", "alerts", "savings", "builtin", "export")
         }

@@ -1,5 +1,6 @@
 """Capacity, alert, and savings summaries with bounded pagination evidence."""
 
+import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,7 +10,9 @@ from smartcmp_provider.domain.resource_pools import normalize_pool_usage
 from smartcmp_provider.models.resource_pools import ResourcePoolUsageQuery
 from smartcmp_provider.errors import SmartCmpAuthenticationError, SmartCmpPermissionError, SmartCmpUpstreamError
 from smartcmp_provider.models.cost import CostListQuery, CurrencyEvidenceResult
+from smartcmp_provider.models.datasets import make_dataset
 from smartcmp_provider.services import alarms, cost_optimization
+from smartcmp_provider.services import entity_enrichment
 from smartcmp_provider.services.dataset_collection import collect_pages
 from smartcmp_provider.services.resource_pools import get_resource_pool_usage
 
@@ -274,3 +277,96 @@ async def test_enrichment_at_column_cap_fills_existing_name_only():
     assert result.rows[0]["ownerName"] == "Alice"
     assert dataset.rows[0]["ownerName"] == " "
     client.request_json.assert_awaited_once_with("GET", "/stats/reports/queryUsers")
+
+
+@pytest.mark.asyncio
+async def test_enrichment_fetches_unique_endpoints_concurrently(monkeypatch):
+    """Synchronize independent lookups and share one users fetch across multiple specs."""
+    cloud_started, users_started = asyncio.Event(), asyncio.Event()
+    calls = []
+    deadlines = []
+
+    async def fetch(client, endpoint, *, max_items, deadline):
+        calls.append(endpoint)
+        deadlines.append(deadline)
+        if endpoint == "/cloudentries":
+            cloud_started.set()
+            await users_started.wait()
+            return [{"id": "cloud", "name": "Cloud"}], True
+        users_started.set()
+        await cloud_started.wait()
+        return [{"id": "user", "name": "Alice"}], True
+
+    monkeypatch.setattr(entity_enrichment, "fetch_directory_items", fetch)
+    dataset = make_dataset("Names", "query", [{"cloudEntryId": "cloud", "ownerId": "user", "createdBy": "user"}],
+                           query_params={}, total=1, complete=True)
+    result = await asyncio.wait_for(entity_enrichment.enrich_dataset_entity_names(None, dataset), timeout=2)
+    assert calls == ["/cloudentries", "/stats/reports/queryUsers"]
+    assert len(set(deadlines)) == 1
+    assert result.columns == ["cloudEntryId", "cloudEntryName", "ownerId", "ownerName", "createdBy", "createdByName"]
+    assert result.rows == [{"cloudEntryId": "cloud", "cloudEntryName": "Cloud", "ownerId": "user",
+                            "ownerName": "Alice", "createdBy": "user", "createdByName": "Alice"}]
+
+
+@pytest.mark.asyncio
+async def test_enrichment_endpoint_timeout_preserves_sibling_result(monkeypatch):
+    """An optional directory timeout does not discard a successful sibling lookup."""
+    async def fetch(client, endpoint, **kwargs):
+        if endpoint == "/cloudentries":
+            raise TimeoutError()
+        return [{"id": "user", "name": "Alice"}], True
+
+    monkeypatch.setattr(entity_enrichment, "fetch_directory_items", fetch)
+    dataset = make_dataset("Names", "query", [{"cloudEntryId": "cloud", "ownerId": "user"}],
+                           query_params={}, total=1, complete=True)
+    result = await entity_enrichment.enrich_dataset_entity_names(None, dataset)
+    assert result.columns == ["cloudEntryId", "ownerId", "ownerName"]
+    assert result.rows == [{"cloudEntryId": "cloud", "ownerId": "user", "ownerName": "Alice"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["authentication", "cancellation"])
+async def test_enrichment_cancels_and_awaits_siblings(monkeypatch, failure):
+    """Propagate authentication or caller cancellation only after sibling cleanup completes."""
+    started = {endpoint: asyncio.Event() for endpoint in ("/cloudentries", "/stats/reports/queryUsers")}
+    cancelled = set()
+    cleaned = set()
+    tasks = []
+    error = SmartCmpAuthenticationError("Session expired.")
+
+    async def fetch(client, endpoint, **kwargs):
+        tasks.append(asyncio.current_task())
+        started[endpoint].set()
+        if failure == "authentication" and endpoint == "/cloudentries":
+            await started["/stats/reports/queryUsers"].wait()
+            raise error
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.add(endpoint)
+            raise
+        finally:
+            await asyncio.sleep(0)
+            cleaned.add(endpoint)
+
+    monkeypatch.setattr(entity_enrichment, "fetch_directory_items", fetch)
+    dataset = make_dataset("Names", "query", [{"cloudEntryId": "cloud", "ownerId": "user"}],
+                           query_params={}, total=1, complete=True)
+    operation = asyncio.create_task(entity_enrichment.enrich_dataset_entity_names(None, dataset))
+    try:
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started.values())), timeout=2)
+        if failure == "cancellation":
+            operation.cancel("Caller cancelled")
+            with pytest.raises(asyncio.CancelledError, match="Caller cancelled"):
+                await asyncio.wait_for(operation, timeout=2)
+            expected = set(started)
+        else:
+            with pytest.raises(SmartCmpAuthenticationError) as caught:
+                await asyncio.wait_for(operation, timeout=2)
+            assert caught.value is error
+            expected = {"/stats/reports/queryUsers"}
+        assert cancelled == cleaned == expected
+        assert len(tasks) == 2 and all(task.done() for task in tasks)
+    finally:
+        operation.cancel()
+        await asyncio.gather(operation, return_exceptions=True)

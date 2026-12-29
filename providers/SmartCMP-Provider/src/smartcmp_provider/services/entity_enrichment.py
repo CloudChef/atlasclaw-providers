@@ -150,18 +150,17 @@ async def enrich_dataset_entity_names(
         return dataset
 
     deadline = monotonic() + timeout_seconds
-    directory_cache: dict[str, dict[str, str]] = {}
-    for _, _, endpoint in needed:
-        if endpoint in directory_cache:
-            continue
+    endpoints: list[str] = []
+    for endpoint in dict.fromkeys(endpoint for _, _, endpoint in needed):
         if len(dataset.columns) >= MAX_DATASET_COLUMNS and all(
             name_col not in col_set for _, name_col, needed_endpoint in needed if needed_endpoint == endpoint
         ):
-            directory_cache[endpoint] = {}
             continue
+        endpoints.append(endpoint)
+
+    async def fetch_name_map(endpoint: str) -> dict[str, str]:
         if monotonic() >= deadline:
-            directory_cache[endpoint] = {}
-            continue
+            return {}
         try:
             items, complete = await fetch_directory_items(
                 client, endpoint, max_items=max_items, deadline=deadline
@@ -169,10 +168,19 @@ async def enrich_dataset_entity_names(
         except SmartCmpAuthenticationError:
             raise
         except (SmartCmpError, TimeoutError):
-            directory_cache[endpoint] = {}
-            continue
+            return {}
         # Only build a uniqueness map from complete directory reads.
-        directory_cache[endpoint] = _build_unique_name_map(items) if complete else {}
+        return _build_unique_name_map(items) if complete else {}
+
+    tasks = [asyncio.create_task(fetch_name_map(endpoint)) for endpoint in endpoints]
+    try:
+        name_maps = await asyncio.gather(*tasks)
+    except (SmartCmpAuthenticationError, asyncio.CancelledError):
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    directory_cache = dict(zip(endpoints, name_maps))
 
     new_columns = list(dataset.columns)
     enriched_rows = [dict(row) for row in dataset.rows]
