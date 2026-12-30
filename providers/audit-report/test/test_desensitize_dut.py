@@ -7,6 +7,7 @@ import importlib.util
 from pathlib import Path
 
 import pymupdf
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -261,6 +262,40 @@ def test_pdf_masks_wrapped_value_lines_at_nearest_column(tmp_path: Path) -> None
         text = pdf[0].get_text()
     assert "PRIVATE_ADDRESS" not in text
     assert "KEEP-001" in text
+
+
+@pytest.mark.parametrize("headers,split,label,value,keep", [
+    (("Client Name",), 110, "Test Date", "2026-11-17 14:50", True),
+    (("Client Name",), 110, "Coating information", "Spray paint", True),
+    (("Client Name", "Client Address"), 110, "Test Date", "2026-11-17~2026-12-11", True),
+    (("Client Name", "Client Address"), 110, "Material information", "SU304", True),
+    (("Client Name", "Client Address"), 110, "Material information", "Mock Vendor Ltd.", False),
+    (("Sample No.", "Sample Name"), 160, "Test Date", "2026-11-17", True),
+    (("Sample No.", "Sample Name"), 160, "Test Date", "2026-11-17 to 2026-12-11", True),
+    (("Sample No.", "Supplier"), 160, "Test Date", "2026-11-17 Acme", False),
+    (("Client Name", "Supplier"), 160, "Material information", "ExampleFab", False),
+    (("Sample No.", "Supplier"), 150, "Material information", "ExampleFab", False),
+    (("Sample No.", "Supplier"), 146, "Material information", "ExampleFab", False),
+])
+def test_cover_fields_under_sensitive_headers(tmp_path: Path, headers, split, label, value, keep) -> None:
+    source, output = tmp_path / "cover.pdf", tmp_path / "redacted.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        # The first header can span the entire field or split at a different position.
+        for y, divider, texts in [(80, 160, headers), (120, split, (label, value))]:
+            page.draw_rect((30, y, 550, y + 40))
+            page.draw_line((450, y), (450, y + 40))
+            page.insert_text((455, y + 22), "Report No." if y == 80 else "R001", fontsize=10)
+            if len(texts) > 1:
+                page.draw_line((30 + divider, y), (30 + divider, y + 40))
+            for x, text in zip((35, 35 + divider), texts):
+                page.insert_text((x, y + 22), text, fontsize=10)
+        doc.save(source)
+
+    desensitize_report.desensitize_pdf(source, output, tables=True)
+    with pymupdf.open(output) as doc:
+        result = doc[0].get_text(clip=(30 + split, 120, 450, 160)).strip()
+    assert result == (value if keep else "")
 
 
 def test_column_header_redaction_preserves_part_numbers_in_pdf_and_word(tmp_path: Path) -> None:

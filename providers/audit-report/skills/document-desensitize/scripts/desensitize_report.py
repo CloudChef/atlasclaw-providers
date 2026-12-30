@@ -84,13 +84,17 @@ ALL_LABELS = [
     SIGNATURE_LABELS,
 ]
 
-RETAINED_LABELS = EXCLUDE_KEYWORDS + [
+MATERIAL_LABELS = [
+    "材质信息", "Material information", "材料名称", "Material name", "材料牌号", "Material brand",
+    "表面处理信息", "Coating information",
+]
+
+RETAINED_LABELS = EXCLUDE_KEYWORDS + MATERIAL_LABELS + [
     "零件号", "Part No.", "Part Number", "批次号", "Batch No.", "样件件号", "Sample Part Number",
     "合同号", "Contract No", "Contract No.",
     "测试计划编号", "Test plan No", "Test Plan Approval Number", "测试计划版本", "Test plan Revision",
     "软件版本号", "Software Version", "软件版本", "硬件版本号", "Hardware Version", "硬件版本",
-    "材质信息", "Material information", "材料名称", "Material name", "材料牌号", "Material brand",
-    "表面处理信息", "Coating information", "生产日期", "Manufacture date", "测试阶段", "试验阶段", "Test phase",
+    "生产日期", "Manufacture date", "测试阶段", "试验阶段", "Test phase",
     "零件数量", "Qty", "试验标准", "Specification", "试验大纲", "Test plan", "Report No", "Report No.",
     "收样日期", "Samples received date", "Test date", "序号", "No.", "No",
     "样品编号", "Sample No.", "Sample No", "Samples' numbers", "Samples numbers",
@@ -140,7 +144,7 @@ PICTURE_PATH_RE = re.compile(r"(?<![\w/\\])(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|file
 LABEL_MATCHERS = {
     tuple(labels): re.compile("(?:" + "|".join(re.escape(label) for label in sorted(
         {LABEL_SEPARATORS.sub("", label).casefold() for label in labels}, key=len, reverse=True
-    )) + ")+") for labels in (SENSITIVE_LABELS, RETAINED_LABELS, FIELD_LABELS, SIGNATURE_LABELS)
+    )) + ")+") for labels in (SENSITIVE_LABELS, RETAINED_LABELS, FIELD_LABELS, SIGNATURE_LABELS, MATERIAL_LABELS)
 }
 
 
@@ -195,6 +199,10 @@ def _is_sensitive_column_header(text: str) -> bool:
     return False
 
 
+_FORM_DATE = r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)?"
+_FORM_DATE_VALUE = re.compile(rf"{_FORM_DATE}(?:(?:[-~～至到—–]|(?i:to)){_FORM_DATE})?")
+
+
 _HEADER_DATA_LITERAL_RE = re.compile(
     r"^(?:N/A|NA|/|—|-|OK|NG|PASS|FAIL|合格|不合格|无|见清单|"
     r"20\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?|"
@@ -212,6 +220,17 @@ def _looks_like_data_value_cell(text: str) -> bool:
     if any(k in s for k in ("有限公司", "股份有限", "Co.,", "GmbH", "Ltd.", "LTD")):
         return True
     return False
+
+
+def _aligned_sensitive_value(key, value, header) -> bool:
+    """Distinguish a sensitive column from a split header or a merged form value."""
+    if header.x0 <= (key.x0 + key.x1) / 2 < header.x1:
+        return False
+    overlap = min(header.x1, value.x1) - max(header.x0, value.x0)
+    # Allow small shifts at either border without counting them twice as a merge.
+    tolerance = max(12.0, header.width / 8)
+    aligned_edges = max(abs(value.x0 - header.x0), abs(value.x1 - header.x1)) <= tolerance
+    return overlap >= value.width / 2 and (aligned_edges or value.width <= header.width + tolerance)
 
 
 def _is_column_header_row(header_texts: list[str], next_row_first_cell: str = "") -> bool:
@@ -1476,17 +1495,12 @@ def _desensitize_pdf_unlocked(
                             first_c = next((pymupdf.Rect(c) for c in table.rows[1].cells if c is not None), None)
                             if first_c is not None:
                                 next_first_txt = _cell_text_from_lines(first_c, lines, cell_text_cache)
+                        sensitive_headers = []
                         if _is_column_header_row(header_texts, next_first_txt):
-                            for header, h_txt in zip(headers, header_texts):
-                                if not _is_sensitive_column_header(h_txt):
-                                    continue
-                                column = pymupdf.Rect(header.x0, header.y1, header.x1, table.bbox[3])
-                                for line in lines:
-                                    target = text_rect(line) & column
-                                    if not target.is_empty:
-                                        rects.append(target)
+                            sensitive_headers = [h for h, text in zip(headers, header_texts) if _is_sensitive_column_header(text)]
                             handled_cells.extend(headers)
-                        for row in table.rows:
+                        column_exempt_lines = set()
+                        for row_index, row in enumerate(table.rows):
                             cells = [pymupdf.Rect(cell) for cell in row.cells if cell is not None]
                             table_cells.extend(cells)
                             for index, cell in enumerate(cells[:-1]):
@@ -1498,15 +1512,41 @@ def _desensitize_pdf_unlocked(
                                     continue
                                 target = cells[index + 1]
                                 value = _cell_text_from_lines(target, lines, cell_text_cache)
-                                if not value or value == "N/A" or _is_field_label(value):
+                                # A time separator in a date is not an inline field label.
+                                date_value = _FORM_DATE_VALUE.fullmatch("".join(value.split()))
+                                if not value or value == "N/A" or (not date_value and _is_field_label(value)):
                                     continue
                                 handled_cells.append(cell)
+                                exempt = False
+                                check_identity = False
+                                if row_index and sensitive_headers and not sensitive:
+                                    normalized = LABEL_SEPARATORS.sub("", label).casefold()
+                                    if date_value and any(term in normalized for term in ("日期", "有效期", "date")):
+                                        exempt = True
+                                    elif _matches_labels(label, MATERIAL_LABELS):
+                                        # A material value is free text: never exempt an aligned supplier cell.
+                                        overlapping = [h for h in sensitive_headers if h.x0 < target.x1 and h.x1 > target.x0]
+                                        check_identity = bool(overlapping)
+                                        sensitive = any(_aligned_sensitive_value(cell, target, h) for h in overlapping)
+                                        exempt = not sensitive
                                 for line in lines:
-                                    if target.contains((line["rect"].tl + line["rect"].br) / 2):
+                                    center = (line["rect"].tl + line["rect"].br) / 2
+                                    if target.contains(center):
                                         if sensitive:
                                             rects.append(text_rect(line) & target)
-                                        else:
+                                        elif not check_identity:
                                             retained_lines.add(id(line))
+                                    if exempt and (cell.contains(center) or target.contains(center)):
+                                        column_exempt_lines.add(id(line))
+
+                        for header in sensitive_headers:
+                            column = pymupdf.Rect(header.x0, header.y1, header.x1, table.bbox[3])
+                            for line in lines:
+                                if id(line) in column_exempt_lines:
+                                    continue
+                                target = text_rect(line) & column
+                                if not target.is_empty:
+                                    rects.append(target)
 
             for line in lines:
                 text, area = line["text"], line["rect"]
