@@ -1091,6 +1091,68 @@ async def test_embedded_image_redaction_preserves_shared_standard_inode_and_conf
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case,status", [
+    ("valid", "complete"), ("missing", "unavailable"), ("corrupt", "unavailable"),
+    ("replaced", "none"), ("tampered", None),
+])
+async def test_reaudit_reuses_only_confirmed_pdf_and_verified_supplement(tmp_path: Path, monkeypatch, case, status) -> None:
+    from unittest.mock import AsyncMock
+    from docx_table_supplement import SUPPLEMENT_FILENAME
+
+    ctx = _context(tmp_path)
+    await _create_standard_record(ctx, "rules", "rules.md", RULE_MD.encode(), material_type="audit_rules")
+    await standards_service.prepare_standard(ctx.host, "rules")
+    doc = await _create_document_record(ctx, "report.docx", b"unused Word source")
+    store = HostDocumentRepository(ctx.host)
+    await store.update(doc["id"], status="completed")
+    doc["status"] = "completed"
+    prior = Path(doc["file_path"]).parent
+    pdf = prior / "confirmed.pdf"
+    pdf.write_bytes(_make_pdf_bytes(["Approved copy"]))
+    digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
+    data = "表 T1 | 行 1 | SU304".encode()
+    if case != "missing":
+        (prior / SUPPLEMENT_FILENAME).write_bytes(b"changed" if case == "corrupt" else data)
+    prep = {
+        "preparation_version": 22, "source_format": "docx", "source_sha256": doc["sha256"],
+        "pdf_sha256": "stale" if case == "replaced" else digest,
+        "table_supplement": {"status": "complete", "file": SUPPLEMENT_FILENAME,
+                             "row_count": 1, "sha256": hashlib.sha256(data).hexdigest()},
+    }
+    (prior / "preparation.json").write_text(json.dumps(prep), encoding="utf-8")
+    receipt = {"confirmation_id": "prior", "preparation_dir": str(prior), "report_desensitized_path": str(pdf),
+               "confirmed_file_hashes": {str(pdf): digest}}
+    if case == "tampered":
+        pdf.write_bytes(b"changed")
+    service = desensitization_service
+    monkeypatch.setattr(service, "_find_confirmed_receipt_and_manifest", lambda *_: (receipt, {}))
+    monkeypatch.setattr(service, "_prepare_main_report_item_sync", lambda *a, **kw: pytest.fail("regenerated PDF"))
+    monkeypatch.setattr(audit_service, "_preflight_visual_model", AsyncMock())
+    start = AsyncMock()
+    monkeypatch.setattr(audit_service, "start_confirmed_document_audit", start)
+
+    result = await service.try_reuse_confirmed_desensitization_and_start_audit(
+        ctx, store, doc, standard_ids=["rules"], attachment_ids=[])
+    if case == "tampered":
+        assert result is None
+        start.assert_not_awaited()
+        assert not list(prior.rglob("report_main/desensitized.pdf"))
+        return
+    copied = Path(start.await_args.kwargs["confirmation_receipt"]["report_desensitized_path"])
+    assert copied != pdf and copied.read_bytes() == pdf.read_bytes()
+    meta = service._read_json(copied.parent / "preparation.json")
+    assert meta.get("table_supplement", {}).get("status", "none") == status
+    manifest = service._read_json(copied.parents[2] / "bundle-manifest.json")
+    report = next(item for item in manifest["items"] if item["category"] == "report")
+    assert report["table_supplement_status"] == status
+    assert service._public_item("", report)["has_table_supplement"] == (case == "valid")
+    assert (copied.parent / SUPPLEMENT_FILENAME).exists() == (case == "valid")
+    if case == "valid":
+        material = run_document_audit._prepared_table_material(meta, copied, tmp_path, doc["sha256"])
+        assert material["content"] == data.decode()
+
+
+@pytest.mark.asyncio
 async def test_reaudit_skips_desensitization_step_when_already_confirmed_and_requires_step2_on_new_attachment(
     tmp_path: Path, monkeypatch,
 ) -> None:

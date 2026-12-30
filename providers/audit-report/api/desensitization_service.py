@@ -45,7 +45,6 @@ from store import HostDocumentRepository
 from upload_types import (
     REPORT_DOCUMENT_SUFFIXES,
     SUPPORTED_SUFFIXES,
-    WORD_DOCUMENT_SUFFIXES,
     validate_upload,
 )
 
@@ -1812,7 +1811,7 @@ def _public_item(base_url: str, item: dict[str, Any], *, can_view_raw_standard: 
         "reviewed": bool(item.get("reviewed")),
         "replaced_by_user": bool(item.get("replaced_by_user")),
         "has_original_compare": bool(item.get("source_pdf_path") or item.get("source_path")) if allow_raw else False,
-        "has_table_supplement": bool(item.get("table_supplement_status") == "ready"),
+        "has_table_supplement": item.get("table_supplement_status") == "complete",
         "redaction_count": int(item.get("redaction_count") or 0),
         "stats": item.get("stats") or {},
         "residual_warnings": list(item.get("residual_warnings") or []),
@@ -3206,6 +3205,8 @@ async def replace_document_desensitization_item(
     warnings = await run_in_bg_desens(
         _scan_file_residual_warnings_sync, dest_path, manifest.get("custom_terms"),
     )
+    if item.get("category") == "report" and item.get("desensitized_sha256") != des_sha:
+        item["table_supplement_status"] = "none"
     item["desensitized_sha256"] = des_sha
     item["replaced_by_user"] = True
     item["reused_pre_desensitized"] = False
@@ -4178,8 +4179,7 @@ async def try_reuse_confirmed_desensitization_and_start_audit(
         or (prior_report_item or {}).get("desensitized_sha256")
         or ""
     ).strip().lower()
-    live_report_sha = await run_in_bg_desens(_sha256_file, prior_report_pdf)
-    if expected_report_sha and live_report_sha.lower() != expected_report_sha:
+    if not expected_report_sha:
         return None
 
     # Verify every selected attachment already has a confirmed desensitized copy in prior_manifest
@@ -4234,10 +4234,9 @@ async def try_reuse_confirmed_desensitization_and_start_audit(
     prior_terms = _normalize_custom_terms(prior_receipt.get("custom_terms") or prior_manifest.get("custom_terms"))
     skill = _load_desensitize_skill()
     pol = skill["core"].load_policy("lab-audit-report", custom_terms=prior_terms)
-    doc_ocr_cache = _doc_ocr_cache_dir(doc_root)
     std_ocr_cache = _ocr_cache_root(host)
 
-    def _build_reused_bundle_sync() -> tuple[dict[str, Any], dict[str, Any], str]:
+    def _build_reused_bundle_sync() -> tuple[dict[str, Any], dict[str, Any], str] | None:
         scripts = _skill_scripts_dir()
         if str(scripts) not in sys.path:
             sys.path.insert(0, str(scripts))
@@ -4247,7 +4246,7 @@ async def try_reuse_confirmed_desensitization_and_start_audit(
         items: list[dict[str, Any]] = []
         all_sig_presence: list[dict[str, Any]] = []
 
-        # 1. Reuse confirmed main report desensitized PDF (or auto-refresh legacy v15 overlapped DOCX once)
+        # 1. Confirmation covers this exact PDF. A new preparation must go through user review.
         report_dir = des_root / "report" / "report_main"
         report_dir.mkdir(parents=True, exist_ok=True)
         prior_prep_dir = Path(str(prior_receipt.get("preparation_dir") or ""))
@@ -4264,74 +4263,72 @@ async def try_reuse_confirmed_desensitization_and_start_audit(
             for entry in prior_receipt.get("ocr_overrides") or []:
                 if isinstance(entry, dict) and entry.get("item_id") == "report_main":
                     disabled_ids = list(entry.get("disabled_box_ids") or [])
-        needs_layout_upgrade = (
-            file_path.suffix.lower() in WORD_DOCUMENT_SUFFIXES
-            and not prior_replaced and not manual_boxes and not disabled_ids
-            and bool(prior_prep)
-            and int(prior_prep.get("preparation_version") or 0) < audit_preparation.PREPARATION_VERSION
-        )
-        if not needs_layout_upgrade:
-            dest_report_pdf = (report_dir / "desensitized.pdf").resolve()
-            _link_or_copy(prior_report_pdf, dest_report_pdf)
-            if prior_prep:
-                _write_json(report_dir / "preparation.json", {**prior_prep, "pdf": str(dest_report_pdf)})
-            prior_sig_str = str(prior_receipt.get("signature_presence_path") or "").strip()
-            if prior_sig_str and Path(prior_sig_str).is_file():
-                _link_or_copy(Path(prior_sig_str).resolve(), report_dir / "signature-presence.json")
-                try:
-                    loaded_sig = json.loads(Path(prior_sig_str).read_text(encoding="utf-8"))
-                    if isinstance(loaded_sig, list):
-                        all_sig_presence.extend(loaded_sig)
-                except (OSError, ValueError):
-                    pass
-            elif isinstance(prior_manifest.get("signature_presence"), list):
-                all_sig_presence.extend(prior_manifest["signature_presence"])
+        dest_report_pdf = (report_dir / "desensitized.pdf").resolve()
+        _link_or_copy(prior_report_pdf, dest_report_pdf)
+        # Verify the actual copy before reusing the previous confirmation.
+        if _sha256_file(dest_report_pdf) != expected_report_sha:
+            return None
+        supplement_status = "none"
+        if prior_prep:
+            from docx_table_supplement import SUPPLEMENT_FILENAME, read_table_supplement
 
-            visual_src = file_path if file_path.suffix.lower() == ".pdf" else (doc_root / "visual-source-cache" / "visual-source.pdf")
-            page_cnt = int((prior_report_item or {}).get("page_count") or prior_prep.get("prepared_page_count") or 0)
-            if page_cnt < 1:
-                page_cnt = int(audit_preparation._read_valid_pdf_pages(dest_report_pdf) or 0)
-            base_item = dict(prior_report_item or {})
-            report_item = {
-                "item_id": "report_main",
-                "category": "report",
-                "file_name": str(document.get("file_name") or file_path.name),
-                "extension": ".pdf",
-                "source_path": str(raw_resolved),
-                "source_pdf_path": str(visual_src.resolve()) if visual_src.is_file() else "",
-                "desensitized_path": str(dest_report_pdf),
-                "source_sha256": str(base_item.get("source_sha256") or document.get("sha256") or _sha256_file(raw_resolved)),
-                "desensitized_sha256": live_report_sha,
-                "page_count": page_cnt,
-                "reused_pre_desensitized": True,
-                "library_confirmed": True,
-                "excludable": False,
-                "excluded": False,
-                "reviewed": True,
-                "replaced_by_user": prior_replaced,
-                "table_supplement_status": str(base_item.get("table_supplement_status") or "none"),
-                "preparation_dir": str(report_dir.resolve()),
-                "redaction_count": int(base_item.get("redaction_count") or 0),
-                "stats": dict(base_item.get("stats") or {}),
-                "residual_warnings": list(base_item.get("residual_warnings") or []),
-                "ocr_boxes": list(base_item.get("ocr_boxes") or []),
-                "ocr_status": str(base_item.get("ocr_status") or "not_applicable"),
-                "disabled_box_ids": disabled_ids,
-                "manual_boxes": manual_boxes,
-                "diff_preview": [],
-            }
-        else:
-            report_item, sig_p = _prepare_main_report_item_sync(
-                doc_root,
-                file_path,
-                str(document.get("file_name") or file_path.name),
-                report_dir,
-                custom_terms=prior_terms or None,
-                ocr_cache_dir=doc_ocr_cache,
-                source_sha256=str(document.get("sha256") or ""),
-            )
-            report_item["reviewed"] = True
-            all_sig_presence.extend(sig_p)
+            supplement = prior_prep.get("table_supplement")
+            if prior_prep.get("pdf_sha256") != expected_report_sha or not isinstance(supplement, dict):
+                prior_prep.pop("table_supplement", None)
+            elif supplement.get("status") == "complete":
+                try:
+                    data = read_table_supplement(prior_report_pdf.parent, supplement)
+                    (report_dir / SUPPLEMENT_FILENAME).write_bytes(data)
+                except (OSError, ValueError) as exc:
+                    # Older bundles may have copied only the metadata. Keep the PDF and report the gap.
+                    prior_prep["table_supplement"] = {"status": "unavailable", "reason": type(exc).__name__}
+            supplement_status = str(prior_prep.get("table_supplement", {}).get("status") or "none")
+            _write_json(report_dir / "preparation.json", {**prior_prep, "pdf": str(dest_report_pdf)})
+        prior_sig_str = str(prior_receipt.get("signature_presence_path") or "").strip()
+        if prior_sig_str and Path(prior_sig_str).is_file():
+            _link_or_copy(Path(prior_sig_str).resolve(), report_dir / "signature-presence.json")
+            try:
+                loaded_sig = json.loads(Path(prior_sig_str).read_text(encoding="utf-8"))
+                if isinstance(loaded_sig, list):
+                    all_sig_presence.extend(loaded_sig)
+            except (OSError, ValueError):
+                pass
+        elif isinstance(prior_manifest.get("signature_presence"), list):
+            all_sig_presence.extend(prior_manifest["signature_presence"])
+
+        visual_src = file_path if file_path.suffix.lower() == ".pdf" else (doc_root / "visual-source-cache" / "visual-source.pdf")
+        page_cnt = int((prior_report_item or {}).get("page_count") or prior_prep.get("prepared_page_count") or 0)
+        if page_cnt < 1:
+            page_cnt = int(audit_preparation._read_valid_pdf_pages(dest_report_pdf) or 0)
+        base_item = dict(prior_report_item or {})
+        report_item = {
+            "item_id": "report_main",
+            "category": "report",
+            "file_name": str(document.get("file_name") or file_path.name),
+            "extension": ".pdf",
+            "source_path": str(raw_resolved),
+            "source_pdf_path": str(visual_src.resolve()) if visual_src.is_file() else "",
+            "desensitized_path": str(dest_report_pdf),
+            "source_sha256": str(base_item.get("source_sha256") or document.get("sha256") or _sha256_file(raw_resolved)),
+            "desensitized_sha256": expected_report_sha,
+            "page_count": page_cnt,
+            "reused_pre_desensitized": True,
+            "library_confirmed": True,
+            "excludable": False,
+            "excluded": False,
+            "reviewed": True,
+            "replaced_by_user": prior_replaced,
+            "table_supplement_status": supplement_status,
+            "preparation_dir": str(report_dir.resolve()),
+            "redaction_count": int(base_item.get("redaction_count") or 0),
+            "stats": dict(base_item.get("stats") or {}),
+            "residual_warnings": list(base_item.get("residual_warnings") or []),
+            "ocr_boxes": list(base_item.get("ocr_boxes") or []),
+            "ocr_status": str(base_item.get("ocr_status") or "not_applicable"),
+            "disabled_box_ids": disabled_ids,
+            "manual_boxes": manual_boxes,
+            "diff_preview": [],
+        }
         items.append(report_item)
 
         # 2. Reuse confirmed attachments (if any)
@@ -4484,7 +4481,11 @@ async def try_reuse_confirmed_desensitization_and_start_audit(
         return manifest, materialized, confirmation_id
 
     try:
-        manifest, materialized, confirmation_id = await run_in_bg_desens(_build_reused_bundle_sync)
+        bundle = await run_in_bg_desens(_build_reused_bundle_sync)
+        if bundle is None:
+            await run_in_bg_desens(shutil.rmtree, attempt_dir, True)
+            return None
+        manifest, materialized, confirmation_id = bundle
         frozen_manifest = materialized["snapshot_payload"]
         await standards_service.validate_frozen_rule_access(context, frozen_manifest)
         await audit_service._preflight_visual_model(context, attempt_dir / "library", frozen_manifest)
