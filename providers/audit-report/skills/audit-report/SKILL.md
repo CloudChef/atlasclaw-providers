@@ -70,7 +70,7 @@ snapshot/
 
 ## 视觉审核链路
 
-文本审核使用本机生成的脱敏准备 PDF；视觉审核逐页渲染原始 PDF。DOCX 文本审核先脱敏并本地转成 PDF，视觉审核则单独将原始 DOCX 本地转为 PDF。原始文档只用于视觉图片请求；文字审核仍只接收脱敏提取文本和解析资料。
+文本审核与视觉审核均使用本机生成的脱敏准备 PDF（DOCX 先在本机脱敏并转为 PDF，再由该脱敏 PDF 提供文本提取与视觉页图）。未脱敏原件保留在本机，不会发送给文本或视觉模型；文字审核只接收脱敏提取文本和解析资料，视觉审核只接收脱敏准备 PDF 的页面图像。
 
 每个文本和页面视觉请求都带有原始格式、PDF 转换渲染器及页码来源信息；DOCX 只传递自动段落编号/页码字段的存在标记，不提取未脱敏段落内容。源 PDF 的 `pagination_matches_source` 只表示脱敏前后物理页数一致，不代表已逐页验证内容映射或印刷页码；DOCX 的物理页及自动编号/页码字段可能被 LibreOffice 或 Word 转换重新计算，不能当作 Word/WPS 原生分页或编号已验证。目录核查要分别辨认 `## Page N` 物理页、原文印刷页码和章节起始页；后续页续表不代表章节从该页开始。若唯一疑点来自 DOCX 转换后物理页、自动章节编号或页码字段且未核实客户原件，应在对应规则的待复核说明中描述转换不确定，不创建标题断言“原报告目录/章节编号错误”的已确认问题。原文明确手工编号或经 Word/WPS 原生视图核实的其他直接原件证据若独立证明错误，仍可据实报告。
 
@@ -89,7 +89,7 @@ snapshot/
 - 视觉记录以 `visual-review.md` 作为 `Mxx` 资料进入项目和汇总提示词；引用时必须带页码/区域，无法辨认写“待复核”；
 - `--no-visual` 可关闭视觉审核；关闭后视觉规则只能按文本证据判断或“待复核”。
 
-Provider 的视觉模型对本次所选规则逐项判断适用性并观察原始页面；不得按规则号预筛选或默认开展固定类别检查。局部哈希、比例和重复候选只作事实线索，业务结论由模型依据所选规则及实际视觉证据作出。
+Provider 的视觉模型对本次所选规则逐项判断适用性并观察脱敏准备 PDF 页面图像；不得按规则号预筛选或默认开展固定类别检查。局部哈希、比例和重复候选只作事实线索，业务结论由模型依据所选规则及实际视觉证据作出。
 
 ## 依赖与可选技能
 
@@ -101,7 +101,7 @@ Provider 的视觉模型对本次所选规则逐项判断适用性并观察原�
 | PDF 文本、表格与来源位置 | PyMuPDF | AtlasClaw 打包的 Python 运行环境 |
 | DOCX 文本、表格、图片位置 | Python 标准库 `zipfile` + XML | AtlasClaw 打包的 Python 运行环境 |
 | Word 页面渲染 | LibreOffice 或 Microsoft Word（pywin32）将 DOCX 转为 PDF | LibreOffice，或 Windows + Word + pywin32 |
-| 视觉审核 | 原始 PDF 逐页渲染，通过 Provider Skill 绑定调用支持图片的模型 | AtlasClaw Core 视觉模型配置和图片能力 |
+| 视觉审核 | 脱敏准备 PDF 逐页渲染，通过 Provider Skill 绑定调用支持图片的模型 | AtlasClaw Core 视觉模型配置和图片能力 |
 | PDF 排版与交付 | PDF 生成工具及可显示中文的 CJK 字体 | AtlasClaw 打包的 PDF 运行工具与字体 |
 | 页面截图 | 按已确认问题的位置本地截图，嵌入最终 DOCX 作为证据 | AtlasClaw 打包的 Python 运行环境 |
 
@@ -119,9 +119,9 @@ Provider 的视觉模型对本次所选规则逐项判断适用性并观察原�
 
 ## 核心原则
 
-0. **文本脱敏与原始页视觉分开**：文本先在本机脱敏，只有脱敏副本进入文本提取和文本模型；视觉模型逐页接收原始 PDF 页面图像。不得把原始页面文字转交给文本模型；脱敏失败时停止审核。
+0. **先脱敏再入模，文本与视觉分阶段处理**：原文件先在本机完成脱敏并生成脱敏准备 PDF，只有脱敏副本进入文本提取、视觉页图渲染与证据截图；不得把未脱敏原件文字或页面图像转交给外部模型；脱敏失败时停止审核。
 1. **只读**：不修改、不替换、不"顺手修复"原文件；只输出审核报告。
-2. **业务判断全部由 LLM 作出**：规则符合性、标准条款、数值比较/极值、设备匹配、日期关系和总评由 LLM 根据本次文本证据及独立视觉记录判断。文本模型只接收脱敏副本；视觉模型独立检查原始页面图像。Python 只做脱敏、完整解析/提取、保留原始单元格/页码来源位置、切分、格式完整性检查、证据截图及 Word/HTML 报告生成；不得计算或判断业务结果。
+2. **业务判断全部由 LLM 作出**：规则符合性、标准条款、数值比较/极值、设备匹配、日期关系和总评由 LLM 根据本次文本证据及独立视觉记录判断。文本模型只接收脱敏提取文本与解析资料；视觉模型独立检查脱敏准备 PDF 的页面图像。Python 只做脱敏、完整解析/提取、保留原始单元格/页码来源位置、切分、格式完整性检查、证据截图及 Word/HTML 报告生成；不得计算或判断业务结果。
 3. **本次授权规则全跑**：Provider 只应用本次快照中管理员授权、用户角色允许且本次选中的规则。最终覆盖表必须逐项列出快照中的规则。不得从仓库默认目录补规则。
 4. **不臆测**：文本或解析资料不能支持结论时说明具体证据限制；业务通过/不通过由 LLM 按对应规则和证据作出，不得把本地缺失查询直接当业务结论。
 5. **区分来源限制与原件缺失**：文本审核使用脱敏文本和解析资料；页面图像由独立视觉模型逐页核查，记录以 Mxx 资料提交。视觉记录是观察证据，不是最终结论；引用时必须带页码/区域，无法辨认时标“待复核”。脱敏遮挡、提取缺失不能证明原件缺少签章、照片或字段。
@@ -189,7 +189,7 @@ Provider 执行以下脱敏、证据处理和报告交付流程时，规则始�
 读取生成的 `manifest.json`：
 
 - 记录文件哈希、页数、文本层字符数、每页图片数（只记录本地结构元数据，不对图片内容作判断）；
-- `has_text_layer=false` 或存在空文本页 → 标记为文本证据限制。Provider 会把原始页渲染图交给独立视觉模型核查；文本模型仍只接收脱敏文本和视觉观察记录，不接收页面图像。空文本页可依据有效视觉记录判断；没有有效视觉记录时标“待复核”，不得仅凭空文本判原件缺字段或判通过；
+- `has_text_layer=false` 或存在空文本页 → 标记为文本证据限制。Provider 会把脱敏准备 PDF 的页面渲染图交给独立视觉模型核查；文本模型仍只接收脱敏文本和视觉观察记录，不接收页面图像。空文本页可依据有效视觉记录判断；没有有效视觉记录时标“待复核”，不得仅凭空文本判原件缺字段或判通过；
 - Word 文件本身没有固定页码：脚本会尝试用 LibreOffice 转 PDF，**页码以用户 Word 实际渲染为准**；引用 Word 内容时优先用"章节/表格名 + 原文"，页码标注"约第 X 页"。
 - `manifest.json` 中 `referenced=false` 或列入 `orphaned_parts` 的页眉、页脚、图片不会被 Word 渲染，**不得**作为页码、编号、印章或照片证据。
 - DOCX 的 `document.md` 若用 `[图片: 文件名]` 标注图片位置，该标记只说明有图片对象，不代表本次已检查图片内容。
@@ -211,7 +211,7 @@ Provider 执行以下脱敏、证据处理和报告交付流程时，规则始�
 
 ### 第 3 步：文本证据边界
 
-本步骤说明文本模型的输入：提交脱敏报告原生提取文本、PDF实际页码、解析后的完整资料正文和单元格/行来源标记，不把PDF页面图像、照片像素或旧模型原稿混入文本提示。Provider另由独立视觉模型核查原始页图像，并把带页码的视觉观察记录提供给文本审核。使用 `references/dynamic-audit-text-evidence.md`：
+本步骤说明文本模型的输入：提交脱敏报告原生提取文本、PDF实际页码、解析后的完整资料正文和单元格/行来源标记，不把PDF页面图像、照片像素或旧模型原稿混入文本提示。Provider 另由独立视觉模型核查脱敏准备 PDF 的页面图像，并把带页码的视觉观察记录提供给文本审核。使用 `references/dynamic-audit-text-evidence.md`：
 
 - 全部授权规则仍须逐项评估。规则需要视觉证据时，依据独立视觉模型的逐页记录判断；记录未提交或无法辨认时，覆盖表列“待复核”并写明限制。不得声称看过未提供或未观察的图像，也不得因视觉记录未覆盖就判原报告缺少视觉内容。
 - 脱敏遮挡、文本提取缺漏、断行或字符顺序异常不证明原报告确实缺字段。区分“原文未载明”与“本轮证据无法核实”。
@@ -288,9 +288,11 @@ LLM逐条评估授权快照中的全部规则，按动态项目合同输出核�
 
 ## Provider storage configuration
 
-The HTTP provider stores its SQLite index in the per-user report data root,
-which defaults to `context.host.data_dir`. Optional instance settings
-`reports_dir` and `standards_dir` accept absolute paths in
+AtlasClaw Core owns the unified provider database (`dbschema.json` /
+`context.host.db`) for document, attachment, draft, standard, tag, and role
+ACL metadata; legacy `audit.db` / `library.db` SQLite files are read-only
+migration sources only. Optional instance settings `reports_dir` and
+`standards_dir` accept absolute paths in
 `service_providers.audit-report.default` in `/opt/atlasclaw/atlasclaw.json`.
 The documented server roots are:
 
@@ -307,8 +309,8 @@ The documented server roots are:
 }
 ```
 
-Configured report data, including `audit.db`, lives under
-`<reports_dir>/<tenant>/<user>/`; uploaded files live in its `documents/`
+Configured report artifacts live under `<reports_dir>/<tenant>/<user>/`;
+uploaded files, prepared PDFs, and run outputs live in its `documents/`
 subdirectory. The shared root keeps shared standards and rule-source documents.
 For each audit, the provider copies only authorized, selected rule sources into
 an immutable per-run snapshot under that audit's working directory and passes
@@ -336,7 +338,7 @@ roots.
 - `scripts/rules_sync.py`：扫描 `rules/_inbox/` 和 `packs/*/source/`，编译缺失/过期的规则包。
 - `scripts/rules_validate.py`：校验规则包结构、等级、编号、来源哈希，并可 `--activate` 启用。
 - `scripts/import_builtin_rules.py`：把 `AI报告审核规则_final.xlsx` 导入 `rules/builtin/rules.json` 和可读规则文档。
-- `scripts/audit_visual.py`：原始 PDF 逐页/分组视觉核查，输出逐页观察记录。
+- `scripts/audit_visual.py`：对脱敏准备 PDF 执行逐页/分组视觉核查，输出逐页观察记录。
 - `scripts/image_facts.py`：本地图片尺寸、比例、哈希、精确重复和页眉图过滤；只提取事实，不作业务判定。
 - `scripts/check_coverage.py`：旧 CLI 覆盖校验工具；Provider 使用授权快照及当前动态覆盖表。
 - `scripts/verify_findings.py`：核验每条问题的页码/引文/截图/规则等级/覆盖表，输出 PASS/REVIEW/FAIL。

@@ -15,7 +15,7 @@ keywords:
 
 capabilities:
   - Upload supported inspection reports and references (PDF, Word, Markdown/text, Excel, JSON/XML, and image formats)
-  - Run the builtin AI-rule compliance audit (46 rules) plus active rule packs linked to selected shared documents through the audit-report skill
+  - Run compliance audits strictly against explicitly selected, role-authorized shared `audit_rules` documents frozen into each run's rule snapshot through the audit-report skill
   - Track audit progress and review findings
   - Share tagged reference documents with role-based read access and paginated selection
   - Preview the desensitized PDF inline, preview the audit HTML inline, and download the editable Word report
@@ -45,8 +45,9 @@ It contributes:
   requests use `context.run_text`; page-image requests use `context.run_visual`
   with the canonical `audit-report:audit-report` Skill ID. Both bridges use the
   configured Core binding for this Provider Skill, and the visual bridge enforces
-  image capability only for page-image requests. Text stages use the prepared,
-  desensitized PDF; visual pages are rendered from the original report file. The
+  image capability only for page-image requests. Both text stages and the
+  separate visual page-image stage use the prepared, desensitized PDF so raw
+  un-desensitized report content is never sent to an external model. The
   Provider neither reads nor forwards model credentials.
 
 Core owns the provider database, including engine, schema, transactions, and
@@ -78,11 +79,16 @@ transaction.
    Core role IDs. Tags organize and filter documents but never grant access.
    Selection lists and role assignment catalogs are server-paginated; persistent,
    revisioned drafts select across the complete filtered result, not just the open
-   page. Optionally add attachments belonging only to this report. Freeze those files and the base
-   rules plus rule packs linked to selected documents. Empty selections use base
-   rules only; retries reuse the prior frozen inputs. Parse Excel locally with
-   physical cell positions. Filenames containing 台账 identify ledgers;
-   检测标准 identifies standards, and other files remain supplementary evidence.
+   page. Optionally add attachments belonging only to this report. Each new audit
+   requires at least one explicitly selected, role-authorized shared document
+   classified as `audit_rules`; the provider parses its numbered requirements and
+   freezes a per-run rule snapshot (`selection_mode: authorized_documents`,
+   `builtin: null`) without appending implicit builtin rules. Retries recheck
+   current role grants and `material_type` classifications before reusing valid
+   frozen inputs. Parse Excel locally with physical cell positions. Shared
+   documents are categorized via explicit `material_type` (`audit_rules`,
+   `test_standard`, `equipment_ledger`, or `reference`); filenames alone never
+   activate rules.
 3. Read extracted report text and ask the LLM to identify projects; long reports
    are scanned in text chunks of at most 32 formal pages and merged under
    page-coverage checks. This is a per-request directory batch size, not a total
@@ -118,7 +124,7 @@ provider until activated.
 
 Text-model requests contain extracted text and parsed materials, without page
 pixels. The separate visual stage receives page images rendered from the
-original report file and its failure prevents the report from completing.
+prepared, desensitized PDF and its failure prevents the report from completing.
 For matters that cannot be verified from available evidence, the report states
 the limitation; desensitization or extraction gaps do not prove that the original
 document is missing content. Missing, incomplete, or truncated model responses
@@ -159,8 +165,9 @@ The service account needs read/write access to both configured roots. The
 report artifact root is `reports/<tenant>/<user>/` and contains
 `documents/<id>/`. Core stores document and standards metadata in its unified
 provider database. The shared artifact root contains
-`standards/<id>/` and `rules/`, including the provider's builtin rules at
-`rules/builtin/rules.json`. Existing builtin files are preserved.
+`standards/<id>/` and `rules/`. Legacy bundled rule files (such as
+`rules/builtin/rules.json`) are preserved only for standalone legacy CLI
+compatibility and are not activated for Provider audits.
 Changing either setting does not move existing files or rewrite persisted
 paths; migrate Core metadata and associated artifacts before enabling new roots.
 

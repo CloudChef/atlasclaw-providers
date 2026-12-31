@@ -142,19 +142,24 @@ not install packages.
 - Single audit per user at a time; concurrent requests return `409`.
 - In a deployment with one AtlasClaw worker per workspace, interrupted audits are
   marked `failed` with `host_restarted` when viewed or when the user starts another audit.
-- Supported upload formats include PDF, Word, Markdown/text, Excel, JSON/XML, and
-  supported image files. After report upload, users select shared documents and optional report-owned
-  attachments. Each audit freezes those files and relevant rule packs; base rules
-  always apply, including when no references are selected. Retry reuses the frozen
-  inputs. Reports are desensitized and Excel is parsed locally. All business checking is done
-  by the LLM, including measurements, dates, standards, and ledger comparisons.
+- Main report uploads accept PDF and Word/WPS formats (`.pdf`, `.docx`, `.doc`,
+  `.wps`), while shared reference documents and attachments additionally support
+  Markdown/text, Excel (`.xls`, `.xlsx`, `.xlsm`, `.et`), JSON/XML, and supported
+  image files. After report upload, users select role-authorized shared documents
+  (including at least one `audit_rules` document) and optional report-owned
+  attachments. Each audit freezes those files and builds an isolated rule snapshot
+  (`selection_mode: authorized_documents`, `builtin: null`) with no implicit base
+  or builtin rules. Retries recheck current role grants and rule categories before
+  reusing valid frozen inputs. Reports are desensitized and Excel is parsed locally.
+  All business checking is done by the LLM, including measurements, dates, standards,
+  and ledger comparisons.
 - The skill identifies projects from complete extracted text, audits each project
   with its full native text, preceding text, parsed materials, and all enabled
   rules, then requests a global Markdown report. Every accepted project original
   is appended. Numeric and other business judgments remain with the LLM.
 - LLM requests use the configured Core model. Text audit requests send text and
   parsed source positions; the separate visual stage sends page images rendered
-  from the original report file. Findings that
+  from the prepared, desensitized PDF. Findings that
   require visual evidence are marked as evidence-limited, without claiming the
   original lacks content merely because it was redacted or not extracted.
   If a model call or processing stage cannot finish, the provider preserves its
